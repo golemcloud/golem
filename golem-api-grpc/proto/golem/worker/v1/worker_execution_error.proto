@@ -44,13 +44,13 @@ message WorkerExecutionError {
     StaleCursor stale_cursor = 32;
     AgentKeyCollision agent_key_collision = 33;
     InvocationCancelled invocation_cancelled = 34;
-    CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
     NotAnAgent not_an_agent = 36;
     OplogExpired oplog_expired = 37;
     AgentNeverLive agent_never_live = 38;
     NeverLiveEffectRefused never_live_effect_refused = 39;
     PendingBoundFull pending_bound_full = 40;
     ReentrantCall reentrant_call = 41;
+    AwaitedRpcReservationLost awaited_rpc_reservation_lost = 42;
   }
 }
 
@@ -64,6 +64,12 @@ message PendingBoundFull {
 // The call would wait for an invocation of its target that the call itself descends from.
 message ReentrantCall {
   string details = 1;
+}
+
+// A revert of the target agent removed the reservation of the dispatched call before the target
+// accepted it. The caller may reserve and dispatch the call again.
+message AwaitedRpcReservationLost {
+  AgentId agent_id = 1;
 }
 
 message NotAnAgent {
@@ -149,8 +155,6 @@ message AgentKeyCollision {
 }
 
 message InvocationCancelled {}
-
-message CannotCancelRunningInvocation {}
 
 message AgentCreationFailed {
   AgentId agent_id = 1;

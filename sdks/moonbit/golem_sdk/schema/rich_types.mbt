@@ -262,16 +262,16 @@ pub fn Duration::new(nanoseconds : Int64) -> Duration {
 /// A universally unique identifier (RFC 9562), stored as its 128 bits. `Show`
 /// and `Uuid::to_string` print the lowercase hyphenated form.
 #derive(Eq, Compare, Hash)
-pub struct Uuid {
-  priv high_bits : UInt64
-  priv low_bits : UInt64
+struct Uuid {
+  high_bits : UInt64
+  low_bits : UInt64
 }
 
 ///|
 pub extend Uuid with Eq::{equal, not_equal}
 
 ///|
-pub extend Uuid with Compare::{compare, op_lt, op_le, op_gt, op_ge}
+pub extend Uuid with Compare::{compare, lt, le, gt, ge}
 
 ///|
 pub extend Uuid with Hash::{hash, hash_combine}

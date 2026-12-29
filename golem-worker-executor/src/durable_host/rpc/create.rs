@@ -183,23 +183,21 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                 install_embedded_span(ctx, &span_started, &parent)
             })?
         } else {
-            let recorded = handle
-                .recorded_span_started_access(accessor, accessor.getter())
-                .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::unexpected_oplog_entry(
-                        handle.start_index(),
-                        "RPC create Start carrying span_started",
-                        format!(
-                            "RPC create Start at {} without span metadata",
-                            handle.start_index()
-                        ),
-                    )
-                })?;
+            let recorded = handle.recorded_span_started().ok_or_else(|| {
+                WorkerExecutorError::unexpected_oplog_entry(
+                    handle.start_index(),
+                    "RPC create Start carrying span_started",
+                    format!(
+                        "RPC create Start at {} without span metadata",
+                        handle.start_index()
+                    ),
+                )
+            })?;
             accessor.with(|mut access| restore_embedded_span(access.get(), &recorded))?
         };
         handle.close_span_on_cancellation(span.span_id().clone());
         let creation_index = accessor.with(|mut access| {
+            access.get().state.keep_resource_span(span.span_id());
             (!access.get().state.snapshotting_mode).then(|| handle.start_index())
         });
         let start_index = handle.start_index();

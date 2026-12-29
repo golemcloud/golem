@@ -72,9 +72,16 @@ impl ProducerStreamIndex {
                     entity_parent_start_index: *self
                         .session_entity_parent_start_indices
                         .get(key)?,
-                    invocation_result: self.invocation_results.get(key).copied(),
+                    invocation_result: self.invocation_results.get(key).map(|result| result.index),
                     finished: self.finished_sessions.contains(key),
                 })
+            }
+            ProducerMetadataKey::Result(key) => {
+                let result = self.invocation_results.get(key)?;
+                ProducerMetadataRow::Result(
+                    result.index,
+                    Box::new(result.evidence.as_deref()?.clone()),
+                )
             }
             ProducerMetadataKey::Batch(id, sequence) => {
                 ProducerMetadataRow::Batch(*self.streams.get(id)?.batches.get(sequence)?)
@@ -150,6 +157,11 @@ impl ProducerStreamIndex {
         row: ProducerMetadataRow,
     ) -> Result<(), String> {
         match (key, row) {
+            (ProducerMetadataKey::Result(key), ProducerMetadataRow::Retired) => {
+                if self.invocation_results.contains_key(&key) {
+                    return Err("missing producer result evidence".into());
+                }
+            }
             (_, ProducerMetadataRow::Retired) => {}
             (ProducerMetadataKey::Lineage, ProducerMetadataRow::Lineage(lineage)) => {
                 self.fork_lineage = lineage;
@@ -220,12 +232,20 @@ impl ProducerStreamIndex {
                     .insert(key.clone(), value.consumer_streams);
                 self.session_entity_parent_start_indices
                     .insert(key.clone(), value.entity_parent_start_index);
-                if let Some(offset) = value.invocation_result {
-                    self.invocation_results.insert(key.clone(), offset);
+                if let Some(index) = value.invocation_result {
+                    self.invocation_results
+                        .insert(key.clone(), IndexedResult::unloaded(index));
                 }
                 if value.finished {
                     self.finished_sessions.insert(key);
                 }
+            }
+            (ProducerMetadataKey::Result(key), ProducerMetadataRow::Result(index, evidence)) => {
+                if self.invocation_results.get(&key).map(|result| result.index) != Some(index) {
+                    return Err("producer result evidence disagrees with the session offset".into());
+                }
+                self.invocation_results
+                    .insert(key, IndexedResult::resident(index, *evidence));
             }
             (ProducerMetadataKey::Batch(stream, sequence), ProducerMetadataRow::Batch(offset)) => {
                 self.streams

@@ -578,6 +578,7 @@ fn format_wire_tool_error(error: &tool_wire::ToolError) -> String {
         }
         tool_wire::ToolError::InvalidResult(message) => format!("invalid result: {message}"),
         tool_wire::ToolError::CustomError(_) => "custom tool error".to_string(),
+        tool_wire::ToolError::Cancelled => "tool discovery returned cancelled".to_string(),
     }
 }
 
@@ -713,6 +714,7 @@ fn is_secret_resource(interface_name: &str, resource_name: &str) -> bool {
                 | "golem:secrets/types@0.1.0"
                 | "golem:secrets/reveal@0.1.0"
                 | "golem:secrets/disguise@0.1.0"
+                | "golem:secrets/verify-mac@0.1.0"
                 | "golem:agent/durable-streams@2.0.0"
         )
 }

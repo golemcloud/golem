@@ -33,6 +33,7 @@ use super::*;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, Waited, run_busy_period, run_until_guest_blocks,
 };
+use std::collections::BTreeSet;
 use wasmtime::AsContextMut;
 
 /// The invocations of the busy period of an agent that is not serial, in the order they started,
@@ -101,12 +102,25 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     /// Runs the event loop of the busy period until an invocation needs the loop or a command
-    /// arrives, and takes the step it stopped at. A command for the loop is taken before the
-    /// Store runs.
+    /// arrives, and takes the step it stopped at. It also stops when a settled invocation that a
+    /// pending invocation descends from starts a host call. A command for the loop is taken
+    /// before the Store runs.
     pub async fn drive_busy_period(&mut self) -> CommandOutcome {
         let stop = match self.deferred_wakeups.pop_front() {
             Some(command) => Ok(BusyStop::Woken(Some(command))),
             None => {
+                // The pending invocations whose callers wait, by the ancestors they list here: one
+                // that settled can start a host call that waits for such a caller.
+                let awaited_from = self
+                    .parent
+                    .get_last_known_status()
+                    .await
+                    .pending_invocations
+                    .iter()
+                    .filter(|pending| pending.caller_waits)
+                    .flat_map(|pending| pending.ancestors_here.iter().copied())
+                    .collect::<BTreeSet<_>>();
+                let reoccupied = self.parent.resident_work().next_host_call(&awaited_from);
                 let mut store = self.store.lock().await;
                 let mut in_flight = self
                     .busy
@@ -117,10 +131,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 let receiver = &mut *self.receiver;
                 let commands_closed = self.busy.commands_closed;
                 let wake = async move {
-                    if commands_closed {
-                        std::future::pending().await
-                    } else {
-                        receiver.recv().await
+                    let command = async {
+                        if commands_closed {
+                            std::future::pending().await
+                        } else {
+                            receiver.recv().await
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        command = command => command,
+                        // The selection ends the pending invocations that now wait for their
+                        // own callers.
+                        () = reoccupied => Some(WorkerCommand::WorkAvailable),
                     }
                 };
                 match store.wasm_mut() {
@@ -214,6 +237,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }
         self.after_external_invocation(outcome, true).await
+    }
+
+    pub async fn stop_busy_period_without_driving(&mut self) -> CommandOutcome {
+        let invocation = self.busy.invocations.remove(0);
+        let mut store = self.store.lock().await;
+        self.invocation(&mut store)
+            .stop_busy_invocation_without_driving(invocation)
+            .await
     }
 
     fn invocation<'s>(&'s self, store: &'s mut PrimaryRuntime<Ctx>) -> Invocation<'s, Ctx> {

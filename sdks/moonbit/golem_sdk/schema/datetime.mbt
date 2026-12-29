@@ -4,16 +4,16 @@
 /// form. `Show` and `Datetime::to_string` print it in UTC with a `Z` suffix and
 /// up to nine fraction digits.
 #derive(Eq, Compare, Hash)
-pub struct Datetime {
-  priv seconds : Int64
-  priv nanoseconds : UInt32
+struct Datetime {
+  seconds : Int64
+  nanoseconds : UInt32
 }
 
 ///|
 pub extend Datetime with Eq::{equal, not_equal}
 
 ///|
-pub extend Datetime with Compare::{compare, op_lt, op_le, op_gt, op_ge}
+pub extend Datetime with Compare::{compare, lt, le, gt, ge}
 
 ///|
 pub extend Datetime with Hash::{hash, hash_combine}

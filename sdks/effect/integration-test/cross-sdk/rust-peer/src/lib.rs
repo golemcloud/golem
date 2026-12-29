@@ -22,7 +22,7 @@ struct PrincipalPeerId {
 #[derive(IntoSchema)]
 struct EmptyAgentInput {}
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustPeer {
     fn new(name: String) -> Self;
     async fn echo(&self, value: String) -> String;

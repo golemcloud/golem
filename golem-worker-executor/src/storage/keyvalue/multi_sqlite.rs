@@ -153,12 +153,19 @@ impl MultiSqliteKeyValueStorage {
     fn namespace_to_db(namespace: &KeyValueStorageNamespace) -> String {
         match namespace {
             KeyValueStorageNamespace::RunningWorkers => "kv-running_workers".to_string(),
+            KeyValueStorageNamespace::ShardRecovery { shard_id } => {
+                format!("kv-shard-recovery-{shard_id}.db")
+            }
             KeyValueStorageNamespace::Worker { owned_agent_id }
             | KeyValueStorageNamespace::AgentStatus { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentInvocationResultIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentWebhookAndPromiseIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentStatusCheckpoint { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
+            | KeyValueStorageNamespace::StreamIndexStage(super::StreamIndexStage {
+                owned_agent_id,
+                ..
+            })
             | KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id }
             | KeyValueStorageNamespace::Promise { owned_agent_id, .. } => format!(
                 "kv-worker-{}_{}.db",
@@ -283,6 +290,17 @@ impl KeyValueStorage for MultiSqliteKeyValueStorage {
                 deletions,
                 expiry,
             )
+            .await
+    }
+
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        self.storage_by_namespace(&stage.destination())
+            .await?
+            .finish_stream_index(stage, publication)
             .await
     }
 

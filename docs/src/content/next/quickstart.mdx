@@ -158,16 +158,18 @@ export const CounterAgent = defineAgent({
   <Tabs.Tab>
 ```rust
 // src/counter_agent.rs (excerpt)
+use std::cell::Cell;
+
 #[agent_definition]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
-    fn increment(&mut self) -> u32;
+    fn increment(&self) -> u32;
 }
 
 struct CounterImpl {
     _name: String,
-    count: u32,
+    count: Cell<u32>,
 }
 
 #[agent_implementation]
@@ -175,13 +177,13 @@ impl CounterAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self {
             _name: name,
-            count: 0,
+            count: Cell::new(0),
         }
     }
 
-    fn increment(&mut self) -> u32 {
-        self.count += 1;
-        self.count
+    fn increment(&self) -> u32 {
+        self.count.set(self.count.get() + 1);
+        self.count.get()
     }
 }
 ```
@@ -550,7 +552,7 @@ agent.Handle(workflow.Start, func(ctx *golem.Context[state], in workflow.StartIn
 	approval := golem.NewPromise[string]()
 
 	approver := human.Agent.Upsert(human.ID{Username: in.Approver})
-	human.RequestApproval.MustCall(approver, human.RequestApprovalIn{
+	human.RequestApproval.MustCall(ctx, approver, human.RequestApprovalIn{
 		WorkflowID: ctx.State.workflowID,
 		PromiseID:  approval.ID(),
 	})

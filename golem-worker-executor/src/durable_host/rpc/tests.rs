@@ -15,6 +15,7 @@
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_stream::SessionError;
 use crate::services::oplog::CommitLevel;
+use crate::services::oplog::TEST_READ;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
 use crate::worker::target::ResolvedTarget;
@@ -332,6 +333,16 @@ impl Rpc for ActivatingRpc {
         Ok(())
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        unreachable!("test only exercises invoke-and-await dispatch")
+    }
+
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
@@ -420,6 +431,7 @@ impl Rpc for ActivatingRpc {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         *self.dispatched_fingerprint.lock().unwrap() = expected_callee_fingerprint;
         self.invoke_called.store(true, Ordering::SeqCst);
@@ -455,6 +467,16 @@ impl Rpc for RecordingScopeCardRpc {
         _waiter: &crate::services::rpc_waiters::RpcWaiter,
     ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
         Ok(())
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        unreachable!("test only exercises invoke-and-await dispatch")
     }
 
     async fn invocation_handle(
@@ -543,6 +565,7 @@ impl Rpc for RecordingScopeCardRpc {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         *self.dispatched_scope_card.lock().unwrap() = scope_card;
         Ok(SchemaValue::Tuple { elements: vec![] })
@@ -607,6 +630,7 @@ async fn replay_pending_activation_makes_no_create_request() {
         None,
         InvocationFreshnessDisposition::MayExist,
         None,
+        None,
     )
     .await;
 
@@ -659,6 +683,7 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         None,
         InvocationFreshnessDisposition::MayExist,
         Some(scope_card.clone()),
+        None,
     )
     .await;
 
@@ -978,11 +1003,9 @@ fn a_retry_policy_can_select_a_full_pending_bound() {
             user_policy.clone(),
         ];
         let selected = |properties: &RetryProperties| {
-            NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-                &policies, properties,
-            )
-            .unwrap()
-            .map(|policy| policy.name.clone())
+            NamedRetryPolicy::resolve(&policies, properties)
+                .unwrap()
+                .map(|policy| policy.name.clone())
         };
         assert_eq!(selected(&full), Some(user_policy.name.clone()));
         assert!(!user_policy.policy.is_bounded());
@@ -1163,7 +1186,6 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
                     tokio::task::yield_now().await;
                     let ownership = UndeliveredRpcBinding {
                         cleanup: Some(RpcBindingCleanup {
-                            invocation: None,
                             span_id: SpanId::generate(),
                             rep: None,
                         }),
@@ -1222,7 +1244,7 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
         assert_eq!(oplog.length().await?, u64::from(persisted));
         if persisted {
             assert!(matches!(
-                oplog.read(OplogIndex::INITIAL).await?,
+                oplog.read(TEST_READ, OplogIndex::INITIAL).await?,
                 OplogEntry::CompletionDiscarded { .. }
             ));
         }

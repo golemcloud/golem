@@ -5,7 +5,7 @@ use golem_rust::{
 };
 use std::collections::HashMap;
 
-#[agent_definition(mount = "/humans/{username}")]
+#[agent_definition(serial = true, mount = "/humans/{username}")]
 pub trait HumanAgent {
     fn new(username: String) -> Self;
 

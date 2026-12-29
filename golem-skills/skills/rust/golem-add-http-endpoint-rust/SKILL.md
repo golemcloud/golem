@@ -36,7 +36,7 @@ The `mount` parameter on `#[agent_definition]` defines the base HTTP path. Path 
 ```rust
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/api/tasks/{task_name}")]
+#[agent_definition(serial = true, mount = "/api/tasks/{task_name}")]
 pub trait TaskAgent {
     fn new(task_name: String) -> Self;
 
@@ -108,7 +108,7 @@ For a method with stream inputs or outputs, add `durable_streams(...)` inside `#
         max_append_requests_per_second_per_stream = 25,
     )
 )]
-fn events(&mut self, input: AgentStream<u8>) -> AgentStream<u8>;
+fn events(&self, input: AgentStream<u8>) -> AgentStream<u8>;
 ```
 
 - `input` and `output` select canonical top-level stream slots. `$result` is the only implicit result selector.
@@ -196,7 +196,7 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[agent_definition(mount = "/task-agents/{name}")]
+#[agent_definition(serial = true, mount = "/task-agents/{name}")]
 pub trait TaskAgent {
     fn new(name: String) -> Self;
 

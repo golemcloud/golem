@@ -54,7 +54,7 @@ use std::hash::Hash;
 use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
-pub(crate) enum AdmissionSignal {
+pub enum AdmissionSignal {
     Waiting,
     Immediate,
     Queued,

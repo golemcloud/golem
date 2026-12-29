@@ -29,7 +29,7 @@ import type { SnapshotPart } from './snapshot';
 import { decodeSnapshotDatabases, SnapshotDatabases } from './internal/databaseSnapshot';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { ToolRegistry } from './internal/registry/toolRegistry';
-import { currentInvocationContext } from './caller';
+import { currentInvocationContext, type InvocationContext } from './caller';
 import { validateLegacySnapshotPrincipal } from './internal/legacySnapshotPrincipal';
 import {
   encodeDeclaredToolErrorPayload,
@@ -38,7 +38,7 @@ import {
   isDeclaredToolError,
 } from './internal/tool/invocationResult';
 import { closeAsyncIterable } from './internal/tool/asyncIterable';
-import { awaitAbortable, throwIfAborted } from './internal/pollableUtils';
+import { awaitAbortable, isInvocationCancellation, throwIfAborted } from './internal/pollableUtils';
 import { ToolStreamError, toolStreamFailureFromError } from './internal/tool/startedToolInvocation';
 import './schema/zod';
 import './schema/valibot';
@@ -121,7 +121,8 @@ export type {
   SnapshotRestoreContextView,
   MethodsRecord,
 } from './defineAgent';
-export { Secret } from './secret';
+export { Secret, verifyMac } from './secret';
+export type { MacAlgorithm, SignatureEncoding, VerifyMacOptions } from './secret';
 export { AgentStream } from './schema/agentStream';
 export { StreamError } from './internal/schema-model/errors';
 export type { StreamFailure } from './internal/schema-model/errors';
@@ -465,6 +466,7 @@ async function invokeTool(
   let stderrAdapter: ToolOutputStreamAdapter | undefined;
   let inputCleanup: Promise<void> | undefined;
   let outputFinishes: (Promise<void> | undefined)[] = [];
+  let invocation: InvocationContext | undefined;
   const disposeInput = async (reason?: unknown): Promise<void> => {
     if (!inputCleanup) {
       inputCleanup = inputAdapter ? inputAdapter.dispose(reason) : closeAsyncIterable(stdin);
@@ -484,8 +486,10 @@ async function invokeTool(
     const body = resolved.command.body;
     if (!body) throw { tag: 'invalid-command-path', val: [...commandPath] } satisfies ToolError;
 
-    const invocationContext = currentInvocationContext();
+    invocation = currentInvocationContext();
+    const invocationContext = invocation;
     const context: Record<string, unknown> = {
+      signal: invocationContext.signal,
       get caller() {
         return invocationContext.caller;
       },
@@ -533,6 +537,9 @@ async function invokeTool(
       disposeInput(error),
     ]);
     await Promise.allSettled(outputFinishes);
+    if (invocation && isInvocationCancellation(error, invocation.signal)) {
+      throw { tag: 'cancelled' } satisfies ToolError;
+    }
     throw error;
   } finally {
     for (const writer of [stdout, stderr]) {

@@ -1503,7 +1503,7 @@ fn guest_only_temporary_parameter_names_are_mode_scoped() {
     )
     .unwrap();
     assert!(guest_client.contains(
-        "def apply(__decoded_2: _root_.scala.Predef.String, __invocation_2: _root_.scala.Predef.String)"
+        "def apply(__decoded_2: _root_.scala.Predef.String, __invocation_2: _root_.scala.Predef.String, signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never)"
     ));
 }
 
@@ -1560,14 +1560,14 @@ fn guest_direct_clients_use_prepared_concrete_codecs_for_recursive_values() {
         assert!(source.contains(
             "__outputCodec.decode(_root_.golem.host.SchemaWireInterop.valueTreeFromJs(__tree))"
         ));
-        assert!(
-            source.contains("AgentClientRuntime.awaitedWireInput(__scopeCard)(methodParameters(")
-        );
+        assert!(source.contains(
+            "AgentClientRuntime.awaitedWireInput(__scopeCard, __cancelSignal)(methodParameters("
+        ));
         assert!(source.contains(
             "__inputCodec_2: _root_.scala.collection.immutable.List[_root_.golem.UByte]"
         ));
         assert!(source.contains(
-            "AgentClientRuntime.awaitedValueInput(__scopeCard)(methodParameters(bytes))"
+            "AgentClientRuntime.awaitedValueInput(__scopeCard, __cancelSignal)(methodParameters(bytes))"
         ));
         compile_guest_if_enabled(pkg.package_dir().as_path());
     }
@@ -1803,7 +1803,9 @@ fn guest_awaited_calls_take_a_scope_card_and_reserve_its_member_names() {
         assert!(source.contains(&format!(
             "final class GolemScopeCardCall private[SendRemoteMethod] (__attachedScopeCard: {scope_card})"
         )));
-        assert!(source.contains("AgentClientRuntime.awaitedValueInput(__scopeCard)"));
+        assert!(
+            source.contains("AgentClientRuntime.awaitedValueInput(__scopeCard, __cancelSignal)")
+        );
         assert!(source.contains("__input.call(resolved."));
         // User parameters named like internal parameters are renamed.
         for param in ["__scopeCard", "__await", "__invocation"] {
@@ -2089,7 +2091,7 @@ fn guest_generation_maps_polymorphic_permission_cards_to_template_cards() {
 
     assert!(
         template_method.contains(&format!(
-            "def apply(card: {template_card}): _root_.scala.concurrent.Future[{template_card}]"
+            "def apply(card: {template_card}, signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never): _root_.scala.concurrent.Future[{template_card}]"
         )),
         "{template_method}"
     );
@@ -2102,7 +2104,7 @@ fn guest_generation_maps_polymorphic_permission_cards_to_template_cards() {
 
     assert!(
         concrete_method.contains(&format!(
-            "def apply(card: {concrete_card}): _root_.scala.concurrent.Future[{concrete_card}]"
+            "def apply(card: {concrete_card}, signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never): _root_.scala.concurrent.Future[{concrete_card}]"
         )),
         "{concrete_method}"
     );
@@ -3268,7 +3270,7 @@ def start(
   stdout: _root_.scala.Boolean,
   stderr: _root_.scala.Boolean
 ): _root_.scala.Either[_root_.golem.tool.ToolRpcFailure, _root_.golem.tool.ToolRpcStarted] =
-  _root_.scala.Left(_root_.golem.tool.ToolRpcFailure.Cancelled)
+  _root_.scala.Left(_root_.golem.tool.ToolRpcFailure.Cancelled("cancelled"))
   }
 
   private val client = new GrepClient(rpc, _root_.scala.collection.immutable.List())

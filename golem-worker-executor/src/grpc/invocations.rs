@@ -198,6 +198,7 @@ fn summary(entry: InvocationListEntry) -> InvocationSummary {
             .map(str::to_string),
         accepted_at: entry.accepted_at.map(Into::into),
         changed_at: Some(entry.changed_at.into()),
+        cancel_requested: entry.cancel_requested,
     }
 }
 

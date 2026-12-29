@@ -32,7 +32,7 @@ async fn try_write_body(data: Vec<u8>) -> Result<OutgoingValue, String> {
     Ok(outgoing_value)
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait BlobStore {
     fn new(name: String) -> Self;
     async fn create_release_promise(&self) -> PromiseId;
@@ -341,7 +341,7 @@ impl BlobStore for BlobStoreImpl {
     }
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralStorageObservation {
     fn new(name: String) -> Self;
     async fn container_exists(&self, container: String) -> bool;

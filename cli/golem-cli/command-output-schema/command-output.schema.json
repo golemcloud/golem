@@ -1873,10 +1873,10 @@
     },
     "invocation.cancel": {
       "type": "object",
-      "description": "The invocation after `golem invocation cancel`: its state is `cancelled` when the cancel took effect, or the state that kept it from being cancelled.",
+      "description": "The invocation after `golem invocation cancel`, or after it ended with `--await`: its state is `cancelled` when a pending or scheduled invocation was withdrawn. A started invocation keeps its state and has `cancelRequested` set until it and its background work end.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation cancel",
-      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "$type": { "const": "invocation.cancel" },
         "invocationId": { "type": "string" },
@@ -1886,7 +1886,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -4670,6 +4671,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4700,6 +4702,10 @@
           "additionalProperties": {
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
         },
         "webhooksPrefix": {
           "type": "string"
@@ -4847,6 +4853,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4875,6 +4882,10 @@
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
         },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
+        },
         "webhooksPrefix": {
           "type": "string"
         },
@@ -4886,6 +4897,20 @@
         },
         "createdAt": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptions": {
+      "type": "object",
+      "required": ["securityScheme", "include", "exclude", "routes"],
+      "properties": {
+        "securityScheme": { "type": ["string", "null"] },
+        "include": { "type": ["array", "null"], "items": { "type": "string" } },
+        "exclude": { "type": ["array", "null"], "items": { "type": "string" } },
+        "routes": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "object", "additionalProperties": false }
         }
       },
       "additionalProperties": false
@@ -8783,6 +8808,9 @@
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
         { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelRequested" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelDelivered" },
+        { "$ref": "#/definitions/PublicOplogEntryAwaitedRpc" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -9195,6 +9223,24 @@
       "type": "object",
       "required": ["type", "timestamp", "invocationId", "requester"],
       "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] }, "removalReason": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/PendingInvocationRemovalReason" }] } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelRequested" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "entityParentStartIndex": { "type": ["integer", "null"], "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelDelivered": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelDelivered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryAwaitedRpc": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "recordKind"],
+      "properties": { "type": { "const": "AwaitedRpc" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "recordKind": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -10051,7 +10097,27 @@
         "agentsChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentAgentOptionsDiffPayload" }
+        },
+        "toolsChanges": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "enum": ["create", "delete"] },
+              { "$ref": "#/definitions/HttpApiDeploymentToolOptionsDiffPayload" }
+            ]
+          }
         }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptionsDiffPayload": {
+      "type": "object",
+      "required": ["securitySchemeChanged", "includeChanged", "excludeChanged", "routesChanged"],
+      "properties": {
+        "securitySchemeChanged": { "type": "boolean" },
+        "includeChanged": { "type": "boolean" },
+        "excludeChanged": { "type": "boolean" },
+        "routesChanged": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -11070,7 +11136,7 @@
     },
     "InvocationSummary": {
       "type": "object",
-      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "invocationId": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
@@ -11079,7 +11145,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -13029,13 +13096,14 @@
     },
     "QuotaTokenValuePayload": {
       "type": "object",
-      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt"],
+      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt", "transferId"],
       "properties": {
         "environmentId": { "$ref": "#/definitions/EnvironmentId" },
         "resourceName": { "type": "string" },
         "expectedUse": { "type": "integer", "minimum": 0 },
         "lastCredit": { "type": "integer" },
-        "lastCreditAt": { "type": "string" }
+        "lastCreditAt": { "type": "string" },
+        "transferId": { "type": ["string", "null"], "format": "uuid" }
       },
       "additionalProperties": false
     },

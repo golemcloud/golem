@@ -287,6 +287,30 @@ declare module 'golem:api/oplog@1.5.0' {
     anchor: OplogIndex;
     point: bigint;
   };
+  /**
+   * Parameters of an `invocation-cancel-requested` entry: a request to cancel the running
+   * invocation `invocation-id` cooperatively was recorded. The request is a flag on the
+   * invocation; the invocation keeps running until its code ends it.
+   */
+  export type InvocationCancelRequestedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    entityParentStartIndex?: OplogIndex;
+  };
+  export type AwaitedRpcParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    recordKind: string;
+  };
+  /**
+   * Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
+   * invocation `invocation-id` was delivered to the agent at this point in the recorded
+   * execution.
+   */
+  export type InvocationCancelDeliveredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+  };
   export type LocalSpanData = {
     spanId: SpanId;
     start: Datetime;
@@ -1245,6 +1269,7 @@ declare module 'golem:api/oplog@1.5.0' {
     startIndex: OplogIndex;
     partial?: OplogPayload;
     spanFinished?: SpanFinished;
+    awaitedRpcBinding?: OplogIndex;
   };
   export type RawCompletionDiscardedParameters = {
     timestamp: Datetime;
@@ -1258,6 +1283,15 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     anchor: OplogIndex;
     point: bigint;
+  };
+  export type RawInvocationCancelDeliveredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    entityParentStartIndex?: OplogIndex;
+  };
+  export type RawAwaitedRpcParameters = {
+    timestamp: Datetime;
+    record: OplogPayload;
   };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -2069,6 +2103,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'webhook-gate'
     val: WebhookGateParameters
+  } |
+  /** A request to cancel a running invocation was recorded */
+  {
+    tag: 'invocation-cancel-requested'
+    val: InvocationCancelRequestedParameters
+  } |
+  /** The cancel request of an invocation was delivered to the agent at this point in the recorded execution */
+  {
+    tag: 'invocation-cancel-delivered'
+    val: RawInvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: RawAwaitedRpcParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2409,6 +2457,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'webhook-gate'
     val: WebhookGateParameters
+  } |
+  /** A request to cancel a running invocation was recorded */
+  {
+    tag: 'invocation-cancel-requested'
+    val: InvocationCancelRequestedParameters
+  } |
+  /** The cancel request of an invocation was delivered to the agent at this point in the recorded execution */
+  {
+    tag: 'invocation-cancel-delivered'
+    val: InvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: AwaitedRpcParameters
   };
   /**
    * The kind of an entity that runs inside an agent

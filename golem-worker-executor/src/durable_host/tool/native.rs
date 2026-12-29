@@ -259,7 +259,7 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         command_path: invocation.command_path,
         input: invocation.input,
         caller: invocation.caller,
-        cancellation,
+        cancellation: retained.context_mut().cancellation(),
         stdin,
         stdout,
         stderr,
@@ -268,6 +268,9 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .context_mut()
         .shared
         .with_ctx(|ctx| ctx.state.replay_state.clone());
+    // A body that fails keeps its writers until the failure has reserved their terminals.
+    let mut outputs = [invocation.stdout, invocation.stderr];
+    let body_outputs = &mut outputs;
     let completed = async move {
         let result = await_native_entity_body(
             &runner_abort,
@@ -289,8 +292,16 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             },
         ).await;
         let result = match result {
+            Ok(EntityBodyOutcome::Completed(Err(SerializableToolRpcError::Cancelled))) => retained
+                .context_mut()
+                .shared
+                .with_ctx(|ctx| ctx.tool_cancelled_result())
+                .resolve()
+                .await
+                .map(Err),
             Ok(EntityBodyOutcome::Completed(result)) => Ok(result),
             Ok(EntityBodyOutcome::Cancelled) => {
+                retained.context_mut().close_cancellation();
                 return (Ok(EntityBodyOutcome::Cancelled), Some(Box::new(retained) as Box<dyn RetainedEntityStore>));
             }
             Err(error) => Err(error),
@@ -312,13 +323,33 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             Err(WorkerExecutorError::Interrupted { kind: InterruptKind::EntityCancellation })
         );
         if locally_cancelled {
+            retained.context_mut().close_cancellation();
             return (Ok(EntityBodyOutcome::Cancelled), Some(Box::new(retained) as Box<dyn RetainedEntityStore>));
         }
         let parent_end = if result.is_ok() {
-            retained.prepare_parent_end().await
+            // An output that the returned body left open ends as abandoned. The disposal records
+            // that terminal, which its reader needs, as the disposal of a guest writer does.
+            let disposed = retained.context_mut().shared.with_ctx(|ctx| {
+                body_outputs
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .try_for_each(|output| {
+                        durability::dispose_producer(
+                            ctx,
+                            output.producer,
+                            ByteStreamFailure::Abandoned,
+                            false,
+                        )
+                    })
+            });
+            match disposed {
+                Ok(()) => retained.prepare_parent_end().await,
+                Err(error) => Err(error.into()),
+            }
         } else {
             Ok(())
         };
+        retained.context_mut().close_cancellation();
         let result = select_native_body_result(
             result,
             parent_end,
@@ -355,10 +386,7 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .as_ref()
         .is_err_and(crate::durable_host::is_tool_attachment_live_admission_rejection)
     {
-        for output in [invocation.stdout.as_ref(), invocation.stderr.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for output in outputs.iter().flatten() {
             output
                 .controller()
                 .reserve_owner_terminal(ByteStreamFailure::ResourceExhausted);
@@ -667,11 +695,27 @@ impl NativeToolTask {
                     };
                     let execution =
                         spawn_tool_execution(accessor, *accepted, stdout, stderr).await?;
-                    let responses = super::execution::await_tool_invoke_plans(
+                    let await_result = super::execution::await_tool_invoke_plans(
                         accessor,
                         vec![execution.get_plan()],
-                    )
-                    .await?;
+                    );
+                    let requests = worker.cancel_requests().clone();
+                    let owner = worker.owner_execution();
+                    let forward_cancel = async {
+                        let Some(scope) = execution.cancel_scope else {
+                            return std::future::pending::<Result<(), WorkerExecutorError>>().await;
+                        };
+                        requests.requested(key.into()).await;
+                        owner.request_entity_cancel(scope, requests.clone()).await
+                    };
+                    tokio::pin!(await_result);
+                    let responses = tokio::select! {
+                        result = &mut await_result => result?,
+                        forwarded = forward_cancel => {
+                            forwarded?;
+                            await_result.await?
+                        }
+                    };
                     let [response]: [_; 1] =
                         responses.try_into().map_err(|responses: Vec<_>| {
                             anyhow::anyhow!(

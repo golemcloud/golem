@@ -1147,7 +1147,7 @@ async fn output_producer_trap_and_deadline_fail_the_invocation(
     Ok(())
 }
 
-/// The caller starts a short tool call, blocks once on a timer and then only yields while it polls
+/// The caller blocks once on a timer, starts a short tool call and then only yields while it polls
 /// the result. A yield is not a blocked wait, so the result must not reach the guest while it
 /// yields, and a rebuild must replay the call with the result at the same guest boundary.
 #[test]

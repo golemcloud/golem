@@ -21,6 +21,7 @@
 //! whose derived status caches archiving removed, resolves by key and by ID with its state.
 
 use crate::Tracing;
+use crate::execution_observations::WorkerObservations;
 use crate::unreadable_call_paths::is_own_read_failure;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{assert_pending_for, poll_until, within};
@@ -30,14 +31,18 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
+use golem_common::model::durable_stream::{
+    StreamExportForkInitializedRecord, StreamInvocationId, StreamSessionExpiryPolicy,
+    StreamSessionRecord,
+};
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    OplogEntry, OplogErrorKind, OplogIndex, OplogPayload, PublicOplogEntry,
+    LogLevel, OplogEntry, OplogErrorKind, OplogIndex, OplogPayload, PublicOplogEntry,
 };
 use golem_common::model::worker::UpdateRecord;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ScanCursor,
-    ShardAssignment, ShardId,
+    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InterruptKind, InvocationId,
+    OwnedAgentId, ScanCursor, ShardAssignment, ShardId, Timestamp,
 };
 use golem_common::{agent_key, data_value};
 use golem_service_base::replayable_stream::ErasedReplayableStream;
@@ -46,10 +51,10 @@ use golem_service_base::storage::blob::{
 };
 use golem_test_framework::dsl::{AgentResult, TestDsl};
 use golem_worker_executor::model::LookupResult;
-use golem_worker_executor::services::HasEvents;
 use golem_worker_executor::services::events::Event;
 use golem_worker_executor::services::golem_config::OplogConfig;
-use golem_worker_executor::services::oplog::CompressedOplogChunk;
+use golem_worker_executor::services::oplog::{CommitLevel, CompressedOplogChunk};
+use golem_worker_executor::services::{HasEvents, HasOplog};
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
@@ -1206,6 +1211,7 @@ struct ArchiveFault {
     injected_mode: AtomicU8,
     history_end: AtomicU64,
     unavailable_read: tokio::sync::Notify,
+    corrupt_read: tokio::sync::Notify,
     write_release: Option<tokio_util::sync::CancellationToken>,
     write_blocked: tokio::sync::Notify,
     refuse_quota_start: bool,
@@ -1314,6 +1320,7 @@ impl ArchiveFault {
             }
             ARCHIVE_CORRUPT => {
                 self.injected_mode.store(mode, Ordering::SeqCst);
+                self.corrupt_read.notify_one();
                 let mut bytes = vec![golem_common::serialization::SERIALIZATION_VERSION_V3];
                 bytes.extend_from_slice(b"not a compressed oplog chunk");
                 Some(Ok(Some(bytes)))
@@ -1553,10 +1560,10 @@ impl ArchiveFaultAgent {
         Ok((invocation.await?, before_failure))
     }
 
-    /// Checks the oplog after `index`: the preceding invocation ends its held host call, finishes
-    /// and settles, and then the one `Recovery` error records that the history of the agent does
-    /// not decode. The oplog has no other entry there: no start, cancellation or terminal of
-    /// another invocation, and no second error.
+    /// Checks the oplog after `index`: the preceding invocation receives the result of its held
+    /// host call, finishes and settles, and then the one `Recovery` error records that the history
+    /// of the agent does not decode. The oplog has no other entry there: no start, cancellation or
+    /// terminal of another invocation, and no second error.
     async fn assert_prior_invocation_completed_and_the_agent_failed(
         &self,
         index: OplogIndex,
@@ -1566,12 +1573,13 @@ impl ArchiveFaultAgent {
             .get_oplog(&self.agent_id, index.next())
             .await?;
         let agent = self.agent_id.agent_id.to_string();
-        // The held host call writes its `End` after the release, so the `End` comes first.
+        // The gate holds the receipt of the `End`, which is already in the history. The guest
+        // receives the result after the release, so the delivery comes first.
         assert!(
             matches!(
                 oplog.as_slice(),
-                [end, finished, settled, failure]
-                    if matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index <= index)
+                [delivered, finished, settled, failure]
+                    if matches!(&delivered.entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index <= index)
                         && matches!(finished.entry, PublicOplogEntry::AgentInvocationFinished(_))
                         && matches!(settled.entry, PublicOplogEntry::AgentInvocationSettled(_))
                         && matches!(
@@ -1582,10 +1590,177 @@ impl ArchiveFaultAgent {
                                     && failure.error.contains("failed to decode")
                         )
             ),
-            "only the preceding invocation may end its host call, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
+            "only the preceding invocation may receive its host result, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
         );
         Ok(())
     }
+}
+
+#[test]
+#[timeout("3m")]
+async fn a_failed_settlement_proof_is_not_replaced_by_its_pending_suspend(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let agent = Arc::new(
+        ArchiveFaultAgent::start(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            "failed-settlement-proof",
+            None,
+        )
+        .await?,
+    );
+    agent
+        .executor
+        .wait_for_status(&agent.agent_id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    let worker = agent
+        .executor
+        .active_agent(&agent.agent_id)
+        .await
+        .unwrap()
+        .primary();
+    // Exceed the blob archive's 4096-entry cache so a cold session index must read storage.
+    for count in [4096, 1] {
+        worker
+            .oplog()
+            .add_atomic_batch(
+                (0..count)
+                    .map(|_| {
+                        OplogEntry::log(
+                            None,
+                            None,
+                            LogLevel::Debug,
+                            "test".to_string(),
+                            "archived session index history".to_string(),
+                            None,
+                        )
+                    })
+                    .collect(),
+            )
+            .await?;
+    }
+    worker
+        .commit_oplog_and_update_state(CommitLevel::Always)
+        .await?;
+    let mut returned = agent
+        .executor
+        .gate_after_next_append(&agent.agent_id.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationFinished { .. })
+        })
+        .await;
+    let invocation = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.invoke().await }
+    });
+    returned.entered().await;
+    // The open-call check is resident. Give the agent a different stream session so the
+    // proof must also catch up the session index to rule out inputs for this invocation.
+    let session_key = InvocationId(uuid::Uuid::new_v4());
+    let source_invocation = StreamInvocationId {
+        callee_environment_id: agent.agent_id.environment_id,
+        callee: agent.agent_id.agent_id,
+        callee_fingerprint: agent
+            .executor
+            .agent_fingerprint(&agent.agent_id.agent_id)
+            .await?,
+        idempotency_key: session_key,
+    };
+    worker
+        .oplog()
+        .add(OplogEntry::stream_session(
+            None,
+            OplogPayload::Inline(Box::new(StreamSessionRecord::ExportForkInitialized(
+                StreamExportForkInitializedRecord {
+                    format_version: 1,
+                    public_session_id: session_key.to_string(),
+                    route_scope: "test".to_string(),
+                    session_key,
+                    source_invocation,
+                    request_hash: vec![],
+                    expiry_policy: StreamSessionExpiryPolicy::None,
+                    expiry_deadline_millis: None,
+                },
+            ))),
+            None,
+        ))
+        .await?;
+    worker
+        .commit_oplog_and_update_state(CommitLevel::Always)
+        .await?;
+    let mut check = agent
+        .executor
+        .gate_next_call_check(&agent.agent_id.agent_id);
+    let mut receipt = worker
+        .set_interrupting(InterruptKind::Suspend(Timestamp::now_utc()))
+        .await?
+        .unwrap();
+    worker.join_accepted_stops_for_test().await?;
+    worker.get_last_known_status().await;
+    returned.release();
+    within(SETTLE_TIMEOUT, "the open-call check", check.entered()).await?;
+    wait_until_archived(deps, &agent.context, &agent.agent_id).await?;
+    let history_end = agent.executor.oplog_max_index(&agent.agent_id).await?;
+    // A status flush also populates the stream index. Let it finish before evicting the
+    // derived caches so only the proof can rebuild the index from the corrupt archive.
+    let id = &agent.agent_id.agent_id;
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the status flush through the stream session",
+        || async {
+            let cached = agent.executor.cached_status_index(id).await?;
+            Ok(if cached == Some(history_end) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cached status at {cached:?}, expected {history_end}"
+                ))
+            })
+        },
+    )
+    .await?;
+    agent.executor.evict_cached_status(id).await?;
+    agent.fault.fail_history(ARCHIVE_CORRUPT, history_end);
+    check.release();
+    within(
+        SETTLE_TIMEOUT,
+        "the session index archive read",
+        agent.fault.corrupt_read.notified(),
+    )
+    .await?;
+    within(SETTLE_TIMEOUT, "the suspend receipt", receipt.recv()).await??;
+    worker.wait_for_stopped_cleanup_for_test().await?;
+    invocation.await??;
+
+    agent.fault.restore();
+    let entries = agent
+        .executor
+        .get_oplog(&agent.agent_id, history_end.next())
+        .await?;
+    let agent_id = agent.agent_id.agent_id.to_string();
+    assert!(
+        entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Recovery
+                && params.error.contains(&format!("The oplog of {agent_id} failed"))
+                && params.error.contains("failed to decode")
+        )),
+        "the failed proof must take infrastructure recovery: {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::Suspend(_)
+                | PublicOplogEntry::Interrupted(_)
+                | PublicOplogEntry::AgentInvocationSettled(_)
+        )),
+        "a storage failure must not become the earlier stop or a settlement: {entries:?}"
+    );
+    Ok(())
 }
 
 /// A commit acknowledges its entries before it rebuilds the status, and the caller that took the

@@ -26,7 +26,7 @@ use golem_rust::{
     agent_implementation, decode_schema_value, encode_schema_graph, encode_schema_value,
 };
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CapabilityEchoAgent {
     fn new(name: String) -> Self;
 
@@ -91,7 +91,7 @@ async fn template_card() -> Result<PolymorphicPermissionCard, String> {
         .ok_or_else(|| "the wallet has no template card".to_string())
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CapabilityRpcReceiver {
     fn new(name: String) -> Self;
 
@@ -162,7 +162,7 @@ pub struct CapabilityRpcSenderConfig {
     secret_path: Secret<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CapabilityRpcSender {
     fn new(name: String, #[agent_config] config: Config<CapabilityRpcSenderConfig>) -> Self;
 

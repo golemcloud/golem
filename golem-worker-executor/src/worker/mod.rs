@@ -56,6 +56,7 @@ use residency::{
 use runtime::cleanup_typed_agent_filesystem;
 
 pub mod agent_config;
+pub mod cancel_requests;
 pub mod cut_point;
 mod durable_stream_producer;
 mod external_reads;
@@ -80,10 +81,12 @@ pub mod invocation;
 mod invocation_loop;
 pub mod invocations;
 mod lifecycle;
+pub use lifecycle::RevertRead;
 #[cfg(test)]
 mod lifecycle_tests;
 mod monthly_limits;
 mod outcome;
+pub use outcome::OutcomeRead;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;
@@ -99,10 +102,12 @@ pub mod target;
 pub(crate) mod tasks;
 
 pub use invocation_loop::RecoveredInvocation;
+pub(crate) use invocation_loop::ResidentWork;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
+pub use state_actor::PendingRpcCancellation;
 
 use self::agent_config::{
     effective_agent_config, ensure_required_agent_secrets_are_configured,
@@ -719,6 +724,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// Lifecycle request shared across resident worker generations. A terminal request is retained
     /// until the worker stops so permit reacquisition cannot lose it between `RunningWorker`s.
     interrupt_signal: Arc<Interrupts>,
+    /// The committed cancel requests of the worker's invocations, shared by every Store of every
+    /// resident generation.
+    cancel_requests: Arc<cancel_requests::CancelRequests>,
     interrupt_establishment_tail: StdMutex<Arc<InterruptEstablishment>>,
     release_scope: StdMutex<crate::metrics::resource_release::ReleaseScope>,
     monthly_window: StdMutex<Option<Arc<monthly_limits::MonthlyWindowTarget>>>,
@@ -761,12 +769,6 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
-    /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
-    /// call tree makes on the agent then waits for that work, which waits for the call.
-    agent_work_window: Arc<AtomicBool>,
-    /// The invocations of the running Store that wait in an import that waits for another
-    /// agent, such as `upsert` waiting for the constructor of the agent it creates.
-    held_invocations: Arc<invocation_loop::HeldInvocations>,
     /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
     /// with the call tree of each awaiter.
     awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
@@ -886,15 +888,6 @@ pub struct HydratedInvocation {
     pub(crate) invocation: AgentInvocation,
     pub(crate) operation: InvocationRequestOperation,
     pub(crate) payload: OplogPayload<StoredAgentInvocationPayload>,
-}
-
-/// The agent's own work while it runs; see [`Worker::begin_agent_work`].
-pub(crate) struct AgentWorkWindow(Arc<AtomicBool>);
-
-impl Drop for AgentWorkWindow {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -1036,40 +1029,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
     }
 
-    /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
-    /// save with its hooks. Admission reads it with [`Self::agent_work_runs`].
-    pub(crate) fn begin_agent_work(&self) -> AgentWorkWindow {
-        self.agent_work_window.store(true, Ordering::Release);
-        AgentWorkWindow(self.agent_work_window.clone())
+    /// What the running Store does now that the folded status does not show, for admission.
+    pub fn resident_work(&self) -> &ResidentWork {
+        self.owner_execution.resident_work()
     }
 
-    /// Whether a snapshot load or save of the agent, with its hooks, runs now.
-    pub(crate) fn agent_work_runs(&self) -> bool {
-        self.agent_work_window.load(Ordering::Acquire)
-    }
-
-    /// Marks `invocation` as waiting in an import until the returned guard drops. Admission
-    /// refuses a call that descends from it with `reentrant-call`: the invocation does not
-    /// progress until the import returns, so such a call would never start.
-    pub(crate) fn hold_invocation(
+    /// Marks an `await()` on the handle of the pending invocation `invocation`, from a call tree
+    /// that lists `ancestors_here` on this agent, until the returned guard drops. The invocation
+    /// loop refuses the await through the guard when the invocation waits for an invocation of
+    /// that call tree.
+    fn await_invocation(
         &self,
         invocation: InvocationId,
-    ) -> invocation_loop::HeldInvocation {
-        self.held_invocations.hold(invocation)
-    }
-
-    /// Marks an `await()` on the handle of the pending invocation `invocation`, from the call
-    /// tree `ancestors`, until the returned guard drops. The invocation loop refuses the await
-    /// through the guard when the invocation waits for an invocation of that call tree.
-    pub(crate) fn await_invocation(
-        &self,
-        invocation: InvocationId,
-        ancestors: &golem_common::base_model::InvocationAncestors,
+        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
     ) -> invocation_loop::Awaiting {
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect();
         self.awaited_invocations.begin(invocation, ancestors_here)
     }
 
@@ -1123,6 +1096,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub fn agent_mode(&self) -> AgentMode {
         self.execution_status.read().unwrap().agent_mode()
+    }
+
+    /// The committed cancel requests of the worker's invocations.
+    pub fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
+        &self.cancel_requests
     }
 
     /// Whether a stream-permitted invocation needs a stream session. An ephemeral agent executes the
@@ -1467,6 +1445,7 @@ enum InvocationResult {
     Cancelled,
     Lazy {
         oplog_idx: OplogIndex,
+        stderr: VecDeque<(OplogIndex, OplogIndex)>,
         /// The give-up entry of a background failure after the result at `oplog_idx`.
         background_failure: Option<OplogIndex>,
     },
@@ -1667,7 +1646,7 @@ use runtime::shared_linear_memory_error;
 pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
-    stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,
+    stream_attempt_matches, stream_slot_session_matches,
 };
 pub(crate) use streaming::sessions::{
     same_origin_queued_request, same_origin_stream_invocation, stream_session_record_key,

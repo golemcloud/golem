@@ -290,6 +290,7 @@ Module._load = function (request) {
     return {
       invocationId: missingHostImport("invocationId"),
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
+      cancelRequested: () => (globalThis.__golemScalaTestHost?.cancelRequested ?? (() => ({ weak: () => new Promise(() => {}) })))(),
     };
   }
   if (request === "wasm-rquickjs:import-abort") {
@@ -346,6 +347,9 @@ Module._load = function (request) {
   }
   if (request === "golem:secrets/reveal@0.1.0") {
     return { reveal: missingHostImport("reveal") };
+  }
+  if (request === "golem:secrets/verify-mac@0.1.0") {
+    return { verifyMac: missingHostImport("verifyMac") };
   }
   if (request === "golem:permissions/types@0.1.0") {
     return {

@@ -702,6 +702,8 @@ interface types {
         invalid-result(string),
         /// Consumers preserve unfamiliar names and typed payloads when forwarding.
         custom-error(custom-tool-error),
+        /// The body cooperatively ended after its own committed cancellation request.
+        cancelled,
     }
 
     /// Agent-level failures returned by an agent export.
@@ -711,6 +713,9 @@ interface types {
         invalid-type(string),
         invalid-agent-id(string),
         custom-error(typed-schema-value),
+        /// The invocation ended early because a cancel request reached it
+        /// (`invocation-context.cancel-requested`).
+        cancelled,
     }
 
     /// Failures of an agent or tool RPC operation, including its remote outcome.
@@ -723,11 +728,10 @@ interface types {
         remote-tool-error(tool-error),
         /// A keyed create found an agent that already has the key.
         conflict(string),
-        /// The invocation was withdrawn before starting, or explicit nested-call
-        /// cancellation won terminal arbitration.
+        /// The invocation was withdrawn before starting, ended early because a
+        /// cancel request reached it, or explicit nested-call cancellation won
+        /// terminal arbitration.
         cancelled(string),
-        /// Cancellation found an accepted invocation already running.
-        cannot-cancel-running(string),
         /// The call would wait for an invocation of its target that it descends
         /// from. The call was refused or ended before it started.
         reentrant-call(string),

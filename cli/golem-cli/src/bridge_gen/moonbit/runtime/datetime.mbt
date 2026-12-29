@@ -18,16 +18,16 @@
 /// form. `Show` and `Datetime::to_string` print it in UTC with a `Z` suffix and
 /// up to nine fraction digits.
 #derive(Eq, Compare, Hash)
-pub struct Datetime {
-  priv seconds : Int64
-  priv nanoseconds : UInt
+struct Datetime {
+  seconds : Int64
+  nanoseconds : UInt32
 }
 
 ///|
 pub extend Datetime with Eq::{equal, not_equal}
 
 ///|
-pub extend Datetime with Compare::{compare, op_lt, op_le, op_gt, op_ge}
+pub extend Datetime with Compare::{compare, lt, le, gt, ge}
 
 ///|
 pub extend Datetime with Hash::{hash, hash_combine}
@@ -49,7 +49,7 @@ let datetime_max_seconds : Int64 = 253402300799L
 /// fraction below one second.
 pub fn Datetime::new(
   seconds : Int64,
-  nanoseconds : UInt,
+  nanoseconds : UInt32,
 ) -> Datetime raise BridgeError {
   if nanoseconds >= 1_000_000_000U {
     raise BridgeError(
@@ -61,7 +61,7 @@ pub fn Datetime::new(
       "invalid datetime: \{seconds} seconds is outside the years 0000..9999",
     )
   }
-  { seconds, nanoseconds }
+  { seconds, nanoseconds, }
 }
 
 ///|
@@ -70,12 +70,12 @@ pub fn Datetime::seconds(self : Datetime) -> Int64 {
 }
 
 ///|
-pub fn Datetime::nanoseconds(self : Datetime) -> UInt {
+pub fn Datetime::nanoseconds(self : Datetime) -> UInt32 {
   self.nanoseconds
 }
 
 ///|
-fn datetime_days_from_civil(year : Int, month : Int, day : Int) -> Int64 {
+fn datetime_days_from_civil(year : Int32, month : Int32, day : Int32) -> Int64 {
   let y = (if month <= 2 { year - 1 } else { year }).to_int64()
   let era = if y >= 0L { y / 400L } else { (y - 399L) / 400L }
   let yoe = y - era * 400L
@@ -86,7 +86,7 @@ fn datetime_days_from_civil(year : Int, month : Int, day : Int) -> Int64 {
 }
 
 ///|
-fn datetime_civil_from_days(days : Int64) -> (Int, Int, Int) {
+fn datetime_civil_from_days(days : Int64) -> (Int32, Int32, Int32) {
   let z = days + 719468L
   let era = if z >= 0L { z / 146097L } else { (z - 146096L) / 146097L }
   let doe = z - era * 146097L
@@ -103,9 +103,9 @@ fn datetime_civil_from_days(days : Int64) -> (Int, Int, Int) {
 ///|
 fn datetime_digits(
   value : String,
-  start : Int,
-  count : Int,
-) -> Int raise BridgeError {
+  start : Int32,
+  count : Int32,
+) -> Int32 raise BridgeError {
   if start + count > value.length() {
     raise BridgeError("invalid RFC 3339 datetime '\{value}'")
   }
@@ -123,8 +123,8 @@ fn datetime_digits(
 ///|
 fn datetime_expect(
   value : String,
-  index : Int,
-  allowed : Array[Int],
+  index : Int32,
+  allowed : Array[Int32],
 ) -> Unit raise BridgeError {
   guard index < value.length() &&
     allowed.contains(value.code_unit_at(index).to_int()) else {
@@ -212,11 +212,15 @@ pub fn Datetime::parse(value : String) -> Datetime raise BridgeError {
       "invalid RFC 3339 datetime '\{value}': the UTC year is outside 0000..9999",
     )
   }
-  { seconds, nanoseconds }
+  { seconds, nanoseconds, }
 }
 
 ///|
-fn datetime_write_padded(logger : &Logger, value : Int, width : Int) -> Unit {
+fn datetime_write_padded(
+  logger : &Logger,
+  value : Int32,
+  width : Int32,
+) -> Unit {
   logger.write_string(value.to_string().pad_start(width, '0'))
 }
 

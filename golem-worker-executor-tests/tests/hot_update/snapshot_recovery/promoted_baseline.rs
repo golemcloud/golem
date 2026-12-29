@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Context initialization reads the snapshot boundary once before recovery loads it.
-const AUTOMATIC_SNAPSHOT_READS_BEFORE_LOAD: usize = 1;
-
 #[derive(Clone, Copy)]
 enum AutomaticSnapshotLoadFailure {
     InvalidEntry,
@@ -96,11 +93,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
 
     let expected_error = match failure {
         AutomaticSnapshotLoadFailure::InvalidEntry => {
-            executor.return_non_snapshot_after_oplog_reads(
-                &worker_id.agent_id,
-                snapshot_index,
-                AUTOMATIC_SNAPSHOT_READS_BEFORE_LOAD,
-            );
+            executor.omit_snapshot_once(&worker_id.agent_id, snapshot_index);
             "Expected Snapshot entry"
         }
         AutomaticSnapshotLoadFailure::PayloadDownload => {

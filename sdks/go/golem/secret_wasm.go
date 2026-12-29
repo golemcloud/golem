@@ -26,6 +26,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	reveal "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_reveal"
+	verifymac "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_verify_mac"
 )
 
 // The host side of secrets: reading and revealing them, and minting handles to
@@ -54,8 +55,15 @@ func init() {
 }
 
 func (s *Secret[T]) secretBindPath(path []string) {
+	s.path = path
 	s.read = func() (T, error) { return readSecretValue[T](defs, path) }
-	s.take = func() (*types.Secret, error) { return configSecretHandle[T](defs, path) }
+	s.take = func() (*types.Secret, func(), error) {
+		h, err := configSecretHandle[T](defs, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return h, h.Drop, nil
+	}
 	s.borrow = func() (*types.Secret, func(), error) {
 		h, err := configSecretHandle[T](defs, path)
 		if err != nil {
@@ -93,19 +101,37 @@ func (s *Secret[T]) secretAdopt(h *types.Secret) {
 			borrows--
 		}, nil
 	}
-	s.take = func() (*types.Secret, error) {
+	s.take = func() (*types.Secret, func(), error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if *held == nil {
-			return nil, ErrSecretMoved
+			return nil, nil, ErrSecretMoved
 		}
 		if borrows != 0 {
-			return nil, ErrSecretBorrowed
+			return nil, nil, ErrSecretBorrowed
 		}
 		h := *held
 		*held = nil
-		return h, nil
+		return h, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			*held = h
+		}, nil
 	}
+}
+
+// verifyMacHost asks the host to check a MAC with a borrowed key; path names a
+// config secret in errors, nil for a received one.
+var verifyMacHost = func(path []string, key *types.Secret, algorithm MacAlgorithm, message []byte, signature MacSignature) (bool, error) {
+	hostAlgorithm, encoding, err := macToHost(algorithm, signature)
+	if err != nil {
+		return false, err
+	}
+	res := verifymac.VerifyMac(key, hostAlgorithm, message, signature.bytes, encoding)
+	if res.IsErr() {
+		return false, secretErrorToGo(path, res.Err())
+	}
+	return res.Ok(), nil
 }
 
 // readSecretValue fetches, reveals, and decodes a config secret's CURRENT value.
@@ -153,7 +179,7 @@ func revealSecret[T any](d *definitions, path []string, handle *types.Secret) (T
 	dst := reflect.New(innerType).Elem()
 	dec := engine.Decoder{Nodes: res.Ok().ValueNodes}
 	if err := d.Compile(innerType).Decode(&dec, dst, res.Ok().Root); err != nil {
-		return zero, fmt.Errorf("golem/secret %v: %w", path, err)
+		return zero, fmt.Errorf("%s: %w", secretErrorPrefix(path), err)
 	}
 	return dst.Interface().(T), nil
 }

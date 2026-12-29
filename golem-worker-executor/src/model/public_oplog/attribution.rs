@@ -397,6 +397,10 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 entity_parent_start_index,
                 ..
             }
+            | OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index,
+                ..
+            }
             | OplogEntry::StreamRegistered {
                 entity_parent_start_index,
                 ..
@@ -456,6 +460,8 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }
@@ -585,7 +591,13 @@ impl<'a> PublicOplogAttributionResolver<'a> {
 
         let entry = self
             .oplog_service
-            .read_exact(self.owned_agent_id, self.agent_mode, index, 1)
+            .read_exact(
+                &super::InspectionRead(()).into(),
+                self.owned_agent_id,
+                self.agent_mode,
+                index,
+                1,
+            )
             .await?
             .remove(&index);
         match entry {

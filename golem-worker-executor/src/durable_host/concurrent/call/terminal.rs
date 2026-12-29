@@ -14,129 +14,15 @@
 
 use super::*;
 use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
-use crate::services::{HasConfig, HasOplogService};
+mod effect;
+use effect::EffectPersistenceRecovery;
+pub use effect::EffectRead;
 
 pub(crate) struct PreparedEffectCompletion<Ctx: WorkerCtx> {
     oplog: Arc<dyn Oplog>,
     recorder: CompletionMarkerRecorder,
     worker: Arc<crate::worker::Worker<Ctx>>,
     recovery: Option<EffectPersistenceRecovery>,
-}
-
-struct EffectPersistenceRecovery {
-    service: Arc<dyn crate::services::oplog::OplogService>,
-    agent: golem_common::model::OwnedAgentId,
-    mode: golem_common::model::agent::AgentMode,
-    fingerprint: golem_common::model::AgentFingerprint,
-    retry: golem_common::model::RetryConfig,
-    start: OplogIndex,
-    expected_start: Vec<u8>,
-}
-
-enum EffectRecoveryError {
-    Read(crate::services::oplog::UnreadableOplog),
-    Conflict(&'static str),
-}
-
-impl EffectPersistenceRecovery {
-    async fn resolve(
-        self,
-        oplog: Arc<dyn Oplog>,
-        expected_end: OplogEntry,
-    ) -> Result<Option<OplogIndex>, String> {
-        // Compare the stored representation: timestamps serialize at millisecond precision.
-        let expected_end = golem_common::serialization::serialize(&expected_end)
-            .map_err(|error| error.to_string())?;
-        oplog.settle_pending_writes().await?;
-        let mut attempts = 0;
-        let mut horizon = None;
-        loop {
-            let result = async {
-                let create = self
-                    .service
-                    .read_exact(&self.agent, self.mode, OplogIndex::INITIAL, 1)
-                    .await
-                    .map_err(EffectRecoveryError::Read)?;
-                match create.get(&OplogIndex::INITIAL) {
-                    Some(OplogEntry::Create { parameters, .. })
-                        if parameters.instance_id == self.fingerprint.0 => {}
-                    _ => return Err(EffectRecoveryError::Conflict("local-effect recovery found another agent incarnation")),
-                }
-                let horizon = match horizon {
-                    Some(horizon) => horizon,
-                    None => {
-                        let end = self
-                            .service
-                            .try_get_last_index(&self.agent, self.mode)
-                            .await
-                            .map_err(EffectRecoveryError::Read)?;
-                        horizon = Some(end);
-                        end
-                    }
-                };
-                if horizon < self.start
-                    && self.mode == golem_common::model::agent::AgentMode::Durable
-                {
-                    return Err(EffectRecoveryError::Conflict("local-effect recovery lost its accepted Start"));
-                }
-                let mut cursor = self.start;
-                let mut terminal = None;
-                while cursor <= horizon {
-                    let count = (u64::from(horizon) - u64::from(cursor) + 1).min(256);
-                    let entries = self
-                        .service
-                        .read_exact(&self.agent, self.mode, cursor, count)
-                        .await
-                        .map_err(EffectRecoveryError::Read)?;
-                    for (index, entry) in entries {
-                        let is_terminal = matches!(&entry, OplogEntry::End { start_index, .. }
-                            | OplogEntry::Cancelled { start_index, .. } if *start_index == self.start);
-                        if index != self.start && !is_terminal {
-                            continue;
-                        }
-                        let stored = golem_common::serialization::serialize(&entry)
-                            .map_err(|_| EffectRecoveryError::Conflict("local-effect recovery could not encode a stored entry"))?;
-                        if index == self.start && stored != self.expected_start {
-                            return Err(EffectRecoveryError::Conflict("local-effect recovery found a different Start"));
-                        }
-                        // A different terminal, such as one that a later shard owner wrote while
-                        // repairing the call, means that this coordinator's End did not persist.
-                        if is_terminal
-                            && stored == expected_end
-                            && terminal.replace(index).is_some()
-                        {
-                            return Err(EffectRecoveryError::Conflict("local-effect recovery found its terminal twice"));
-                        }
-                    }
-                    if count == u64::from(horizon) - u64::from(cursor) + 1 {
-                        break;
-                    }
-                    cursor = OplogIndex::from_u64(u64::from(cursor) + count);
-                }
-                let current_create = self
-                    .service
-                    .read_exact(&self.agent, self.mode, OplogIndex::INITIAL, 1)
-                    .await
-                    .map_err(EffectRecoveryError::Read)?;
-                if current_create != create {
-                    return Err(EffectRecoveryError::Conflict("local-effect recovery crossed an agent replacement"));
-                }
-                Ok(terminal)
-            }
-            .await;
-            match result {
-                Ok(terminal) => return Ok(terminal),
-                Err(EffectRecoveryError::Conflict(error)) => return Err(error.into()),
-                Err(EffectRecoveryError::Read(error)) => {
-                    attempts += 1;
-                    match golem_common::retries::get_delay(&self.retry, attempts) {
-                        Some(delay) => tokio::time::sleep(delay).await,
-                        None => return Err(error.to_string()),
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
@@ -447,24 +333,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             recovery: None,
         });
         if reconcile_persistence {
-            let expected_start = prepared
-                .oplog
-                .read(self.start_idx)
-                .await
-                .map_err(|error| TerminalCallError::new(error.into(), context))?;
-            let expected_start =
-                golem_common::serialization::serialize(&expected_start).map_err(|error| {
-                    TerminalCallError::new(WorkerExecutorError::runtime(error.to_string()), context)
-                })?;
-            prepared.recovery = Some(access.with_ctx(|ctx| EffectPersistenceRecovery {
-                service: ctx.state.oplog_service(),
-                agent: ctx.owned_agent_id().clone(),
-                mode: ctx.agent_mode(),
-                fingerprint: prepared.worker.get_initial_worker_metadata().fingerprint,
-                retry: ctx.state.config().indexed_storage_retry.clone(),
-                start: self.start_idx,
-                expected_start,
-            }));
+            let start = self
+                .recorded_request_ref()
+                .map_err(|error| TerminalCallError::new(error, context))?;
+            prepared.recovery = Some(
+                access
+                    .with_ctx(|ctx| EffectPersistenceRecovery::new(ctx, start))
+                    .map_err(|error| TerminalCallError::new(error, context))?,
+            );
         }
         Ok(prepared)
     }
@@ -654,13 +530,19 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         };
         let tasks = worker.tasks.clone();
         let commits = *self.retry.function_type() == DurableFunctionType::WriteRemote;
-        let recovery = recovery.map(|recovery| {
-            use futures::FutureExt;
-            TerminalEffectRecovery {
-                resolve: recovery.resolve(oplog.clone(), end.clone()).boxed(),
-                forfeit: forfeit.unwrap_or_else(|| Box::new(drop)),
-            }
-        });
+        let (assigned, recovery) = recovery
+            .map(|recovery| {
+                use futures::FutureExt;
+                let (assigned, index) = tokio::sync::oneshot::channel();
+                (
+                    assigned,
+                    TerminalEffectRecovery {
+                        resolve: recovery.resolve(oplog.clone(), index, end.clone()).boxed(),
+                        forfeit: forfeit.unwrap_or_else(|| Box::new(drop)),
+                    },
+                )
+            })
+            .unzip();
         let coordinator = prepare_access_terminal_effect_with_recovery(
             &tasks,
             recording,
@@ -690,7 +572,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             self.teardown_probe(),
         )
         .with_tool_trap_disposal(self.tool_trap_disposal.clone());
-        let accepted = accept_access_terminal_effect(&response, &oplog, end, accept);
+        let accepted = accept_access_terminal_effect(&response, &oplog, assigned, end, accept);
         let (reservation, append) = match accepted {
             Some(accepted) => accepted,
             None => {
@@ -979,6 +861,7 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseMonotonicClockTimestamp>(),
         TypeId::of::<HostResponseWallClock>(),
         TypeId::of::<HostResponseGolemAgentWebhookUrl>(),
+        TypeId::of::<HostResponseGolemAgentCancelRequested>(),
         TypeId::of::<HostResponseGolemApiIdempotencyKey>(),
         TypeId::of::<HostResponseGolemApiPromiseCompletion>(),
         TypeId::of::<HostResponseGolemApiPromiseResult>(),
@@ -1124,34 +1007,13 @@ pub(crate) async fn record_released_resource_span<Ctx: WorkerCtx>(
     Ok(())
 }
 
-/// Finishes a span in the in-memory invocation context only, without writing or consuming any
-/// oplog entry: pops the current-span pointer if it points at this span, then marks the span
+/// Finishes a span in the in-memory invocation contexts only, without writing or consuming any
+/// oplog entry: pops the current-span pointers that point at this span, then marks the span
 /// finished. The owning durable operation records the span transition separately.
 pub(crate) fn finish_span_in_memory<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     span_id: &SpanId,
 ) -> Result<(), WorkerExecutorError> {
-    finish_invocation_span_in_memory(ctx.state.invocation_state_mut(), span_id)
-}
-
-pub(crate) fn finish_invocation_span_in_memory(
-    state: &mut crate::durable_host::execution_state::InvocationExecutionState,
-    span_id: &SpanId,
-) -> Result<(), WorkerExecutorError> {
-    if &state.current_span_id == span_id {
-        let span = state.invocation_context.get(span_id).map_err(|err| {
-            WorkerExecutorError::runtime(format!(
-                "span {span_id} missing during finish_span replay: {err}"
-            ))
-        })?;
-        state.current_span_id = span
-            .parent()
-            .map(|p| p.span_id().clone())
-            .unwrap_or_else(|| state.invocation_context.root.span_id().clone());
-    }
-    let _ = state
-        .invocation_context
-        .finish_span(span_id)
-        .map_err(WorkerExecutorError::runtime);
+    ctx.state.end_owned_span(span_id);
     Ok(())
 }

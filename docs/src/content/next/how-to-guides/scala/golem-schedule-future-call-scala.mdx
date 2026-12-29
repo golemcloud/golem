@@ -43,7 +43,7 @@ Datetime.afterSeconds(3600)   // 1 hour from now
 
 ## Cancelling a Scheduled Invocation
 
-The handle's `cancel(): Future[Boolean]` withdraws the invocation if it has not started yet and returns `true`. It returns `false` when the invocation already finished or was already cancelled, and fails with `AgentRpcError.CannotCancelRunning` when it is running: a running invocation cannot be cancelled. Use asynchronous composition in Scala.js, never `Await.result`. To cancel from a later invocation, keep the `InvocationId`, not a `Future`, and rebuild the handle with `Invocation.get`, which makes no remote call:
+The handle's `cancel(): Future[Boolean]` withdraws the invocation if it has not started yet and returns `true`. For a running invocation it records a cancel request, which the invocation's code observes, and returns `true` as well. It returns `false` when the invocation already finished or was already withdrawn. Use asynchronous composition in Scala.js, never `Await.result`. To cancel from a later invocation, keep the `InvocationId`, not a `Future`, and rebuild the handle with `Invocation.get`, which makes no remote call:
 
 ```scala
 import golem.InvocationId

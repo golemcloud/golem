@@ -17,6 +17,7 @@
 
 use crate::Tracing;
 use crate::background_work::FlakyHttpServer;
+use crate::execution_observations::WorkerObservations;
 use crate::fork::start_with_local_resume_and_snapshot_policy;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -24,8 +25,9 @@ use golem_api_grpc::proto::golem::worker::v1::CompletePromiseRequest;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, InputStreamItem, InvocationRequest, StreamDirection, StreamEnd,
     StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response,
-    invocation_session_result,
+    invocation_session_result, log_event,
 };
+use golem_common::base_model::AncestorInvocation;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
@@ -36,7 +38,9 @@ use golem_common::model::agent_secret::{
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
 use golem_common::model::component::ComponentDto;
-use golem_common::model::durable_stream::StreamTerminal;
+use golem_common::model::durable_stream::{
+    SessionFailure, StreamRegistrationInvocation, StreamSessionRecord, StreamTerminal,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -53,7 +57,10 @@ use golem_common::model::quota::{
     ResourceDefinitionId, ResourceLimit, ResourceName,
 };
 use golem_common::model::{AgentFingerprint, AgentId, AgentStatus};
-use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
+use golem_common::model::{
+    IdempotencyKey, InterruptKind, InvocationId, InvocationRequestKey, OwnedAgentId, PromiseId,
+    Timestamp,
+};
 use golem_common::model::{Pod, RoutingTable, ShardEpoch, ShardId};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
@@ -79,12 +86,14 @@ use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
-    CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
+    AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
 };
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{CallRecord, Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
 use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
 use golem_worker_executor::services::{HasPromiseService, UsesAllDeps};
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
@@ -97,9 +106,9 @@ use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironment
 use golem_worker_executor_test_utils::component_service_outage::ComponentServiceOutage;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId,
-    PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WrappedBlobStorage, callers, fake_ownership, start,
-    start_with_overrides,
+    PrecompiledComponent, RpcCheckpoint, RpcDecorator, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage, callers,
+    fake_ownership, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -141,6 +150,153 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+#[test]
+#[timeout("2m")]
+async fn a_completed_sibling_does_not_turn_a_deadline_into_a_lifecycle_stop(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for external_stop in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                configure: Some(Arc::new(|config| {
+                    config.limits.max_invocation_duration = Some(Duration::from_secs(5));
+                    config.retry.max_attempts = 1;
+                    config.suspend.wait_suspend_grace = Duration::from_secs(300);
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let name = agent_key!(
+            "SharedTally",
+            format!("deadline-with-result-{external_stop}")
+        );
+        let id = executor.start_agent(&component.id, name.clone()).await?;
+        let worker = executor.active_agent(&id).await.unwrap().primary();
+        let waiting = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let name = name.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &name,
+                        "wait_local",
+                        data_value!(11u64),
+                    )
+                    .await
+            }
+        });
+        wait_for_started(&executor, &id, "wait_local", 1).await?;
+        let mut returned = executor
+            .gate_next_invocation_finished_append(&id.agent_id)
+            .await;
+        let completed = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let name = name.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(&component, &name, "total", data_value!())
+                    .await
+            }
+        });
+        returned.entered().await;
+        let mut signal = worker.raw_interrupt_for_test();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), signal.recv()).await??,
+            InterruptKind::Interrupt(_)
+        ));
+        let mut receipt = if external_stop {
+            let receipt = worker
+                .set_interrupting(InterruptKind::Interrupt(Timestamp::now_utc()))
+                .await?;
+            worker.join_accepted_stops_for_test().await?;
+            receipt
+        } else {
+            None
+        };
+        returned.release();
+        assert_eq!(completed.await??, 0);
+        let error = tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await??
+            .expect_err("the waiting sibling must stop");
+        if external_stop {
+            assert!(
+                error.to_string().to_lowercase().contains("interrupt"),
+                "{error:#}"
+            );
+            tokio::time::timeout(Duration::from_secs(30), receipt.as_mut().unwrap().recv())
+                .await??;
+        } else {
+            assert!(
+                error.to_string().contains("maximum invocation duration"),
+                "{error:#}"
+            );
+        }
+        executor
+            .wait_for_status(
+                &id,
+                if external_stop {
+                    AgentStatus::Interrupted
+                } else {
+                    AgentStatus::Failed
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
+        let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            entries
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::Interrupted(_))),
+            external_stop
+        );
+        assert_eq!(entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Error(params) if params.error.contains("maximum invocation duration")
+        )), !external_stop);
+        if external_stop {
+            let completed = entries
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "total" =>
+                        {
+                            Some(call.invocation_id)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("the completed sibling started");
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| matches!(&entry.entry,
+                        PublicOplogEntry::AgentInvocationSettled(params)
+                            if params.invocation_id == completed
+                    ))
+                    .count(),
+                1,
+                "the completed sibling settled before the stop"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Declares a test of the shared `agent_sdk_rust` guest that runs `scenario` with the given
 /// variants.
 macro_rules! rust_guest_test {
@@ -157,6 +313,7 @@ macro_rules! rust_guest_test {
         }
     };
 }
+pub(crate) use rust_guest_test;
 
 /// The interval at which a test polls for an observation that has no notification.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -5953,717 +6110,738 @@ async fn a_pending_cache_set_keeps_its_original_body_snapshot(
     Ok(())
 }
 
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
 async fn a_persisted_cache_admission_recovers_before_resource_delivery(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
+    guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in [
-        "get",
-        "exists",
-        "set",
-        "get-or-set",
-        "delete",
-        "vacancy-fill",
-    ] {
-        let method = if operation == "vacancy-fill" {
-            "cache_fill_after_release".to_string()
-        } else {
-            format!("cache_{}", operation.replace('-', "_"))
-        };
-        let host_function = if operation == "vacancy-fill" {
-            "keyvalue::cache::vacancy::vacancy-fill".to_string()
-        } else {
-            format!("keyvalue::cache::{operation}")
-        };
-        let admission_function = format!("{host_function}-admission");
-        for before_operation_start in [true, false] {
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let context = TestContext::new(last_unique_id);
-            let executor = start_with_overrides(
-                deps,
-                &context,
-                TestExecutorOverrides {
-                    wrap_key_value_storage: Some(Arc::new(move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                    })),
-                    ..Default::default()
-                },
-            )
+    let method = if operation == "vacancy-fill" {
+        "cache_fill_after_release".to_string()
+    } else {
+        format!("cache_{}", operation.replace('-', "_"))
+    };
+    let host_function = if operation == "vacancy-fill" {
+        "keyvalue::cache::vacancy::vacancy-fill".to_string()
+    } else {
+        format!("keyvalue::cache::{operation}")
+    };
+    let admission_function = format!("{host_function}-admission");
+    for before_operation_start in [true, false] {
+        let faults = KeyValueStorageFaults::default();
+        let wrapped = faults.clone();
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
             .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let expected = vec![0u8, 255, 17, 128, 3];
-            let fill_release: Option<PromiseId> = if operation == "vacancy-fill" {
-                let release = executor
-                    .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                    .await?;
-                executor
-                    .complete_promise(&component.environment_id, &release, vec![])
-                    .await?;
-                Some(release)
-            } else {
-                executor
-                    .invoke_and_await_typed::<()>(
-                        &component,
-                        &agent,
-                        "kv_prepare",
-                        data_value!(
-                            "__golem_wasi_keyvalue_cache".to_string(),
-                            "persisted-admission".to_string(),
-                            if operation == "set" {
-                                vec![91u8, 8]
-                            } else {
-                                expected.clone()
-                            }
-                        ),
-                    )
-                    .await?;
-                None
-            };
-            let calls = || match operation {
-                "exists" => faults.calls("exists"),
-                "delete" => faults.calls("delete"),
-                "set" | "vacancy-fill" => faults.entity_calls("set", "custom"),
-                _ => faults.entity_calls("get", "custom"),
-            };
-            let before = calls();
-            let mut gate = if before_operation_start || operation == "vacancy-fill" {
-                if operation == "vacancy-fill" {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name:
-                                        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                } else if operation == "delete" {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name: HostFunctionName::P3KeyvalueCacheDeleteAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                } else if operation == "get-or-set" {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name:
-                                        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                } else if operation == "set" {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name: HostFunctionName::P3KeyvalueCacheSetAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                } else if operation == "exists" {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name: HostFunctionName::P3KeyvalueCacheExistsAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                } else {
-                    executor
-                        .gate_after_next_append(&worker.agent_id, |entry| {
-                            matches!(
-                                entry,
-                                OplogEntry::Start {
-                                    function_name: HostFunctionName::P3KeyvalueCacheGetAdmission,
-                                    ..
-                                }
-                            )
-                        })
-                        .await
-                }
-            } else {
-                executor.gate_next_call_end(&worker.agent_id, true).await
-            };
-            let key = IdempotencyKey::fresh();
-            let args = if let Some(release) = fill_release {
-                data_value!("persisted-admission".to_string(), expected.clone(), release)
-            } else if operation == "set" {
-                data_value!(
-                    "persisted-admission".to_string(),
-                    expected.clone(),
-                    Some(73001u32)
-                )
-            } else {
-                data_value!("persisted-admission".to_string())
-            };
-            executor
-                .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
-                .await?;
-            if operation == "vacancy-fill" && !before_operation_start {
-                within(
-                    GATE_TIMEOUT,
-                    "fill admission Start before arming End gate",
-                    gate.entered(),
-                )
-                .await?;
-                let end_gate = executor.gate_next_call_end(&worker.agent_id, true).await;
-                drop(gate);
-                gate = end_gate;
-            }
-            within(GATE_TIMEOUT, "cache admission crash prefix", gate.entered()).await?;
-            executor.commit_oplog(&worker.agent_id).await?;
-            let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let admissions = prefix.starts_of(&admission_function);
-            assert_eq!(admissions.len(), 1);
-            let admission_index = admissions[0].oplog_index;
-            if !before_operation_start {
-                assert_eq!(gate.start_index(), admission_index);
-            }
-            let admission = prefix.call(admission_index);
-            assert_eq!(admission.ends.len(), usize::from(!before_operation_start));
-            assert!(admission.deliveries.is_empty());
-            assert!(admission.discards.is_empty());
-            let operations = prefix.starts_of(&host_function);
-            assert_eq!(operations.len(), usize::from(!before_operation_start));
-            let operation_index = operations.first().map(|entry| entry.oplog_index);
-            if let Some(index) = operation_index {
-                assert!(prefix.call(index).ends.is_empty());
-            }
-            assert_eq!(calls(), before);
-
-            gate.abort();
-            let executor = executor.restart(Teardown::Drop).await?;
-            drop(gate);
-            if matches!(operation, "set" | "delete" | "vacancy-fill") {
-                let result: Result<(), String> = within(
-                    GATE_TIMEOUT,
-                    "cache mutation acquisition recovered from its persisted prefix",
-                    executor
-                        .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-                )
-                .await??;
-                assert_eq!(result, Ok(()));
-                let bytes: Result<Option<Vec<u8>>, String> = executor
-                    .invoke_and_await_typed(
-                        &component,
-                        &agent,
-                        "kv_get",
-                        data_value!(
-                            "__golem_wasi_keyvalue_cache".to_string(),
-                            "persisted-admission".to_string()
-                        ),
-                    )
-                    .await?;
-                assert_eq!(
-                    bytes,
-                    Ok(if operation == "delete" {
-                        None
-                    } else {
-                        Some(expected)
-                    })
-                );
-            } else if operation == "exists" {
-                let result: Result<bool, String> = within(
-                    GATE_TIMEOUT,
-                    "cache exists acquisition recovered from its persisted prefix",
-                    executor
-                        .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-                )
-                .await??;
-                assert_eq!(result, Ok(true));
-            } else {
-                let result: Result<Option<Vec<u8>>, String> = within(
-                    GATE_TIMEOUT,
-                    "cache acquisition recovered from its persisted prefix",
-                    executor
-                        .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-                )
-                .await??;
-                assert_eq!(result, Ok(Some(expected)));
-            }
-            assert_eq!(calls(), before + 1);
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert_eq!(history.starts_of(&admission_function).len(), 1);
-            let operations = history.starts_of(&host_function);
-            assert_eq!(operations.len(), 1);
-            let recovered_operation_index = operations[0].oplog_index;
-            if let Some(index) = operation_index {
-                assert_eq!(recovered_operation_index, index);
-            }
-            for index in [admission_index, recovered_operation_index] {
-                let call = history.call(index);
-                assert_eq!(call.ends.len(), 1);
-                assert_eq!(
-                    call.deliveries.len(),
-                    usize::from(operation != "vacancy-fill" || index == admission_index)
-                );
-                assert!(call.cancellations.is_empty());
-                assert!(call.discards.is_empty());
-            }
-            OplogShape::of(&history).assert_settled();
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
-async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    for operation in [
-        "get",
-        "exists",
-        "set",
-        "get-or-set",
-        "delete",
-        "vacancy-fill",
-    ] {
-        let method = format!("drop_cache_{}", operation.replace('-', "_"));
-        let host_function = if operation == "vacancy-fill" {
-            "keyvalue::cache::vacancy::vacancy-fill".to_string()
-        } else {
-            format!("keyvalue::cache::{operation}")
-        };
-        let admission_function = format!("{host_function}-admission");
-        for phase in ["unused", "getter", "admission", "publication"] {
-            let cancelling_acquisition = matches!(phase, "admission" | "publication");
-            if operation == "vacancy-fill" && !cancelling_acquisition {
-                continue;
-            }
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let calls = || match operation {
-                "exists" => faults.calls("exists"),
-                "delete" => faults.calls("delete"),
-                "set" | "vacancy-fill" => faults.entity_calls("set", "custom"),
-                _ => faults.entity_calls("get", "custom"),
-            };
-            let context = TestContext::new(last_unique_id);
-            let executor = start_with_overrides(
-                deps,
-                &context,
-                TestExecutorOverrides {
-                    wrap_key_value_storage: Some(Arc::new(move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            if matches!(operation, "set" | "delete") {
-                executor
-                    .invoke_and_await_typed::<()>(
-                        &component,
-                        &agent,
-                        "kv_prepare",
-                        data_value!(
-                            "__golem_wasi_keyvalue_cache".to_string(),
-                            "cancel-cache-key".to_string(),
-                            vec![91u8, 8]
-                        ),
-                    )
-                    .await?;
-            }
-            let calls_before = calls();
-            let cancel: PromiseId = executor
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let expected = vec![0u8, 255, 17, 128, 3];
+        let fill_release: Option<PromiseId> = if operation == "vacancy-fill" {
+            let release = executor
                 .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
                 .await?;
-            let start: Option<PromiseId> = if cancelling_acquisition {
-                Some(
-                    executor
-                        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                        .await?,
-                )
-            } else {
-                None
-            };
-            let mut admission = if phase == "admission" {
-                if operation == "vacancy-fill" {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheVacancyFill,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                } else if operation == "delete" {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheDelete,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                } else if operation == "get-or-set" {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheGetOrSet,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                } else if operation == "set" {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheSet,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                } else if operation == "exists" {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheExists,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                } else {
-                    Some(
-                        executor
-                            .gate_after_next_append(&worker.agent_id, |entry| {
-                                matches!(
-                                    entry,
-                                    OplogEntry::Start {
-                                        function_name: HostFunctionName::P3KeyvalueCacheGet,
-                                        ..
-                                    }
-                                )
-                            })
-                            .await,
-                    )
-                }
-            } else {
-                None
-            };
-            let provider = (phase == "getter").then(|| {
-                faults.gate_next_pass(if operation == "get-or-set" {
-                    "get"
-                } else {
-                    operation
-                })
-            });
-            let mut output = executor.make_worker_log_event_stream(&worker).await?;
-            let key = IdempotencyKey::fresh();
-            let args = if operation == "vacancy-fill" {
-                data_value!(
-                    "cancel-cache-key".to_string(),
-                    phase.to_string(),
-                    cancel.clone(),
-                    start.clone(),
-                    None::<PromiseId>
-                )
-            } else {
-                data_value!(
-                    "cancel-cache-key".to_string(),
-                    phase.to_string(),
-                    cancel.clone(),
-                    start.clone()
-                )
-            };
             executor
-                .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+                .complete_promise(&component.environment_id, &release, vec![])
                 .await?;
-            let cancel_receipt = if cancelling_acquisition {
-                let cancel_start = poll_until(
-                    GATE_TIMEOUT,
-                    POLL_INTERVAL,
-                    "both cache cancellation promise Starts",
-                    || async {
-                        executor.commit_oplog(&worker.agent_id).await?;
-                        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                        let Some(method) = history.method_starts(&method).first().copied() else {
-                            return Ok(Err(
-                                "cache cancellation invocation has not started".to_string()
-                            ));
-                        };
-                        let mut calls = history
-                            .starts_of("golem::api::get_promise_result")
-                            .into_iter()
-                            .filter_map(|entry| match &entry.entry {
-                                PublicOplogEntry::Start(start) => start
-                                    .invocation_id
-                                    .filter(|id| id.anchor == method.oplog_index)
-                                    .map(|id| (id.ordinal, entry.oplog_index)),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        if calls.len() != 2 {
-                            return Ok(Err(format!(
-                                "expected two promise Starts, found {}",
-                                calls.len()
-                            )));
-                        }
-                        // The guest polls cancellation first. Import ordinals are reserved before
-                        // awaiting; append receipts of these two getters can arrive in either order.
-                        calls.sort_by_key(|(ordinal, _)| *ordinal);
-                        assert_ne!(calls[0].0, calls[1].0);
-                        Ok(Ok(calls[0].1))
-                    },
-                )
-                .await?;
-                Some(executor.gate_oplog_function_end_at(
-                    &worker.agent_id,
-                    HostFunctionName::GolemApiGetPromiseResult,
-                    cancel_start,
-                    false,
-                ))
-            } else {
-                None
-            };
-            let mut publication = None;
-            let cancel_release = if let Some((entered, release)) = cancel_receipt {
-                executor
-                    .complete_promise(&component.environment_id, &cancel, vec![])
-                    .await?;
-                within(GATE_TIMEOUT, "cancellation promise End receipt", entered).await??;
-                if phase == "publication" {
-                    publication = Some(executor.gate_next_oplog_function_end(
-                        &worker.agent_id,
-                        if operation == "vacancy-fill" {
-                            HostFunctionName::P3KeyvalueCacheVacancyFillAdmission
-                        } else if operation == "delete" {
-                            HostFunctionName::P3KeyvalueCacheDeleteAdmission
-                        } else if operation == "get-or-set" {
-                            HostFunctionName::P3KeyvalueCacheGetOrSetAdmission
-                        } else if operation == "set" {
-                            HostFunctionName::P3KeyvalueCacheSetAdmission
-                        } else if operation == "exists" {
-                            HostFunctionName::P3KeyvalueCacheExistsAdmission
+            Some(release)
+        } else {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "kv_prepare",
+                    data_value!(
+                        "__golem_wasi_keyvalue_cache".to_string(),
+                        "persisted-admission".to_string(),
+                        if operation == "set" {
+                            vec![91u8, 8]
                         } else {
-                            HostFunctionName::P3KeyvalueCacheGetAdmission
-                        },
-                        false,
-                    ));
-                }
-                executor
-                    .complete_promise(
-                        &component.environment_id,
-                        start.as_ref().expect("admission start promise"),
-                        vec![],
-                    )
-                    .await?;
-                Some(release)
-            } else {
-                None
-            };
-            if let Some(admission) = admission.as_mut() {
-                within(
-                    GATE_TIMEOUT,
-                    "abandoned cache admission",
-                    admission.entered(),
+                            expected.clone()
+                        }
+                    ),
                 )
                 .await?;
-                assert_eq!(calls(), calls_before);
-            }
-            let publication_release = if let Some((entered, release)) = publication {
-                within(GATE_TIMEOUT, "cache admission End receipt", entered).await??;
-                Some(release)
-            } else {
-                None
-            };
-            if let Some(provider) = &provider {
-                within(GATE_TIMEOUT, "cache getter provider", provider.entered()).await?;
-            }
-            if phase == "unused" {
-                output
-                    .wait_for_stdout(
-                        &format!("cache {operation} resource acquired without getter\n"),
-                        GATE_TIMEOUT,
-                    )
-                    .await?;
-                assert_eq!(calls(), calls_before);
-            }
-            if let Some(release) = cancel_release {
-                let _ = release.send(());
-                let progress = output
-                    .wait_for_stdout("cache acquisition dropped\n", GATE_TIMEOUT)
-                    .await;
-                assert_eq!(calls(), calls_before);
-                drop(admission.take());
-                drop(publication_release);
-                progress?;
-            } else {
+            None
+        };
+        let calls = || match operation {
+            "exists" => faults.calls("exists"),
+            "delete" => faults.calls("delete"),
+            "set" | "vacancy-fill" => faults.entity_calls("set", "custom"),
+            _ => faults.entity_calls("get", "custom"),
+        };
+        let before = calls();
+        let mut gate = if before_operation_start || operation == "vacancy-fill" {
+            if operation == "vacancy-fill" {
                 executor
-                    .complete_promise(&component.environment_id, &cancel, vec![])
-                    .await?;
-            }
-            assert!(
-                !within(
-                    GATE_TIMEOUT,
-                    "dropped cache acquisition or resource",
-                    executor.invoke_and_await_typed_with_key::<bool>(
-                        &component, &agent, &key, &method, args
-                    )
-                )
-                .await??
-            );
-            assert_eq!(
-                within(
-                    GATE_TIMEOUT,
-                    "sibling after cache cancellation",
-                    executor.invoke_and_await_typed::<u64>(
-                        &component,
-                        &agent,
-                        "add_when_released",
-                        data_value!(Option::<PromiseId>::None, 7u64)
-                    )
-                )
-                .await??,
-                7
-            );
-            drop(admission);
-            if let Some(provider) = &provider {
-                within(
-                    GATE_TIMEOUT,
-                    "cache getter provider disposal",
-                    provider.exited(),
-                )
-                .await?;
-            }
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let attempts = usize::from(phase == "getter");
-            assert_eq!(calls(), calls_before + attempts);
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let starts = history.starts_of(&host_function);
-            assert_eq!(starts.len(), 1);
-            let call = history.call(starts[0].oplog_index);
-            assert_eq!(call.cancellations.len(), 1);
-            assert!(call.ends.is_empty());
-            assert!(call.deliveries.is_empty());
-            let admissions = history.starts_of(&admission_function);
-            assert_eq!(admissions.len(), 1);
-            let admission = history.call(admissions[0].oplog_index);
-            assert_eq!(
-                admission.cancellations.len(),
-                usize::from(phase == "admission")
-            );
-            assert_eq!(admission.ends.len(), usize::from(phase != "admission"));
-            assert_eq!(
-                admission.deliveries.len(),
-                usize::from(!cancelling_acquisition)
-            );
-            assert_eq!(
-                admission.discards.len(),
-                usize::from(phase == "publication")
-            );
-            OplogShape::of(&history).assert_settled();
-            let executor = executor.restart(Teardown::Drop).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
-                    .await?,
-                7
-            );
-            assert_eq!(calls(), calls_before + attempts);
-            if matches!(operation, "set" | "delete" | "vacancy-fill") {
-                let bytes: Result<Option<Vec<u8>>, String> = executor
-                    .invoke_and_await_typed(
-                        &component,
-                        &agent,
-                        "kv_get",
-                        data_value!(
-                            "__golem_wasi_keyvalue_cache".to_string(),
-                            "cancel-cache-key".to_string()
-                        ),
-                    )
-                    .await?;
-                assert_eq!(
-                    bytes,
-                    Ok(if operation == "vacancy-fill" {
-                        None
-                    } else {
-                        Some(vec![91u8, 8])
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name:
+                                    HostFunctionName::P3KeyvalueCacheVacancyFillAdmission,
+                                ..
+                            }
+                        )
                     })
-                );
+                    .await
+            } else if operation == "delete" {
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::P3KeyvalueCacheDeleteAdmission,
+                                ..
+                            }
+                        )
+                    })
+                    .await
+            } else if operation == "get-or-set" {
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::P3KeyvalueCacheGetOrSetAdmission,
+                                ..
+                            }
+                        )
+                    })
+                    .await
+            } else if operation == "set" {
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::P3KeyvalueCacheSetAdmission,
+                                ..
+                            }
+                        )
+                    })
+                    .await
+            } else if operation == "exists" {
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::P3KeyvalueCacheExistsAdmission,
+                                ..
+                            }
+                        )
+                    })
+                    .await
+            } else {
+                executor
+                    .gate_after_next_append(&worker.agent_id, |entry| {
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::P3KeyvalueCacheGetAdmission,
+                                ..
+                            }
+                        )
+                    })
+                    .await
             }
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?)
-                .assert_settled();
+        } else {
+            executor.gate_next_call_end(&worker.agent_id, true).await
+        };
+        let key = IdempotencyKey::fresh();
+        let args = if let Some(release) = fill_release {
+            data_value!("persisted-admission".to_string(), expected.clone(), release)
+        } else if operation == "set" {
+            data_value!(
+                "persisted-admission".to_string(),
+                expected.clone(),
+                Some(73001u32)
+            )
+        } else {
+            data_value!("persisted-admission".to_string())
+        };
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+            .await?;
+        if operation == "vacancy-fill" && !before_operation_start {
+            within(
+                GATE_TIMEOUT,
+                "fill admission Start before arming End gate",
+                gate.entered(),
+            )
+            .await?;
+            let end_gate = executor.gate_next_call_end(&worker.agent_id, true).await;
+            drop(gate);
+            gate = end_gate;
         }
+        within(GATE_TIMEOUT, "cache admission crash prefix", gate.entered()).await?;
+        executor.commit_oplog(&worker.agent_id).await?;
+        let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let admissions = prefix.starts_of(&admission_function);
+        assert_eq!(admissions.len(), 1);
+        let admission_index = admissions[0].oplog_index;
+        if !before_operation_start {
+            assert_eq!(gate.start_index(), admission_index);
+        }
+        let admission = prefix.call(admission_index);
+        assert_eq!(admission.ends.len(), usize::from(!before_operation_start));
+        assert!(admission.deliveries.is_empty());
+        assert!(admission.discards.is_empty());
+        let operations = prefix.starts_of(&host_function);
+        assert_eq!(operations.len(), usize::from(!before_operation_start));
+        let operation_index = operations.first().map(|entry| entry.oplog_index);
+        if let Some(index) = operation_index {
+            assert!(prefix.call(index).ends.is_empty());
+        }
+        assert_eq!(calls(), before);
+
+        gate.abort();
+        let executor = executor.restart(Teardown::Drop).await?;
+        drop(gate);
+        if matches!(operation, "set" | "delete" | "vacancy-fill") {
+            let result: Result<(), String> = within(
+                GATE_TIMEOUT,
+                "cache mutation acquisition recovered from its persisted prefix",
+                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+            )
+            .await??;
+            assert_eq!(result, Ok(()));
+            let bytes: Result<Option<Vec<u8>>, String> = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "kv_get",
+                    data_value!(
+                        "__golem_wasi_keyvalue_cache".to_string(),
+                        "persisted-admission".to_string()
+                    ),
+                )
+                .await?;
+            assert_eq!(
+                bytes,
+                Ok(if operation == "delete" {
+                    None
+                } else {
+                    Some(expected)
+                })
+            );
+        } else if operation == "exists" {
+            let result: Result<bool, String> = within(
+                GATE_TIMEOUT,
+                "cache exists acquisition recovered from its persisted prefix",
+                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+            )
+            .await??;
+            assert_eq!(result, Ok(true));
+        } else {
+            let result: Result<Option<Vec<u8>>, String> = within(
+                GATE_TIMEOUT,
+                "cache acquisition recovered from its persisted prefix",
+                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+            )
+            .await??;
+            assert_eq!(result, Ok(Some(expected)));
+        }
+        assert_eq!(calls(), before + 1);
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(history.starts_of(&admission_function).len(), 1);
+        let operations = history.starts_of(&host_function);
+        assert_eq!(operations.len(), 1);
+        let recovered_operation_index = operations[0].oplog_index;
+        if let Some(index) = operation_index {
+            assert_eq!(recovered_operation_index, index);
+        }
+        for index in [admission_index, recovered_operation_index] {
+            let call = history.call(index);
+            assert_eq!(call.ends.len(), 1);
+            assert_eq!(
+                call.deliveries.len(),
+                usize::from(operation != "vacancy-fill" || index == admission_index)
+            );
+            assert!(call.cancellations.is_empty());
+            assert!(call.discards.is_empty());
+        }
+        OplogShape::of(&history).assert_settled();
     }
     Ok(())
 }
+
+rust_guest_test!(
+    a_persisted_cache_get_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("get")
+);
+rust_guest_test!(
+    a_persisted_cache_exists_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("exists")
+);
+rust_guest_test!(
+    a_persisted_cache_set_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("set")
+);
+rust_guest_test!(
+    a_persisted_cache_get_or_set_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("get-or-set")
+);
+rust_guest_test!(
+    a_persisted_cache_delete_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("delete")
+);
+rust_guest_test!(
+    a_persisted_cache_vacancy_fill_admission_recovers_before_resource_delivery,
+    a_persisted_cache_admission_recovers_before_resource_delivery("vacancy-fill")
+);
+
+async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
+    operation: &'static str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let method = format!("drop_cache_{}", operation.replace('-', "_"));
+    let host_function = if operation == "vacancy-fill" {
+        "keyvalue::cache::vacancy::vacancy-fill".to_string()
+    } else {
+        format!("keyvalue::cache::{operation}")
+    };
+    let admission_function = format!("{host_function}-admission");
+    for phase in ["unused", "getter", "admission", "publication"] {
+        let cancelling_acquisition = matches!(phase, "admission" | "publication");
+        if operation == "vacancy-fill" && !cancelling_acquisition {
+            continue;
+        }
+        let faults = KeyValueStorageFaults::default();
+        let wrapped = faults.clone();
+        let calls = || match operation {
+            "exists" => faults.calls("exists"),
+            "delete" => faults.calls("delete"),
+            "set" | "vacancy-fill" => faults.entity_calls("set", "custom"),
+            _ => faults.entity_calls("get", "custom"),
+        };
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        if matches!(operation, "set" | "delete") {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "kv_prepare",
+                    data_value!(
+                        "__golem_wasi_keyvalue_cache".to_string(),
+                        "cancel-cache-key".to_string(),
+                        vec![91u8, 8]
+                    ),
+                )
+                .await?;
+        }
+        let calls_before = calls();
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let start: Option<PromiseId> = if cancelling_acquisition {
+            Some(
+                executor
+                    .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut admission = if phase == "admission" {
+            if operation == "vacancy-fill" {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheVacancyFill,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            } else if operation == "delete" {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheDelete,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            } else if operation == "get-or-set" {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheGetOrSet,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            } else if operation == "set" {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheSet,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            } else if operation == "exists" {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheExists,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            } else {
+                Some(
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheGet,
+                                    ..
+                                }
+                            )
+                        })
+                        .await,
+                )
+            }
+        } else {
+            None
+        };
+        let provider = (phase == "getter").then(|| {
+            faults.gate_next_pass(if operation == "get-or-set" {
+                "get"
+            } else {
+                operation
+            })
+        });
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let key = IdempotencyKey::fresh();
+        let args = if operation == "vacancy-fill" {
+            data_value!(
+                "cancel-cache-key".to_string(),
+                phase.to_string(),
+                cancel.clone(),
+                start.clone(),
+                None::<PromiseId>
+            )
+        } else {
+            data_value!(
+                "cancel-cache-key".to_string(),
+                phase.to_string(),
+                cancel.clone(),
+                start.clone()
+            )
+        };
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+            .await?;
+        let cancel_receipt = if cancelling_acquisition {
+            let cancel_start = poll_until(
+                GATE_TIMEOUT,
+                POLL_INTERVAL,
+                "both cache cancellation promise Starts",
+                || async {
+                    executor.commit_oplog(&worker.agent_id).await?;
+                    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                    let Some(method) = history.method_starts(&method).first().copied() else {
+                        return Ok(Err(
+                            "cache cancellation invocation has not started".to_string()
+                        ));
+                    };
+                    let mut calls = history
+                        .starts_of("golem::api::get_promise_result")
+                        .into_iter()
+                        .filter_map(|entry| match &entry.entry {
+                            PublicOplogEntry::Start(start) => start
+                                .invocation_id
+                                .filter(|id| id.anchor == method.oplog_index)
+                                .map(|id| (id.ordinal, entry.oplog_index)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if calls.len() != 2 {
+                        return Ok(Err(format!(
+                            "expected two promise Starts, found {}",
+                            calls.len()
+                        )));
+                    }
+                    // The guest polls cancellation first. Import ordinals are reserved before
+                    // awaiting; append receipts of these two getters can arrive in either order.
+                    calls.sort_by_key(|(ordinal, _)| *ordinal);
+                    assert_ne!(calls[0].0, calls[1].0);
+                    Ok(Ok(calls[0].1))
+                },
+            )
+            .await?;
+            Some(executor.gate_oplog_function_end_at(
+                &worker.agent_id,
+                HostFunctionName::GolemApiGetPromiseResult,
+                cancel_start,
+                false,
+            ))
+        } else {
+            None
+        };
+        let mut publication = None;
+        let cancel_release = if let Some((entered, release)) = cancel_receipt {
+            executor
+                .complete_promise(&component.environment_id, &cancel, vec![])
+                .await?;
+            within(GATE_TIMEOUT, "cancellation promise End receipt", entered).await??;
+            if phase == "publication" {
+                publication = Some(executor.gate_next_oplog_function_end(
+                    &worker.agent_id,
+                    if operation == "vacancy-fill" {
+                        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission
+                    } else if operation == "delete" {
+                        HostFunctionName::P3KeyvalueCacheDeleteAdmission
+                    } else if operation == "get-or-set" {
+                        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission
+                    } else if operation == "set" {
+                        HostFunctionName::P3KeyvalueCacheSetAdmission
+                    } else if operation == "exists" {
+                        HostFunctionName::P3KeyvalueCacheExistsAdmission
+                    } else {
+                        HostFunctionName::P3KeyvalueCacheGetAdmission
+                    },
+                    false,
+                ));
+            }
+            executor
+                .complete_promise(
+                    &component.environment_id,
+                    start.as_ref().expect("admission start promise"),
+                    vec![],
+                )
+                .await?;
+            Some(release)
+        } else {
+            None
+        };
+        if let Some(admission) = admission.as_mut() {
+            within(
+                GATE_TIMEOUT,
+                "abandoned cache admission",
+                admission.entered(),
+            )
+            .await?;
+            assert_eq!(calls(), calls_before);
+        }
+        let publication_release = if let Some((entered, release)) = publication {
+            within(GATE_TIMEOUT, "cache admission End receipt", entered).await??;
+            Some(release)
+        } else {
+            None
+        };
+        if let Some(provider) = &provider {
+            within(GATE_TIMEOUT, "cache getter provider", provider.entered()).await?;
+        }
+        if phase == "unused" {
+            output
+                .wait_for_stdout(
+                    &format!("cache {operation} resource acquired without getter\n"),
+                    GATE_TIMEOUT,
+                )
+                .await?;
+            assert_eq!(calls(), calls_before);
+        }
+        if let Some(release) = cancel_release {
+            let _ = release.send(());
+            let progress = output
+                .wait_for_stdout("cache acquisition dropped\n", GATE_TIMEOUT)
+                .await;
+            assert_eq!(calls(), calls_before);
+            drop(admission.take());
+            drop(publication_release);
+            progress?;
+        } else {
+            executor
+                .complete_promise(&component.environment_id, &cancel, vec![])
+                .await?;
+        }
+        assert!(
+            !within(
+                GATE_TIMEOUT,
+                "dropped cache acquisition or resource",
+                executor.invoke_and_await_typed_with_key::<bool>(
+                    &component, &agent, &key, &method, args
+                )
+            )
+            .await??
+        );
+        assert_eq!(
+            within(
+                GATE_TIMEOUT,
+                "sibling after cache cancellation",
+                executor.invoke_and_await_typed::<u64>(
+                    &component,
+                    &agent,
+                    "add_when_released",
+                    data_value!(Option::<PromiseId>::None, 7u64)
+                )
+            )
+            .await??,
+            7
+        );
+        drop(admission);
+        if let Some(provider) = &provider {
+            within(
+                GATE_TIMEOUT,
+                "cache getter provider disposal",
+                provider.exited(),
+            )
+            .await?;
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let attempts = usize::from(phase == "getter");
+        assert_eq!(calls(), calls_before + attempts);
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of(&host_function);
+        assert_eq!(starts.len(), 1);
+        let call = history.call(starts[0].oplog_index);
+        assert_eq!(call.cancellations.len(), 1);
+        assert!(call.ends.is_empty());
+        assert!(call.deliveries.is_empty());
+        let admissions = history.starts_of(&admission_function);
+        assert_eq!(admissions.len(), 1);
+        let admission = history.call(admissions[0].oplog_index);
+        assert_eq!(
+            admission.cancellations.len(),
+            usize::from(phase == "admission")
+        );
+        assert_eq!(admission.ends.len(), usize::from(phase != "admission"));
+        assert_eq!(
+            admission.deliveries.len(),
+            usize::from(!cancelling_acquisition)
+        );
+        assert_eq!(
+            admission.discards.len(),
+            usize::from(phase == "publication")
+        );
+        OplogShape::of(&history).assert_settled();
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await?,
+            7
+        );
+        assert_eq!(calls(), calls_before + attempts);
+        if matches!(operation, "set" | "delete" | "vacancy-fill") {
+            let bytes: Result<Option<Vec<u8>>, String> = executor
+                .invoke_and_await_typed(
+                    &component,
+                    &agent,
+                    "kv_get",
+                    data_value!(
+                        "__golem_wasi_keyvalue_cache".to_string(),
+                        "cancel-cache-key".to_string()
+                    ),
+                )
+                .await?;
+            assert_eq!(
+                bytes,
+                Ok(if operation == "vacancy-fill" {
+                    None
+                } else {
+                    Some(vec![91u8, 8])
+                })
+            );
+        }
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
+    }
+    Ok(())
+}
+
+rust_guest_test!(
+    dropping_cache_get_at_each_stage_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("get")
+);
+rust_guest_test!(
+    dropping_cache_exists_at_each_stage_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("exists")
+);
+rust_guest_test!(
+    dropping_cache_set_at_each_stage_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("set")
+);
+rust_guest_test!(
+    dropping_cache_get_or_set_at_each_stage_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("get-or-set")
+);
+rust_guest_test!(
+    dropping_cache_delete_at_each_stage_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("delete")
+);
+rust_guest_test!(
+    dropping_a_cache_vacancy_fill_during_acquisition_cancels_without_delivering,
+    dropping_cache_calls_at_each_stage_cancels_without_delivering("vacancy-fill")
+);
 
 #[test]
 #[timeout("120s")]
@@ -7052,201 +7230,492 @@ async fn a_pending_keyvalue_exists_yields_to_a_sibling_and_replays_without_stora
     Ok(())
 }
 
-#[test]
-#[timeout("180s")]
-#[tracing::instrument]
-async fn cancelling_keyvalue_reads_disposes_the_provider_or_retry_wait(
+async fn cancelling_a_keyvalue_read_disposes_the_provider_or_retry_wait(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
+    guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in ["exists", "get", "get_many", "get_keys"] {
-        let method = format!("drop_pending_kv_{operation}");
-        let host_function = if matches!(operation, "get_many" | "get_keys") {
-            format!("keyvalue::eventual_batch::{operation}")
+    let method = format!("drop_pending_kv_{operation}");
+    let host_function = if matches!(operation, "get_many" | "get_keys") {
+        format!("keyvalue::eventual_batch::{operation}")
+    } else {
+        format!("keyvalue::eventual::{operation}")
+    };
+    for during_backoff in [false, true] {
+        let faults = KeyValueStorageFaults::default();
+        let wrapped = faults.clone();
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+                })),
+                configure: Some(Arc::new(|config| {
+                    config.retry.min_delay = PARKED_RETRY_DELAY;
+                    config.retry.max_delay = PARKED_RETRY_DELAY;
+                    config.retry.max_jitter_factor = None;
+                    config.max_in_function_retry_delay = PARKED_RETRY_DELAY;
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let gate = if during_backoff {
+            faults.gate_next(operation, KeyValueStorageError::other("retry read"))
         } else {
-            format!("keyvalue::eventual::{operation}")
+            faults.gate_next_pass(operation)
         };
-        for during_backoff in [false, true] {
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let context = TestContext::new(last_unique_id);
-            let executor = start_with_overrides(
-                deps,
-                &context,
-                TestExecutorOverrides {
-                    wrap_key_value_storage: Some(Arc::new(move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                    })),
-                    configure: Some(Arc::new(|config| {
-                        config.retry.min_delay = PARKED_RETRY_DELAY;
-                        config.retry.max_delay = PARKED_RETRY_DELAY;
-                        config.retry.max_jitter_factor = None;
-                        config.max_in_function_retry_delay = PARKED_RETRY_DELAY;
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let cancel: PromiseId = executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?;
-            let gate = if during_backoff {
-                faults.gate_next(operation, KeyValueStorageError::other("retry read"))
-            } else {
-                faults.gate_next_pass(operation)
-            };
-            let key = IdempotencyKey::fresh();
-            let args = if operation == "get_keys" {
-                data_value!("cancel-store".to_string(), cancel.clone())
-            } else if operation == "get_many" {
-                data_value!(
-                    "cancel-store".to_string(),
-                    vec![
-                        "cancel-key".to_string(),
-                        "missing".to_string(),
-                        "cancel-key".to_string()
-                    ],
-                    cancel.clone()
-                )
-            } else {
-                data_value!(
-                    "cancel-store".to_string(),
+        let key = IdempotencyKey::fresh();
+        let args = if operation == "get_keys" {
+            data_value!("cancel-store".to_string(), cancel.clone())
+        } else if operation == "get_many" {
+            data_value!(
+                "cancel-store".to_string(),
+                vec![
                     "cancel-key".to_string(),
-                    cancel.clone()
-                )
-            };
-            executor
-                .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
-                .await?;
-            within(
-                GATE_TIMEOUT,
-                "cancellable exists provider entry",
-                gate.entered(),
+                    "missing".to_string(),
+                    "cancel-key".to_string()
+                ],
+                cancel.clone()
             )
+        } else {
+            data_value!(
+                "cancel-store".to_string(),
+                "cancel-key".to_string(),
+                cancel.clone()
+            )
+        };
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
             .await?;
-            if during_backoff {
-                gate.release();
-                poll_until(GATE_TIMEOUT, POLL_INTERVAL, "exists contextual retry backoff", || async {
-                let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                Ok(if history.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())) { Ok(()) } else { Err("retry is not recorded".to_string()) })
-            }).await?;
-            }
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(
-                        &component,
-                        &agent,
-                        "add_when_released",
-                        data_value!(Option::<PromiseId>::None, 7u64)
-                    )
-                    .await?,
-                7
-            );
-            executor
-                .complete_promise(&component.environment_id, &cancel, vec![])
-                .await?;
-            assert!(
-                !within(
-                    GATE_TIMEOUT,
-                    "guest cancellation of exists",
-                    executor.invoke_and_await_typed_with_key::<bool>(
-                        &component, &agent, &key, &method, args
-                    )
-                )
-                .await??
-            );
-            // In the provider case no release was sent: exit proves disposal, not completion.
-            within(GATE_TIMEOUT, "exists provider disposal", gate.exited()).await?;
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let starts = entries.starts_of(&host_function);
-            assert_eq!(starts.len(), 1);
-            let call = entries.call(starts[0].oplog_index);
-            assert_eq!(call.cancellations.len(), 1);
-            assert!(call.ends.is_empty());
-            assert!(call.deliveries.is_empty());
-            OplogShape::of(&entries).assert_settled();
-            let executor = executor.restart(Teardown::Drop).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
-                    .await?,
-                7
-            );
-            assert_eq!(
-                if matches!(operation, "exists" | "get_keys") {
-                    faults.calls(operation)
-                } else {
-                    faults.entity_calls(operation, "custom")
-                },
-                1,
-                "cancelled replay must not enter storage"
-            );
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?)
-                .assert_settled();
+        within(
+            GATE_TIMEOUT,
+            "cancellable exists provider entry",
+            gate.entered(),
+        )
+        .await?;
+        if during_backoff {
+            gate.release();
+            poll_until(GATE_TIMEOUT, POLL_INTERVAL, "exists contextual retry backoff", || async {
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(if history.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())) { Ok(()) } else { Err("retry is not recorded".to_string()) })
+        }).await?;
         }
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &agent,
+                    "add_when_released",
+                    data_value!(Option::<PromiseId>::None, 7u64)
+                )
+                .await?,
+            7
+        );
+        executor
+            .complete_promise(&component.environment_id, &cancel, vec![])
+            .await?;
+        assert!(
+            !within(
+                GATE_TIMEOUT,
+                "guest cancellation of exists",
+                executor.invoke_and_await_typed_with_key::<bool>(
+                    &component, &agent, &key, &method, args
+                )
+            )
+            .await??
+        );
+        // In the provider case no release was sent: exit proves disposal, not completion.
+        within(GATE_TIMEOUT, "exists provider disposal", gate.exited()).await?;
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = entries.starts_of(&host_function);
+        assert_eq!(starts.len(), 1);
+        let call = entries.call(starts[0].oplog_index);
+        assert_eq!(call.cancellations.len(), 1);
+        assert!(call.ends.is_empty());
+        assert!(call.deliveries.is_empty());
+        OplogShape::of(&entries).assert_settled();
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await?,
+            7
+        );
+        assert_eq!(
+            if matches!(operation, "exists" | "get_keys") {
+                faults.calls(operation)
+            } else {
+                faults.entity_calls(operation, "custom")
+            },
+            1,
+            "cancelled replay must not enter storage"
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
     }
     Ok(())
 }
 
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
+rust_guest_test!(
+    cancelling_keyvalue_exists_disposes_the_provider_or_retry_wait,
+    cancelling_a_keyvalue_read_disposes_the_provider_or_retry_wait("exists")
+);
+rust_guest_test!(
+    cancelling_keyvalue_get_disposes_the_provider_or_retry_wait,
+    cancelling_a_keyvalue_read_disposes_the_provider_or_retry_wait("get")
+);
+rust_guest_test!(
+    cancelling_keyvalue_get_many_disposes_the_provider_or_retry_wait,
+    cancelling_a_keyvalue_read_disposes_the_provider_or_retry_wait("get_many")
+);
+rust_guest_test!(
+    cancelling_keyvalue_get_keys_disposes_the_provider_or_retry_wait,
+    cancelling_a_keyvalue_read_disposes_the_provider_or_retry_wait("get_keys")
+);
+
 async fn incomplete_keyvalue_calls_repair_the_original_start(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
+    guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in [
-        "exists",
-        "get",
-        "set",
-        "delete",
-        "get_many",
-        "get_keys",
-        "set_many",
-        "delete_many",
-        "cache_get",
-        "cache_exists",
-        "cache_set",
-        "cache_get_or_set",
-        "cache_delete",
-    ] {
-        let cache_operation = operation.strip_prefix("cache_");
-        let method = if cache_operation.is_some() {
-            operation.to_string()
-        } else {
-            format!("kv_{operation}")
-        };
-        let provider_operation = if operation == "cache_get_or_set" {
-            "get"
-        } else {
-            cache_operation.unwrap_or(operation)
-        };
-        let host_function = if let Some(operation) = cache_operation {
-            format!("keyvalue::cache::{}", operation.replace('_', "-"))
-        } else if matches!(
-            operation,
-            "get_many" | "get_keys" | "set_many" | "delete_many"
+    let cache_operation = operation.strip_prefix("cache_");
+    let method = if cache_operation.is_some() {
+        operation.to_string()
+    } else {
+        format!("kv_{operation}")
+    };
+    let provider_operation = if operation == "cache_get_or_set" {
+        "get"
+    } else {
+        cache_operation.unwrap_or(operation)
+    };
+    let host_function = if let Some(operation) = cache_operation {
+        format!("keyvalue::cache::{}", operation.replace('_', "-"))
+    } else if matches!(
+        operation,
+        "get_many" | "get_keys" | "set_many" | "delete_many"
+    ) {
+        format!("keyvalue::eventual_batch::{operation}")
+    } else {
+        format!("keyvalue::eventual::{operation}")
+    };
+    let faults = KeyValueStorageFaults::default();
+    let wrapped = faults.clone();
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new(move |inner| {
+                Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<()>(
+            &component,
+            &agent,
+            "kv_prepare",
+            data_value!(
+                if cache_operation.is_some() {
+                    "__golem_wasi_keyvalue_cache"
+                } else {
+                    "repair-store"
+                }
+                .to_string(),
+                "repair-key".to_string(),
+                if matches!(operation, "set" | "set_many" | "cache_set") {
+                    vec![42u8, 99]
+                } else {
+                    vec![0u8, 255, 17, 3, 128]
+                }
+            ),
+        )
+        .await?;
+    let calls_before = if matches!(
+        provider_operation,
+        "exists" | "delete" | "get_keys" | "delete_many"
+    ) {
+        faults.calls(provider_operation)
+    } else {
+        faults.entity_calls(provider_operation, "custom")
+    };
+    let gate = faults.gate_next_pass(provider_operation);
+    let key = IdempotencyKey::fresh();
+    let args = if operation == "cache_set" {
+        data_value!(
+            "repair-key".to_string(),
+            vec![0u8, 255, 17, 3, 128],
+            Some(73001u32)
+        )
+    } else if cache_operation.is_some() {
+        data_value!("repair-key".to_string())
+    } else if operation == "get_keys" {
+        data_value!("repair-store".to_string())
+    } else if operation == "set_many" {
+        data_value!(
+            "repair-store".to_string(),
+            vec![("repair-key".to_string(), vec![0u8, 255, 17, 3, 128])]
+        )
+    } else if operation == "set" {
+        data_value!(
+            "repair-store".to_string(),
+            "repair-key".to_string(),
+            vec![0u8, 255, 17, 3, 128]
+        )
+    } else if matches!(operation, "get_many" | "delete_many") {
+        data_value!(
+            "repair-store".to_string(),
+            vec![
+                "repair-key".to_string(),
+                "missing".to_string(),
+                "repair-key".to_string()
+            ]
+        )
+    } else {
+        data_value!("repair-store".to_string(), "repair-key".to_string())
+    };
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+        .await?;
+    within(GATE_TIMEOUT, "incomplete exists provider", gate.entered()).await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let invocations = before.method_starts(&method);
+    assert_eq!(invocations.len(), 1);
+    let invocation = invocations[0].oplog_index;
+    let starts = before
+        .starts_of(&host_function)
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    let start = starts[0].oplog_index;
+    assert_eq!(before.call(start).terminal_count(), 0);
+    let executor = executor.restart(Teardown::Drop).await?;
+    if matches!(operation, "set" | "delete" | "set_many" | "delete_many") {
+        gate.release();
+    }
+    within(GATE_TIMEOUT, "old exists provider disposal", gate.exited()).await?;
+    if matches!(operation, "exists" | "cache_exists") {
+        let result: Result<bool, String> = within(
+            GATE_TIMEOUT,
+            "repaired exists",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        assert_eq!(result, Ok(true));
+    } else if matches!(operation, "get" | "cache_get" | "cache_get_or_set") {
+        let result: Result<Option<Vec<u8>>, String> = within(
+            GATE_TIMEOUT,
+            "repaired get",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        assert_eq!(result, Ok(Some(vec![0u8, 255, 17, 3, 128])));
+    } else if operation == "get_many" {
+        let result: Result<Vec<Option<Vec<u8>>>, String> = within(
+            GATE_TIMEOUT,
+            "repaired get-many",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        assert_eq!(
+            result,
+            Ok(vec![
+                Some(vec![0u8, 255, 17, 3, 128]),
+                None,
+                Some(vec![0u8, 255, 17, 3, 128])
+            ])
+        );
+    } else if operation == "get_keys" {
+        let result: Result<Vec<String>, String> = within(
+            GATE_TIMEOUT,
+            "repaired keys",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        assert_eq!(result, Ok(vec!["repair-key".to_string()]));
+    } else {
+        let result: Result<(), String> = within(
+            GATE_TIMEOUT,
+            "repaired set",
+            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+        )
+        .await??;
+        assert_eq!(result, Ok(()));
+        let bytes: Result<Option<Vec<u8>>, String> = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "kv_get",
+                data_value!(
+                    if cache_operation.is_some() {
+                        "__golem_wasi_keyvalue_cache"
+                    } else {
+                        "repair-store"
+                    }
+                    .to_string(),
+                    "repair-key".to_string()
+                ),
+            )
+            .await?;
+        assert_eq!(
+            bytes,
+            Ok(
+                if matches!(operation, "delete" | "delete_many" | "cache_delete") {
+                    None
+                } else {
+                    Some(vec![0u8, 255, 17, 3, 128])
+                }
+            )
+        );
+    }
+    assert_eq!(
+        if matches!(
+            provider_operation,
+            "exists" | "delete" | "get_keys" | "delete_many"
         ) {
-            format!("keyvalue::eventual_batch::{operation}")
+            faults.calls(provider_operation)
         } else {
-            format!("keyvalue::eventual::{operation}")
-        };
+            faults.entity_calls(provider_operation, "custom")
+        },
+        calls_before + 2
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = entries
+        .starts_of(&host_function)
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].oplog_index, start);
+    assert_eq!(entries.call(start).ends.len(), 1);
+    assert_eq!(entries.call(start).deliveries.len(), 1);
+    OplogShape::of(&entries).assert_settled();
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+            .await?,
+        0
+    );
+    assert_eq!(
+        if matches!(
+            provider_operation,
+            "exists" | "delete" | "get_keys" | "delete_many"
+        ) {
+            faults.calls(provider_operation)
+        } else {
+            faults.entity_calls(provider_operation, "custom")
+        },
+        calls_before + 2
+    );
+    Ok(())
+}
+
+rust_guest_test!(
+    incomplete_keyvalue_exists_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("exists")
+);
+rust_guest_test!(
+    incomplete_keyvalue_get_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("get")
+);
+rust_guest_test!(
+    incomplete_keyvalue_set_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("set")
+);
+rust_guest_test!(
+    incomplete_keyvalue_delete_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("delete")
+);
+rust_guest_test!(
+    incomplete_keyvalue_get_many_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("get_many")
+);
+rust_guest_test!(
+    incomplete_keyvalue_get_keys_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("get_keys")
+);
+rust_guest_test!(
+    incomplete_keyvalue_set_many_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("set_many")
+);
+rust_guest_test!(
+    incomplete_keyvalue_delete_many_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("delete_many")
+);
+rust_guest_test!(
+    incomplete_keyvalue_cache_get_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("cache_get")
+);
+rust_guest_test!(
+    incomplete_keyvalue_cache_exists_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("cache_exists")
+);
+rust_guest_test!(
+    incomplete_keyvalue_cache_set_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("cache_set")
+);
+rust_guest_test!(
+    incomplete_keyvalue_cache_get_or_set_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("cache_get_or_set")
+);
+rust_guest_test!(
+    incomplete_keyvalue_cache_delete_repairs_its_original_start,
+    incomplete_keyvalue_calls_repair_the_original_start("cache_delete")
+);
+
+async fn a_cancelled_keyvalue_deletion_retains_its_retries_and_completion(
+    operation: &'static str,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let method = format!("drop_pending_kv_{operation}");
+    let host_function = if operation == "delete_many" {
+        "keyvalue::eventual_batch::delete_many"
+    } else {
+        "keyvalue::eventual::delete"
+    };
+    for (during_start, fail_first) in [(true, false), (false, false), (false, true)] {
         let faults = KeyValueStorageFaults::default();
         let wrapped = faults.clone();
         let context = TestContext::new(last_unique_id);
@@ -7267,711 +7736,436 @@ async fn incomplete_keyvalue_calls_repair_the_original_start(
             .await?;
         let agent = agent_key!("SharedTally", context.redis_prefix());
         let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        executor
-            .invoke_and_await_typed::<()>(
-                &component,
-                &agent,
-                "kv_prepare",
-                data_value!(
-                    if cache_operation.is_some() {
-                        "__golem_wasi_keyvalue_cache"
-                    } else {
-                        "repair-store"
-                    }
-                    .to_string(),
-                    "repair-key".to_string(),
-                    if matches!(operation, "set" | "set_many" | "cache_set") {
-                        vec![42u8, 99]
-                    } else {
-                        vec![0u8, 255, 17, 3, 128]
-                    }
-                ),
-            )
+        for key in ["target", "untouched"] {
+            executor
+                .invoke_and_await_typed::<()>(
+                    &component,
+                    &agent,
+                    "kv_prepare",
+                    data_value!(
+                        "retained-delete-store".to_string(),
+                        key.to_string(),
+                        vec![0u8, 255, 17]
+                    ),
+                )
+                .await?;
+        }
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
             .await?;
-        let calls_before = if matches!(
-            provider_operation,
-            "exists" | "delete" | "get_keys" | "delete_many"
-        ) {
-            faults.calls(provider_operation)
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let gate = if fail_first {
+            faults.gate_next(
+                operation,
+                KeyValueStorageError::other("transient retained delete failure"),
+            )
         } else {
-            faults.entity_calls(provider_operation, "custom")
+            faults.gate_next_pass(operation)
         };
-        let gate = faults.gate_next_pass(provider_operation);
+        let initiation = if during_start {
+            let predicate: fn(&OplogEntry) -> bool = if operation == "delete_many" {
+                |entry| {
+                    matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::KeyvalueEventualBatchDeleteMany,
+                            ..
+                        }
+                    )
+                }
+            } else {
+                |entry| {
+                    matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::KeyvalueEventualDelete,
+                            ..
+                        }
+                    )
+                }
+            };
+            Some(
+                executor
+                    .gate_after_next_append(&worker.agent_id, predicate)
+                    .await,
+            )
+        } else {
+            None
+        };
         let key = IdempotencyKey::fresh();
-        let args = if operation == "cache_set" {
-            data_value!(
-                "repair-key".to_string(),
-                vec![0u8, 255, 17, 3, 128],
-                Some(73001u32)
-            )
-        } else if cache_operation.is_some() {
-            data_value!("repair-key".to_string())
-        } else if operation == "get_keys" {
-            data_value!("repair-store".to_string())
-        } else if operation == "set_many" {
-            data_value!(
-                "repair-store".to_string(),
-                vec![("repair-key".to_string(), vec![0u8, 255, 17, 3, 128])]
-            )
-        } else if operation == "set" {
-            data_value!(
-                "repair-store".to_string(),
-                "repair-key".to_string(),
-                vec![0u8, 255, 17, 3, 128]
-            )
-        } else if matches!(operation, "get_many" | "delete_many") {
-            data_value!(
-                "repair-store".to_string(),
-                vec![
-                    "repair-key".to_string(),
-                    "missing".to_string(),
-                    "repair-key".to_string()
-                ]
-            )
-        } else {
-            data_value!("repair-store".to_string(), "repair-key".to_string())
-        };
+        let args = data_value!(during_start, cancel.clone());
         executor
             .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
             .await?;
-        within(GATE_TIMEOUT, "incomplete exists provider", gate.entered()).await?;
-        executor.commit_oplog(&worker.agent_id).await?;
-        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let invocations = before.method_starts(&method);
-        assert_eq!(invocations.len(), 1);
-        let invocation = invocations[0].oplog_index;
-        let starts = before
-            .starts_of(&host_function)
-            .into_iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(starts.len(), 1);
-        let start = starts[0].oplog_index;
-        assert_eq!(before.call(start).terminal_count(), 0);
-        let executor = executor.restart(Teardown::Drop).await?;
-        if matches!(operation, "set" | "delete" | "set_many" | "delete_many") {
-            gate.release();
+        if let Some(mut initiation) = initiation {
+            within(GATE_TIMEOUT, "delete Start admission", initiation.entered()).await?;
+            assert_eq!(faults.calls(operation), 0);
+            drop(initiation);
         }
-        within(GATE_TIMEOUT, "old exists provider disposal", gate.exited()).await?;
-        if matches!(operation, "exists" | "cache_exists") {
-            let result: Result<bool, String> = within(
-                GATE_TIMEOUT,
-                "repaired exists",
-                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-            )
-            .await??;
-            assert_eq!(result, Ok(true));
-        } else if matches!(operation, "get" | "cache_get" | "cache_get_or_set") {
-            let result: Result<Option<Vec<u8>>, String> = within(
-                GATE_TIMEOUT,
-                "repaired get",
-                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-            )
-            .await??;
-            assert_eq!(result, Ok(Some(vec![0u8, 255, 17, 3, 128])));
-        } else if operation == "get_many" {
-            let result: Result<Vec<Option<Vec<u8>>>, String> = within(
-                GATE_TIMEOUT,
-                "repaired get-many",
-                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-            )
-            .await??;
-            assert_eq!(
-                result,
-                Ok(vec![
-                    Some(vec![0u8, 255, 17, 3, 128]),
-                    None,
-                    Some(vec![0u8, 255, 17, 3, 128])
-                ])
-            );
-        } else if operation == "get_keys" {
-            let result: Result<Vec<String>, String> = within(
-                GATE_TIMEOUT,
-                "repaired keys",
-                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-            )
-            .await??;
-            assert_eq!(result, Ok(vec!["repair-key".to_string()]));
-        } else {
-            let result: Result<(), String> = within(
-                GATE_TIMEOUT,
-                "repaired set",
-                executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
-            )
-            .await??;
-            assert_eq!(result, Ok(()));
-            let bytes: Result<Option<Vec<u8>>, String> = executor
+        within(
+            GATE_TIMEOUT,
+            "retained delete provider entry",
+            gate.entered(),
+        )
+        .await?;
+        if !during_start {
+            executor
+                .complete_promise(&component.environment_id, &cancel, vec![])
+                .await?;
+        }
+        output
+            .wait_for_stdout("keyvalue delete future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let sibling: u64 = within(
+            GATE_TIMEOUT,
+            "sibling while abandoned delete remains held",
+            executor.invoke_and_await_typed(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64),
+            ),
+        )
+        .await??;
+        assert_eq!(sibling, 7);
+        gate.release();
+        let result: bool = executor
+            .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+            .await?;
+        assert!(!result);
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let attempts = if fail_first { 2 } else { 1 };
+        assert_eq!(faults.calls(operation), attempts);
+        for (key, expected) in [("target", None), ("untouched", Some(vec![0u8, 255, 17]))] {
+            let stored: Result<Option<Vec<u8>>, String> = executor
                 .invoke_and_await_typed(
                     &component,
                     &agent,
                     "kv_get",
-                    data_value!(
-                        if cache_operation.is_some() {
-                            "__golem_wasi_keyvalue_cache"
-                        } else {
-                            "repair-store"
-                        }
-                        .to_string(),
-                        "repair-key".to_string()
-                    ),
+                    data_value!("retained-delete-store".to_string(), key.to_string()),
                 )
                 .await?;
             assert_eq!(
-                bytes,
-                Ok(
-                    if matches!(operation, "delete" | "delete_many" | "cache_delete") {
-                        None
-                    } else {
-                        Some(vec![0u8, 255, 17, 3, 128])
-                    }
-                )
+                stored,
+                Ok(expected),
+                "check retained delete before reconstruction"
             );
         }
-        assert_eq!(
-            if matches!(
-                provider_operation,
-                "exists" | "delete" | "get_keys" | "delete_many"
-            ) {
-                faults.calls(provider_operation)
-            } else {
-                faults.entity_calls(provider_operation, "custom")
-            },
-            calls_before + 2
-        );
         executor
             .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
             .await?;
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts = entries
-            .starts_of(&host_function)
-            .into_iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
-            })
-            .collect::<Vec<_>>();
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of(host_function);
         assert_eq!(starts.len(), 1);
-        assert_eq!(starts[0].oplog_index, start);
-        assert_eq!(entries.call(start).ends.len(), 1);
-        assert_eq!(entries.call(start).deliveries.len(), 1);
-        OplogShape::of(&entries).assert_settled();
+        let PublicOplogEntry::Start(start) = &starts[0].entry else {
+            unreachable!()
+        };
+        assert_eq!(
+            start
+                .invocation_id
+                .expect("retained delete attribution")
+                .anchor,
+            history.method_starts(&method)[0].oplog_index
+        );
+        let call = history.call(starts[0].oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.discards.len(), 1);
+        assert!(call.deliveries.is_empty());
+        assert!(call.cancellations.is_empty());
+        OplogShape::of(&history).assert_settled();
         let executor = executor.restart(Teardown::Drop).await?;
         assert_eq!(
             executor
                 .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
                 .await?,
-            0
+            7
         );
         assert_eq!(
-            if matches!(
-                provider_operation,
-                "exists" | "delete" | "get_keys" | "delete_many"
-            ) {
-                faults.calls(provider_operation)
-            } else {
-                faults.entity_calls(provider_operation, "custom")
-            },
-            calls_before + 2
+            faults.calls(operation),
+            attempts,
+            "discarded completed delete must not repeat on replay"
         );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
     }
     Ok(())
 }
 
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
-async fn a_cancelled_keyvalue_delete_retains_its_retries_and_completion(
+rust_guest_test!(
+    a_cancelled_keyvalue_delete_retains_its_retries_and_completion,
+    a_cancelled_keyvalue_deletion_retains_its_retries_and_completion("delete")
+);
+rust_guest_test!(
+    a_cancelled_keyvalue_delete_many_retains_its_retries_and_completion,
+    a_cancelled_keyvalue_deletion_retains_its_retries_and_completion("delete_many")
+);
+
+async fn a_cancelled_keyvalue_write_retains_its_snapshot_retries_and_completion(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
+    guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in ["delete", "delete_many"] {
-        let method = format!("drop_pending_kv_{operation}");
-        let host_function = if operation == "delete_many" {
-            "keyvalue::eventual_batch::delete_many"
+    let method = format!("drop_pending_kv_{operation}");
+    let host_function = if operation == "set_many" {
+        "keyvalue::eventual_batch::set_many"
+    } else {
+        "keyvalue::eventual::set"
+    };
+    for (during_start, fail_first) in [(true, false), (false, false), (false, true)] {
+        let faults = KeyValueStorageFaults::default();
+        let wrapped = faults.clone();
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let cancel: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let mut output = executor.make_worker_log_event_stream(&worker).await?;
+        let gate = if fail_first {
+            faults.gate_next(
+                operation,
+                KeyValueStorageError::other("transient retained set failure"),
+            )
         } else {
-            "keyvalue::eventual::delete"
+            faults.gate_next_pass(operation)
         };
-        for (during_start, fail_first) in [(true, false), (false, false), (false, true)] {
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let context = TestContext::new(last_unique_id);
-            let executor = start_with_overrides(
-                deps,
-                &context,
-                TestExecutorOverrides {
-                    wrap_key_value_storage: Some(Arc::new(move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            for key in ["target", "untouched"] {
-                executor
-                    .invoke_and_await_typed::<()>(
-                        &component,
-                        &agent,
-                        "kv_prepare",
-                        data_value!(
-                            "retained-delete-store".to_string(),
-                            key.to_string(),
-                            vec![0u8, 255, 17]
-                        ),
+        let initiation = if during_start {
+            let predicate: fn(&OplogEntry) -> bool = if operation == "set_many" {
+                |entry| {
+                    matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::KeyvalueEventualBatchSetMany,
+                            ..
+                        }
                     )
-                    .await?;
-            }
-            let cancel: PromiseId = executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?;
-            let mut output = executor.make_worker_log_event_stream(&worker).await?;
-            let gate = if fail_first {
-                faults.gate_next(
-                    operation,
-                    KeyValueStorageError::other("transient retained delete failure"),
-                )
+                }
             } else {
-                faults.gate_next_pass(operation)
+                |entry| {
+                    matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::KeyvalueEventualSet,
+                            ..
+                        }
+                    )
+                }
             };
-            let initiation = if during_start {
-                let predicate: fn(&OplogEntry) -> bool = if operation == "delete_many" {
-                    |entry| {
-                        matches!(
-                            entry,
-                            OplogEntry::Start {
-                                function_name: HostFunctionName::KeyvalueEventualBatchDeleteMany,
-                                ..
-                            }
-                        )
-                    }
-                } else {
-                    |entry| {
-                        matches!(
-                            entry,
-                            OplogEntry::Start {
-                                function_name: HostFunctionName::KeyvalueEventualDelete,
-                                ..
-                            }
-                        )
-                    }
-                };
-                Some(
-                    executor
-                        .gate_after_next_append(&worker.agent_id, predicate)
-                        .await,
-                )
-            } else {
-                None
-            };
-            let key = IdempotencyKey::fresh();
-            let args = data_value!(during_start, cancel.clone());
+            Some(
+                executor
+                    .gate_after_next_append(&worker.agent_id, predicate)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let key = IdempotencyKey::fresh();
+        let args = data_value!(during_start, cancel.clone());
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+            .await?;
+        if let Some(mut initiation) = initiation {
+            within(GATE_TIMEOUT, "set Start admission", initiation.entered()).await?;
+            assert_eq!(faults.entity_calls(operation, "custom"), 0);
+            drop(initiation);
+        }
+        within(GATE_TIMEOUT, "retained set provider entry", gate.entered()).await?;
+        if !during_start {
             executor
-                .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
+                .complete_promise(&component.environment_id, &cancel, vec![])
                 .await?;
-            if let Some(mut initiation) = initiation {
-                within(GATE_TIMEOUT, "delete Start admission", initiation.entered()).await?;
-                assert_eq!(faults.calls(operation), 0);
-                drop(initiation);
+        }
+        output
+            .wait_for_stdout("keyvalue future dropped\n", GATE_TIMEOUT)
+            .await?;
+        let sibling: u64 = within(
+            GATE_TIMEOUT,
+            "sibling while abandoned set remains held",
+            executor.invoke_and_await_typed(
+                &component,
+                &agent,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, 7u64),
+            ),
+        )
+        .await??;
+        assert_eq!(sibling, 7);
+        gate.release();
+        let observed: bool = executor
+            .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+            .await?;
+        assert!(!observed);
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let attempts = if operation == "set_many" {
+            if fail_first { 3 } else { 2 }
+        } else if during_start || fail_first {
+            2
+        } else {
+            1
+        };
+        assert_eq!(faults.entity_calls(operation, "custom"), attempts);
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let starts = history.starts_of(host_function);
+        assert_eq!(
+            starts.len(),
+            if during_start || operation == "set_many" {
+                2
+            } else {
+                1
             }
-            within(
-                GATE_TIMEOUT,
-                "retained delete provider entry",
-                gate.entered(),
+        );
+        let original = starts
+            .iter()
+            .find(|entry| {
+                let PublicOplogEntry::Start(start) = &entry.entry else {
+                    unreachable!()
+                };
+                if operation == "set_many" {
+                    HostRequestKVBucketAndKeySizePairs::from_value(
+                        start.request.as_ref().unwrap().value(),
+                    )
+                    .unwrap()
+                    .keys[0]
+                        .0
+                        == "original"
+                } else {
+                    HostRequestKVBucketKeyAndSize::from_value(
+                        start.request.as_ref().expect("set request").value(),
+                    )
+                    .expect("valid set request")
+                    .key == "original"
+                }
+            })
+            .expect("original set Start");
+        let PublicOplogEntry::Start(start) = &original.entry else {
+            unreachable!()
+        };
+        if operation == "set_many" {
+            let request = HostRequestKVBucketAndKeySizePairs::from_value(
+                start.request.as_ref().unwrap().value(),
+            )?;
+            assert_eq!(
+                request.keys,
+                vec![("original".to_string(), 5), ("second".to_string(), 2)]
+            );
+        } else {
+            assert_eq!(
+                HostRequestKVBucketKeyAndSize::from_value(
+                    start.request.as_ref().unwrap().value(),
+                )?
+                .length,
+                5
+            );
+        }
+        assert_eq!(
+            start
+                .invocation_id
+                .expect("retained set attribution")
+                .anchor,
+            history.method_starts(&method)[0].oplog_index
+        );
+        let call = history.call(original.oplog_index);
+        assert_eq!(call.ends.len(), 1);
+        assert_eq!(call.discards.len(), 1);
+        assert!(call.cancellations.is_empty());
+        assert!(call.deliveries.is_empty());
+        OplogShape::of(&history).assert_settled();
+        // Check the live effect before teardown, not a write repaired by reconstruction.
+        let bytes: Result<Option<Vec<u8>>, String> = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "kv_get",
+                data_value!("retained-store".to_string(), "original".to_string()),
             )
             .await?;
-            if !during_start {
-                executor
-                    .complete_promise(&component.environment_id, &cancel, vec![])
-                    .await?;
-            }
-            output
-                .wait_for_stdout("keyvalue delete future dropped\n", GATE_TIMEOUT)
-                .await?;
-            let sibling: u64 = within(
-                GATE_TIMEOUT,
-                "sibling while abandoned delete remains held",
-                executor.invoke_and_await_typed(
+        assert_eq!(bytes, Ok(Some(vec![0, 255, 17, 3, 128])));
+        if during_start || operation == "set_many" {
+            let extended: Result<Option<Vec<u8>>, String> = executor
+                .invoke_and_await_typed(
                     &component,
                     &agent,
-                    "add_when_released",
-                    data_value!(Option::<PromiseId>::None, 7u64),
-                ),
-            )
-            .await??;
-            assert_eq!(sibling, 7);
-            gate.release();
-            let result: bool = executor
-                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                    "kv_get",
+                    data_value!("retained-store".to_string(), "extended".to_string()),
+                )
                 .await?;
-            assert!(!result);
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let attempts = if fail_first { 2 } else { 1 };
-            assert_eq!(faults.calls(operation), attempts);
-            for (key, expected) in [("target", None), ("untouched", Some(vec![0u8, 255, 17]))] {
+            assert_eq!(extended, Ok(Some(vec![0, 255, 17, 3, 128, 7, 19])));
+        }
+        if operation == "set_many" {
+            for (key, expected) in [
+                ("second", vec![41u8, 9]),
+                ("second-extended", vec![41u8, 9, 8, 0, 211]),
+            ] {
                 let stored: Result<Option<Vec<u8>>, String> = executor
                     .invoke_and_await_typed(
                         &component,
                         &agent,
                         "kv_get",
-                        data_value!("retained-delete-store".to_string(), key.to_string()),
+                        data_value!("retained-store".to_string(), key.to_string()),
                     )
                     .await?;
-                assert_eq!(
-                    stored,
-                    Ok(expected),
-                    "check retained delete before reconstruction"
-                );
+                assert_eq!(stored, Ok(Some(expected)));
             }
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let starts = history.starts_of(host_function);
-            assert_eq!(starts.len(), 1);
-            let PublicOplogEntry::Start(start) = &starts[0].entry else {
-                unreachable!()
-            };
-            assert_eq!(
-                start
-                    .invocation_id
-                    .expect("retained delete attribution")
-                    .anchor,
-                history.method_starts(&method)[0].oplog_index
-            );
-            let call = history.call(starts[0].oplog_index);
-            assert_eq!(call.ends.len(), 1);
-            assert_eq!(call.discards.len(), 1);
-            assert!(call.deliveries.is_empty());
-            assert!(call.cancellations.is_empty());
-            OplogShape::of(&history).assert_settled();
-            let executor = executor.restart(Teardown::Drop).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
-                    .await?,
-                7
-            );
-            assert_eq!(
-                faults.calls(operation),
-                attempts,
-                "discarded completed delete must not repeat on replay"
-            );
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?)
-                .assert_settled();
         }
-    }
-    Ok(())
-}
-
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
-async fn a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    for operation in ["set", "set_many"] {
-        let method = format!("drop_pending_kv_{operation}");
-        let host_function = if operation == "set_many" {
-            "keyvalue::eventual_batch::set_many"
-        } else {
-            "keyvalue::eventual::set"
-        };
-        for (during_start, fail_first) in [(true, false), (false, false), (false, true)] {
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let context = TestContext::new(last_unique_id);
-            let executor = start_with_overrides(
-                deps,
-                &context,
-                TestExecutorOverrides {
-                    wrap_key_value_storage: Some(Arc::new(move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                    })),
-                    ..Default::default()
-                },
-            )
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await?,
+            7
+        );
+        assert_eq!(
+            faults.entity_calls(operation, "custom"),
+            attempts,
+            "completed discarded replay must not write"
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
             .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let cancel: PromiseId = executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?;
-            let mut output = executor.make_worker_log_event_stream(&worker).await?;
-            let gate = if fail_first {
-                faults.gate_next(
-                    operation,
-                    KeyValueStorageError::other("transient retained set failure"),
-                )
-            } else {
-                faults.gate_next_pass(operation)
-            };
-            let initiation = if during_start {
-                let predicate: fn(&OplogEntry) -> bool = if operation == "set_many" {
-                    |entry| {
-                        matches!(
-                            entry,
-                            OplogEntry::Start {
-                                function_name: HostFunctionName::KeyvalueEventualBatchSetMany,
-                                ..
-                            }
-                        )
-                    }
-                } else {
-                    |entry| {
-                        matches!(
-                            entry,
-                            OplogEntry::Start {
-                                function_name: HostFunctionName::KeyvalueEventualSet,
-                                ..
-                            }
-                        )
-                    }
-                };
-                Some(
-                    executor
-                        .gate_after_next_append(&worker.agent_id, predicate)
-                        .await,
-                )
-            } else {
-                None
-            };
-            let key = IdempotencyKey::fresh();
-            let args = data_value!(during_start, cancel.clone());
-            executor
-                .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
-                .await?;
-            if let Some(mut initiation) = initiation {
-                within(GATE_TIMEOUT, "set Start admission", initiation.entered()).await?;
-                assert_eq!(faults.entity_calls(operation, "custom"), 0);
-                drop(initiation);
-            }
-            within(GATE_TIMEOUT, "retained set provider entry", gate.entered()).await?;
-            if !during_start {
-                executor
-                    .complete_promise(&component.environment_id, &cancel, vec![])
-                    .await?;
-            }
-            output
-                .wait_for_stdout("keyvalue future dropped\n", GATE_TIMEOUT)
-                .await?;
-            let sibling: u64 = within(
-                GATE_TIMEOUT,
-                "sibling while abandoned set remains held",
-                executor.invoke_and_await_typed(
-                    &component,
-                    &agent,
-                    "add_when_released",
-                    data_value!(Option::<PromiseId>::None, 7u64),
-                ),
-            )
-            .await??;
-            assert_eq!(sibling, 7);
-            gate.release();
-            let observed: bool = executor
-                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                .await?;
-            assert!(!observed);
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            let attempts = if operation == "set_many" {
-                if fail_first { 3 } else { 2 }
-            } else if during_start || fail_first {
-                2
-            } else {
-                1
-            };
-            assert_eq!(faults.entity_calls(operation, "custom"), attempts);
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let starts = history.starts_of(host_function);
-            assert_eq!(
-                starts.len(),
-                if during_start || operation == "set_many" {
-                    2
-                } else {
-                    1
-                }
-            );
-            let original = starts
-                .iter()
-                .find(|entry| {
-                    let PublicOplogEntry::Start(start) = &entry.entry else {
-                        unreachable!()
-                    };
-                    if operation == "set_many" {
-                        HostRequestKVBucketAndKeySizePairs::from_value(
-                            start.request.as_ref().unwrap().value(),
-                        )
-                        .unwrap()
-                        .keys[0]
-                            .0
-                            == "original"
-                    } else {
-                        HostRequestKVBucketKeyAndSize::from_value(
-                            start.request.as_ref().expect("set request").value(),
-                        )
-                        .expect("valid set request")
-                        .key == "original"
-                    }
-                })
-                .expect("original set Start");
-            let PublicOplogEntry::Start(start) = &original.entry else {
-                unreachable!()
-            };
-            if operation == "set_many" {
-                let request = HostRequestKVBucketAndKeySizePairs::from_value(
-                    start.request.as_ref().unwrap().value(),
-                )?;
-                assert_eq!(
-                    request.keys,
-                    vec![("original".to_string(), 5), ("second".to_string(), 2)]
-                );
-            } else {
-                assert_eq!(
-                    HostRequestKVBucketKeyAndSize::from_value(
-                        start.request.as_ref().unwrap().value(),
-                    )?
-                    .length,
-                    5
-                );
-            }
-            assert_eq!(
-                start
-                    .invocation_id
-                    .expect("retained set attribution")
-                    .anchor,
-                history.method_starts(&method)[0].oplog_index
-            );
-            let call = history.call(original.oplog_index);
-            assert_eq!(call.ends.len(), 1);
-            assert_eq!(call.discards.len(), 1);
-            assert!(call.cancellations.is_empty());
-            assert!(call.deliveries.is_empty());
-            OplogShape::of(&history).assert_settled();
-            // Check the live effect before teardown, not a write repaired by reconstruction.
-            let bytes: Result<Option<Vec<u8>>, String> = executor
-                .invoke_and_await_typed(
-                    &component,
-                    &agent,
-                    "kv_get",
-                    data_value!("retained-store".to_string(), "original".to_string()),
-                )
-                .await?;
-            assert_eq!(bytes, Ok(Some(vec![0, 255, 17, 3, 128])));
-            if during_start || operation == "set_many" {
-                let extended: Result<Option<Vec<u8>>, String> = executor
-                    .invoke_and_await_typed(
-                        &component,
-                        &agent,
-                        "kv_get",
-                        data_value!("retained-store".to_string(), "extended".to_string()),
-                    )
-                    .await?;
-                assert_eq!(extended, Ok(Some(vec![0, 255, 17, 3, 128, 7, 19])));
-            }
-            if operation == "set_many" {
-                for (key, expected) in [
-                    ("second", vec![41u8, 9]),
-                    ("second-extended", vec![41u8, 9, 8, 0, 211]),
-                ] {
-                    let stored: Result<Option<Vec<u8>>, String> = executor
-                        .invoke_and_await_typed(
-                            &component,
-                            &agent,
-                            "kv_get",
-                            data_value!("retained-store".to_string(), key.to_string()),
-                        )
-                        .await?;
-                    assert_eq!(stored, Ok(Some(expected)));
-                }
-            }
-            let executor = executor.restart(Teardown::Drop).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
-                    .await?,
-                7
-            );
-            assert_eq!(
-                faults.entity_calls(operation, "custom"),
-                attempts,
-                "completed discarded replay must not write"
-            );
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-                .await?;
-            OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?)
-                .assert_settled();
-        }
+        OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
     }
     Ok(())
 }
 
-#[test]
-#[timeout("180s")]
-#[tracing::instrument]
+rust_guest_test!(
+    a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion,
+    a_cancelled_keyvalue_write_retains_its_snapshot_retries_and_completion("set")
+);
+rust_guest_test!(
+    a_cancelled_keyvalue_set_many_retains_its_snapshot_retries_and_completion,
+    a_cancelled_keyvalue_write_retains_its_snapshot_retries_and_completion("set_many")
+);
+
 async fn a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+    operation: &'static str,
+    cases: &[(bool, bool)],
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
+    agent_sdk_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for (operation, fail_first, missing) in [
-        ("create_container", false, false),
-        ("create_container", true, false),
-        ("delete_container", false, false),
-        ("delete_container", true, false),
-        ("delete_container", false, true),
-        ("copy_object", false, false),
-        ("copy_object", true, false),
-        ("move_object", false, false),
-        ("move_object", true, false),
-        ("clear", false, false),
-        ("clear", true, false),
-        ("delete_object", false, false),
-        ("delete_object", true, false),
-        ("delete_objects", false, false),
-        ("delete_objects", true, false),
-        ("write_data", false, false),
-        ("write_data", true, false),
-        ("container_exists", false, false),
-        ("container_exists", true, false),
-        ("get_container", false, false),
-        ("get_container", true, false),
-        ("has_object", false, false),
-        ("has_object", true, false),
-        ("has_object", false, true),
-        ("object_info", false, false),
-        ("object_info", true, false),
-        ("object_info", false, true),
-        ("get_data", false, false),
-        ("get_data", true, false),
-        ("get_data", false, true),
-        ("list_objects", false, false),
-        ("list_objects", true, false),
-    ] {
+    for &(fail_first, missing) in cases {
         let method = format!("blob_{operation}");
         let gate = Arc::new(GatedBlobProvider {
             entered: Notify::new(),
@@ -8208,6 +8402,105 @@ async fn a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storag
     }
     Ok(())
 }
+
+rust_guest_test!(
+    a_pending_blobstore_create_container_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "create_container",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_delete_container_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "delete_container",
+        &[(false, false), (true, false), (false, true)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_copy_object_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "copy_object",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_move_object_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "move_object",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_clear_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "clear",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_delete_object_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "delete_object",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_delete_objects_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "delete_objects",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_write_data_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "write_data",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_container_exists_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "container_exists",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_get_container_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "get_container",
+        &[(false, false), (true, false)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_has_object_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "has_object",
+        &[(false, false), (true, false), (false, true)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_object_info_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "object_info",
+        &[(false, false), (true, false), (false, true)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_get_data_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "get_data",
+        &[(false, false), (true, false), (false, true)]
+    )
+);
+rust_guest_test!(
+    a_pending_blobstore_list_objects_yields_to_a_sibling_and_replays_without_storage,
+    a_pending_blobstore_call_yields_to_a_sibling_and_replays_without_storage(
+        "list_objects",
+        &[(false, false), (true, false)]
+    )
+);
 
 #[test]
 #[timeout("180s")]
@@ -8472,41 +8765,13 @@ async fn a_cancelled_blobstore_read_settles_and_replays_without_storage(
     Ok(())
 }
 
-#[test]
-#[timeout("180s")]
-#[tracing::instrument]
 async fn a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
+    agent_sdk_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for (operation, during_start, fail_first) in [
-        ("create_container", true, false),
-        ("create_container", false, false),
-        ("create_container", false, true),
-        ("delete_container", true, false),
-        ("delete_container", false, false),
-        ("delete_container", false, true),
-        ("copy_object", true, false),
-        ("copy_object", false, false),
-        ("copy_object", false, true),
-        ("move_object", true, false),
-        ("move_object", false, false),
-        ("move_object", false, true),
-        ("clear", true, false),
-        ("clear", false, false),
-        ("clear", false, true),
-        ("delete_object", true, false),
-        ("delete_object", false, false),
-        ("delete_object", false, true),
-        ("delete_objects", true, false),
-        ("delete_objects", false, false),
-        ("delete_objects", false, true),
-        ("write_data", true, false),
-        ("write_data", false, false),
-        ("write_data", false, true),
-    ] {
+    for (during_start, fail_first) in [(true, false), (false, false), (false, true)] {
         let gate = Arc::new(GatedBlobProvider {
             entered: Notify::new(),
             release: Semaphore::new(0),
@@ -8867,288 +9132,352 @@ async fn a_cancelled_blobstore_mutation_retains_initiation_retries_and_completio
     Ok(())
 }
 
-#[test]
-#[timeout("180s")]
-#[tracing::instrument]
+rust_guest_test!(
+    a_cancelled_blobstore_create_container_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("create_container")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_delete_container_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("delete_container")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_copy_object_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("copy_object")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_move_object_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("move_object")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_clear_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("clear")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_delete_object_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("delete_object")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_delete_objects_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("delete_objects")
+);
+rust_guest_test!(
+    a_cancelled_blobstore_write_data_retains_initiation_retries_and_completion,
+    a_cancelled_blobstore_mutation_retains_initiation_retries_and_completion("write_data")
+);
+
 async fn an_incomplete_blobstore_call_repairs_its_original_start(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
+    agent_sdk_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in [
-        "create_container",
-        "delete_container",
-        "copy_object",
-        "move_object",
-        "move_object_after_effect",
-        "clear",
-        "delete_object",
-        "delete_objects",
-        "write_data",
-        "container_exists",
-        "get_data",
-        "list_objects",
-    ] {
-        let method = format!(
-            "blob_{}",
-            if operation == "move_object_after_effect" {
-                "move_object"
-            } else {
-                operation
-            }
-        );
-        let function = match operation {
-            "create_container" => "blobstore::blobstore::create_container",
-            "delete_container" => "blobstore::blobstore::delete_container",
-            "copy_object" => "blobstore::blobstore::copy_object",
-            "move_object" | "move_object_after_effect" => "blobstore::blobstore::move_object",
-            "clear" => "blobstore::container::clear",
-            "delete_object" => "blobstore::container::delete_object",
-            "delete_objects" => "blobstore::container::delete_objects",
-            "write_data" => "blobstore::container::write_data",
-            "container_exists" => "blobstore::blobstore::container_exists",
-            "get_data" => "blobstore::container::get_data",
-            "list_objects" => "blobstore::container::list_object",
-            _ => unreachable!(),
-        };
-        let gate = Arc::new(GatedBlobProvider {
-            entered: Notify::new(),
-            release: Semaphore::new(0),
-            calls: AtomicUsize::new(0),
-            provider_dropped: CancellationToken::new(),
-            fail_first: false,
-            operation,
-            enabled: AtomicBool::new(matches!(operation, "container_exists" | "create_container")),
-        });
-        let context = TestContext::new(last_unique_id);
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
-                ..Default::default()
-            },
-        )
+    let method = format!(
+        "blob_{}",
+        if operation == "move_object_after_effect" {
+            "move_object"
+        } else {
+            operation
+        }
+    );
+    let function = match operation {
+        "create_container" => "blobstore::blobstore::create_container",
+        "delete_container" => "blobstore::blobstore::delete_container",
+        "copy_object" => "blobstore::blobstore::copy_object",
+        "move_object" | "move_object_after_effect" => "blobstore::blobstore::move_object",
+        "clear" => "blobstore::container::clear",
+        "delete_object" => "blobstore::container::delete_object",
+        "delete_objects" => "blobstore::container::delete_objects",
+        "write_data" => "blobstore::container::write_data",
+        "container_exists" => "blobstore::blobstore::container_exists",
+        "get_data" => "blobstore::container::get_data",
+        "list_objects" => "blobstore::container::list_object",
+        _ => unreachable!(),
+    };
+    let gate = Arc::new(GatedBlobProvider {
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+        provider_dropped: CancellationToken::new(),
+        fail_first: false,
+        operation,
+        enabled: AtomicBool::new(matches!(operation, "container_exists" | "create_container")),
+    });
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
         .await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, agent_sdk_rust)
-            .store()
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let key = IdempotencyKey::fresh();
+    if !matches!(operation, "container_exists" | "create_container") {
+        executor
+            .invoke_and_await_typed::<()>(
+                &component,
+                &agent,
+                "blob_prepare_container",
+                data_value!("incomplete-container".to_string()),
+            )
             .await?;
-        let agent = agent_key!("SharedTally", context.redis_prefix());
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        let key = IdempotencyKey::fresh();
-        if !matches!(operation, "container_exists" | "create_container") {
+        if matches!(
+            operation,
+            "copy_object" | "move_object" | "move_object_after_effect"
+        ) {
             executor
                 .invoke_and_await_typed::<()>(
                     &component,
                     &agent,
                     "blob_prepare_container",
-                    data_value!("incomplete-container".to_string()),
+                    data_value!("incomplete-container-target".to_string()),
                 )
                 .await?;
-            if matches!(
-                operation,
-                "copy_object" | "move_object" | "move_object_after_effect"
-            ) {
-                executor
-                    .invoke_and_await_typed::<()>(
-                        &component,
-                        &agent,
-                        "blob_prepare_container",
-                        data_value!("incomplete-container-target".to_string()),
-                    )
-                    .await?;
-            }
-            gate.enabled.store(true, Ordering::SeqCst);
         }
-        let args = if operation == "get_data" {
-            data_value!(
-                "incomplete-container".to_string(),
-                "present-object".to_string()
-            )
-        } else {
-            data_value!("incomplete-container".to_string())
-        };
-        executor
-            .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
-            .await?;
-        within(
-            GATE_TIMEOUT,
-            "the first blobstore provider entry",
-            gate.entered.notified(),
+        gate.enabled.store(true, Ordering::SeqCst);
+    }
+    let args = if operation == "get_data" {
+        data_value!(
+            "incomplete-container".to_string(),
+            "present-object".to_string()
         )
+    } else {
+        data_value!("incomplete-container".to_string())
+    };
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, &method, args.clone())
         .await?;
-        if operation == "move_object_after_effect" {
-            let remains: bool = within(
-                GATE_TIMEOUT,
-                "the source to be absent before move repair",
-                executor.invoke_and_await_typed(
-                    &component,
-                    &agent,
-                    "blob_has_object",
-                    data_value!(
-                        "incomplete-container".to_string(),
-                        "present-object".to_string()
-                    ),
-                ),
-            )
-            .await??;
-            assert!(!remains);
-        }
-        executor.commit_oplog(&worker.agent_id).await?;
-        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let invocations = before.method_starts(&method);
-        assert_eq!(invocations.len(), 1);
-        let invocation = invocations[0].oplog_index;
-        let starts = before
-            .starts_of(function)
-            .into_iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(starts.len(), 1);
-        let start = starts[0].oplog_index;
-        assert_eq!(before.call(start).terminal_count(), 0);
-
-        let executor = executor.restart(Teardown::Drop).await?;
-        // An entered mutation outlives the old Store too; release its original provider and
-        // the repaired attempt. Reads dispose of the original provider at Store teardown.
-        gate.release.add_permits(
-            if matches!(
-                operation,
-                "create_container"
-                    | "delete_container"
-                    | "copy_object"
-                    | "move_object"
-                    | "move_object_after_effect"
-                    | "clear"
-                    | "delete_object"
-                    | "delete_objects"
-                    | "write_data"
-            ) {
-                2
-            } else {
-                1
-            },
-        );
-        let exists: bool = within(
+    within(
+        GATE_TIMEOUT,
+        "the first blobstore provider entry",
+        gate.entered.notified(),
+    )
+    .await?;
+    if operation == "move_object_after_effect" {
+        let remains: bool = within(
             GATE_TIMEOUT,
-            "the repaired blobstore read",
-            executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+            "the source to be absent before move repair",
+            executor.invoke_and_await_typed(
+                &component,
+                &agent,
+                "blob_has_object",
+                data_value!(
+                    "incomplete-container".to_string(),
+                    "present-object".to_string()
+                ),
+            ),
         )
         .await??;
-        if operation != "move_object" {
-            assert_eq!(
-                exists,
-                !matches!(operation, "container_exists" | "move_object_after_effect")
-            );
-        }
-        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
-        if operation == "write_data" {
-            assert!(
-                executor
-                    .invoke_and_await_typed::<bool>(
-                        &component,
-                        &agent,
-                        "blob_check_object",
-                        data_value!(
-                            "incomplete-container".to_string(),
-                            "written-object".to_string()
-                        ),
-                    )
-                    .await?
-            );
-        }
-        if matches!(operation, "clear" | "delete_objects") {
-            assert!(
-                executor
-                    .invoke_and_await_typed::<bool>(
-                        &component,
-                        &agent,
-                        "blob_is_empty",
-                        data_value!("incomplete-container".to_string())
-                    )
-                    .await?
-            );
-        }
-        if operation == "delete_object" {
-            for (object, expected) in [("present-object", false), ("second-object", true)] {
-                let exists: bool = executor
-                    .invoke_and_await_typed(
-                        &component,
-                        &agent,
-                        "blob_has_object",
-                        data_value!("incomplete-container".to_string(), object.to_string()),
-                    )
-                    .await?;
-                assert_eq!(exists, expected);
-            }
-        }
+        assert!(!remains);
+    }
+    executor.commit_oplog(&worker.agent_id).await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let invocations = before.method_starts(&method);
+    assert_eq!(invocations.len(), 1);
+    let invocation = invocations[0].oplog_index;
+    let starts = before
+        .starts_of(function)
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    let start = starts[0].oplog_index;
+    assert_eq!(before.call(start).terminal_count(), 0);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    // An entered mutation outlives the old Store too; release its original provider and
+    // the repaired attempt. Reads dispose of the original provider at Store teardown.
+    gate.release.add_permits(
         if matches!(
             operation,
-            "copy_object" | "move_object" | "move_object_after_effect"
+            "create_container"
+                | "delete_container"
+                | "copy_object"
+                | "move_object"
+                | "move_object_after_effect"
+                | "clear"
+                | "delete_object"
+                | "delete_objects"
+                | "write_data"
         ) {
-            assert!(
-                executor
-                    .invoke_and_await_typed::<bool>(
-                        &component,
-                        &agent,
-                        "blob_check_object",
-                        data_value!(
-                            "incomplete-container-target".to_string(),
-                            "second-object".to_string()
-                        ),
-                    )
-                    .await?
-            );
-            let remains: bool = executor
+            2
+        } else {
+            1
+        },
+    );
+    let exists: bool = within(
+        GATE_TIMEOUT,
+        "the repaired blobstore read",
+        executor.invoke_and_await_typed_with_key(&component, &agent, &key, &method, args),
+    )
+    .await??;
+    if operation != "move_object" {
+        assert_eq!(
+            exists,
+            !matches!(operation, "container_exists" | "move_object_after_effect")
+        );
+    }
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    if operation == "write_data" {
+        assert!(
+            executor
+                .invoke_and_await_typed::<bool>(
+                    &component,
+                    &agent,
+                    "blob_check_object",
+                    data_value!(
+                        "incomplete-container".to_string(),
+                        "written-object".to_string()
+                    ),
+                )
+                .await?
+        );
+    }
+    if matches!(operation, "clear" | "delete_objects") {
+        assert!(
+            executor
+                .invoke_and_await_typed::<bool>(
+                    &component,
+                    &agent,
+                    "blob_is_empty",
+                    data_value!("incomplete-container".to_string())
+                )
+                .await?
+        );
+    }
+    if operation == "delete_object" {
+        for (object, expected) in [("present-object", false), ("second-object", true)] {
+            let exists: bool = executor
                 .invoke_and_await_typed(
                     &component,
                     &agent,
                     "blob_has_object",
-                    data_value!(
-                        "incomplete-container".to_string(),
-                        "present-object".to_string()
-                    ),
+                    data_value!("incomplete-container".to_string(), object.to_string()),
                 )
                 .await?;
-            assert_eq!(remains, operation == "copy_object");
+            assert_eq!(exists, expected);
         }
-        executor
-            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-            .await?;
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts = entries
-            .starts_of(function)
-            .into_iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(starts.len(), 1);
-        assert_eq!(starts[0].oplog_index, start);
-        let call = entries.call(start);
-        assert_eq!(call.ends.len(), 1);
-        assert_eq!(call.deliveries.len(), 1);
-        assert!(call.cancellations.is_empty());
-        OplogShape::of(&entries).assert_settled();
-        let executor = executor.restart(Teardown::Drop).await?;
-        let total: u64 = executor
-            .invoke_and_await_typed(&component, &agent, "total", data_value!())
-            .await?;
-        assert_eq!(total, 0);
-        assert_eq!(
-            gate.calls.load(Ordering::SeqCst),
-            2,
-            "completed repaired calls must not attempt storage again"
-        );
     }
+    if matches!(
+        operation,
+        "copy_object" | "move_object" | "move_object_after_effect"
+    ) {
+        assert!(
+            executor
+                .invoke_and_await_typed::<bool>(
+                    &component,
+                    &agent,
+                    "blob_check_object",
+                    data_value!(
+                        "incomplete-container-target".to_string(),
+                        "second-object".to_string()
+                    ),
+                )
+                .await?
+        );
+        let remains: bool = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "blob_has_object",
+                data_value!(
+                    "incomplete-container".to_string(),
+                    "present-object".to_string()
+                ),
+            )
+            .await?;
+        assert_eq!(remains, operation == "copy_object");
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = entries
+        .starts_of(function)
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.invocation_id.is_some_and(|id| id.anchor == invocation))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].oplog_index, start);
+    let call = entries.call(start);
+    assert_eq!(call.ends.len(), 1);
+    assert_eq!(call.deliveries.len(), 1);
+    assert!(call.cancellations.is_empty());
+    OplogShape::of(&entries).assert_settled();
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(total, 0);
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        2,
+        "completed repaired calls must not attempt storage again"
+    );
     Ok(())
 }
+
+rust_guest_test!(
+    an_incomplete_blobstore_create_container_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("create_container")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_delete_container_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("delete_container")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_copy_object_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("copy_object")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_move_object_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("move_object")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_move_object_after_effect_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("move_object_after_effect")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_clear_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("clear")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_delete_object_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("delete_object")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_delete_objects_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("delete_objects")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_write_data_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("write_data")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_container_exists_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("container_exists")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_get_data_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("get_data")
+);
+rust_guest_test!(
+    an_incomplete_blobstore_list_objects_repairs_its_original_start,
+    an_incomplete_blobstore_call_repairs_its_original_start("list_objects")
+);
 
 struct FixedQuotaPeer {
     initial: Mutex<Option<QuotaLease>>,
@@ -9157,6 +9486,13 @@ struct FixedQuotaPeer {
 
 #[async_trait]
 impl ShardManager for FixedQuotaPeer {
+    async fn get_live_shard_epoch(
+        &self,
+        _: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        unreachable!("only quota calls use this peer")
+    }
+
     async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
         unreachable!("only quota calls use this peer")
     }
@@ -11273,6 +11609,53 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
     Ok(())
 }
 
+/// A serial agent becomes idle even with a spawned task parked on an in-guest channel.
+/// Its next method must be admitted so it can wake that task.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_parked_rust_task_allows_a_serial_agent_to_become_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("BackgroundWork", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+
+    let result: String = executor
+        .invoke_and_await_typed(&component, &agent, "leave_waiter", data_value!())
+        .await?;
+    assert_eq!(result, "returned");
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(started_and_settled(&oplog, "leave_waiter").1.is_some());
+    OplogShape::of(&oplog).assert_settled();
+
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
+    assert_eq!(woken, 1, "the next serial method wakes the parked task");
+    let completions: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "completions", data_value!())
+        .await?;
+    assert_eq!(
+        completions, 1,
+        "the serial gate runs the woken task to its end before the next method starts"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
 /// Work that resumes after its invocation settled is agent-level work, and it keeps running
 /// after the last invocation of the busy period settled (D8: the agent is busy while it runs). A
 /// leaves background work that waits on in-guest state, so A settles at idle; B wakes it and
@@ -11380,6 +11763,24 @@ fn started_and_settled(
     (started, settled)
 }
 
+/// The invocation that the live output names for the next stdout write of `line`.
+async fn live_line_source(
+    output: &mut impl WorkerLogEventStream,
+    line: &str,
+) -> anyhow::Result<Option<InvocationId>> {
+    within(GATE_TIMEOUT, format!("the live line {line:?}"), async {
+        while let Some(event) = output.message().await? {
+            if let Some(log_event::Event::Stdout(stdout)) = event.event
+                && stdout.message == line
+            {
+                return Ok(stdout.invocation_id.map(Into::into));
+            }
+        }
+        anyhow::bail!("the output ended before the line {line:?}")
+    })
+    .await?
+}
+
 /// Waits until the background work that `method` left, woken after `method` settled, recorded
 /// the entry that `woken` selects, and its `End` when the entry is a `Start`, with no further
 /// invocation. Returns the oplog and the index of the entry.
@@ -11466,10 +11867,22 @@ async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
         Some(left),
         "the woken {action} belongs to leave_worker, not to wake_waiters"
     );
-    let total: u64 = executor
-        .invoke_and_await_typed(&component, &agent, "total", data_value!())
-        .await?;
-    assert_eq!(total, 1);
+    // The woken work adds to the total after it recorded the entry.
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        format!("the woken {action} to add to the total"),
+        || async {
+            let total: u64 = executor
+                .invoke_and_await_typed(&component, &agent, "total", data_value!())
+                .await?;
+            Ok(match total {
+                1 => Ok(()),
+                total => Err(format!("the total is {total}")),
+            })
+        },
+    )
+    .await?;
     assert_eq!(
         requests(),
         http_peer.map(|_| 1),
@@ -11573,7 +11986,7 @@ async fn a_request_body_write_of_woken_work_replays_under_its_invocation(
 /// A leaves background work that waits on in-guest state and settles; B writes a line, wakes the
 /// work and runs until the woken work wrote its line. The recorded line belongs to its writer A
 /// (Rule 8), as the guest calls of that work do, and not to B, which the loop runs at the write.
-/// The live stdout of that moment names B; the recorded log names A. B's own line names B.
+/// The live stdout of that moment names the same invocations as the recorded log.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -11591,6 +12004,7 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent_id).await?;
     let left: String = executor
         .invoke_and_await_typed(&component, &agent, "leave_worker", data_value!("print", ""))
         .await?;
@@ -11644,6 +12058,10 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
         "a line of wake_until_woken_line's own code names wake_until_woken_line"
     );
 
+    for (line, writer) in [("waking line\n", waking), ("woken line\n", leaving)] {
+        assert_eq!(live_line_source(&mut output, line).await?, Some(writer));
+    }
+
     drop(executor);
     Ok(())
 }
@@ -11651,8 +12069,8 @@ async fn a_recorded_line_of_woken_work_names_the_invocation_that_left_it(
 /// A leaves background work that waits on in-guest state and settles. With `hold_open`, B
 /// starts and waits on a promise. A short C wakes the work and ends; the work then waits on a
 /// timer and writes a line after C ended, while B still runs or while no invocation runs. The
-/// recorded line names its writer A (Rule 8) in both cases, not C, whose call ended, and not the
-/// absence of an invocation.
+/// recorded and the live line name their writer A (Rule 8) in both cases, not C, whose call ended,
+/// and not the absence of an invocation.
 async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
@@ -11668,6 +12086,7 @@ async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent_id).await?;
     let release: PromiseId = executor
         .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
         .await?;
@@ -11741,6 +12160,11 @@ async fn a_late_line_of_woken_work_names_the_invocation_that_left_it(
             .complete_promise(&component.environment_id, &release, vec![1])
             .await?;
     }
+    assert_eq!(
+        live_line_source(&mut output, LATE_LINE).await?,
+        Some(leaving),
+        "the live line names the invocation that the recorded line names"
+    );
     drop(executor);
     Ok(())
 }
@@ -13130,7 +13554,7 @@ async fn serial_flip_survives_a_restart(
     Ok(())
 }
 
-/// The serial gate on a default agent: `Tally` keeps `serial = true`, so B starts only after A
+/// The serial gate on an explicit serial agent: `Tally` has `serial = true`, so B starts only after A
 /// ended, even though A waits on a promise.
 #[test]
 #[timeout("180s")]
@@ -13958,6 +14382,180 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     Ok(())
 }
 
+#[test]
+#[timeout("3m")]
+async fn settling_a_stopped_sibling_disposes_a_waiting_stream_without_eof(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for interrupt in [true, false] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let name = context.redis_prefix();
+        let tally = agent_key!("SharedTally", name.clone());
+        let id = executor.start_agent(&component.id, tally.clone()).await?;
+        let caller = agent_key!("SharedTallyStreamCaller", name.clone());
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+            .await?;
+        let streaming = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let release = release.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &caller,
+                        "add_stream",
+                        data_value!(name, 3u64, release, vec![5u64, 7u64]),
+                    )
+                    .await
+            }
+        });
+        wait_for_started(&executor, &id, "add_stream", 1).await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                if entries.iter().any(|entry| matches!(&entry.entry,
+                    PublicOplogEntry::StreamSession(params)
+                        if matches!(StreamSessionRecord::from_value(params.record.value()), Ok(StreamSessionRecord::ConsumerItemValue(_)))
+                )) {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await??;
+        let mut returned = executor
+            .gate_next_invocation_finished_append(&id.agent_id)
+            .await;
+        let completed = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let tally = tally.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &tally,
+                        "add_when_released",
+                        data_value!(Option::<PromiseId>::None, 11u64),
+                    )
+                    .await
+            }
+        });
+        returned.entered().await;
+        let worker = executor.active_agent(&id).await.unwrap().primary();
+        let kind = if interrupt {
+            InterruptKind::Interrupt(Timestamp::now_utc().rounded())
+        } else {
+            InterruptKind::Suspend(Timestamp::now_utc().rounded())
+        };
+        let mut stopped = worker.set_interrupting(kind).await?.unwrap();
+        worker.join_accepted_stops_for_test().await?;
+        returned.release();
+        assert_eq!(completed.await??, 11);
+        tokio::time::timeout(Duration::from_secs(30), stopped.recv()).await??;
+        worker.wait_for_stopped_cleanup_for_test().await?;
+        let before = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+        let completed = before
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "add_when_released" =>
+                    {
+                        Some(call.invocation_id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the completed sibling started");
+        assert_eq!(before.iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == completed
+        )).count(), 1);
+        let waiting = before
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "add_stream" =>
+                    {
+                        Some(call.invocation_id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the waiting stream invocation started");
+        let finished = before
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::StreamSession(params) => {
+                    match StreamSessionRecord::from_value(params.record.value()).unwrap() {
+                        StreamSessionRecord::Finished(record)
+                            if record.session_key
+                                == StreamRegistrationInvocation::Local(waiting) =>
+                        {
+                            Some(record.result)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            finished,
+            if interrupt {
+                vec![Err(SessionFailure::Interrupted(kind))]
+            } else {
+                vec![]
+            }
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+        );
+        if interrupt {
+            tokio::time::timeout(Duration::from_secs(30), streaming)
+                .await??
+                .expect_err("the waiting stream was interrupted without EOF");
+        } else {
+            assert!(!streaming.is_finished());
+            executor.resume(&id, false).await?;
+            executor
+                .complete_promise(&component.environment_id, &release, vec![1])
+                .await?;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(30), streaming).await???,
+                26
+            );
+            let additions: Vec<u64> = executor
+                .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+                .await?;
+            assert_eq!(
+                additions,
+                vec![11, 15],
+                "reconstruction must not repeat either mutation"
+            );
+            let after = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            assert_eq!(after.iter().filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == completed
+            )).count(), 1, "recovery must not settle the completed sibling twice");
+        }
+    }
+    Ok(())
+}
+
 /// Two methods with a stream result overlap after their exports returned: A's producer waits on
 /// a promise, so A stays in flight while B starts, streams all its items and finishes. A then
 /// streams its items and finishes after B. A real restart replays both terminals where they lie.
@@ -14480,7 +15078,7 @@ async fn await_probe_calls(
 
 /// Waits until the first invocation of `method` on `agent_id` settled: its result is recorded
 /// and its background work drained.
-async fn await_settled(
+pub(crate) async fn await_settled(
     executor: &impl TestDsl,
     agent_id: &OwnedAgentId,
     method: &str,
@@ -14786,6 +15384,429 @@ async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
     Ok(())
 }
 
+/// Alice's settled invocation left a task that calls a probe agent once woken, and Bob's invocation
+/// wakes it and stays open until `release` completes.
+struct LateProbeCall {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+    probe_id: OwnedAgentId,
+    release: PromiseId,
+    bobs_key: IdempotencyKey,
+}
+
+impl LateProbeCall {
+    /// Alice's invocation settled, and nothing woke its task yet.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        fixture: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+        let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
+        let release = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
+        let left: String = executor
+            .invoke_and_await_typed(
+                &component,
+                &agent,
+                "leave_probe_waiter",
+                data_value!(0u64, probe),
+            )
+            .await?;
+        assert_eq!(left, "returned");
+        await_settled(&executor, &agent_id, "leave_probe_waiter").await?;
+        Ok(Self {
+            executor,
+            component,
+            agent,
+            agent_id,
+            probe_id,
+            release,
+            bobs_key: IdempotencyKey::fresh(),
+        })
+    }
+
+    /// Starts Bob's invocation, or attaches to it when it already started.
+    fn wake(&self) -> tokio::task::JoinHandle<anyhow::Result<AgentResult>> {
+        self.executor.spawn_invoke_and_await_with_key(
+            &self.component,
+            &self.agent,
+            &self.bobs_key,
+            "wake_waiters_and_wait",
+            data_value!(self.release.clone()),
+        )
+    }
+
+    async fn complete_release(&self) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.component.environment_id, &self.release, vec![1])
+            .await?;
+        Ok(())
+    }
+
+    /// The task made one call, and the probe ran it once, under the key that derives from Alice's
+    /// invocation and the call's `Start`.
+    async fn assert_one_call_of_alices_invocation(&self) -> anyhow::Result<()> {
+        let oplog = self
+            .executor
+            .get_oplog(&self.agent_id, OplogIndex::INITIAL)
+            .await?;
+        let (_, alice) = started(&oplog, "leave_probe_waiter");
+        let calls = oplog.starts_of("golem::rpc::wasm-rpc::invoke_and_await");
+        assert_eq!(calls.len(), 1, "the task calls the probe once");
+        let key =
+            IdempotencyKey::derived(&IdempotencyKey::from_uuid(alice.0), calls[0].oplog_index);
+        let expected = self
+            .executor
+            .finalized_invocation_key(
+                &self.probe_id.agent_id,
+                &InvocationRequestKey::Internal(key),
+                "caller_summary",
+            )
+            .await?;
+        let probed = method_invocations(&self.executor, &self.probe_id, "caller_summary")
+            .await?
+            .into_iter()
+            .map(|(invocation_id, _, _)| invocation_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            probed,
+            vec![format!("{}.{expected}", self.probe_id.agent_id)]
+        );
+        let call_tree = self
+            .executor
+            .stored_oplog(&self.probe_id.agent_id)
+            .await
+            .into_iter()
+            .find_map(|entry| match entry {
+                OplogEntry::AgentInvocationStarted {
+                    invocation_id,
+                    ancestors,
+                    ..
+                } if invocation_id == expected => Some(*ancestors),
+                _ => None,
+            })
+            .expect("the probe started the call");
+        assert_eq!(
+            call_tree
+                .on(&self.agent_id.agent_id)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![AncestorInvocation::Invocation(alice)],
+            "the call descends from Alice's invocation alone"
+        );
+        Ok(())
+    }
+}
+
+/// A fixed set of resource limits for every account.
+struct FixedLimits(Arc<AtomicResourceEntry>);
+
+#[async_trait]
+impl ResourceLimits for FixedLimits {
+    async fn initialize_account(
+        &self,
+        _account_id: AccountId,
+    ) -> Result<Arc<AtomicResourceEntry>, WorkerExecutorError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A peer that keeps the body of each `POST` it gets, and whether it carried a `traceparent`.
+struct TracedPosts {
+    server: LocalHttpServer,
+    received: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+}
+
+impl TracedPosts {
+    async fn start() -> anyhow::Result<Self> {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = received.clone();
+        let server = LocalHttpServer::serve(axum::Router::new().route(
+            "/",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: String| async move {
+                    kept.lock()
+                        .unwrap()
+                        .push((body, headers.contains_key("traceparent")));
+                },
+            ),
+        ))
+        .await?;
+        Ok(Self { server, received })
+    }
+
+    fn url(&self) -> String {
+        self.server.url("/")
+    }
+
+    fn received(&self) -> Vec<(String, bool)> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+/// Alice's invocation leaves work that does `action` when woken, and settles. Bob's invocation
+/// wakes it, waits for it and then sends a request to `peer`. A real restart sends nothing again.
+async fn post_beside_woken_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    action: &str,
+    peer: &TracedPosts,
+    overrides: TestExecutorOverrides,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let left: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!(action, peer.url()),
+        )
+        .await?;
+    assert_eq!(left, "returned");
+    await_settled(&executor, &agent_id, "leave_worker").await?;
+    let woken: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "wake_then_post",
+            data_value!(peer.url()),
+        )
+        .await?;
+    assert_eq!(woken, 1);
+    let live = peer.received();
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(total, 1, "the woken work completed once");
+    assert_eq!(peer.received(), live, "replay sends no request again");
+    Ok(())
+}
+
+/// Each invocation may send one request. The request of Alice's woken work counts against
+/// Alice's invocation, so Bob's invocation, which waited for it, can still send its own.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_of_a_settled_invocations_task_does_not_use_the_wakers_call_limit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    let one_http_call = AtomicResourceEntry::new_with_all_limits(
+        u64::MAX,
+        usize::MAX,
+        usize::MAX,
+        u64::MAX,
+        1,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
+        AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
+    );
+    let overrides = TestExecutorOverrides {
+        resource_limits: Some(Arc::new(FixedLimits(Arc::new(one_http_call)))),
+        ..Default::default()
+    };
+    post_beside_woken_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        "http",
+        &peer,
+        overrides,
+    )
+    .await?;
+    assert_eq!(
+        peer.received(),
+        vec![("woken".to_string(), true), ("waker".to_string(), true)]
+    );
+    Ok(())
+}
+
+/// Alice's woken work turns the trace context headers off for its own requests. Bob's invocation
+/// runs at that moment, and its request still carries them.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_that_turns_trace_headers_off_leaves_them_on_for_the_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    post_beside_woken_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        "http-untraced",
+        &peer,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    assert_eq!(
+        peer.received(),
+        vec![("woken".to_string(), false), ("waker".to_string(), true)]
+    );
+    Ok(())
+}
+
+/// Alice's woken work reads its invocation ID while Bob's invocation runs. The host answers with
+/// Alice's invocation. A real restart replays the same.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_reads_the_id_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = TracedPosts::start().await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let _: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_worker",
+            data_value!("identify", ""),
+        )
+        .await?;
+    await_settled(&executor, &agent_id, "leave_worker").await?;
+    let _: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "wake_then_post",
+            data_value!(peer.url()),
+        )
+        .await?;
+    let live = await_probe_reports(&executor, &component, &agent, 1).await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let (_, alice) = started(&oplog, "leave_worker");
+    let observed = live[0].split(' ').next().unwrap();
+    assert_eq!(
+        observed,
+        format!("{}.{}", agent_id.agent_id.0, alice.0),
+        "{live:?}"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+    Ok(())
+}
+
+/// A task of Alice's settled invocation calls another agent while Bob's invocation, which woke it,
+/// runs. The call's key derives from Alice's invocation, which the task belongs to (1.2 Rules 8
+/// and 18). A real restart replays the completed call and the other agent runs nothing again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_of_a_settled_invocations_task_has_a_key_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut late = LateProbeCall::start(last_unique_id, deps, agent_sdk_rust).await?;
+    let waker = late.wake();
+    await_probe_calls(&late.executor, &late.probe_id, 1).await?;
+    assert!(
+        !waker.is_finished(),
+        "Bob's invocation runs during the call"
+    );
+    late.assert_one_call_of_alices_invocation().await?;
+    late.complete_release().await?;
+    assert_eq!(waker.await??.into_typed::<u64>()?, 1);
+    let live = await_probe_reports(&late.executor, &late.component, &late.agent, 2).await?;
+
+    late.executor = late.executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<String> = late
+        .executor
+        .invoke_and_await_typed(&late.component, &late.agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(replayed, live);
+    late.assert_one_call_of_alices_invocation().await?;
+    Ok(())
+}
+
+/// The executor stops after the `Start` of such a call is committed and before the call is sent.
+/// The recovered agent repairs the call at its own `Start`, and derives the same key.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_repaired_call_of_a_settled_invocations_task_keeps_the_key_of_that_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut late = LateProbeCall::start(last_unique_id, deps, agent_sdk_rust).await?;
+    let mut gate = late
+        .executor
+        .gate_next_rpc_commit(&late.agent_id.agent_id, RpcCheckpoint::Start)
+        .await;
+    let waker = late.wake();
+    within(
+        GATE_TIMEOUT,
+        "the committed Start of the call",
+        gate.committed(),
+    )
+    .await?;
+    assert!(
+        method_invocations(&late.executor, &late.probe_id, "caller_summary")
+            .await?
+            .is_empty(),
+        "the call is not sent before the crash"
+    );
+    gate.abort_return();
+    waker.abort();
+    let _ = waker.await;
+    drop(gate);
+
+    late.executor = late.executor.restart(Teardown::Drop).await?;
+    let waker = late.wake();
+    await_probe_calls(&late.executor, &late.probe_id, 1).await?;
+    late.complete_release().await?;
+    assert_eq!(waker.await??.into_typed::<u64>()?, 1);
+    late.assert_one_call_of_alices_invocation().await?;
+    Ok(())
+}
+
 /// A task of Alice's invocation waits on in-guest state, so the invocation settles without it.
 /// Bob's invocation wakes the task and keeps running. The task still belongs to Alice's
 /// invocation (1.2 Rule 8): it reads Alice as its caller, and calls another agent with Alice as
@@ -14955,6 +15976,86 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_
         .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
         .await?;
     assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A settled task must not inspect the scope card of the invocation that wakes it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_parked_rust_task_cannot_use_the_waking_invocations_scope_card(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let scope = || ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
+    let alice_scope = scope();
+    let bob_scope = scope();
+    assert_ne!(alice_scope.scope_card_id, bob_scope.scope_card_id);
+
+    let before: u64 = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.alice),
+            &alice_scope,
+            "leave_scope_waiter",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(before, 1, "Alice can inspect her scope before her result");
+    await_settled(&executor, &agent_id, "leave_scope_waiter").await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    OplogShape::of(&executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?).assert_settled();
+
+    // Bob remains in this method until Alice's task finishes its wallet and inspect calls.
+    let woken: u64 = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.bob),
+            &bob_scope,
+            "wake_until_woken_line",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(woken, 1);
+    let reports: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(
+        reports,
+        vec!["scope=0 original=0"],
+        "Alice's settled task has no usable lent scope, including Bob's"
+    );
 
     drop(executor);
     Ok(())

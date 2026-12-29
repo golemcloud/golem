@@ -56,7 +56,7 @@ func init() {
 	})
 
 	relay := Relay.Implement(func(RelayID) *relayState { return &relayState{} })
-	relay.Handle(Ask, func(_ *golem.Context[relayState], in RelayIn) string {
-		return Whoami.MustCall(Ledger.Upsert(LedgerID{Name: in.Ledger}), WhoamiIn{})
+	relay.Handle(Ask, func(ctx *golem.Context[relayState], in RelayIn) string {
+		return Whoami.MustCall(ctx, Ledger.Upsert(LedgerID{Name: in.Ledger}), WhoamiIn{})
 	})
 }

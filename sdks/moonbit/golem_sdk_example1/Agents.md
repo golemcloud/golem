@@ -317,7 +317,7 @@ The `agents` code generation tool auto-generates a `<AgentName>Client` struct fo
 - `schedule_method(scheduled_at, args)` — async; schedules the invocation and returns its handle, which can `cancel()` it until it starts
 - `get_method_invocation(id)` — rebuilds the handle from the ID that `trigger_method` or `schedule_method` returned
 
-The handle's ID only locates the invocation: only the caller that started it, or a manager, may observe or cancel it. Dropping a handle only detaches; a running invocation cannot be cancelled.
+The handle's ID only locates the invocation: only the caller that started it, or a manager, may observe or cancel it. Dropping a handle only detaches; `cancel()` on a running invocation records a cancel request, which its code observes.
 
 ```moonbit
 // Awaited call — use an async method and scoped_upsert for automatic cleanup

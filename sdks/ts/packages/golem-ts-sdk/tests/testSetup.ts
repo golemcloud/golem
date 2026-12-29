@@ -68,6 +68,10 @@ vi.mock('golem:agent/host@2.0.0', () => ({
 // specific caller override `caller` with `mockReturnValue`.
 vi.mock('golem:agent/invocation-context@2.0.0', () => ({
   invocationId: vi.fn(() => undefined),
+  cancelRequested: vi.fn(() => {
+    const promise = new Promise<void>(() => undefined);
+    return Object.assign(promise, { weak: () => promise });
+  }),
   caller: vi.fn(() => ({
     original: { tag: 'anonymous' },
     immediate: { tag: 'anonymous' },
@@ -154,6 +158,12 @@ vi.mock('golem:permissions/kernel-introspection@0.1.0', () => ({}));
 vi.mock('golem:secrets/reveal@0.1.0', () => ({
   reveal: vi.fn(() => {
     throw new Error('reveal is not mocked in this test setup');
+  }),
+}));
+
+vi.mock('golem:secrets/verify-mac@0.1.0', () => ({
+  verifyMac: vi.fn(() => {
+    throw new Error('verifyMac is not mocked in this test setup');
   }),
 }));
 

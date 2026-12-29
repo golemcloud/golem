@@ -199,7 +199,7 @@ if ! grep -qsF "DEFAULT_MILL_VERSION=\"$mill_version\"" /usr/local/bin/mill; the
 fi
 
 export PATH="$HOME/.moon/bin:$PATH"
-moonbit_version="$(awk -F"'" '/uses: hustcer\/setup-moonbit@/ { moonbit = 1; next } moonbit && /^[[:space:]]*version: / { print $2; exit }' .github/actions/setup-sdk-toolchains/action.yml)"
+moonbit_version="$(awk -F"'" '/^  moonbit-version:/ { moonbit = 1; next } moonbit && /^    default: / { print $2; exit }' .github/actions/setup-sdk-toolchains/action.yml)"
 if [[ -z "$moonbit_version" ]]; then
     echo "Failed to read the MoonBit version from .github/actions/setup-sdk-toolchains/action.yml" >&2
     exit 1

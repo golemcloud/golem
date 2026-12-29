@@ -1476,6 +1476,49 @@ describe('tool guest exports', () => {
       );
     };
 
+    it.each(['reason', 'abort-error', 'ignore', 'unrelated', 'no-request'] as const)(
+      'classifies cooperative tool cancellation: %s',
+      async (mode) => {
+        const host = await import('golem:agent/invocation-context@2.0.0');
+        if (mode !== 'no-request') {
+          const delivered = Promise.resolve();
+          vi.mocked(host.cancelRequested).mockReturnValueOnce(
+            Object.assign(delivered, { weak: () => delivered }),
+          );
+        }
+        toolDefinition('cooperative-cancel')
+          .body((body) => body.returns(z.void()))
+          .implement({
+            'cooperative-cancel': async (_, context) => {
+              await Promise.resolve();
+              if (mode === 'reason') context.signal.throwIfAborted();
+              if (mode === 'abort-error' || mode === 'no-request') {
+                const error = new Error('aborted operation');
+                error.name = 'AbortError';
+                throw error;
+              }
+              if (mode === 'unrelated') throw new Error('unrelated failure');
+              return ok(undefined);
+            },
+          });
+        const result = tool.invoke(
+          'cooperative-cancel',
+          [],
+          invocationInput('cooperative-cancel'),
+          undefined,
+          undefined,
+          undefined,
+        );
+        if (mode === 'ignore') await expect(result).resolves.toEqual({ result: undefined });
+        else if (mode === 'reason' || mode === 'abort-error') {
+          await expect(result).rejects.toEqual({ tag: 'cancelled' });
+        } else
+          await expect(result).rejects.toThrow(
+            mode === 'no-request' ? 'aborted operation' : 'unrelated failure',
+          );
+      },
+    );
+
     it('rejects missing required stdin', async () => {
       toolDefinition('required-stdin')
         .body((body) => body.stdin({ required: true }).returns(z.void()))

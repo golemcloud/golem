@@ -51,6 +51,7 @@ import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
 import type { InvocationContext } from './caller';
 import { valueDifference } from './internal/valueDifference';
+import { isInvocationCancellation } from './internal/pollableUtils';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
@@ -925,7 +926,12 @@ class ResolvedAgentImpl {
     try {
       result = await handler.call(this.instance, mc.hasInput ? args : {}, ctx);
     } catch (e) {
-      return { tag: 'err', val: createCustomError(errorMessage(e)) };
+      return {
+        tag: 'err',
+        val: isInvocationCancellation(e, ctx.signal)
+          ? { tag: 'cancelled' }
+          : createCustomError(errorMessage(e)),
+      };
     }
 
     try {
@@ -1134,15 +1140,12 @@ async function validateSnapshotState(
   return restored;
 }
 
-/** Adds the invocation's `caller` to a context record without reading it before it is used. */
-function withCaller<T extends object>(
-  ctx: InvocationContext,
-  fields: T,
-): T & Pick<InvocationContext, 'caller'> {
-  return Object.defineProperty({ ...fields }, 'caller', {
+/** Adds the invocation context without reading its caller before it is used. */
+function withCaller<T extends object>(ctx: InvocationContext, fields: T): T & InvocationContext {
+  return Object.defineProperty({ ...fields, signal: ctx.signal }, 'caller', {
     enumerable: true,
     get: () => ctx.caller,
-  }) as T & Pick<InvocationContext, 'caller'>;
+  }) as T & InvocationContext;
 }
 
 /** Register the agent's initiator. On `initiate`, decode id, run `init`, wire handlers. */
@@ -1253,7 +1256,9 @@ export function registerAgentInitiator(
       } catch (e) {
         return {
           tag: 'err',
-          val: createCustomError(`Agent ${reg.name} initialization failed: ${errorMessage(e)}`),
+          val: isInvocationCancellation(e, ctx.signal)
+            ? { tag: 'cancelled' }
+            : createCustomError(`Agent ${reg.name} initialization failed: ${errorMessage(e)}`),
         };
       }
     },

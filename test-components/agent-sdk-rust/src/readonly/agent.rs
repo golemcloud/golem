@@ -36,7 +36,7 @@ use golem_rust::{
 // `bad_remote_read` (HTTP — special-cased). The RPC trap is exercised from
 // the `ReadonlyCaller::bad_rpc` method in caller.rs.
 
-#[agent_definition(mount = "/readonly-agents/{id}")]
+#[agent_definition(serial = true, mount = "/readonly-agents/{id}")]
 pub trait ReadonlyAgent {
     fn new(id: String) -> Self;
 
