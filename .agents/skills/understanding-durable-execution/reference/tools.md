@@ -551,8 +551,13 @@ every time. Only a successful result is stored.
   files the tool uses (none for a standalone tool), tool, digest of the called layer and every layer
   inside it, command path, input, env overlay, request authority and caller.
 - **The freshness** (`ToolResultFreshness`) is the state that a body can read without the host seeing
-  it in the call: the filesystem generation with its count of changes, and the generation of the
-  owner's wallet. A finished agent method does not drop a tool result, but a changed file does.
+  it in the call: the filesystem generation with its count of changes, the generation of the owner's
+  wallet, and the count of finished mutating invocations. An invocation that drops the read-only
+  method cache drops the tool results too, except a hosted call of a read-only command
+  (`InvocationExecutionState::reads_with_tool`), which would drop its own result. The settlement of a
+  mutating method drops them again, because its background work can call tools after the result was
+  recorded. A result that a method got is thus not reused after the method ends. An external effect of
+  a method that still runs does not drop a result.
   `settled_tree` returns nothing while a call that can change the tree runs, and the wallet returns
   nothing while the card event connection is lost. The body then runs and its result is not stored.
   Every reconstruction makes a new filesystem generation, so no entry is reused after it. A secret

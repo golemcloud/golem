@@ -519,6 +519,9 @@ pub struct InvocationExecutionState {
     /// The agent method invoked under read-only strictness, reported in
     /// `AgentError::ReadOnlyViolation`.
     pub read_only_method_name: Option<String>,
+    /// Whether the invocation is a client's call of a read-only tool command. The end of such an
+    /// invocation keeps the stored tool results.
+    pub reads_with_tool: bool,
     /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
     /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
     /// so the batch's host calls skip the agent's permission checks. Set only while the
@@ -664,6 +667,7 @@ impl Default for InvocationExecutionState {
             current_span_id,
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
+            reads_with_tool: false,
             operator_authorized: false,
             processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
@@ -761,6 +765,7 @@ impl Invocations {
             entry.authorize_by_operator(false);
             entry.strictness = InvocationStrictness::Normal;
             entry.read_only_method_name = None;
+            entry.reads_with_tool = false;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -1270,6 +1275,7 @@ mod tests {
         let entry = invocations.loop_entry_mut();
         entry.strictness = InvocationStrictness::ReadOnly;
         entry.read_only_method_name = Some("total".to_string());
+        entry.reads_with_tool = true;
         invocations.close(read_only);
 
         // Reopening the closed invocation keeps its strictness.
@@ -1284,6 +1290,7 @@ mod tests {
         let entry = invocations.get(None);
         assert_eq!(entry.strictness, InvocationStrictness::Normal);
         assert_eq!(entry.read_only_method_name, None);
+        assert!(!entry.reads_with_tool);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {

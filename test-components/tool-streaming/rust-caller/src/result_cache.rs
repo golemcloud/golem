@@ -1,10 +1,13 @@
 use cache_probe_tool_guest_client::CacheProbeClient;
 use futures_concurrency::future::Join;
 use golem_rust::{agent_definition, agent_implementation};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Runs steps against `cache-probe` in one invocation. A step is `<command>:<file>`, or
 /// `write:<file>=<content>` for a write by the agent itself. `read-twice-at-once` makes two calls
-/// before it waits for either.
+/// before it waits for either. `read-after-return` starts a read that the invocation makes after it
+/// returned its results, and `take-read-after-return` gives the result of that read.
 #[agent_definition]
 pub trait ToolCacheCaller {
     fn new(name: String) -> Self;
@@ -13,12 +16,16 @@ pub trait ToolCacheCaller {
     async fn run(&self, steps: Vec<String>) -> Vec<String>;
 }
 
-struct ToolCacheCallerImpl;
+struct ToolCacheCallerImpl {
+    read_after_return: Rc<RefCell<Option<String>>>,
+}
 
 #[agent_implementation]
 impl ToolCacheCaller for ToolCacheCallerImpl {
     fn new(_name: String) -> Self {
-        Self
+        Self {
+            read_after_return: Rc::default(),
+        }
     }
 
     async fn run(&self, steps: Vec<String>) -> Vec<String> {
@@ -32,6 +39,20 @@ impl ToolCacheCaller for ToolCacheCallerImpl {
                     let (name, content) = name.split_once('=').expect("a write has a content");
                     std::fs::write(format!("/{name}"), content).expect("write the agent's file");
                     continue;
+                }
+                "read-after-return" => {
+                    let read_after_return = self.read_after_return.clone();
+                    golem_rust::agentic::spawn_local(async move {
+                        golem_rust::wasip3::clocks::monotonic_clock::wait_for(500_000_000).await;
+                        let result = CacheProbeClient::new().read(file).await;
+                        *read_after_return.borrow_mut() =
+                            Some(result.unwrap_or_else(|error| format!("{error:?}")));
+                    });
+                    continue;
+                }
+                "take-read-after-return" => {
+                    let result = self.read_after_return.borrow_mut().take();
+                    Ok(result.expect("an earlier invocation read after its return"))
                 }
                 "read" => probe.read(file).await.map_err(|error| format!("{error:?}")),
                 "read-twice-at-once" => {

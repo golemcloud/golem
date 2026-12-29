@@ -890,6 +890,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .loop_entry_mut()
             .close_cancel_delivery();
         let worker = self.public_state.worker();
+        // The background work can have stored tool results after the invocation's result was
+        // recorded, and then changed what those tools read.
+        if self.state.loop_invocation_state().strictness != InvocationStrictness::ReadOnly {
+            worker.tool_results().mutation_finished();
+        }
         worker
             .oplog()
             .add_agent_invocation_settled(invocation_id, consumed_fuel)
@@ -1910,6 +1915,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         // the failure so a following reader cannot reuse the pre-invocation state.
         if worker.agent_method_invalidates_read_only_cache(full_function_name) {
             worker.bump_read_only_cache_epoch();
+            worker.tool_results().mutation_finished();
             self.state.last_state_change = Some(finished_index);
         }
         worker
@@ -2079,6 +2085,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             // completion.
             let invalidates_read_only_cache =
                 self.invocation_changes_state(full_function_name, &output.result);
+            let drops_tool_results =
+                invalidates_read_only_cache && !self.state.loop_invocation_state().reads_with_tool;
 
             // Only `AgentMethod` results need the method name persisted so the
             // public oplog renderer can resolve the correct output schema.
@@ -2147,6 +2155,12 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             if invalidates_read_only_cache {
                 self.public_state.worker().bump_read_only_cache_epoch();
                 self.state.last_state_change = Some(finished_index);
+            }
+            if drops_tool_results {
+                self.public_state
+                    .worker()
+                    .tool_results()
+                    .mutation_finished();
             }
 
             // Capture the agent's oplog index right after

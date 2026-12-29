@@ -16,10 +16,11 @@
 //!
 //! The tool host looks a call up just before its body would start and stores the result after the
 //! `End` of the body is recorded (`durable_host::tool::caching`). An entry can be reused only
-//! while the agent's files and the owner's wallet are the same as when its body ran
-//! ([`ToolResultFreshness`]). A finished agent method does not drop an entry: a tool sees the
-//! agent's files, not its memory. A new filesystem generation, which every reconstruction of the
-//! agent makes, leaves all entries unreachable.
+//! while the agent's files and the owner's wallet are the same as when its body ran, and no
+//! mutating invocation of the agent finished since then ([`ToolResultFreshness`]). Such an
+//! invocation can have changed what the tool reads outside of Golem. Its changes count only when
+//! it finishes, as for the read-only method cache. A new filesystem generation, which every
+//! reconstruction of the agent makes, leaves all entries unreachable.
 //!
 //! The cache exists only after a first result is stored, so an agent without such tools pays
 //! nothing for it. Each stored result, and a periodic sweep, drop the entries that no later call
@@ -37,11 +38,13 @@ use tokio::time::Instant;
 use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 /// The state that a tool body can read without the host seeing it in the call: the files of the
-/// agent, and the permissions of the owner's wallet, on which the body runs.
+/// agent, the permissions of the owner's wallet, on which the body runs, and anything that the
+/// finished mutating invocations of the agent changed elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ToolResultFreshness {
     files: SettledTree,
     wallet_generation: u64,
+    finished_mutations: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -68,6 +71,7 @@ type StoredResults = Cache<ToolResultCacheKey, (), Arc<ToolResultCacheEntry>, Wo
 pub(crate) struct ToolResultCache {
     config: ReadOnlyCacheConfig,
     started: OnceLock<StartedCache>,
+    finished_mutations: AtomicU64,
 }
 
 struct StartedCache {
@@ -80,7 +84,14 @@ impl ToolResultCache {
         Self {
             config,
             started: OnceLock::new(),
+            finished_mutations: AtomicU64::new(0),
         }
+    }
+
+    /// Makes all results unusable. Runs when a mutating invocation of the agent is recorded as
+    /// finished, before its result is visible, and when its background work ends.
+    pub(crate) fn mutation_finished(&self) {
+        self.finished_mutations.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) async fn get(&self, key: &ToolResultCacheKey) -> Option<Arc<ToolResultCacheEntry>> {
@@ -254,6 +265,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Some(ToolResultFreshness {
             files,
             wallet_generation,
+            finished_mutations: self.tool_results.finished_mutations.load(Ordering::SeqCst),
         })
     }
 }

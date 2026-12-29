@@ -585,8 +585,20 @@ async fn add_run_number(
     };
     let behavior = name.clone();
     let run = format!("{:016x}", wasi::random::random::get_random_u64());
+    let string_of =
+        |result: InvocationResult| match result.result.as_ref().map(TypedSchemaValue::value) {
+            Some(SchemaValue::String(inner)) => Ok(inner.clone()),
+            _ => Err(ToolInvokeError::InvalidResult("not a string".into())),
+        };
     let inner = match behavior.as_str() {
         "layer-answers" => "answered".to_string(),
+        "layer-shows-two-calls" => {
+            let first = underlying
+                .invoke(command_path.clone(), input.clone(), None)
+                .await?;
+            let second = underlying.invoke(command_path, input, None).await?;
+            format!("{}|{}", string_of(first)?, string_of(second)?)
+        }
         behavior => {
             match behavior {
                 "layer-recovers" => {
@@ -609,10 +621,7 @@ async fn add_run_number(
             let result = underlying
                 .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
                 .await?;
-            match result.result.as_ref().map(TypedSchemaValue::value) {
-                Some(SchemaValue::String(inner)) => inner.clone(),
-                _ => return Err(ToolInvokeError::InvalidResult("not a string".into())),
-            }
+            string_of(result)?
         }
     };
     Ok(InvocationResult {

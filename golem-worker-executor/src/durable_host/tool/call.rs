@@ -748,20 +748,20 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
     };
     let operation = accessor.with_tool(|mut access| {
         let ctx = access.get();
-        let caching = Arc::new(ToolCallCaching::of_call(
-            ctx,
-            AuthorizedToolCall {
-                plan: layers,
-                position,
-                definition: &effective_definition,
-                tool_name: &tool_name,
-                descriptor: &descriptor,
-                input: &input,
-                env_overlay,
-                caller: &caller,
-            },
-            call_authority,
-        ));
+        let call = AuthorizedToolCall {
+            plan: layers,
+            position,
+            definition: &effective_definition,
+            tool_name: &tool_name,
+            descriptor: &descriptor,
+            input: &input,
+            env_overlay,
+            caller: &caller,
+        };
+        if externally_admitted {
+            ctx.state.invocation_state_mut().reads_with_tool = call.is_read_only();
+        }
+        let caching = Arc::new(ToolCallCaching::of_call(ctx, call, call_authority));
         ctx.owner_execution
             .tool_operations()
             .create(operation::OwnerToolOperationContext {

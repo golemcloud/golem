@@ -237,35 +237,49 @@ impl CacheFixture {
         key: IdempotencyKey,
         file: &str,
     ) -> anyhow::Result<String> {
-        self.hosted_read_with(executor, caller, key, None, file)
+        self.hosted_call(executor, caller, key, None, "read", file)
             .await
     }
 
-    async fn hosted_read_with(
+    /// Runs `command` for `file` as the same client as [`Self::hosted_read`].
+    async fn hosted_command(&self, command: &str, file: &str) -> anyhow::Result<String> {
+        self.hosted_call(
+            &self.runtime.executor,
+            self.caller(),
+            IdempotencyKey::fresh(),
+            None,
+            command,
+            file,
+        )
+        .await
+    }
+
+    async fn hosted_call(
         &self,
         executor: &TestWorkerExecutor,
         caller: Caller,
         key: IdempotencyKey,
         scope_card: Option<ScopeCard>,
+        command: &str,
         file: &str,
     ) -> anyhow::Result<String> {
         let output = within(
             CALL_TIMEOUT,
-            "the hosted read",
+            "the hosted call",
             executor.invoke_external_tool(
                 &self.owner.agent_id,
                 self.fingerprint,
                 key,
                 ToolName::try_from(PROBE).unwrap(),
-                vec!["read".to_string()],
-                self.input("read", file)?,
+                vec![command.to_string()],
+                self.input(command, file)?,
                 InvocationContextStack::fresh(),
                 caller,
                 scope_card,
             ),
         )
         .await??;
-        expect_string_tool_result(output, "hosted read")
+        expect_string_tool_result(output, "hosted call")
     }
 
     /// The results of the tool calls that the owner makes in one invocation.
@@ -287,7 +301,7 @@ impl CacheFixture {
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn a_hosted_read_runs_again_only_after_a_file_changes(
+async fn a_hosted_read_runs_again_after_a_mutating_method_finishes(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -300,6 +314,7 @@ async fn a_hosted_read_runs_again_only_after_a_file_changes(
     let first = fixture.hosted_read("note").await?;
     let second = fixture.hosted_read("note").await?;
     let other_input = fixture.hosted_read("other").await?;
+    let still_reused = fixture.hosted_read("note").await?;
     fixture.run([]).await?;
     let after_method = fixture.hosted_read("note").await?;
     fixture.run(["write:note=two"]).await?;
@@ -309,10 +324,87 @@ async fn a_hosted_read_runs_again_only_after_a_file_changes(
     assert_eq!(second, first);
     assert!(other_input.starts_with("missing#"), "{other_input}");
     assert_eq!(
+        still_reused, first,
+        "a hosted call of a read-only command keeps the results"
+    );
+    assert!(after_method.starts_with("one#"), "{after_method}");
+    assert_ne!(
         after_method, first,
-        "a method that changes no file keeps the result"
+        "the method can have changed something outside of its files"
     );
     assert!(after_write.starts_with("two#"), "{after_write}");
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_hosted_call_drops_tool_results_if_it_is_not_read_only_or_changes_a_file(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
+
+    let first = fixture.hosted_read("note").await?;
+    // The command changes nothing, but it does not declare that.
+    fixture.hosted_command("read-idempotently", "note").await?;
+    let after_mutation = fixture.hosted_read("note").await?;
+    // Read-only commands keep the results, also without a TTL.
+    fixture.hosted_command("read-without-ttl", "note").await?;
+    let after_read = fixture.hosted_read("note").await?;
+    // This command declares that it is read-only, so only its file change drops the results.
+    fixture.hosted_command("write-as-reader", "other").await?;
+    let after_write = fixture.hosted_read("note").await?;
+
+    assert_ne!(after_mutation, first);
+    assert_eq!(after_read, after_mutation);
+    assert_ne!(after_write, after_read);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_nested_result_is_not_reused_after_its_method_finishes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
+
+    let in_one_method = fixture.run(["read:note", "read:note"]).await?;
+    let in_the_next = fixture.run(["read:note"]).await?;
+
+    assert_eq!(in_one_method[1], in_one_method[0]);
+    assert_ne!(in_the_next[0], in_one_method[0]);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_result_that_a_method_got_after_its_return_is_not_reused_by_the_next(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
+
+    fixture.run(["read-after-return:note"]).await?;
+    // The owner is serial, so this method starts when the background work of the first ended.
+    let next = fixture
+        .run(["take-read-after-return:", "read:note"])
+        .await?;
+
+    assert!(next[0].starts_with("missing#"), "{next:?}");
+    assert_ne!(next[1], next[0]);
     Ok(())
 }
 
@@ -336,8 +428,8 @@ async fn callers_and_authorities_do_not_share_a_tool_result(
     let first = read(executor, fixture.caller()).await?;
     let other_caller = read(executor, callers::account(AccountId::new())).await?;
     let other_authority = read(&as_system, fixture.caller()).await?;
-    let nested = fixture.run(["read:note"]).await?;
     let again = read(executor, fixture.caller()).await?;
+    let nested = fixture.run(["read:note"]).await?;
 
     assert_ne!(other_caller, first);
     assert_ne!(other_authority, first);
@@ -427,12 +519,14 @@ async fn a_result_is_not_reused_after_its_ttl(
 ) -> anyhow::Result<()> {
     let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
 
-    let first = fixture.run(["read-briefly:note", "read:note"]).await?;
+    let brief = fixture.hosted_command("read-briefly", "note").await?;
+    let long = fixture.hosted_read("note").await?;
     tokio::time::sleep(BRIEF_TTL_PASSED).await;
-    let later = fixture.run(["read-briefly:note", "read:note"]).await?;
+    let brief_later = fixture.hosted_command("read-briefly", "note").await?;
+    let long_later = fixture.hosted_read("note").await?;
 
-    assert_ne!(later[0], first[0]);
-    assert_eq!(later[1], first[1], "the longer TTL has not passed");
+    assert_ne!(brief_later, brief);
+    assert_eq!(long_later, long, "the longer TTL has not passed");
     Ok(())
 }
 
@@ -662,7 +756,7 @@ async fn install_card(fixture: &CacheFixture, card: StoredCard) -> anyhow::Resul
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn a_lost_permission_refuses_a_call_that_has_a_cached_result(
+async fn a_lost_permission_refuses_a_call_that_had_a_cached_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -823,13 +917,14 @@ async fn authorities_do_not_share_results_behind_middleware(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn middleware_that_resumes_after_a_restart_stores_no_result(
+async fn middleware_that_resumes_after_a_restart_reuses_no_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    const BOTH_CALLS: &str = "layer-shows-two-calls";
     let mut fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[true]).await?;
     let key = IdempotencyKey::fresh();
 
@@ -843,7 +938,7 @@ async fn middleware_that_resumes_after_a_restart_stores_no_result(
             &fixture.runtime.executor,
             fixture.caller(),
             key.clone(),
-            "note",
+            BOTH_CALLS,
         ) => anyhow::bail!("the read finished without its layer: {result:?}"),
     };
     // The restart then finds the call of the layer without its end.
@@ -854,14 +949,22 @@ async fn middleware_that_resumes_after_a_restart_stores_no_result(
         .await?;
     fixture.runtime.executor = fixture.runtime.executor.restart(Teardown::Drop).await?;
     let resumed = fixture
-        .hosted_read_as(&fixture.runtime.executor, fixture.caller(), key, "note")
+        .hosted_read_as(&fixture.runtime.executor, fixture.caller(), key, BOTH_CALLS)
         .await?;
-    let next = fixture.hosted_read("note").await?;
-    let again = fixture.hosted_read("note").await?;
+    let uninterrupted = fixture.hosted_read(BOTH_CALLS).await?;
 
-    let (_, resumed_tool) = resumed.split_once('[').expect("a result of the layer");
-    assert!(!next.contains(resumed_tool), "{resumed} {next}");
-    assert_eq!(again, next);
+    let calls_of_the_layer = |result: &str| {
+        let (_, tool) = result.split_once('[').expect("a result of the layer");
+        let (first, second) = tool
+            .trim_end_matches(']')
+            .split_once('|')
+            .expect("two calls");
+        (first.to_string(), second.to_string())
+    };
+    let (first, second) = calls_of_the_layer(&resumed);
+    assert_ne!(second, first);
+    let (first, second) = calls_of_the_layer(&uninterrupted);
+    assert_eq!(second, first, "the layer did not resume");
     Ok(())
 }
 
@@ -973,11 +1076,12 @@ async fn a_call_with_a_scope_card_always_runs(
         expires_at: None,
     };
     let scoped_read = || {
-        fixture.hosted_read_with(
+        fixture.hosted_call(
             &fixture.runtime.executor,
             fixture.caller(),
             IdempotencyKey::fresh(),
             Some(scope_card.clone()),
+            "read",
             "note",
         )
     };
@@ -1133,15 +1237,15 @@ async fn a_layer_result_is_stored_only_if_every_call_to_the_next_layer_has_a_cac
     let wrote = fixture
         .run(["read:layer-writes", "read:layer-writes"])
         .await?;
-    let called_twice = fixture.run(["read:layer-calls-twice"]).await?;
+    let called_twice = fixture.hosted_read("layer-calls-twice").await?;
     tokio::time::sleep(BRIEF_TTL_PASSED).await;
-    let called_twice_later = fixture.run(["read:layer-calls-twice"]).await?;
+    let called_twice_later = fixture.hosted_read("layer-calls-twice").await?;
 
     assert!(!reused(&answered).0, "it did not call the tool");
     assert_eq!(reused(&recovered), (false, true), "one of its calls failed");
     assert_eq!(reused(&wrote), (false, false), "it changed a file");
     assert_eq!(
-        reused(&[called_twice[0].clone(), called_twice_later[0].clone()]),
+        reused(&[called_twice, called_twice_later]),
         (false, true),
         "its result expires with the first of the results that it used"
     );

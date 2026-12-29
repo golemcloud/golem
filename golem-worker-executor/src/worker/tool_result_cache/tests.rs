@@ -37,6 +37,7 @@ fn freshness(wallet_generation: u64) -> ToolResultFreshness {
     ToolResultFreshness {
         files: SettledTree::default(),
         wallet_generation,
+        finished_mutations: 0,
     }
 }
 

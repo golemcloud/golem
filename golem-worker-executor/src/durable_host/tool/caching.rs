@@ -42,6 +42,7 @@ use golem_common::model::oplog::payload::types::{
 };
 use golem_common::schema::SchemaGraph;
 use golem_common::schema::agent::contains_stream_in_graph;
+use golem_common::schema::tool::CommandAnnotations;
 use golem_schema::schema::host_managed::find_host_managed_type;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -109,6 +110,23 @@ pub(super) struct AuthorizedToolCall<'a> {
     pub input: &'a ModelTypedSchemaValue,
     pub env_overlay: &'a EnvOverlay,
     pub caller: &'a Caller,
+}
+
+impl AuthorizedToolCall<'_> {
+    pub fn is_read_only(&self) -> bool {
+        self.command_annotations()
+            .is_some_and(|annotations| annotations.read_only)
+    }
+
+    fn command_annotations(&self) -> Option<CommandAnnotations> {
+        let command =
+            resolve_tool_command(self.definition, &self.descriptor.command_path, self.input)
+                .ok()?;
+        self.definition.commands.nodes[command.command_index]
+            .body
+            .as_ref()?
+            .annotations
+    }
 }
 
 /// Whose authority a tool call has.
@@ -303,12 +321,7 @@ fn reusable_call(
     if descriptor.has_stdin || descriptor.has_stdout || descriptor.has_stderr {
         return None;
     }
-    let command =
-        resolve_tool_command(call.definition, &descriptor.command_path, call.input).ok()?;
-    let annotations = call.definition.commands.nodes[command.command_index]
-        .body
-        .as_ref()?
-        .annotations?;
+    let annotations = call.command_annotations()?;
     let is_middleware = matches!(
         call.plan.layer(call.position).ok()?,
         EntityInvocationPlanLayer::Middleware { .. }
