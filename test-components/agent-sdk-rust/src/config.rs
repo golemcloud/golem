@@ -35,7 +35,7 @@ pub struct StaticDefaultFields {
     pub omitted: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticDefaultsAgent {
     fn new(name: String, #[agent_config] config: Config<StaticDefaultFields>) -> Self;
 
@@ -188,7 +188,7 @@ pub struct StaticProjectedFields {
     pub connection_group: StaticProjectedGroup,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticProjectedAgent {
     fn new(name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self;
     fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings;
@@ -221,7 +221,7 @@ impl StaticProjectedAgent for StaticProjectedAgentImpl {
 
 macro_rules! static_config_agent {
     ($agent:ident, $implementation:ident, $config:ty) => {
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait $agent {
             fn new(name: String, #[agent_config] config: Config<$config>) -> Self;
             fn read(&self) -> String;
@@ -294,7 +294,7 @@ pub struct ConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConfigAgent {
     fn new(name: String, #[agent_config] config: Config<ConfigAgentConfig>) -> Self;
 
@@ -356,7 +356,7 @@ pub struct LocalConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<LocalConfigAgentConfig>) -> Self;
 
@@ -400,7 +400,7 @@ pub struct SharedConfigAgentConfig {
     pub complex_secret: Secret<ComplexSecret>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SharedConfigAgent {
     fn new(name: String, #[agent_config] config: Config<SharedConfigAgentConfig>) -> Self;
 
@@ -485,7 +485,7 @@ pub struct LocalCasingSharedConfigAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalCasingSharedConfigAgent {
     fn new(
         name: String,
@@ -524,7 +524,7 @@ pub struct SecretHandleAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SecretHandleAgent {
     fn new(name: String, #[agent_config] config: Config<SecretHandleAgentConfig>) -> Self;
 
@@ -871,7 +871,7 @@ pub struct RpcLocalConfigAgentConfig {
     pub nested_a: Option<bool>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcLocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<RpcLocalConfigAgentConfig>) -> Self;
 

@@ -160,6 +160,7 @@ mod tests {
             assert!(matches!(metadata.kind, AgentTypeKind::HttpRouter));
             assert!(matches!(metadata.mode, AgentMode::Ephemeral));
             assert!(matches!(metadata.snapshotting, Snapshotting::Disabled));
+            assert!(metadata.serial, "{name}: routers keep serial admission");
             let InputSchema::Parameters(params) = metadata.constructor.input_schema;
             assert!(params.is_empty());
         }

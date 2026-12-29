@@ -4,7 +4,7 @@ use golem_rust::{agent_definition, agent_implementation};
 
 // These agent methods are tools, since they take arguments, however
 // no constructor params
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait WeatherAgentSingleton {
     fn new() -> Self;
 

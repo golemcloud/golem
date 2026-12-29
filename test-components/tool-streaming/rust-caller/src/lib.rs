@@ -719,7 +719,7 @@ async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String 
     )
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
 
@@ -770,7 +770,7 @@ pub struct EnvOverlayObservation {
 }
 
 /// Calls `env-overlay-probe` from the agent's primary instance.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvOverlayCaller {
     fn new(name: String) -> Self;
 
@@ -826,7 +826,7 @@ impl OverlappingEnvOverlayCaller for OverlappingEnvOverlayCallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolSecretCaller {
     fn new(name: String, #[agent_config] config: Config<ToolSecretCallerConfig>) -> Self;
 
@@ -928,7 +928,7 @@ fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host:
     })
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ToolStreamingCaller {
     fn new(name: String, #[agent_config] config: Config<ToolStreamingCallerConfig>) -> Self;
 
@@ -1141,7 +1141,7 @@ struct ToolStreamingCallerImpl {
     retained_stdin_closed: std::cell::RefCell<Option<tool_host::ToolStdinClosed>>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustResourceToolStreamingCaller {
     fn new(
         name: String,

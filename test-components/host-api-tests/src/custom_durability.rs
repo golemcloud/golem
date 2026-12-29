@@ -42,7 +42,7 @@ impl Display for UnusedError {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CustomDurability {
     fn new(name: String) -> Self;
 

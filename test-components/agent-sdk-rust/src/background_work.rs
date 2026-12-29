@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Counts the amounts other agents add, so tests count effects instead of echoes.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Tally {
     fn new(name: String) -> Self;
 
@@ -48,7 +48,7 @@ impl Tally for TallyImpl {
 }
 
 /// Methods whose background work outlives their result.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait BackgroundWork {
     fn new(name: String) -> Self;
 

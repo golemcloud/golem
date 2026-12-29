@@ -690,7 +690,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 An ephemeral actor takes no [snapshots](/next/develop/snapshotting). Do not set a snapshotting option on an ephemeral actor: the SDK refuses the definition with an error that names the actor, and `golem build` refuses the component.
 
 ### Serial and overlapping invocations
-By default every actor is **serial**: it runs one invocation at a time, and the next invocation starts only after the previous one and its background work have ended. In TypeScript and Rust, an actor definition with `serial: false` (`serial = false` in Rust) lets invocations overlap:
+Rust actors run invocations **concurrently by default**. Use `#[agent_definition(serial = true)]` to admit one invocation at a time and allow `&mut self` methods. A serial actor starts its next invocation when it is idle, including when remaining background tasks wait only on in-guest state. Webhook deliveries run SDK code and can complete while a serial method waits. In TypeScript, an actor definition with `serial: false` lets invocations overlap:
 
 ```typescript
 import { z } from 'zod';
@@ -722,7 +722,7 @@ export const SharedCounterImpl = SharedCounter.implement({
 ```
 
 ```rust
-#[agent_definition(serial = false)]
+#[agent_definition]
 trait SharedCounter {
     fn new(name: String) -> Self;
     async fn add_after(&self, millis: u64, amount: u64) -> u64;
@@ -734,7 +734,7 @@ struct SharedCounterImpl {
 }
 ```
 
-The invocations of such an actor share one actor value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial actors only.
+The invocations of such an actor share one actor value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, concurrent methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method requires `serial = true`. Release `RefCell` borrows before `.await`; generated Rust applications deny Clippy's `await_holding_refcell_ref` lint. Rust's `spawn_local` starts `'static` background work that can outlive the method result and retains its spawning invocation. The other SDKs define serial actors only.
 
 Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another actor, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole actor:
 

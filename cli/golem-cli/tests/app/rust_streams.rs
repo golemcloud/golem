@@ -103,7 +103,7 @@ async fn rust_generated_native_stream_bridge_e2e() {
             pub tail: FixedPair,
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamProvider {
             fn new(name: String) -> Self;
             async fn consume(&self, input: AgentStream<u32>) -> Vec<u32>;
@@ -181,7 +181,7 @@ async fn rust_generated_native_stream_bridge_e2e() {
         use golem_rust::agentic::{AgentStream, spawn_local};
         use stream_provider_guest_client::{StreamProvider, FallibleItem, new_u32_stream, new_fixed_list_stream, new_fallible_item_stream};
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamConsumer {
             fn new(name: String) -> Self;
             async fn run(&self, scenario: String) -> String;
