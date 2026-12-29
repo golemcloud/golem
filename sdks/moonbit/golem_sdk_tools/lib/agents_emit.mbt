@@ -68,7 +68,7 @@ fn snapshotting_str(s : AgentSnapshotting) -> String {
     Default =>
       "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Default)"
     Periodic(n) =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n}UL))"
+      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n * 1000000000UL}UL))"
     EveryNInvocation(n) =>
       "@common.Snapshotting::Enabled(@common.SnapshottingConfig::EveryNInvocation(\{n}U))"
   }
