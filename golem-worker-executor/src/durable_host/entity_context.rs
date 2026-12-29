@@ -120,6 +120,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.set_invocation_caller(Some(caller));
                     self.state
                         .loop_invocation_state_mut()
+                        .call
                         .middleware_wrapped_tool = middleware_wrapped_tool.map(Box::new);
                 }
                 Ok(())
@@ -162,39 +163,26 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.entity_tool_operation.clone()
     }
 
-    /// Installs the caller of the export call the invocation loop runs, and keeps it for the tasks
-    /// of the invocation that outlive it (see [`outgoing_caller::InvocationCallers`]). Removing it
-    /// also removes the tool that a running middleware layer wraps and the call-tree ancestry.
+    /// Installs the caller of the export call the invocation loop runs. Removing it also removes the
+    /// tool that a running middleware layer wraps and the call-tree ancestry.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
-        if let Some(caller) = &caller {
-            let state = &mut self.state;
-            let key = state.invocations.loop_key();
-            if state.invocations.is_open(key) {
-                // One snapshot of the invocations with a live task group serves every kept
-                // caller, so the check does not scan the task groups once per caller.
-                let running = state.attribution.task_group_keys();
-                let invocations = &state.invocations;
-                state.invocation_callers.keep(key, caller, |kept| {
-                    invocations.is_open(kept) || running.contains(&kept)
-                });
-            }
-        }
         self.state.loop_invocation_state_mut().set_caller(caller);
     }
 
     /// Installs the call-tree ancestry of the running export call. It goes with the caller:
     /// clearing the caller clears it, so agent-level work never inherits an invocation's map.
     pub(crate) fn set_invocation_ancestors(&mut self, ancestors: InvocationAncestors) {
-        self.state.loop_invocation_state_mut().ancestors = ancestors;
+        self.state.loop_invocation_state_mut().call.ancestors = ancestors;
     }
 
-    /// Removes the caller of the invocation `key` when the loop ends its call, together with the
-    /// tool that a middleware layer wraps. It changes only that invocation's own state: when the
-    /// invocation settled earlier and another invocation runs now, the newer invocation keeps
-    /// its caller.
-    pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
+    /// Ends the export call of the invocation `key`: removes its caller, with the tool that a
+    /// middleware layer wraps and the ancestry, from the loop's work. The tasks that the call left
+    /// keep them once the invocation closed. It changes only that invocation's own entry: when the
+    /// invocation settled earlier and another invocation runs now, the newer invocation keeps its
+    /// caller.
+    pub(crate) fn end_invocation_call(&mut self, key: attribution::InvocationKey) {
         if let Some(state) = self.state.invocations.own_mut(Some(key)) {
-            state.set_caller(None);
+            state.end_call();
         }
     }
 
@@ -218,7 +206,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .flatten()
             .map(|key| self.public_state.worker().public_invocation_id(key))
             .transpose()?;
-        self.state.loop_invocation_state_mut().invocation_id = invocation_id;
+        self.state.loop_invocation_state_mut().call.invocation_id = invocation_id;
         Ok(())
     }
 
@@ -226,6 +214,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// each export call with it.
     pub(crate) fn invocation_key(&self) -> attribution::InvocationKey {
         self.state.invocations.loop_key()
+    }
+
+    /// The delivery of the cancel request of the invocation `key`, while its entry is open.
+    pub(crate) fn cancel_delivery_of(
+        &self,
+        key: attribution::InvocationKey,
+    ) -> Option<Arc<cancel_delivery::CancelDelivery>> {
+        self.state
+            .invocations
+            .get(Some(key))
+            .cancel_delivery()
+            .cloned()
     }
 
     /// The invocation that the running host code is attributed to; see [`attribution`].
@@ -238,7 +238,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn current_invocation_id(&self) -> Option<golem_common::model::OwnedInvocationId> {
         match &self.entity_invocation_scope {
             Some(scope) => scope.enclosing_invocation_id().cloned(),
-            None => self.state.invocation_state().invocation_id.clone(),
+            None => self.state.invocation_state().call.invocation_id.clone(),
         }
     }
 
@@ -252,7 +252,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn invocation_caller(&self) -> anyhow::Result<Caller> {
         outgoing_caller::running_code_caller(
             &self.state.invocations,
-            &self.state.invocation_callers,
             self.state.attribution.resolve(),
             || self.self_principal(),
         )
@@ -264,7 +263,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn installed_invocation_caller(&self) -> Option<Caller> {
         let invocations = &self.state.invocations;
-        invocations.get(Some(invocations.loop_key())).caller.clone()
+        invocations
+            .get(Some(invocations.loop_key()))
+            .call
+            .caller
+            .clone()
     }
 
     /// This agent as a principal.
@@ -308,6 +311,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             OwnerRuntime::Entity(AgentEntity::ToolMiddleware(_)) => self
                 .state
                 .invocation_state()
+                .call
                 .middleware_wrapped_tool
                 .as_ref()
                 .map(|binding| (binding.tool_name.clone(), binding.shell)),
@@ -421,19 +425,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// The writer anchor that a log line of this Store records next to
     /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
-    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
-    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
-    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
-    /// the start index of the invocation before it.
+    /// belongs to an invocation, also when that invocation closed. Other code, such as a snapshot
+    /// hook or agent-level work, records none, although its entry keeps the start index of the
+    /// invocation before it.
     pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
-        let closed_writer = self
-            .state
-            .invocations
-            .closed_numbering(self.attribution.resolve())
-            .is_some();
-        (closed_writer || self.current_invocation_id().is_some())
-            .then(|| self.primary_invocation_anchor())
-            .flatten()
+        self.current_invocation_id()
+            .and_then(|_| self.primary_invocation_anchor())
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {

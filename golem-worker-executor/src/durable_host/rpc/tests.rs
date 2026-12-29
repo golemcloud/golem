@@ -1186,7 +1186,6 @@ async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyho
                     tokio::task::yield_now().await;
                     let ownership = UndeliveredRpcBinding {
                         cleanup: Some(RpcBindingCleanup {
-                            invocation: None,
                             span_id: SpanId::generate(),
                             rep: None,
                         }),

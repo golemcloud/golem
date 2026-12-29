@@ -88,7 +88,7 @@ use golem_rust::{agent_definition, agent_implementation};
 use std::fs;
 use std::io::Write;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait FileReaderAgent {
     fn new(name: String) -> Self;
     fn read_greeting(&self) -> String;

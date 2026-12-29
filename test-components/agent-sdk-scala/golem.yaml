@@ -1,0 +1,35 @@
+manifestVersion: 2.0.0
+
+app: agent-sdk-scala
+
+componentTemplates:
+  scala-test-component:
+    guestLanguage: scala
+    presets:
+      release:
+        default: true
+        build:
+        - command: sbt -batch -no-colors -Dsbt.supershell=false "golemBuildComponent golem-it:agent-sdk-scala .golem/scala.js"
+          sources:
+          - src
+          - build.sbt
+          - project
+          targets:
+          - .golem/scala.js
+        - preinitializeJs: .generated/agent_guest.wasm
+          module: .golem/scala.js
+          into: "{{ golemTempDir }}/agents/golem_it_agent_sdk_scala.preinitialized.wasm"
+        componentWasm: "{{ golemTempDir }}/agents/golem_it_agent_sdk_scala.preinitialized.wasm"
+        customCommands:
+          copy:
+          - command: cp "{{ golemTempDir }}/agents/golem_it_agent_sdk_scala.preinitialized.wasm" "{{ appRootDir }}/../golem_it_agent_sdk_scala.wasm"
+
+components:
+  golem-it:agent-sdk-scala:
+    dir: .
+    templates: scala-test-component
+
+environments:
+  local:
+    server: local
+    componentPresets: release

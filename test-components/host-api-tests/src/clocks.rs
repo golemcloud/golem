@@ -21,7 +21,7 @@ pub struct StdTimeApisResult {
     pub odt: String,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Clocks {
     fn new(name: String) -> Self;
 
@@ -78,7 +78,7 @@ impl Clocks for ClocksImpl {
 /// value. `record_now` captures a single monotonic reading into agent state; after a
 /// crash/restart the invocation is replayed, so the rebuilt state must equal the live reading,
 /// which `get_recorded` reads back.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait MonotonicClockState {
     fn new(name: String) -> Self;
 

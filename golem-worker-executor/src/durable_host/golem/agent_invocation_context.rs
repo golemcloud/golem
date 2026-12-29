@@ -35,7 +35,8 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::{Access, FutureProducer, FutureReader, HasSelf};
 
 /// `invocation-id` and `caller` read values that the invocation start recorded, so neither is a
-/// durable call. `is-cancel-requested` is a durable read of the worker's cancel requests.
+/// durable call. `is-cancel-requested` is a durable read of the worker's cancel requests, or, for
+/// work that a settled invocation left, of the requests recorded before that settlement.
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn invocation_id(&mut self) -> anyhow::Result<Option<CurrentInvocationId>> {
         DurabilityHost::observe_function_call(self, "golem_agent", "invocation_id");
@@ -74,13 +75,23 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         .await?;
         let result = handle
             .run(self, async |ctx| -> wasmtime::Result<_> {
-                Ok(HostResponseGolemAgentCancelRequested {
-                    requested: ctx
-                        .public_state
+                // The registry drops a request at the settlement of its invocation.
+                let settled = scope.entity_parent_start_index.is_none()
+                    && ctx
+                        .state
+                        .invocations
+                        .is_closed(ctx.state.attribution.resolve());
+                let requested = if settled {
+                    ctx.state
+                        .replay_state
+                        .cancel_requested_before_settlement(scope.invocation_id)
+                } else {
+                    ctx.public_state
                         .worker()
                         .cancel_requests()
-                        .is_requested(&scope),
-                })
+                        .is_requested(&scope)
+                };
+                Ok(HostResponseGolemAgentCancelRequested { requested })
             })
             .await?;
         Ok(result.requested)
@@ -93,7 +104,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         DurabilityHost::observe_function_call(ctx, "golem_agent", "cancel_requested");
         let delivered = ctx
             .cancel_scope()
-            .and(ctx.state.invocation_state().cancel_delivery())
+            .and(ctx.state.cancel_delivery())
             .map(|delivery| {
                 let delivered: DeliveredFuture = Box::pin(delivery.delivered());
                 (delivery.clone(), delivered)
@@ -165,18 +176,29 @@ impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
             self.suspended = None;
             return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
         }
+        let activity = store.runtime_activity();
         if self.wait.is_none()
-            && let Some(activity) = store.runtime_activity()
+            && let Some(activity) = activity
         {
             self.wait = self
                 .runtime
                 .as_ref()
                 .and_then(|runtime| runtime.promise(activity));
         }
-        let Some((_, delivered)) = self.delivered.as_mut() else {
+        let delivered = self
+            .delivered
+            .as_mut()
+            .map_or(Poll::Pending, |(_, delivered)| delivered.as_mut().poll(cx));
+        let Poll::Ready(result) = delivered else {
+            // The guest's read polls outside any activity. Wasmtime starts the transfer that
+            // continues a pending read right after this poll.
+            if activity.is_none()
+                && let Some(runtime) = &self.runtime
+            {
+                runtime.next_transfer_waits_for_cancel();
+            }
             return Poll::Pending;
         };
-        let result = std::task::ready!(delivered.as_mut().poll(cx));
         self.wait = None;
         self.delivered = None;
         Poll::Ready(result.map(Some).map_err(wasmtime::Error::from))

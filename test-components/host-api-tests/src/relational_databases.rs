@@ -64,7 +64,7 @@ pub enum TransactionEnd {
     None,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RelationalDatabases {
     fn new(name: String) -> Self;
     fn check(&self) -> String;
@@ -205,7 +205,7 @@ pub struct RelationalDatabasesImpl {
     _name: String,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait TransactionDropTiming {
     fn new(
         address: String,

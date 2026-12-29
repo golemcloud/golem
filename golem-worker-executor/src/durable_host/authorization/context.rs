@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::execution_state::{AcceptedScope, InvocationAuthority};
 use super::super::*;
-use crate::durable_host::execution_state::AcceptedScope;
 use golem_common::model::card::RdbmsVerb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,13 +614,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let surfaces = self
                 .state
                 .invocations
-                .entries()
-                .map(|(key, entry)| {
+                .authorities()
+                .map(|authority| {
                     let (scope, admitted) = match &self.runtime {
                         OwnerRuntime::Agent => (
-                            entry.authority.bound_scope_card(),
-                            entry
-                                .authority
+                            authority.bound_scope_card(),
+                            authority
                                 .hidden_scope_card()
                                 .map(|card| project(Some(card))),
                         ),
@@ -632,11 +631,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             None,
                         ),
                     };
-                    (*key, project(scope), admitted)
+                    (project(scope), admitted)
                 })
                 .collect::<Vec<_>>();
-            for (key, surface, admitted) in surfaces {
-                let authority = &mut self.state.invocations.entry_mut(key).authority;
+            for (authority, (surface, admitted)) in
+                self.state.invocations.authorities_mut().zip(surfaces)
+            {
                 authority.replace_surface(surface);
                 authority.replace_admitted_surface(admitted);
             }
@@ -657,11 +657,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let surfaces = self
             .state
             .invocations
-            .entries()
-            .map(|(key, entry)| {
+            .authorities()
+            .map(|authority| {
                 let wallet = self.authority_wallet_cards();
                 let admitted_surface = match &self.runtime {
-                    OwnerRuntime::Agent => entry.authority.hidden_scope_card().map(|card| {
+                    OwnerRuntime::Agent => authority.hidden_scope_card().map(|card| {
                         golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
                             &context,
                             self.authority_wallet_cards(),
@@ -675,7 +675,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
                             &context,
                             wallet,
-                            entry.authority.bound_scope_card(),
+                            authority.bound_scope_card(),
                         )
                     }
                     OwnerRuntime::Entity(_) => match &self.state.inherited_invocation_scope {
@@ -691,11 +691,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         }
                     },
                 };
-                (*key, surface, admitted_surface)
+                (surface, admitted_surface)
             })
             .collect::<Vec<_>>();
-        for (key, surface, admitted_surface) in surfaces {
-            let authority = &mut self.state.invocations.entry_mut(key).authority;
+        for (authority, (surface, admitted_surface)) in
+            self.state.invocations.authorities_mut().zip(surfaces)
+        {
             authority.replace_surface(surface);
             authority.replace_admitted_surface(admitted_surface);
         }
@@ -752,8 +753,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         if remove_inherited_scope {
             self.state.inherited_invocation_scope = None;
-            if let Some(interest) = self.state.authority().scope_interest() {
-                interest.invalidate();
+            for authority in self.state.invocations.authorities() {
+                if let Some(interest) = authority.scope_interest() {
+                    interest.invalidate();
+                }
             }
         }
         // A revoked wallet card has left the wallet snapshot by now, so the roots of pending
@@ -764,8 +767,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .chain(
                 self.state
                     .invocations
-                    .entries()
-                    .flat_map(|(_, entry)| entry.authority.reserved_root_card_ids()),
+                    .authorities()
+                    .flat_map(InvocationAuthority::reserved_root_card_ids),
             )
             .filter(|card_id| revoked.contains(card_id))
             .collect::<Vec<_>>();
@@ -784,11 +787,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|card| !self.state.owner_wallet.is_local_initial_card(card))
             .map(StoredCard::card_id)
             .collect::<BTreeSet<_>>();
-        for (_, entry) in self.state.invocations.entries() {
-            if let Some(scope_card) = entry.authority.admitted_scope_card() {
+        for authority in self.state.invocations.authorities() {
+            if let Some(scope_card) = authority.admitted_scope_card() {
                 card_ids.extend(scope_card.root_card_ids.iter().copied());
             }
-            if let Some(interest) = entry.authority.scope_interest() {
+            if let Some(interest) = authority.scope_interest() {
                 card_ids.extend(interest.roots().iter().copied());
             }
         }
@@ -798,7 +801,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         card_ids.into_iter().collect()
     }
 
-    /// The start hook of the live `invocation`: validates the scope card it was accepted with and
+    /// The start hook of the live `invocation`, which the loop acts on: validates the scope card it was accepted with and
     /// installs it, before the invocation's first host call.
     pub(in crate::durable_host) async fn start_invocation_authority(
         &mut self,
@@ -816,7 +819,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         let replaced = self
             .state
-            .invocation_state_mut()
+            .loop_invocation_state_mut()
             .authority
             .start(AcceptedScope {
                 card,
@@ -838,7 +841,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let interest = card.as_ref().map(|card| self.scope_card_interest(card));
         let replaced = self
             .state
-            .invocation_state_mut()
+            .loop_invocation_state_mut()
             .authority
             .recover(AcceptedScope {
                 card,
@@ -869,8 +872,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.rederive_agent_effective_surface_from_wallet();
     }
 
+    /// Removes the scope card and the scope-card handles of the invocation the loop acts on.
     pub(in crate::durable_host) async fn clear_invocation_scope_card(&mut self) {
-        let removal = self.state.authority_mut().clear_scope();
+        let removal = self
+            .state
+            .loop_invocation_state_mut()
+            .authority
+            .clear_scope();
         for rep in removal.handles {
             permissions::retire_invocation_scope_handle(self.table(), rep);
         }
@@ -886,8 +894,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let mut interest_removed = false;
         let mut scope_changed = false;
         let mut retired = Vec::new();
-        for entry in self.state.invocations.entries_mut() {
-            let authority = &mut entry.authority;
+        for authority in self.state.invocations.authorities_mut() {
             if let Some(interest) = authority
                 .scope_interest()
                 .filter(|interest| interest.roots_include(card_ids))

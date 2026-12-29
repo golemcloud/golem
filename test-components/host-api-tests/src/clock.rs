@@ -31,7 +31,7 @@ async fn race_promise_and_p3_sleep_impl(secs: u64) -> String {
     (promise, timer).race().await
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Clock {
     fn new(name: String) -> Self;
     fn sleep(&self, secs: u64) -> Result<(), String>;
@@ -265,7 +265,7 @@ impl Clock for ClockImpl {
     }
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralClock {
     fn new(name: String) -> Self;
     fn sleep(&self, secs: u64) -> Result<(), String>;

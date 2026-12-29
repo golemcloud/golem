@@ -1,5 +1,6 @@
 // the path names the agent: /dashboards/ana is Ana's own agent:
 #[agent_definition(mount = "/dashboards/{user}", //@
+  serial = true,
   auth = true,
   filesystem_bindings = [("/*", "/out/$1")])]
 pub trait DashboardAgent {

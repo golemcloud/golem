@@ -123,13 +123,7 @@ impl ExecutorProjectionStreams {
                     .dropped_call_event_sender()
                     .expect("dropped-call event sender is always available"),
                 durable_receives: Some(sender),
-                body_trap: Some(
-                    ctx.state
-                        .invocation_state()
-                        .streams()
-                        .producers()
-                        .projection_trap(),
-                ),
+                body_trap: Some(ctx.state.streams().producers().projection_trap()),
             }
         }))
     }
