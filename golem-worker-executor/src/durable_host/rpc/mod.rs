@@ -50,7 +50,6 @@ pub struct WasmRpcEntry {
 /// Resident ownership of a binding that the guest has not consumed yet.
 #[derive(Clone, Debug)]
 pub struct RpcBindingCleanup {
-    invocation: Option<crate::durable_host::attribution::InvocationKey>,
     span_id: SpanId,
     rep: Option<u32>,
 }
@@ -77,12 +76,7 @@ impl RpcBindingCleanup {
                     })?;
             }
         }
-        if let Some(state) = ctx.state.invocations.own_mut(self.invocation) {
-            crate::durable_host::concurrent::finish_invocation_span_in_memory(
-                state,
-                &self.span_id,
-            )?;
-        }
+        ctx.state.end_owned_span(&self.span_id);
         Ok(())
     }
 }
@@ -99,11 +93,7 @@ impl UndeliveredRpcBinding {
         span_id: SpanId,
     ) -> Self {
         Self {
-            cleanup: Some(RpcBindingCleanup {
-                invocation: Some(ctx.state.invocations.key(ctx.attribution.resolve())),
-                span_id,
-                rep: None,
-            }),
+            cleanup: Some(RpcBindingCleanup { span_id, rep: None }),
             rep: Arc::new(std::sync::Mutex::new(None)),
             sink: ctx
                 .state

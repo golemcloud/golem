@@ -412,18 +412,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// Every due pending invocation waits when the loop selects no work. One whose call tree
     /// lists an invocation that occupies the agent, and whose caller waits for it, waits for work
     /// that waits for it, so it is ended with `reentrant-call`. The append job refuses most of
-    /// them; this catches the ones that became due after their caller began to wait. One whose
-    /// caller does not wait, such as a trigger, waits for its turn and is not ended. An `await()`
-    /// on its handle is a cycle only through the awaiter's own call tree: such an awaiter is
-    /// refused alone, and the invocation stays for its other awaiters.
+    /// them; this catches the ones that became due after their caller began to wait, and the ones
+    /// whose settled ancestor has live background work again ([`Self::drive_busy_period`]). One
+    /// whose caller does not wait, such as a trigger, waits for its turn and is not ended. An
+    /// `await()` on its handle is a cycle only through the awaiter's own call tree: such an awaiter
+    /// is refused alone, and the invocation stays for its other awaiters.
     async fn end_reentrant_waits(
         &self,
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
-        let agent_work_runs = self.parent.agent_work_runs();
+        let resident = self.parent.resident_work();
         let reenters = |ancestors_here: &std::collections::BTreeSet<_>| {
-            occupies(ancestors_here, &status.running, agent_work_runs)
+            resident.occupied_by(ancestors_here, &status.running)
         };
         let mut reentrant = Vec::new();
         for pending in status

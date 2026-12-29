@@ -17,9 +17,10 @@ use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::GuestPermissionCardHandle;
 use golem_rust::schema::wit::wire::{RpcError, ToolError as WireToolError};
 use golem_rust::{
-    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaGraph,
-    SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition, agent_implementation,
-    decode_typed_schema_value_owned, encode_schema_value, read_only,
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, PromiseId,
+    SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition,
+    agent_implementation, await_promise, create_promise, decode_typed_schema_value_owned,
+    encode_schema_value, read_only,
 };
 use matrix_core_tool_guest_client::{
     MatrixCoreArtifactInspectError, MatrixCoreClient, MatrixDimensions, MatrixRequest,
@@ -27,7 +28,9 @@ use matrix_core_tool_guest_client::{
 use matrix_permission_issuer_tool_guest_client::MatrixPermissionIssuerClient;
 use matrix_resource_tool_guest_client::MatrixResourceClient;
 use secret_policy_probe_tool_guest_client::SecretPolicyProbeClient;
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
@@ -567,14 +570,68 @@ pub trait ConcurrentStreamingCaller {
     async fn native_filesystem_roundtrip(&self, uri: String) -> String;
     async fn edit_native_file(&self) -> String;
     fn read_native_file(&self) -> String;
+
+    async fn create_release(&self) -> PromiseId;
+
+    /// Echoes `early` through the streaming tool and leaves background work, which waits on
+    /// in-guest state until `wake_echo` wakes it, then waits for `release` and echoes `late`.
+    /// Returns the first echo.
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String;
+
+    /// Wakes the work that `echo_and_leave_echo` left. With `wait`, returns only after it echoed.
+    async fn wake_echo(&self, wait: bool);
+
+    /// The echoes of the background work.
+    fn late_echoes(&self) -> Vec<String>;
 }
 
-struct ConcurrentStreamingCallerImpl;
+#[derive(Default)]
+struct ConcurrentStreamingCallerImpl {
+    sleeping: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+    echoed: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    late_echoes: Rc<RefCell<Vec<String>>>,
+}
 
 #[agent_implementation]
 impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     fn new(_name: String) -> Self {
-        Self
+        Self::default()
+    }
+
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
+    }
+
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String {
+        let early = echo_through_tool("early").await;
+        let (wake, woken) = futures::channel::oneshot::channel();
+        let (done, echoed) = futures::channel::oneshot::channel();
+        self.sleeping.replace(Some(wake));
+        self.echoed.replace(Some(echoed));
+        let late_echoes = self.late_echoes.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            if let Some(release) = release {
+                await_promise(&release).await;
+            }
+            let late = echo_through_tool("late").await;
+            late_echoes.borrow_mut().push(late);
+            let _ = done.send(());
+        });
+        early
+    }
+
+    async fn wake_echo(&self, wait: bool) {
+        let wake = self.sleeping.take().expect("work is asleep");
+        let echoed = self.echoed.take().expect("work is asleep");
+        let _ = wake.send(());
+        if wait {
+            let _ = echoed.await;
+        }
+    }
+
+    fn late_echoes(&self) -> Vec<String> {
+        self.late_echoes.borrow().clone()
     }
 
     fn replay_probe(&self) -> String {
@@ -616,6 +673,22 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     }
 }
 
+/// Sends `text` to the stdin of the streaming tool and returns what it wrote to stdout.
+async fn echo_through_tool(text: &str) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (target, stdout) = tool_host::create_output().await;
+    let invocation = rpc.start_nested(
+        &["run".to_string()],
+        raw_input("echo"),
+        Some(raw_stdin(vec![text.as_bytes().to_vec()])),
+        Some(target),
+        None,
+    );
+    let echoed = read_all(stdout).await;
+    raw_result(&invocation).await.expect("the echo succeeds");
+    String::from_utf8(echoed).expect("the echo is text")
+}
+
 // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the
 // cancelled result, connects a WebSocket to `websocket_url` and makes one receive that times out
 // at once.
@@ -646,7 +719,7 @@ async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String 
     )
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
 
@@ -697,7 +770,7 @@ pub struct EnvOverlayObservation {
 }
 
 /// Calls `env-overlay-probe` from the agent's primary instance.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvOverlayCaller {
     fn new(name: String) -> Self;
 
@@ -753,7 +826,7 @@ impl OverlappingEnvOverlayCaller for OverlappingEnvOverlayCallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolSecretCaller {
     fn new(name: String, #[agent_config] config: Config<ToolSecretCallerConfig>) -> Self;
 
@@ -920,7 +993,7 @@ fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host:
     })
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ToolStreamingCaller {
     fn new(name: String, #[agent_config] config: Config<ToolStreamingCallerConfig>) -> Self;
 
@@ -1139,7 +1212,7 @@ struct ToolStreamingCallerImpl {
     retained_stdin_closed: std::cell::RefCell<Option<tool_host::ToolStdinClosed>>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustResourceToolStreamingCaller {
     fn new(
         name: String,

@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NotesAgent {
   fn new(user: String) -> Self;
   fn add(&mut self, text: String) -> Result<(), AppError>;

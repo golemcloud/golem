@@ -1777,7 +1777,7 @@ async fn rust_mcp_clients_use_registry_credentials_and_replay_offline() {
         use golem_rust::{agent_definition, agent_implementation};
         use golem_rust::agentic::UnstructuredBinary;
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait McpConsumer {
             fn new(name: String) -> Self;
             async fn run(&mut self) -> Vec<String>;
@@ -2400,7 +2400,7 @@ fn write_roundtrip_consumer(ctx: &TestContext) {
             use artifact_touch_tool_guest_client::ArtifactTouchClient;
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RoundtripConsumer {
                 fn new(name: String) -> Self;
                 async fn run(&mut self) -> Vec<String>;

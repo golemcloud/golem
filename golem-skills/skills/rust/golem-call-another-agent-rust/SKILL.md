@@ -7,7 +7,7 @@ description: "Calling another actor (agent) and awaiting the result in a Rust Go
 
 ## Overview
 
-The `#[agent_definition]` macro auto-generates a `<AgentName>Client` type for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
+The `#[agent_definition]` macro auto-generates a `<AgentName>Client` type for each actor, enabling actor-to-actor communication via RPC. An awaited call suspends the calling invocation until the target actor returns a result. Other invocations of a concurrent actor can continue.
 
 ## Getting a Client
 
@@ -35,7 +35,7 @@ let result = counter.increment().await;
 let count = counter.get_count().await;
 ```
 
-The calling actor **blocks** until the target actor processes the request and returns. This is the standard RPC pattern. An awaited call is a single async call: to run several at once, join their futures (see the `golem-parallel-workers-rust` skill). Dropping an unfinished awaited call withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs.
+The calling invocation **waits** until the target actor processes the request and returns. This is the standard RPC pattern. An awaited call is a single async call: to run several at once, join their futures (see the `golem-parallel-workers-rust` skill). Dropping an unfinished awaited call withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs.
 
 For an **ephemeral** target, the awaited call returns `golem_rust::InvocationOutput<R>`: the result is in `value`, and `metadata` names the one-shot instance and the invocation that ran.
 

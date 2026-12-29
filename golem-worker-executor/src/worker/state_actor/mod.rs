@@ -2984,10 +2984,8 @@ pub(in crate::worker) struct AppendAdmission {
     /// Whether the caller waits for the result: false for a call that returns an invocation
     /// handle, such as a trigger.
     pub caller_waits: bool,
-    /// Whether a snapshot load or save of the agent runs, read when the job runs.
-    pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
-    /// The invocations of the agent that wait in an import, read when the job runs.
-    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
+    /// What the running Store of the agent does, read when the job runs.
+    pub resident: crate::worker::ResidentWork,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,
 }
@@ -3008,8 +3006,7 @@ impl AppendAdmission {
                     operation: &self.operation,
                     caller_waits: self.caller_waits,
                 },
-                self.agent_work_runs.load(Ordering::Acquire),
-                &self.held,
+                &self.resident,
                 self.pending_bound,
                 now,
             ),

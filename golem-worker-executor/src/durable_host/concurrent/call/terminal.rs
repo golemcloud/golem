@@ -1018,34 +1018,13 @@ pub(crate) async fn record_released_resource_span<Ctx: WorkerCtx>(
     Ok(())
 }
 
-/// Finishes a span in the in-memory invocation context only, without writing or consuming any
-/// oplog entry: pops the current-span pointer if it points at this span, then marks the span
+/// Finishes a span in the in-memory invocation contexts only, without writing or consuming any
+/// oplog entry: pops the current-span pointers that point at this span, then marks the span
 /// finished. The owning durable operation records the span transition separately.
 pub(crate) fn finish_span_in_memory<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     span_id: &SpanId,
 ) -> Result<(), WorkerExecutorError> {
-    finish_invocation_span_in_memory(ctx.state.invocation_state_mut(), span_id)
-}
-
-pub(crate) fn finish_invocation_span_in_memory(
-    state: &mut crate::durable_host::execution_state::InvocationExecutionState,
-    span_id: &SpanId,
-) -> Result<(), WorkerExecutorError> {
-    if &state.current_span_id == span_id {
-        let span = state.invocation_context.get(span_id).map_err(|err| {
-            WorkerExecutorError::runtime(format!(
-                "span {span_id} missing during finish_span replay: {err}"
-            ))
-        })?;
-        state.current_span_id = span
-            .parent()
-            .map(|p| p.span_id().clone())
-            .unwrap_or_else(|| state.invocation_context.root.span_id().clone());
-    }
-    let _ = state
-        .invocation_context
-        .finish_span(span_id)
-        .map_err(WorkerExecutorError::runtime);
+    ctx.state.end_owned_span(span_id);
     Ok(())
 }
