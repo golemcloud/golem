@@ -241,7 +241,7 @@ impl Default for OplogConfig {
             default_snapshotting: SnapshotPolicy::default(),
             default_snapshot_kind: SnapshotKind::RuntimeImage,
             runtime_image_links_per_full: 16,
-            runtime_images_in_flight: false,
+            runtime_images_in_flight: true,
             oplog_processor_snapshotting: SnapshotPolicy::EveryNInvocation { count: 10 },
             plugin_max_commit_count: 3,
             plugin_max_elapsed_time: Duration::from_secs(5),

@@ -57,7 +57,7 @@ use golem_test_framework::dsl::invocation_error::InvocationError;
 use golem_test_framework::dsl::invocation_session::{
     InvocationSessionResultExt, SessionOutcome, SessionTerminal,
 };
-use golem_test_framework::dsl::{AgentResult, TestDsl, within};
+use golem_test_framework::dsl::{AgentResult, StoreComponentBuilder, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
@@ -89,12 +89,33 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod sdks;
 mod tcp;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("snapshot_sqlite_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_scala")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_go")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -324,7 +345,6 @@ impl ExecutorSettings {
             resource_limits: self.resource_limits.clone(),
             ..TestExecutorOverrides::configured(move |config| {
                 config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
-                config.oplog.runtime_images_in_flight = true;
                 configure(config);
             })
         }
@@ -477,6 +497,44 @@ async fn start_limited_fixture(
     configure: fn(&mut GolemConfig),
     resource_limits: Option<Arc<dyn ResourceLimits>>,
 ) -> anyhow::Result<InFlightFixture> {
+    start_component_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        agent_type,
+        configure,
+        resource_limits,
+        |component, port| {
+            Ok(component
+                .with_env("SerialSleeper", port.clone())
+                .with_env("SerialWaiter", port.clone())
+                .with_env("OverlappingWalkers", port)
+                .grant(
+                    "SerialWaiter",
+                    [
+                        parse_polymorphic_permission("card(*) @ * : inspect : *")?,
+                        parse_polymorphic_permission("card(*) @ * : derive : *")?,
+                    ],
+                ))
+        },
+    )
+    .await
+}
+
+/// [`start_limited_fixture`] with an agent of any component. `provision` gets the component before
+/// it is stored, and the environment variable with the port of the peer.
+async fn start_component_fixture(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    component: &PrecompiledComponent,
+    agent_type: &str,
+    configure: fn(&mut GolemConfig),
+    resource_limits: Option<Arc<dyn ResourceLimits>>,
+    provision: impl for<'a> FnOnce(
+        StoreComponentBuilder<'a, TestWorkerExecutor>,
+        Vec<(String, String)>,
+    ) -> anyhow::Result<StoreComponentBuilder<'a, TestWorkerExecutor>>,
+) -> anyhow::Result<InFlightFixture> {
     let requests = Requests::default();
     let counted = requests.clone();
     let slow_bodies = requests.clone();
@@ -537,20 +595,12 @@ async fn start_limited_fixture(
     };
     let executor = start_with_overrides(deps, &context, settings.overrides()).await?;
     let port = vec![("PORT".to_string(), peer.port().to_string())];
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .with_env("SerialSleeper", port.clone())
-        .with_env("SerialWaiter", port.clone())
-        .with_env("OverlappingWalkers", port)
-        .grant(
-            "SerialWaiter",
-            [
-                parse_polymorphic_permission("card(*) @ * : inspect : *")?,
-                parse_polymorphic_permission("card(*) @ * : derive : *")?,
-            ],
-        )
-        .store()
-        .await?;
+    let component = provision(
+        executor.component_dep(&context.default_environment_id, component),
+        port,
+    )?
+    .store()
+    .await?;
     let agent_id = agent_key!(agent_type, "in-flight");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -1059,7 +1109,7 @@ fn ended_timers(oplog: &[PublicOplogEntryWithIndex]) -> usize {
 
 fn is_timer(entry: &PublicOplogEntryWithIndex) -> bool {
     matches!(&entry.entry, PublicOplogEntry::Start(start)
-        if start.function_name.ends_with("wait-for"))
+        if start.function_name.ends_with("wait-for") || start.function_name.ends_with("wait-until"))
 }
 
 fn session_records(
