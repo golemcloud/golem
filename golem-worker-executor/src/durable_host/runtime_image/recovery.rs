@@ -22,21 +22,29 @@
 //! first write into the instance; a failure after it leaves the instance broken. The caller
 //! treats both as a failed load, which rejects the record, and the next start runs on a new
 //! instance. A restore that succeeds also sets the agent-wide host state that the image carries.
+//!
+//! The host-side buffers of images take executor memory beside the agent's own memory: the kept
+//! bases, the downloaded and decoded chain, and the image that a capture writes. Each part is
+//! reserved with the executor's memory admission before it is allocated. When admission gives
+//! no memory, the start keeps no bases and takes no images, a capture declines, and a restore
+//! skips the record for this start, which recovers from an earlier record or by replay.
 
-use super::agent::AgentImages;
+use super::agent::{AgentImages, restore_bytes};
 use super::codec::{
     FORMAT_VERSION, HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
     RuntimeImage,
 };
 use super::recipes;
 use crate::durable_host::DurableWorkerCtx;
+use crate::services::active_agents::{ActiveAgents, MemoryGrant};
 use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
-use crate::services::{HasOplog, HasWorker};
+use crate::services::{HasActiveAgents, HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
 use golem_common::model::agent::SnapshotKind;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::AsContextMut;
 use wasmtime::component::Instance;
@@ -80,22 +88,43 @@ pub(crate) fn recorded_binding<Ctx: WorkerCtx>(
     })
 }
 
+/// The memory admission of the executor that runs the agent of `ctx`.
+pub(crate) fn admission<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Arc<ActiveAgents<Ctx>> {
+    ctx.public_state.worker().active_agents()
+}
+
 /// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
-/// full images of an agent whose snapshots are runtime images.
-pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
+/// full images of an agent whose snapshots are runtime images. Without executor memory for the
+/// bases, the agent takes no images in this start.
+pub(crate) async fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
 ) {
     let takes_images = takes_runtime_images(store.as_context().data().durable_ctx());
-    let kept = takes_images.then(|| {
+    let mut kept = None;
+    if takes_images {
         let started = Instant::now();
-        let images = AgentImages::after_initializer(&mut store.as_context_mut(), instance);
-        tracing::debug!(
-            elapsed_us = started.elapsed().as_micros() as u64,
-            "Kept the bases of runtime images"
-        );
-        images
-    });
+        let bytes = AgentImages::initial_bytes(&mut store.as_context_mut(), instance);
+        let admission = admission(store.as_context().data().durable_ctx());
+        match admission.try_acquire(bytes).await {
+            Some(grant) => {
+                kept = Some(AgentImages::after_initializer(
+                    &mut store.as_context_mut(),
+                    instance,
+                    grant,
+                ));
+                tracing::debug!(
+                    elapsed_us = started.elapsed().as_micros() as u64,
+                    bytes,
+                    "Kept the bases of runtime images"
+                );
+            }
+            None => tracing::info!(
+                bytes,
+                "The executor has no memory for the bases of runtime images; no images in this start"
+            ),
+        }
+    }
     store
         .as_context_mut()
         .data_mut()
@@ -167,9 +196,15 @@ pub(crate) async fn restore<Ctx: WorkerCtx>(
         .runtime_images
         .take()
     else {
-        return Err(RestoreFailure::Miss(ImageMiss::Shape(
-            "the agent keeps no bases of runtime images".to_string(),
-        )));
+        // An agent that takes images keeps no bases only when the executor had no memory for
+        // them, which a later start can have.
+        let takes_images = takes_runtime_images(store.as_context().data().durable_ctx());
+        let reason = "the agent keeps no bases of runtime images in this start".to_string();
+        return Err(if takes_images {
+            RestoreFailure::Unavailable(reason)
+        } else {
+            RestoreFailure::Miss(ImageMiss::Shape(reason))
+        });
     };
     let result = restore_with(store, instance, index, &mut images).await;
     store
@@ -199,7 +234,16 @@ async fn restore_with<Ctx: WorkerCtx>(
         }
     };
     let started = Instant::now();
-    let (chain, read_parts) = read_chain(store, index, &binding, &recorded).await?;
+    let admission = admission(store.as_context().data().durable_ctx());
+    let (chain, read_parts, mut grant) =
+        read_chain(store, index, &binding, &recorded, &admission).await?;
+    let pages = restore_bytes(&chain);
+    let decoded = admission.try_acquire(pages).await.ok_or_else(|| {
+        RestoreFailure::Unavailable(format!(
+            "the executor has no memory for the {pages} bytes of the image's pages"
+        ))
+    })?;
+    grant.merge(decoded);
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
 
@@ -236,6 +280,7 @@ async fn restore_with<Ctx: WorkerCtx>(
             &chain,
             &host_reps,
             budget,
+            grant,
         )
         .await
         .map_err(RestoreFailure::Miss)?
@@ -280,14 +325,21 @@ fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: &H
     ctx.state.forward_trace_context_headers = state.forward_trace_context_headers;
 }
 
+/// The copies of a payload that exist at once while it is downloaded and decoded: the
+/// downloaded bytes, the payload bytes and the decoded image.
+const READ_COPIES: u64 = 3;
+
 /// Reads the image record at `index` and the records it is based on, back to a full image, and
-/// decodes each image against the digest and the index of its own entry.
+/// decodes each image against the digest and the index of its own entry. It reserves executor
+/// memory for the payloads that its entries record before it downloads them, and returns the
+/// part that the decoded chain keeps.
 async fn read_chain<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     index: OplogIndex,
     binding: &ImageBinding,
     recorded: &RuntimeImageBinding,
-) -> Result<(Vec<(OplogIndex, RuntimeImage)>, ReadTimes), RestoreFailure> {
+    admission: &ActiveAgents<Ctx>,
+) -> Result<(Vec<(OplogIndex, RuntimeImage)>, ReadTimes, MemoryGrant), RestoreFailure> {
     let oplog = store.as_context().data().get_public_state().oplog();
     let mut times = ReadTimes::default();
 
@@ -314,10 +366,10 @@ async fn read_chain<Ctx: WorkerCtx>(
             state:
                 SnapshotState::RuntimeImage {
                     payload,
+                    size,
                     base,
                     binding: entry_binding,
                     digest,
-                    ..
                 },
             ..
         } = entry
@@ -338,16 +390,26 @@ async fn read_chain<Ctx: WorkerCtx>(
             ))));
         }
         entries.push((at, base, digest));
-        payloads.push((at, payload));
+        payloads.push((at, payload, size));
         next = link_base;
     }
     entries.reverse();
     payloads.reverse();
     times.entries = started.elapsed();
 
+    let payload_bytes = payloads
+        .iter()
+        .fold(0u64, |total, (_, _, size)| total.saturating_add(*size));
+    let reserved = payload_bytes.saturating_mul(READ_COPIES);
+    let mut grant = admission.try_acquire(reserved).await.ok_or_else(|| {
+        RestoreFailure::Unavailable(format!(
+            "the executor has no memory for the {reserved} bytes of reading the image chain"
+        ))
+    })?;
+
     // The payloads do not depend on each other, so they are downloaded at the same time.
     let started = Instant::now();
-    let payloads = futures::future::try_join_all(payloads.into_iter().map(|(at, payload)| {
+    let payloads = futures::future::try_join_all(payloads.into_iter().map(|(at, payload, _)| {
         let oplog = &oplog;
         async move {
             oplog
@@ -382,7 +444,9 @@ async fn read_chain<Ctx: WorkerCtx>(
         chain.push((at, image));
     }
     times.parse = started.elapsed();
-    Ok((chain, times))
+    // The decoded chain keeps about the bytes of its payloads.
+    grant.shrink_to(payload_bytes);
+    Ok((chain, times, grant))
 }
 
 /// The base of an image as its oplog entry records it.

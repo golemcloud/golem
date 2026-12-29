@@ -569,12 +569,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             recovery::binding(store.data().durable_ctx()),
         ) {
             (Some(images), Some(binding)) => {
+                let admission = recovery::admission(store.data().durable_ctx());
                 images
                     .capture(
                         &mut store.as_context_mut(),
                         instance,
                         binding,
                         links_per_full,
+                        async |bytes| admission.try_acquire(bytes).await,
                     )
                     .await
             }

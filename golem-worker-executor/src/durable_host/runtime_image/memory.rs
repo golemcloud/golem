@@ -81,6 +81,42 @@ impl MemoryBase {
         }
     }
 
+    /// The bytes that [`MemoryBase::initial`] keeps for `memory`, where `knows_image` tells
+    /// whether Wasmtime can tell its data image.
+    pub fn initial_bytes(memory: &[u8], knows_image: bool) -> usize {
+        match written_pages(memory) {
+            Some(written) if knows_image => {
+                let page_count = memory.len() / PAGE;
+                written
+                    .iter()
+                    .filter(|page| (**page as usize) < page_count)
+                    .count()
+                    * PAGE
+            }
+            _ => memory.len(),
+        }
+    }
+
+    /// The bytes that this base keeps and `other` does not share with it. The data image belongs
+    /// to the module, so no base keeps it.
+    pub fn bytes_beside(&self, other: Option<&MemoryBase>) -> usize {
+        let under = match (&self.under, other.map(|other| &other.under)) {
+            (Under::Copy(bytes), Some(Under::Copy(theirs))) if Arc::ptr_eq(bytes, theirs) => 0,
+            (Under::Copy(bytes), _) => bytes.len(),
+            (Under::DataImage(_), _) => 0,
+        };
+        let pages = self
+            .pages
+            .iter()
+            .filter(|(page, bytes)| {
+                !other
+                    .and_then(|other| other.pages.get(page))
+                    .is_some_and(|theirs| Arc::ptr_eq(bytes, theirs))
+            })
+            .count();
+        under + pages * PAGE
+    }
+
     /// A base that holds a copy of every page of `memory`.
     fn copy(memory: &[u8]) -> MemoryBase {
         MemoryBase {
@@ -157,6 +193,16 @@ impl MemoryBases {
             .iter()
             .find(|(key, _)| *key == (instance, index))
             .map(|(_, base)| base)
+    }
+
+    /// The bytes that these bases keep and `other` does not share with them.
+    pub fn bytes_beside(&self, other: Option<&MemoryBases>) -> usize {
+        self.0
+            .iter()
+            .map(|((instance, index), base)| {
+                base.bytes_beside(other.and_then(|other| other.get(*instance, *index)))
+            })
+            .sum()
     }
 
     pub fn get_mut(&mut self, instance: u32, index: u32) -> Option<&mut MemoryBase> {

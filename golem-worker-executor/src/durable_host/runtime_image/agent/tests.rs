@@ -101,7 +101,12 @@ impl Agent {
     }
 
     fn images(&mut self) -> AgentImages {
-        AgentImages::after_initializer(&mut self.store.as_context_mut(), &self.instance)
+        let bytes = AgentImages::initial_bytes(&mut self.store.as_context_mut(), &self.instance);
+        AgentImages::after_initializer(
+            &mut self.store.as_context_mut(),
+            &self.instance,
+            MemoryGrant::inert(bytes),
+        )
     }
 
     async fn capture(&mut self, images: &mut AgentImages, index: u64) -> RuntimeImage {
@@ -120,6 +125,7 @@ impl Agent {
                 &self.instance,
                 binding(),
                 links_per_full,
+                async |bytes| Some(MemoryGrant::inert(bytes)),
             )
             .await
             .unwrap();
@@ -202,6 +208,7 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
             &chain,
             &HashMap::new(),
             1 << 30,
+            MemoryGrant::inert(0),
         )
         .await
         .unwrap()
@@ -293,6 +300,7 @@ async fn an_agent_that_restarts_after_each_image_still_writes_a_full_image_every
                     &chain,
                     &HashMap::new(),
                     1 << 30,
+                    MemoryGrant::inert(0),
                 )
                 .await
                 .unwrap()
@@ -327,4 +335,64 @@ async fn an_agent_that_restarts_after_each_image_still_writes_a_full_image_every
             ImageBase::Full,
         ]
     );
+}
+
+#[test]
+async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_its_base_pages() {
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, GUEST).unwrap();
+
+    let mut live = Agent::start(&engine, &component).await;
+    let mut images = live.images();
+    for page in [2, 5, 6] {
+        live.store_word(page * PAGE, page as u32).await;
+    }
+    let before = images.retained_bytes();
+
+    let declined = images
+        .capture(
+            &mut live.store.as_context_mut(),
+            &live.instance,
+            binding(),
+            2,
+            async |_| None,
+        )
+        .await;
+    assert!(declined.is_err());
+
+    let mut requested = 0;
+    let pending = images
+        .capture(
+            &mut live.store.as_context_mut(),
+            &live.instance,
+            binding(),
+            2,
+            async |bytes| {
+                requested = bytes;
+                Some(MemoryGrant::inert(bytes))
+            },
+        )
+        .await
+        .unwrap();
+    // The declined capture changed nothing, so this image is still the first full image.
+    assert_eq!(pending.image.base, ImageBase::Full);
+    let pages = pending.image.memories[0].pages.clone();
+    assert_eq!(pages, vec![2, 5, 6]);
+    let encoded: usize = pending.image.memories.iter().map(|d| d.xored.len()).sum();
+    assert!(pending.grant.bytes() <= requested);
+    assert!(pending.grant.bytes() >= (encoded + pages.len() * PAGE) as u64);
+
+    images.adopt(
+        &mut live.store.as_context_mut(),
+        &live.instance,
+        pending,
+        OplogIndex::from_u64(10),
+    );
+    assert_eq!(
+        images.retained_bytes(),
+        before + (pages.len() * PAGE) as u64
+    );
+    assert_eq!(images.retained.bytes(), images.retained_bytes());
 }
