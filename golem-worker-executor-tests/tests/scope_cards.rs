@@ -3291,15 +3291,13 @@ struct RevokedKeptRpcHandle {
     target_before: Vec<PublicOplogEntryWithIndex>,
 }
 
-/// Starts a caller that creates, calls and keeps an RPC handle to a `GolemHostApi` target, then
-/// revokes the root card of the caller and queues the revocation. The next call through the
-/// handle reaches its admission after the revocation applies.
+/// Starts a caller on the executor of `test` that creates, calls and keeps an RPC handle to a
+/// `GolemHostApi` target, then revokes the root card of the caller and queues the revocation. The
+/// next call through the handle reaches its admission after the revocation applies.
 async fn revoke_a_caller_that_keeps_an_rpc_handle(
-    deps: &WorkerExecutorTestDependencies,
-    last_unique_id: &LastUniqueId,
+    test: ScopeCardTest,
     host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<RevokedKeptRpcHandle> {
-    let test = ScopeCardTest::start(deps, last_unique_id).await?;
     let executor = &test.executor;
     let component = executor
         .component_dep(&test.context.default_environment_id, host_api_tests)
@@ -3349,8 +3347,11 @@ async fn outbound_rpc_call_denial_omits_target_details(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let revoked =
-        revoke_a_caller_that_keeps_an_rpc_handle(deps, last_unique_id, host_api_tests).await?;
+    let revoked = revoke_a_caller_that_keeps_an_rpc_handle(
+        ScopeCardTest::start(deps, last_unique_id).await?,
+        host_api_tests,
+    )
+    .await?;
     let executor = &revoked.test.executor;
 
     let result = executor
@@ -3472,8 +3473,11 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let revoked =
-        revoke_a_caller_that_keeps_an_rpc_handle(deps, last_unique_id, host_api_tests).await?;
+    let revoked = revoke_a_caller_that_keeps_an_rpc_handle(
+        ScopeCardTest::start(deps, last_unique_id).await?,
+        host_api_tests,
+    )
+    .await?;
     let executor = &revoked.test.executor;
 
     let result = executor
