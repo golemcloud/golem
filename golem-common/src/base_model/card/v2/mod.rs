@@ -56,6 +56,7 @@ macro_rules! text_codec {
 
 mod card_id;
 mod containment;
+mod creation;
 mod defaults;
 mod delivery;
 mod evaluation;
@@ -68,6 +69,7 @@ mod types;
 
 pub use card_id::*;
 pub use containment::*;
+pub use creation::*;
 pub use defaults::*;
 pub use delivery::*;
 pub use evaluation::*;
@@ -80,6 +82,8 @@ pub use types::*;
 
 #[cfg(test)]
 mod containment_tests;
+#[cfg(test)]
+mod creation_tests;
 #[cfg(test)]
 mod defaults_tests;
 #[cfg(test)]
