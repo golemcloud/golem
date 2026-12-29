@@ -364,6 +364,11 @@ pub(in crate::durable_host) struct LeftIncomplete {
 }
 
 impl LeftIncomplete {
+    /// The number of calls that a copy has.
+    pub fn len(&self) -> usize {
+        self.dropped.len() + self.image.as_ref().map_or(0, |(_, held)| held.len())
+    }
+
     /// Whether the guest dropped the call at `start`, which has no terminal. An image is taken only
     /// when it names each open call that the guest did not drop, so a call before the image that it
     /// does not name was dropped.
@@ -426,6 +431,13 @@ impl DropEventQueue {
     pub fn take_next(&mut self) -> Option<DropEvent> {
         self.receive();
         self.backlog.pop_front()
+    }
+
+    /// A bound of the number of entries in copies of [`Self::dropped_calls`] and
+    /// [`Self::left_incomplete`].
+    pub fn copied_calls(&mut self) -> usize {
+        self.receive();
+        self.backlog.len() + self.left_incomplete.len()
     }
 
     /// The queued events, which stay in the queue.

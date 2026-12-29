@@ -34,8 +34,10 @@ use super::{
     ReplayedRequestBodyDrainProgress,
 };
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
-use crate::durable_host::runtime_image::codec::Decline;
+use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_bound};
+use crate::durable_host::runtime_image::codec::{
+    Decline, EncodeError, twice_serialized, vec_bytes,
+};
 use crate::durable_host::runtime_image::recipes::{
     Declining, Plain, RECORD_ALLOWANCE, Recipe, Recorded, declined, decode, delete, fixed,
 };
@@ -74,10 +76,42 @@ struct RequestOptionsRecord {
 /// How to send the request of a response again after a restore.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub(crate) struct ResendRecord {
-    request: SerializableP3HttpClientSend,
-    injected_headers: Vec<(String, String)>,
-    recorded_status: u16,
-    recorded_request_body: OplogIndex,
+    pub(crate) request: SerializableP3HttpClientSend,
+    pub(crate) injected_headers: Vec<(String, String)>,
+    pub(crate) recorded_status: u16,
+    pub(crate) recorded_request_body: OplogIndex,
+}
+
+impl ResendRecord {
+    /// A bound of the bytes that the record holds.
+    pub(crate) fn held_bytes(&self) -> Result<usize, EncodeError> {
+        request_bytes(&self.request, &self.injected_headers)
+    }
+}
+
+/// A bound of the bytes that a [`ResendRecord`] of `request` and `injected_headers` holds. It also
+/// covers a copy of them together with the serialized form of that copy.
+fn request_bytes(
+    request: &SerializableP3HttpClientSend,
+    injected_headers: &Vec<(String, String)>,
+) -> Result<usize, EncodeError> {
+    let values: usize = request
+        .headers
+        .iter()
+        .map(|(_, values)| vec_bytes(values))
+        .sum();
+    let paths: usize = request
+        .substitutions
+        .iter()
+        .map(|substitution| vec_bytes(&substitution.path))
+        .sum();
+    let lists = vec_bytes(&request.headers)
+        + values
+        + vec_bytes(&request.substitutions)
+        + paths
+        + vec_bytes(injected_headers);
+    // The serialized form has the bytes of the strings.
+    Ok(twice_serialized(request)? + twice_serialized(injected_headers)? + lists)
 }
 
 /// The parts of a [`P3HttpSendRebuild`] that tell whether an image can hold it. They stay
@@ -90,6 +124,13 @@ pub(super) struct ResendSource {
 }
 
 impl ResendSource {
+    /// A bound of the bytes that a copy of the record takes.
+    pub(super) fn copy_bound(&self) -> Result<usize, Decline> {
+        self.record
+            .held_bytes()
+            .map_err(|error| Decline(error.to_string()))
+    }
+
     pub(super) fn of(resend: &P3HttpSendRebuild) -> Self {
         Self {
             record: ResendRecord {
@@ -161,15 +202,19 @@ struct ResponseRecord {
 }
 
 fn field_entries(map: &HeaderMap) -> FieldEntries {
-    map.iter()
-        .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
-        .collect()
+    // The iterator counts only the distinct names in its size hint.
+    let mut entries = Vec::with_capacity(map.len());
+    entries.extend(
+        map.iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec())),
+    );
+    entries
 }
 
-/// The bytes of the names and values of `map`, which [`field_entries`] copies.
+/// The bytes that [`field_entries`] of `map` holds.
 fn field_bytes(map: &HeaderMap) -> usize {
     map.iter()
-        .map(|(name, value)| name.as_str().len() + value.len())
+        .map(|(name, value)| size_of::<(String, Vec<u8>)>() + name.as_str().len() + value.len())
         .sum()
 }
 
@@ -182,6 +227,15 @@ fn header_map(entries: FieldEntries) -> Result<HeaderMap, String> {
         );
     }
     Ok(map)
+}
+
+/// A bound of the bytes of a copy of `map` that grew for one more name, which [`is_mutable`] makes.
+/// Growth doubles the capacity. The copy shares the bytes of the names and values.
+fn grown_copy_bytes(map: &HeaderMap) -> usize {
+    // A slot of a name has the name, its first value, a hash, its links and its index; a slot of a
+    // further value has the value and its links.
+    let slot = size_of::<HeaderName>() + size_of::<HeaderValue>() + 5 * size_of::<usize>();
+    (2 * (map.capacity() + 8) + map.len()) * slot
 }
 
 /// Whether `fields` accepts a mutation. The probe changes only a copy.
@@ -211,7 +265,16 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
         let response = table
             .get(&Resource::<Response>::new_borrow(rep))
             .map_err(declined)?;
-        Ok(RECORD_ALLOWANCE + 2 * field_bytes(&response.headers) as u64)
+        let mut bytes = 2 * field_bytes(&response.headers);
+        // A response without this state declines in `record`.
+        if let Some(open) = ctx.state.open_p3_http_responses.get(&rep) {
+            bytes += 2 * (open.method.len() + open.uri.len() + span_bound(ctx, &open.span.span_id));
+            if let Some(resend) = &open.resend {
+                bytes +=
+                    request_bytes(&resend.request, &resend.injected_headers).map_err(declined)?;
+            }
+        }
+        Ok(RECORD_ALLOWANCE + bytes as u64)
     }
 
     fn record<'a>(
@@ -307,7 +370,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, FieldMap, FieldsRecord> {
         name: "wasi:http/types.fields",
-        copies: |fields| field_bytes(fields),
+        copies: |_, fields| field_bytes(fields) + grown_copy_bytes(fields),
         record: |_, fields| {
             Ok(FieldsRecord {
                 entries: field_entries(fields),
@@ -373,4 +436,44 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         _type: PhantomData,
     }));
     recipes.push(Box::new(ResponseRecipe));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::oplog::payload::types::SerializableHttpMethod;
+    use test_r::test;
+
+    #[test]
+    fn the_bytes_of_fields_count_the_room_of_repeated_names() {
+        // One more than a power of two, where a list that grows has the most spare room.
+        const VALUES: usize = 2049;
+        let mut map = HeaderMap::new();
+        for _ in 0..VALUES {
+            map.append(HeaderName::from_static("x"), HeaderValue::from_static(""));
+        }
+        let entries = field_entries(&map);
+        let room = entries.capacity() * size_of::<(String, Vec<u8>)>();
+        assert!(field_bytes(&map) >= VALUES + room);
+        // Each value after the first has its own slot in a copy of the map.
+        assert!(grown_copy_bytes(&map) >= VALUES * size_of::<HeaderValue>());
+    }
+
+    #[test]
+    fn the_bytes_of_a_request_count_its_lists_and_both_copies_of_its_strings() {
+        const VALUES: usize = 1000;
+        const DATA: usize = 100_000;
+        let request = SerializableP3HttpClientSend {
+            method: SerializableHttpMethod::Get,
+            scheme: None,
+            authority: None,
+            path_with_query: Some("p".repeat(DATA)),
+            headers: vec![("x".to_string(), vec![Vec::new(); VALUES])],
+            options: None,
+            substitutions: vec![],
+        };
+        let injected = vec![(String::new(), "v".repeat(DATA)); 2];
+        let bytes = request_bytes(&request, &injected).unwrap();
+        assert!(bytes >= 2 * 3 * DATA + VALUES * size_of::<Vec<u8>>());
+    }
 }

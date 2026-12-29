@@ -1012,7 +1012,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .span_origin(&self.state.invocation_state().current_span_id)
             .map(
                 |(trace_id, _)| golem_common::model::oplog::LogTraceContext {
-                    trace_id,
+                    trace_id: trace_id.clone(),
                     span_id: self.state.invocation_state().current_span_id.clone(),
                 },
             );
@@ -1224,6 +1224,9 @@ struct PrivateDurableWorkerState {
 
     /// The database statements in flight that must not run again from their recorded request.
     pub(crate) altered_statements: crate::durable_host::rdbms::AlteredStatements,
+
+    /// Each running `derive-scope` call has a clone.
+    pub(crate) scope_derivations: Arc<()>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.

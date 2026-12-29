@@ -625,9 +625,9 @@ pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
 /// the record is the data that replay rebuilds the resource from.
 pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
     pub name: &'static str,
-    /// The bytes of the resource's data, such as a value body, that the record copies beyond
-    /// [`RECORD_ALLOWANCE`].
-    pub copies: fn(&T) -> usize,
+    /// The bytes of the data, such as a value body or the resource's spans, that the record copies
+    /// beyond [`RECORD_ALLOWANCE`].
+    pub copies: fn(&DurableWorkerCtx<Ctx>, &T) -> usize,
     pub record: fn(&DurableWorkerCtx<Ctx>, &T) -> Result<R, Decline>,
     pub recreate: fn(&mut DurableWorkerCtx<Ctx>, R) -> Result<T, String>,
 }
@@ -652,7 +652,7 @@ where
             .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
             .map_err(declined)?;
         // The record holds one copy of the data, and its payload a second.
-        Ok(RECORD_ALLOWANCE + 2 * (self.copies)(resource) as u64)
+        Ok(RECORD_ALLOWANCE + 2 * (self.copies)(ctx, resource) as u64)
     }
 
     fn record<'a>(
@@ -694,12 +694,14 @@ where
 
 /// The [`Plain::copies`] of a resource whose record copies no data beyond
 /// [`RECORD_ALLOWANCE`].
-pub(crate) fn fixed<T>(_: &T) -> usize {
+pub(crate) fn fixed<Ctx: WorkerCtx, T>(_: &DurableWorkerCtx<Ctx>, _: &T) -> usize {
     0
 }
 
+/// The bytes of `value`, in a buffer of exactly their length.
 pub(crate) fn encode<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, Decline> {
-    desert_rust::serialize_to_byte_vec(value)
+    desert_rust::serialized_size(value)
+        .and_then(|size| desert_rust::serialize(value, Vec::with_capacity(size)))
         .map_err(|error| Decline(format!("the record cannot be encoded: {error}")))
 }
 

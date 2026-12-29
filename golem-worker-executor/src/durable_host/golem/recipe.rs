@@ -32,7 +32,7 @@ use crate::durable_host::golem::v1x::{
     GetAgentsEntry, GetOplogEntry, GetOplogReader, GetPromiseResultEntry, SearchOplogEntry,
     SearchOplogReader,
 };
-use crate::durable_host::runtime_image::codec::Decline;
+use crate::durable_host::runtime_image::codec::{Decline, vec_bytes};
 use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::model::InvocationContext;
 use crate::workerctx::WorkerCtx;
@@ -41,12 +41,13 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::{
-    InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
+    AttributeValue, InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
 };
 use golem_common::model::oplog::SpanData;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, OplogIndex, OwnedAgentId, PromiseId, ScanCursor,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(BinaryCodec)]
@@ -97,7 +98,7 @@ struct InvocationContextRecord {
 }
 
 /// A span and its ancestors as the agent's invocation context holds them.
-#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
 pub(crate) struct SpanChainRecord {
     /// The span and its ancestors, the span first.
     spans: Vec<SpanData>,
@@ -106,6 +107,36 @@ pub(crate) struct SpanChainRecord {
 }
 
 impl SpanChainRecord {
+    /// The bytes that the buffers of the chain hold.
+    pub(crate) fn held_bytes(&self) -> usize {
+        fn spans_bytes(spans: &Vec<SpanData>) -> usize {
+            let nested: usize = spans
+                .iter()
+                .map(|span| match span {
+                    SpanData::ExternalSpan { .. } => 0,
+                    SpanData::LocalSpan {
+                        linked_context,
+                        attributes,
+                        ..
+                    } => {
+                        attributes_bytes(attributes)
+                            + linked_context.as_ref().map_or(0, spans_bytes)
+                    }
+                })
+                .sum();
+            vec_bytes(spans) + nested
+        }
+        let origins: usize = self
+            .held
+            .iter()
+            .map(|held| match held {
+                HeldSpan::No | HeldSpan::Yes => 0,
+                HeldSpan::WithOrigin { trace_states, .. } => strings_bytes(trace_states),
+            })
+            .sum();
+        spans_bytes(&self.spans) + vec_bytes(&self.held) + origins
+    }
+
     /// The span whose chain this is.
     pub(crate) fn span_id(&self) -> Option<&SpanId> {
         self.spans.first().map(|span| match span {
@@ -138,6 +169,13 @@ pub(crate) fn record_span<Ctx: WorkerCtx>(
     })
 }
 
+/// A bound of the bytes that [`record_span`] gives for the span `span_id`.
+pub(crate) fn span_bound<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>, span_id: &SpanId) -> usize {
+    contexts(ctx)
+        .find_map(|context| Some(chain_bound(context, &context.get(span_id).ok()?)))
+        .unwrap_or(0)
+}
+
 /// The invocation contexts of the Store, the one of the invocation that the loop runs first.
 fn contexts<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
@@ -145,6 +183,73 @@ fn contexts<Ctx: WorkerCtx>(
     std::iter::once(ctx.state.loop_invocation_state())
         .chain(ctx.state.invocations.entries().map(|(_, entry)| entry))
         .map(|entry| &entry.invocation_context)
+}
+
+/// The context that holds `span` itself, or else the one of the loop.
+fn context_of<'a, Ctx: WorkerCtx>(
+    ctx: &'a DurableWorkerCtx<Ctx>,
+    span: &Arc<InvocationContextSpan>,
+) -> &'a InvocationContext {
+    contexts(ctx)
+        .find(|context| {
+            context
+                .get(span.span_id())
+                .is_ok_and(|held| Arc::ptr_eq(&held, span))
+        })
+        .unwrap_or(&ctx.state.loop_invocation_state().invocation_context)
+}
+
+/// A bound of the memory of `attributes`. A node of a `BTreeMap` has room for 11 entries, and each
+/// node except the root is at least a third full.
+fn attributes_bytes(attributes: &BTreeMap<String, AttributeValue>) -> usize {
+    if attributes.is_empty() {
+        return 0;
+    }
+    let data: usize = attributes
+        .iter()
+        .map(|(key, AttributeValue::String(value))| key.capacity() + value.capacity())
+        .sum();
+    let entry = size_of::<(String, AttributeValue)>() + size_of::<usize>();
+    (3 * attributes.len() + 11) * entry + data
+}
+
+fn strings_bytes(strings: &Vec<String>) -> usize {
+    vec_bytes(strings) + strings.iter().map(String::capacity).sum::<usize>()
+}
+
+/// A bound of the bytes that [`record_chain`] gives, found without a copy of the chain. A chain
+/// repeats the data of the ancestors that it shares with other chains.
+pub(crate) fn chain_bound(context: &InvocationContext, span: &Arc<InvocationContextSpan>) -> usize {
+    /// `beside` gives the bytes that a span takes beside its `SpanData`.
+    fn spans_bound(
+        span: &Arc<InvocationContextSpan>,
+        beside: &dyn Fn(&InvocationContextSpan) -> usize,
+    ) -> usize {
+        // A `Vec` that grows by pushes has room for four elements, or for twice its length.
+        let mut bytes = 4 * size_of::<SpanData>();
+        let mut next = Some(span.clone());
+        while let Some(span) = next {
+            bytes += 2 * size_of::<SpanData>() + beside(&span);
+            next = match &*span {
+                InvocationContextSpan::ExternalParent { .. } => None,
+                InvocationContextSpan::Local { state, .. } => {
+                    let state = state.read().unwrap();
+                    bytes += attributes_bytes(&state.attributes);
+                    if let Some(linked) = &state.linked_context {
+                        bytes += spans_bound(linked, &|_| 0);
+                    }
+                    state.parent.clone()
+                }
+            };
+        }
+        bytes
+    }
+    spans_bound(span, &|span| {
+        let origin = context
+            .span_origin(span.span_id())
+            .map_or(0, |(_, trace_states)| strings_bytes(trace_states));
+        2 * size_of::<HeldSpan>() + origin
+    })
 }
 
 pub(crate) fn record_chain(
@@ -155,13 +260,15 @@ pub(crate) fn record_chain(
     let held = chain
         .iter()
         .map(|span| match context.spans.get(span.span_id()) {
-            Some(held) if Arc::ptr_eq(held, span) => match context.span_origin(span.span_id()) {
-                Some((trace_id, trace_states)) => HeldSpan::WithOrigin {
-                    trace_id,
-                    trace_states,
-                },
-                None => HeldSpan::Yes,
-            },
+            Some(held) if Arc::ptr_eq(held, span) => {
+                match context.span_origin(span.span_id()).cloned() {
+                    Some((trace_id, trace_states)) => HeldSpan::WithOrigin {
+                        trace_id,
+                        trace_states,
+                    },
+                    None => HeldSpan::Yes,
+                }
+            }
             _ => HeldSpan::No,
         })
         .collect();
@@ -398,7 +505,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, SpanEntry, SpanRecord> {
         name: "golem:api/span",
-        copies: fixed,
+        copies: |ctx, entry| {
+            if entry.finished {
+                0
+            } else {
+                span_bound(ctx, &entry.span_id)
+            }
+        },
         record: |ctx, entry| {
             Ok(SpanRecord {
                 span_id: entry.span_id.clone(),
@@ -428,20 +541,11 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         InvocationContextRecord,
     > {
         name: "golem:api/invocation-context",
-        copies: fixed,
+        copies: |ctx, entry| chain_bound(context_of(ctx, &entry.span), &entry.span),
         record: |ctx, entry| {
             Ok(InvocationContextRecord {
                 trace_id: TraceId::from_string(&entry.trace_id).map_err(Decline)?,
-                chain: record_chain(
-                    contexts(ctx)
-                        .find(|context| {
-                            context
-                                .get(entry.span.span_id())
-                                .is_ok_and(|held| Arc::ptr_eq(&held, &entry.span))
-                        })
-                        .unwrap_or(&ctx.state.loop_invocation_state().invocation_context),
-                    &entry.span,
-                ),
+                chain: record_chain(context_of(ctx, &entry.span), &entry.span),
             })
         },
         recreate: |ctx, record| {
@@ -451,4 +555,42 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             })
         },
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn the_bound_of_a_chain_covers_its_record_and_the_repeated_ancestors() {
+        const DATA: usize = 10_000;
+        let mut context = InvocationContext::new(None);
+        context.trace_states = vec!["state".repeat(20); 5];
+        let root = context.root.clone();
+        root.set_attribute("data".to_string(), AttributeValue::String("x".repeat(DATA)));
+        let linked = InvocationContextSpan::local().build();
+        linked.set_attribute("link".to_string(), AttributeValue::String("y".repeat(DATA)));
+        let mut current = root.span_id().clone();
+        for depth in 0..20 {
+            let span = context.start_span(&current, None).unwrap();
+            for name in 0..depth {
+                span.set_attribute(format!("{name}"), AttributeValue::String(String::new()));
+            }
+            if depth == 10 {
+                span.add_link(linked.clone());
+            }
+            current = span.span_id().clone();
+        }
+        let mut total = 0;
+        for span in context.spans.values() {
+            let held = record_chain(&context, span).held_bytes();
+            let bound = chain_bound(&context, span);
+            assert!(held <= bound, "{held} > {bound}");
+            assert!(bound < 6 * held, "{bound} is far above {held}");
+            total += bound;
+        }
+        // Each of the 21 chains has the data of the root, and the last 10 have the linked data.
+        assert!(total >= 31 * DATA);
+    }
 }

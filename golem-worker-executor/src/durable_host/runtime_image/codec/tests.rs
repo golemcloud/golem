@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::retry_policy::{Predicate, RetryPolicy};
+use golem_common::model::oplog::payload::types::{
+    SerializableHttpMethod, SerializableP3HttpClientSend,
+};
+use golem_common::model::retry_policy::{Predicate, PredicateValue, RetryPolicy};
 use std::time::Duration;
 use test_r::test;
 use uuid::Uuid;
@@ -916,4 +919,137 @@ fn the_held_bytes_count_the_unread_stream_data_once() {
         // The length of the data takes a few bytes too.
         assert!((MORE - 16..MORE + 16).contains(&more), "{more}");
     }
+}
+
+#[test]
+fn the_held_bytes_count_the_room_of_records_without_optional_parts() {
+    let mut image = populated();
+    let before = image.held_bytes().unwrap();
+    let mut ended = image.store().bodies[0].clone();
+    ended.send = None;
+    ended.delivered = vec![];
+    ended.buffered = vec![];
+    let bodies = vec![ended; 1000];
+    let room = bodies.capacity() * std::mem::size_of::<ResponseBodyImage>();
+    image.store_mut().bodies.extend(bodies);
+    assert!(image.held_bytes().unwrap() >= before + room);
+
+    let before = image.held_bytes().unwrap();
+    image.open_entries.calls.reserve_exact(1000);
+    // The `Snapshot` entry has a copy of the open entries.
+    assert!(image.held_bytes().unwrap() >= before + 2 * 1000 * std::mem::size_of::<OplogIndex>());
+}
+
+#[test]
+fn the_recorded_bound_counts_the_room_of_each_list() {
+    /// Adds spare room without elements, and gives its bytes.
+    fn grow<T>(values: &mut Vec<T>) -> usize {
+        let before = values.capacity();
+        values.reserve_exact(values.len() + 1000);
+        (values.capacity() - before) * std::mem::size_of::<T>()
+    }
+    fn recorded_bound(image: &RuntimeImage) -> usize {
+        let bytes = image.to_bytes().unwrap();
+        RuntimeImage::decoded_bound(&bytes, &RuntimeImage::digest(&bytes)).unwrap() as usize
+    }
+    type Grow = fn(&mut RuntimeImage) -> usize;
+    let lists: [(&str, Grow); 13] = [
+        ("stores", |image| grow(&mut image.stores)),
+        ("host_resources", |image| {
+            grow(&mut image.store_mut().host_resources)
+        }),
+        ("guest_tasks.tasks", |image| {
+            grow(&mut image.store_mut().guest_tasks.tasks)
+        }),
+        ("guest_tasks.sets", |image| {
+            grow(&mut image.store_mut().guest_tasks.sets)
+        }),
+        ("guest_tasks.calls", |image| {
+            grow(&mut image.store_mut().guest_tasks.calls)
+        }),
+        ("guest_tasks.streams", |image| {
+            grow(&mut image.store_mut().guest_tasks.streams)
+        }),
+        ("guest_tasks.host_ends", |image| {
+            grow(&mut image.store_mut().guest_tasks.host_ends)
+        }),
+        ("invocations", |image| {
+            grow(&mut image.store_mut().invocations)
+        }),
+        ("bodies", |image| grow(&mut image.store_mut().bodies)),
+        ("transmissions", |image| {
+            grow(&mut image.store_mut().transmissions)
+        }),
+        ("inputs", |image| grow(&mut image.store_mut().inputs)),
+        ("outputs", |image| grow(&mut image.store_mut().outputs)),
+        ("tcp_streams", |image| {
+            grow(&mut image.store_mut().tcp_streams)
+        }),
+    ];
+    let before = recorded_bound(&populated());
+    for (name, grow) in lists {
+        let mut image = populated();
+        let room = grow(&mut image);
+        assert!(room > 0, "{name}");
+        assert!(recorded_bound(&image) >= before + room, "{name}");
+    }
+}
+
+#[test]
+fn the_held_and_restored_bytes_count_the_nodes_of_retry_policies() {
+    const NODES: usize = 1000;
+    let wide = Predicate::PropIn {
+        property: "p".to_string(),
+        values: vec![PredicateValue::Boolean(true); NODES],
+    };
+    let deep = (0..NODES).fold(Predicate::True, |inner, _| Predicate::Not(Box::new(inner)));
+    for (predicate, node) in [
+        (wide, std::mem::size_of::<PredicateValue>()),
+        (deep, std::mem::size_of::<Predicate>()),
+    ] {
+        for of_task in [true, false] {
+            let mut image = populated();
+            let held = image.held_bytes().unwrap();
+            let restored = image.store().restored_bytes().unwrap();
+            let store = image.store_mut();
+            let scope = if of_task {
+                &mut store.guest_tasks.tasks[0].retry_scopes[0]
+            } else {
+                &mut store.invocations[0].trap_retry_scopes[0]
+            };
+            scope.policy.predicate = predicate.clone();
+            assert!(image.held_bytes().unwrap() >= held + NODES * node);
+            assert!(image.store().restored_bytes().unwrap() >= restored + NODES * node);
+        }
+    }
+}
+
+#[test]
+fn the_restored_bytes_count_both_copies_of_the_request_of_a_body() {
+    const VALUES: usize = 1000;
+    let mut image = populated();
+    let before = image.store().restored_bytes().unwrap();
+    image.store_mut().bodies[0].send = Some(BodySendImage {
+        span: SpanChainRecord::default(),
+        persisted: true,
+        send_start_index: OplogIndex::from_u64(22),
+        method: "GET".to_string(),
+        uri: "http://localhost/".to_string(),
+        resend: ResendRecord {
+            request: SerializableP3HttpClientSend {
+                method: SerializableHttpMethod::Get,
+                scheme: None,
+                authority: None,
+                path_with_query: None,
+                headers: vec![("x".to_string(), vec![vec![b'v']; VALUES])],
+                options: None,
+                substitutions: vec![],
+            },
+            injected_headers: vec![],
+            recorded_status: 200,
+            recorded_request_body: OplogIndex::from_u64(22),
+        },
+    });
+    let request = VALUES * (std::mem::size_of::<Vec<u8>>() + 1);
+    assert!(image.store().restored_bytes().unwrap() >= before + 2 * request);
 }

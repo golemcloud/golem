@@ -72,6 +72,11 @@ impl ImportOrdinals {
         })))
     }
 
+    /// The number of anchors with an ordinal.
+    pub(crate) fn anchor_count(&self) -> usize {
+        self.0.lock().unwrap().next.len()
+    }
+
     /// The next ordinal under each anchor, by anchor.
     pub(crate) fn next_ordinals(&self) -> Vec<(OplogIndex, u64)> {
         let ordinals = self.0.lock().unwrap();

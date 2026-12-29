@@ -977,37 +977,41 @@ impl<U: Send + 'static, Ctx: WorkerCtx> permissions_derive::HostWithStore<U>
     ) -> anyhow::Result<Result<Resource<PermissionCardHandleRep>, permissions_types::PermissionError>>
     {
         let call_invocation_id = access_invocation_id(accessor, accessor.getter())?;
-        let (handles, call, ordinal, reservation) = with_import_access(accessor, |mut access| {
-            let ctx = access.get();
-            DurabilityHost::observe_function_call(
-                ctx,
-                "golem::permissions::derive",
-                "derive-scope",
-            );
-            let handles = parents
-                .iter()
-                .map(|parent| ScopeParentHandle::capture(ctx, parent))
-                .collect::<Vec<_>>();
-            let ordinal = ctx.state.invocation_state().scope_card_mint_ordinal;
-            let reserved = ordinal.checked_add(1).map(|next| {
-                ctx.state.invocation_state_mut().scope_card_mint_ordinal = next;
-                ordinal
-            });
-            let call = DerivationCall::capture(ctx, call_invocation_id);
-            let reservation = call
-                .invocation_key
-                .filter(|key| ctx.state.attributed_to_open_invocation(*key))
-                .map(|_| {
-                    let root_card_ids = handles
-                        .iter()
-                        .flat_map(ScopeParentHandle::root_card_ids)
-                        .collect();
-                    ctx.state
-                        .authority_mut()
-                        .reserve_scope_handle(root_card_ids)
+        let (_running, handles, call, ordinal, reservation) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                // No image is taken until the result is ready. From then until the guest has it, Wasmtime
+                // has queued work, and refuses the capture for that.
+                let running = ctx.state.scope_derivations.clone();
+                DurabilityHost::observe_function_call(
+                    ctx,
+                    "golem::permissions::derive",
+                    "derive-scope",
+                );
+                let handles = parents
+                    .iter()
+                    .map(|parent| ScopeParentHandle::capture(ctx, parent))
+                    .collect::<Vec<_>>();
+                let ordinal = ctx.state.invocation_state().scope_card_mint_ordinal;
+                let reserved = ordinal.checked_add(1).map(|next| {
+                    ctx.state.invocation_state_mut().scope_card_mint_ordinal = next;
+                    ordinal
                 });
-            (handles, call, reserved, reservation)
-        });
+                let call = DerivationCall::capture(ctx, call_invocation_id);
+                let reservation = call
+                    .invocation_key
+                    .filter(|key| ctx.state.attributed_to_open_invocation(*key))
+                    .map(|_| {
+                        let root_card_ids = handles
+                            .iter()
+                            .flat_map(ScopeParentHandle::root_card_ids)
+                            .collect();
+                        ctx.state
+                            .authority_mut()
+                            .reserve_scope_handle(root_card_ids)
+                    });
+                (running, handles, call, reserved, reservation)
+            });
         let (result, delivery) = retained_access(
             accessor,
             "permission scope-card derivation",

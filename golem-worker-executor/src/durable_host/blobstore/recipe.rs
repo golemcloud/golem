@@ -57,13 +57,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, IncomingValueEntry, Vec<u8>> {
         name: "wasi:blobstore/incoming-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| body_len(&entry.body),
         record: |_, entry| read(&entry.body),
         recreate: |_, body| Ok(IncomingValueEntry::new(body, None)),
     }));
     recipes.push(Box::new(Plain::<Ctx, OutgoingValueEntry, Vec<u8>> {
         name: "wasi:blobstore/outgoing-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| body_len(&entry.body),
         record: |_, entry| read(&entry.body),
         recreate: |_, body| {
             let entry = OutgoingValueEntry::new();

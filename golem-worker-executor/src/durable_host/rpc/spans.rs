@@ -78,6 +78,7 @@ pub fn embedded_invocation_span_builder<Ctx: WorkerCtx>(
         .invocation_state()
         .invocation_context
         .span_origin(connection_span_id)
+        .cloned()
         .ok_or_else(|| WorkerExecutorError::runtime("RPC connection span has no trace origin"))?;
     let trace_id = ctx
         .state

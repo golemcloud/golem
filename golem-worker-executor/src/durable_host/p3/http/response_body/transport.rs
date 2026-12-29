@@ -109,6 +109,11 @@ impl DeliveredBody {
             + self.current_bytes
     }
 
+    /// A bound of the length of [`Self::segments`].
+    pub(in crate::durable_host::p3::http) fn segment_count(&self) -> usize {
+        self.restored.len() + 1
+    }
+
     /// All received bytes in their order, as finished segments.
     pub(in crate::durable_host::p3::http) fn segments(&self) -> Vec<BodySegment> {
         let mut segments = self.restored.clone();

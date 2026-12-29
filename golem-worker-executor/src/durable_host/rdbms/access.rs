@@ -94,6 +94,10 @@ impl<K: Ord + Copy> Names<K> {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
     pub(crate) fn all(&self) -> BTreeSet<K> {
         self.0.lock().unwrap().clone()
     }

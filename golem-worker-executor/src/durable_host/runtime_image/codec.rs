@@ -96,6 +96,13 @@ const POLICY_NODE_BYTES: usize = 128;
 /// The bytes that one entry of a `BTreeMap` holds beside its key and value.
 const MAP_ENTRY_BYTES: usize = 64;
 
+/// A bound of the bytes that the trees and strings of `policy` hold in memory.
+pub(crate) fn policy_bytes(policy: &NamedRetryPolicy) -> Result<usize, EncodeError> {
+    desert_rust::serialized_size(policy)
+        .map(|size| size * POLICY_NODE_BYTES)
+        .map_err(|error| EncodeError(error.to_string()))
+}
+
 /// A bound of the bytes that `mutations`, the retry policy overlay of an agent, holds in memory.
 pub fn retry_policy_mutation_bytes(
     mutations: &BTreeMap<String, Option<NamedRetryPolicy>>,
@@ -103,11 +110,7 @@ pub fn retry_policy_mutation_bytes(
     let mut bytes = 0;
     for (name, policy) in mutations {
         let tree = match policy {
-            Some(policy) => {
-                desert_rust::serialized_size(policy)
-                    .map_err(|error| EncodeError(error.to_string()))?
-                    * POLICY_NODE_BYTES
-            }
+            Some(policy) => policy_bytes(policy)?,
             None => 0,
         };
         bytes += MAP_ENTRY_BYTES
@@ -848,11 +851,29 @@ pub struct StoreImage {
     pub tcp_streams: Vec<TcpStreamImage>,
 }
 
+/// The bytes of the buffer of `values`, without what its elements hold.
+pub(crate) fn vec_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * std::mem::size_of::<T>()
+}
+
+/// The buffer of `records`, and twice their serialized length for what they hold.
+fn records_bytes<T: BinarySerializer>(records: &Vec<T>) -> Result<usize, EncodeError> {
+    Ok(vec_bytes(records) + twice_serialized(records)?)
+}
+
 /// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
-fn twice_serialized<T: BinarySerializer>(value: &T) -> Result<usize, EncodeError> {
+pub(crate) fn twice_serialized<T: BinarySerializer>(value: &T) -> Result<usize, EncodeError> {
     desert_rust::serialized_size(value)
         .map(|size| 2 * size)
         .map_err(|error| EncodeError(error.to_string()))
+}
+
+fn retry_scopes_bytes(scopes: &Vec<RetryScopeImage>) -> Result<usize, EncodeError> {
+    let mut bytes = vec_bytes(scopes);
+    for scope in scopes {
+        bytes += policy_bytes(&scope.policy)?;
+    }
+    Ok(bytes)
 }
 
 impl StoreImage {
@@ -863,9 +884,64 @@ impl StoreImage {
         bodies.chain(streams).sum()
     }
 
-    /// The bytes that the buffers of the Store hold, by their capacity. The parts of the work in
-    /// flight are counted as twice their serialized length, except the unread stream data, which
-    /// is one buffer.
+    /// The bytes that a restore copies out of the image while it exists: the unread stream data,
+    /// the guest tasks for Wasmtime, the state of the invocations, and the records of the open
+    /// streams. A response body has two copies of its request: its task resends it, and the next
+    /// capture records it.
+    pub fn restored_bytes(&self) -> Result<usize, EncodeError> {
+        let mut bytes = self.unread_bytes() + self.task_bytes()? + self.stream_bytes()?;
+        for send in self.bodies.iter().filter_map(|body| body.send.as_ref()) {
+            bytes += send.resend.held_bytes()?;
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes that the records of the open streams hold, without the unread stream data.
+    fn stream_bytes(&self) -> Result<usize, EncodeError> {
+        let mut bytes = records_bytes(&self.bodies)?
+            + records_bytes(&self.transmissions)?
+            + records_bytes(&self.inputs)?
+            + records_bytes(&self.outputs)?
+            + records_bytes(&self.tcp_streams)?;
+        for body in &self.bodies {
+            bytes += vec_bytes(&body.delivered);
+            if let Some(send) = &body.send {
+                bytes += send.span.held_bytes() + send.resend.held_bytes()?;
+            }
+        }
+        // They are in their serialized length twice.
+        Ok(bytes - 2 * self.unread_bytes())
+    }
+
+    /// The bytes that the guest tasks and their invocations hold.
+    fn task_bytes(&self) -> Result<usize, EncodeError> {
+        let guest = &self.guest_tasks;
+        let mut nested = 0;
+        for invocation in &self.invocations {
+            let chains = invocation.spans.iter().map(SpanChainRecord::held_bytes);
+            nested += vec_bytes(&invocation.spans)
+                + chains.sum::<usize>()
+                + vec_bytes(&invocation.import_ordinals)
+                + vec_bytes(&invocation.tool_attempt_ordinals)
+                + retry_scopes_bytes(&invocation.trap_retry_scopes)?;
+        }
+        for task in &guest.tasks {
+            nested += vec_bytes(&task.context_slots) + retry_scopes_bytes(&task.retry_scopes)?;
+        }
+        for call in &guest.calls {
+            nested += vec_bytes(&call.lends);
+        }
+        Ok(records_bytes(&guest.tasks)?
+            + records_bytes(&guest.sets)?
+            + records_bytes(&guest.calls)?
+            + records_bytes(&guest.streams)?
+            + records_bytes(&guest.host_ends)?
+            + records_bytes(&self.invocations)?
+            + nested)
+    }
+
+    /// The bytes that the buffers of the Store hold, by their capacity. The strings of the records
+    /// of the work in flight are counted as twice the serialized length of the records.
     fn held_bytes(&self) -> Result<usize, EncodeError> {
         use std::mem::size_of;
         let capacity = |len: usize, element: usize| len * element;
@@ -903,14 +979,7 @@ impl StoreImage {
                     + capacity(record.depends.capacity(), size_of::<u32>())
             })
             .sum();
-        let in_flight = twice_serialized(&self.guest_tasks)?
-            + twice_serialized(&self.invocations)?
-            + twice_serialized(&self.bodies)?
-            + twice_serialized(&self.transmissions)?
-            + twice_serialized(&self.inputs)?
-            + twice_serialized(&self.outputs)?
-            + twice_serialized(&self.tcp_streams)?
-            - self.unread_bytes();
+        let in_flight = self.task_bytes()? + self.stream_bytes()? + self.unread_bytes();
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
             + capacity(self.globals.capacity(), size_of::<GlobalImage>())
@@ -959,9 +1028,13 @@ impl RuntimeImage {
     }
 
     /// The bytes that the buffers of the image hold, by their capacity. The host state is counted
-    /// by [`retry_policy_mutation_bytes`].
+    /// by [`retry_policy_mutation_bytes`], and the open entries twice, because the `Snapshot` entry
+    /// has a copy.
     pub fn held_bytes(&self) -> Result<usize, EncodeError> {
-        let mut held = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
+        let open = &self.open_entries;
+        let mut held = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?
+            + 2 * (vec_bytes(&open.invocations) + vec_bytes(&open.calls))
+            + vec_bytes(&self.stores);
         for store in &self.stores {
             held += store.held_bytes()?;
         }

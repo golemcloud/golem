@@ -24,6 +24,7 @@ use super::codec::{
     Decline, DroppedSegments, FuncRef, GcHeapImage, GlobalImage, GlobalValue, HandleSlot,
     InstanceHandles, TableImage, TypeKey,
 };
+use super::suspended;
 use std::collections::HashMap;
 use wasmtime::component::{Instance, TaskGroupId};
 use wasmtime::snapshot::{
@@ -64,7 +65,7 @@ const STATE_ALLOWANCE: usize = 4 << 20;
 
 /// A bound of the executor memory that [`capture`] copies from `instance`, read before the copy:
 /// the GC heap, which is at most `gc_heap_capacity` bytes, the entries of every table, the
-/// globals, and [`STATE_ALLOWANCE`] for the rest.
+/// globals, the guest tasks with what they wait for, and [`STATE_ALLOWANCE`] for the rest.
 pub fn copy_bound<T: Send>(
     store: &mut StoreContextMut<'_, T>,
     instance: &Instance,
@@ -78,9 +79,14 @@ pub fn copy_bound<T: Send>(
         }
         globals += core.snapshot_globals(&mut *store).len();
     }
+    // Each task, waitable set, host call and end of a stream or future has an entry of its own.
+    let suspended_entries = store
+        .concurrent_resource_table()
+        .map_or(0, |table| table.iter_mut().count());
     gc_heap_capacity
         + table_entries * std::mem::size_of::<Option<FuncRef>>()
         + globals * std::mem::size_of::<GlobalImage>()
+        + suspended_entries * suspended::SUSPENDED_ENTRY_BYTES
         + STATE_ALLOWANCE
 }
 
@@ -118,6 +124,7 @@ impl CapturedState {
             + handles
             + self.handles.capacity() * size_of::<InstanceHandles>()
             + self.host_handles.capacity() * size_of::<HandleInfo>()
+            + suspended::suspended_bytes(&self.guest_tasks, &self.guest_locals)
     }
 }
 
