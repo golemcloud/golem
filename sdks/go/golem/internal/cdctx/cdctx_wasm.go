@@ -22,7 +22,7 @@
 // hook whenever the goroutine about to run has a different context than the
 // one installed, and the hook exchanges the host slot. Each party that is not
 // installed holds the snapshot of its context: a goroutine in its Context, and
-// every goroutine outside an operation (the root) in rootSaved.
+// every goroutine outside an operation in its component task's root slot.
 package cdctx
 
 import (
@@ -77,15 +77,13 @@ type Operation struct {
 	done chan struct{}
 }
 
-var rootSaved = none
-
 func init() {
 	setHooks(switchContext, created, exited)
 }
 
 func slot(c *Context) *int32 {
 	if c == nil || c.dead {
-		return &rootSaved
+		return witAsync.CustomContextRoot()
 	}
 	return &c.saved
 }
@@ -164,7 +162,7 @@ type Scope struct {
 func Begin() *Scope {
 	c := (*Context)(getContext())
 	if c == nil {
-		rootSaved = exchangeImport(0, 0)
+		*witAsync.CustomContextRoot() = exchangeImport(0, 0)
 		c = &Context{saved: none}
 		setContext(unsafe.Pointer(c))
 	}

@@ -52,8 +52,17 @@ const (
 type unit struct{}
 
 type taskState struct {
-	channel     chan unit
-	waitableSet uint32
+	channel      chan unit
+	waitableSet  uint32
+	owner        unsafe.Pointer
+	wakeReader   uint32
+	wakeWriter   uint32
+	wakeReading  bool
+	wakeSignaled bool
+	// A missing-result recheck is not a source of guest progress.
+	checkingResult bool
+	deferredResult bool
+	customRoot     int32
 	// waiters are the goroutines and the clock waits that wait on a waitable,
 	// by the waitable's handle. The host numbers the handles of a component
 	// instance from 1 and reuses freed numbers, so the slice is only as long as
@@ -71,34 +80,40 @@ type taskState struct {
 	waits []*clockWait
 	// spare is the slice the next walk builds waits in.
 	spare []*clockWait
-	// done records that the task's closure has returned, after which a pending
-	// Go timer no longer keeps the task alive.
-	done bool
 	// closed records that the task exited, after which a weak observation
 	// cannot start.
 	closed bool
-	// keepWeak records that a goroutine may wait for a weak observation, after
-	// which a pending one keeps the unfinished task alive.
+	// Before the result, preserve missing-result detection unless a goroutine
+	// explicitly waits for cancellation. After it, parked goroutines keep
+	// their task available for a later guest wakeup.
+	done     bool
 	keepWeak bool
 }
 
 var state *taskState = nil
+var tasks []*taskState
 
 func Run(closure func()) uint32 {
 	state = &taskState{
-		channel: make(chan unit),
+		channel:    make(chan unit),
+		customRoot: -1,
 	}
 	state.pinner.Pin(state)
+	state.owner = wasiTaskNew(unsafe.Pointer(state), signalTask)
+	tasks = append(tasks, state)
 
 	defer func() {
 		state = nil
 	}()
 
 	task := state
+	wasiTaskEnter(task.owner)
+	wasiTaskSet(task.owner)
 	go func() {
 		closure()
 		task.done = true
 	}()
+	wasiTaskSet(nil)
 
 	return callback(EVENT_NONE, 0, 0)
 }
@@ -114,6 +129,21 @@ func Callback(event0, event1, event2 uint32) uint32 {
 func wasiOnIdle(callback func() bool)
 
 func callback(event0, event1, event2 uint32) uint32 {
+	wasiTaskEnter(state.owner)
+	defer wasiTaskEnter(nil)
+	if event0 == EVENT_STREAM_READ && event1 == state.wakeReader {
+		waitableJoin(state.wakeReader, 0)
+		state.wakeReading = false
+		state.wakeSignaled = false
+		state.checkingResult = false
+		event0 = EVENT_NONE
+	} else if state.wakeReading {
+		waitableJoin(state.wakeReader, 0)
+		wakeStreamCancelRead(state.wakeReader)
+		state.wakeReading = false
+		state.wakeSignaled = false
+		state.checkingResult = false
+	}
 	yielding := state.yielding
 	if state.yielding != nil {
 		state.yielding = nil
@@ -171,7 +201,9 @@ func callback(event0, event1, event2 uint32) uint32 {
 			waitableJoin(event1, 0)
 			w := state.take(event1)
 			if w.weak != nil {
+				wasiTaskSet(state.owner)
 				w.weak.finish(event2, true)
+				wasiTaskSet(nil)
 			} else {
 				w.channel <- event2
 			}
@@ -206,7 +238,7 @@ func callback(event0, event1, event2 uint32) uint32 {
 			}
 		} else {
 			timer := timerNone
-			if !state.done {
+			if wasiTaskLive(state.owner) != 0 {
 				timer = armTimer()
 			}
 			if timer == timerDue {
@@ -215,21 +247,74 @@ func callback(event0, event1, event2 uint32) uint32 {
 				contextSet(unsafe.Pointer(state))
 				return CALLBACK_CODE_YIELD
 			}
-			if state.pending == 0 && timer == timerNone && (state.done || !state.keepWeak || !state.hasWeak()) {
+			missingResult := !state.done && timer == timerNone && (!state.keepWeak || !state.hasWeak())
+			// A sibling may remove this task's last timer after it parks.
+			state.deferredResult = !state.done && guestCanProgress()
+			missingResult = missingResult && !state.deferredResult
+			if state.pending == 0 && (wasiTaskLive(state.owner) == 0 || missingResult) {
 				state.closed = true
 				state.closeWeak()
 				cancelTimers()
+				if state.wakeReader != 0 {
+					wakeStreamDropReadable(state.wakeReader)
+					wakeStreamDropWritable(state.wakeWriter)
+				}
+				wasiTaskClose(state.owner)
+				for i, task := range tasks {
+					if task == state {
+						tasks = slices.Delete(tasks, i, i+1)
+						break
+					}
+				}
 				state.pinner.Unpin()
 				if state.waitableSet != 0 {
 					waitableSetDrop(state.waitableSet)
 				}
+				recheckMissingResults()
 				return CALLBACK_CODE_EXIT
 			}
-			if state.waitableSet == 0 {
-				panic("unreachable")
-			}
+			state.armWakeup()
+			recheckMissingResults()
 			contextSet(unsafe.Pointer(state))
 			return CALLBACK_CODE_WAIT | (state.waitableSet << 4)
+		}
+	}
+}
+
+func guestCanProgress() bool {
+	for _, task := range tasks {
+		// A real wake can precede both the runnable goroutine and the first
+		// clock wait. A recheck wake cannot satisfy a guest-channel receive.
+		if (task.wakeSignaled && !task.checkingResult) || task.pending != 0 || wasiTaskRunnable(task.owner) || (!task.done && task.keepWeak && task.hasWeak()) {
+			return true
+		}
+		// Retained host waits may outlive stopped timers. Only a current
+		// runtime deadline can still unblock guest code.
+		if wasiTaskLive(task.owner) == 0 {
+			continue
+		}
+		for i := 0; ; i++ {
+			dom, _, due, ok := wasiIdleWait(i)
+			if !ok {
+				break
+			}
+			if due != 0 && wasiTaskOwnsDomain(task.owner, dom) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recheckMissingResults() {
+	if guestCanProgress() {
+		return
+	}
+	for _, task := range tasks {
+		if task.deferredResult {
+			task.deferredResult = false
+			signalTask(unsafe.Pointer(task))
+			task.checkingResult = true
 		}
 	}
 }
@@ -300,14 +385,8 @@ func CurrentWeakOwner() WeakOwner {
 	return WeakOwner{state}
 }
 
-// KeepAlive records that a goroutine may wait for a weak observation of this
-// export. From then on, a pending observation keeps the export alive until its
-// closure returns. Without it, an export whose goroutines all block exits, and
-// the host reports that it produced no result.
-//
-// A context whose Done waits for a weak observation must call KeepAlive on
-// every Done call, not only on the first: SubtaskWaitContext undoes the effect
-// of the Done call that it makes.
+// KeepAlive permits an unfinished export to wait for a cancellation signal
+// rather than fail because its handler did not produce a result.
 func (o WeakOwner) KeepAlive() {
 	if o.task != nil {
 		o.task.keepWeak = true
@@ -448,6 +527,9 @@ func armTimer() int {
 		if !ok {
 			break
 		}
+		if !wasiTaskOwnsDomain(state.owner, dom) {
+			continue
+		}
 		armed := walk.domain(dom, due)
 		if due == 0 {
 			continue
@@ -576,9 +658,7 @@ func SubtaskWaitCancelable(status uint32, c *Cancellation) SubtaskStatus {
 // terminal status distinguishes cleanup of started calls from unconsumed inputs.
 // Only a terminal consumed by ordinary delivery reports success.
 // Cancellation returns CallCancelled, recording whether the host took inputs.
-//
-// ctx.Done must not yield: a KeepAlive that another goroutine calls meanwhile
-// would be lost.
+// ctx.Done must not yield while KeepAlive is suppressed for this strong wait.
 func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 	if status&0xF == STATUS_RETURNED {
 		return STATUS_RETURNED, nil
@@ -597,8 +677,6 @@ func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 	waitableJoin(subtask, s.waitableSet)
 	channel := make(chan uint32, 1)
 	s.await(subtask, waiter{channel: channel})
-	// The subtask itself keeps the task alive during this wait. A Done that
-	// calls KeepAlive must not keep it alive after the wait.
 	keepWeak := s.keepWeak
 	done := ctx.Done()
 	s.keepWeak = keepWeak
