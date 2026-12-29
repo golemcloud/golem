@@ -368,9 +368,15 @@ export function snapshotPolicyOf(spec: SnapshottingSpec | undefined): SnapshotPo
   return spec.policy ?? 'default';
 }
 
-/** A WIT `duration` (u64 nanoseconds). */
-function secondsToDuration(seconds: number): bigint {
-  return BigInt(Math.round(Math.max(seconds, 0) * 1e9));
+/** A WIT `duration` (u64 nanoseconds). The host bridge would wrap a longer one. */
+function secondsToDuration(option: string, seconds: number): bigint {
+  const nanos = Math.round(Math.max(seconds, 0) * 1e9);
+  if (!(nanos < 2 ** 64)) {
+    throw new RangeError(
+      `${option} must be a number of seconds below 2^64 nanoseconds, got ${seconds}`,
+    );
+  }
+  return BigInt(nanos);
 }
 
 /** Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. */
@@ -385,7 +391,8 @@ function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
     tag: 'enabled',
     val: {
       trigger: toWitTrigger(policy),
-      idleAdmissionPause: pause === undefined ? undefined : secondsToDuration(pause),
+      idleAdmissionPause:
+        pause === undefined ? undefined : secondsToDuration('idleAdmissionPauseSeconds', pause),
     },
   };
 }
@@ -393,7 +400,7 @@ function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
 function toWitTrigger(policy: Exclude<SnapshotPolicy, 'disabled'>): SnapshottingTrigger {
   if (policy === 'default') return { tag: 'default' };
   if ('periodicSeconds' in policy)
-    return { tag: 'periodic', val: secondsToDuration(policy.periodicSeconds) };
+    return { tag: 'periodic', val: secondsToDuration('periodicSeconds', policy.periodicSeconds) };
   return { tag: 'every-n-invocation', val: policy.everyNInvocations };
 }
 

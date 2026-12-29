@@ -295,6 +295,27 @@ describe("snapshotting", () => {
     }),
   )
 
+  it.effect("refuses durations that do not fit in 64-bit nanoseconds", () =>
+    Effect.gen(function* () {
+      const longest = Duration.nanos(18_446_744_073_709_551_615n)
+      const compile = (policy: Snapshot.SnapshotPolicy, idleAdmissionPause?: Duration.Input) =>
+        Snapshot.compileSnapshot("Long", Snapshot.custom({ policy, idleAdmissionPause }))
+
+      const accepted = yield* compile(Snapshot.policy.periodic(longest), longest)
+      expect(accepted.witConfig).toEqual({
+        trigger: { tag: "periodic", val: 18_446_744_073_709_551_615n },
+        idleAdmissionPause: 18_446_744_073_709_551_615n,
+      })
+
+      for (const tooLong of [Duration.nanos(18_446_744_073_709_551_616n), Duration.infinity]) {
+        const pause = yield* Effect.flip(compile(Snapshot.policy.everyN(5), tooLong))
+        expect(pause.message).toContain("'idleAdmissionPause' must be at most")
+        const period = yield* Effect.flip(compile(Snapshot.policy.periodic(tooLong)))
+        expect(period.message).toContain("'periodic' must be at most")
+      }
+    }),
+  )
+
   it.effect("agents without `snapshot` keep snapshotting=disabled (regression)", () =>
     Effect.gen(function* () {
       const NoSnapAgent = defineAgent({

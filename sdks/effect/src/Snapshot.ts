@@ -1,4 +1,4 @@
-import { Duration, Effect, Ref, Schema } from "effect"
+import { Duration, Effect, Option, Ref, Schema } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type { AgentId } from "./AgentId.js"
 import type { DatabaseSync } from "node:sqlite"
@@ -85,9 +85,23 @@ void ({
 const isFiniteInteger = (n: number): boolean => Number.isInteger(n) && Number.isFinite(n)
 
 /** `wasi:clocks/monotonic-clock.duration` = u64 nanoseconds. */
-const durationToWit = (duration: Duration.Input): bigint => {
-  const nanos = Duration.toNanosUnsafe(Duration.fromInputUnsafe(duration))
-  return nanos < 0n ? 0n : nanos
+const MAX_WIT_DURATION = 2n ** 64n - 1n
+
+// A WIT `duration` is a u64 of nanoseconds. The host bridge would wrap a longer one.
+const durationToWit = (
+  duration: Duration.Input,
+  label: string,
+): Effect.Effect<bigint, InvalidSnapshotError> => {
+  const value = Duration.fromInputUnsafe(duration)
+  const nanos = Option.getOrUndefined(Duration.toNanos(value))
+  if (nanos === undefined || nanos > MAX_WIT_DURATION) {
+    return Effect.fail(
+      new InvalidSnapshotError(
+        `${label} must be at most ${MAX_WIT_DURATION} nanoseconds (got ${Duration.format(value)})`,
+      ),
+    )
+  }
+  return Effect.succeed(nanos < 0n ? 0n : nanos)
 }
 
 const policyToWit = (
@@ -98,7 +112,9 @@ const policyToWit = (
     case "Default":
       return Effect.succeed({ tag: "default" })
     case "Periodic": {
-      return Effect.succeed({ tag: "periodic", val: durationToWit(p.duration) })
+      return durationToWit(p.duration, `${ctxLabel}: snapshot policy 'periodic'`).pipe(
+        Effect.map((val) => ({ tag: "periodic", val })),
+      )
     }
     case "EveryN": {
       if (!isFiniteInteger(p.n) || p.n < 1 || p.n > 0xffff) {
@@ -558,10 +574,13 @@ export const compileSnapshot = (
   def: SnapshotDef,
 ): Effect.Effect<CompiledSnapshot, InvalidSnapshotError> =>
   Effect.gen(function* () {
+    const label = `agent '${agentName}' snapshot`
     const witConfig: AgentCommon.SnapshottingConfig = {
-      trigger: yield* policyToWit(def.policy, `agent '${agentName}' snapshot`),
+      trigger: yield* policyToWit(def.policy, label),
       idleAdmissionPause:
-        def.idleAdmissionPause === undefined ? undefined : durationToWit(def.idleAdmissionPause),
+        def.idleAdmissionPause === undefined
+          ? undefined
+          : yield* durationToWit(def.idleAdmissionPause, `${label}: 'idleAdmissionPause'`),
     }
     if (def._tag === "AutoSnapshotDef" || def._tag === "MultipartSnapshotDef") {
       const rawDbs = def.databases ?? []

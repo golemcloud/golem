@@ -231,6 +231,43 @@ describe('agent metadata (Phase 3)', () => {
     expect(get('snapDisabled')!.snapshotting).toEqual({ tag: 'disabled' });
   });
 
+  it('refuses snapshotting durations that do not fit in 64-bit nanoseconds', () => {
+    const every5 = { everyNInvocations: 5 };
+    defineAgent({
+      name: 'longPause',
+      snapshotting: { policy: every5, idleAdmissionPauseSeconds: 18_446_744_073 },
+      id: {},
+      methods: {},
+    });
+    expect(get('longPause')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: {
+        trigger: { tag: 'every-n-invocation', val: 5 },
+        // The nearest double to 18_446_744_073 seconds in nanoseconds.
+        idleAdmissionPause: 18_446_744_072_999_999_488n,
+      },
+    });
+    for (const [name, option, spec] of [
+      [
+        'tooLongPause',
+        'idleAdmissionPauseSeconds',
+        { policy: every5, idleAdmissionPauseSeconds: 18_446_744_074 },
+      ],
+      [
+        'infinitePause',
+        'idleAdmissionPauseSeconds',
+        { policy: every5, idleAdmissionPauseSeconds: Infinity },
+      ],
+      ['tooLongPeriod', 'periodicSeconds', { periodicSeconds: 18_446_744_074 }],
+    ] as const) {
+      defineAgent({ name, snapshotting: spec, id: {}, methods: {} });
+      expect(get(name)).toBeUndefined();
+      expect(AgentTypeRegistry.getRegistrationError(name)?.join()).toContain(
+        `${option} must be a number of seconds below 2^64 nanoseconds`,
+      );
+    }
+  });
+
   it.each([
     ['Default', 'default'],
     ['Periodic', { periodicSeconds: 30 }],
