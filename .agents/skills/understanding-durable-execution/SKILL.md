@@ -4046,10 +4046,17 @@ the scope identities are host-internal. A new host call that sets agent-wide sta
 source must add a field. A
 declined capture takes no snapshot this interval. The host-side image buffers take executor memory beside the agent's
 own memory, so each part is reserved with memory admission (`ActiveAgents::try_acquire`) before
-it is allocated: the kept bases at instance creation, a bound of the encoded image and its stored
-copies (and the pages that a full image adds to the bases) before a capture encodes, and the
-payload bytes and the decoded pages before a restore reads the chain. Grants shrink to what stays
-kept (`AgentImages::settle_retained`). Without memory, the start keeps no bases and takes no
+it is allocated. Instance creation plans the kept bases with one pagemap read
+(`AgentImages::plan_initial`) and reserves what the plan copies. A capture reserves a bound of the
+state copy (the store's GC heap capacity, the table entries and a fixed allowance,
+`state::copy_bound`) before it copies the state, then a bound of the encoded pages and of the pages
+a full image adds to the bases before it encodes, and shrinks to what the image holds
+(`RuntimeImage::held_bytes`). After the host resources and host state are added,
+`PendingImage::reserve_write` reserves the exact serialized size twice: the bytes and the payload,
+then the payload and the payload store's copy, because `entry` drops the bytes before the upload.
+A restore reserves the payloads before it downloads them, keeps a grant of the decoded chain until
+it drops the chain, and reserves the decoded pages and the copy of the GC heap that it hands to
+Wasmtime (`restore_bytes`). Grants shrink to what stays kept (`AgentImages::settle_retained`). Without memory, the start keeps no bases and takes no
 images, a capture declines, and a restore makes the image unavailable for this start. A full image becomes the base of the next links
 only after its record commits; the base then copies the image's changed pages. A start that selects an
 image record reads the entry chain back to its full image (the reader accepts at most 256 entries),

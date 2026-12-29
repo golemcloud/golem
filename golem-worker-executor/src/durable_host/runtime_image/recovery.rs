@@ -104,13 +104,15 @@ pub(crate) async fn keep_initial_bases<Ctx: WorkerCtx>(
     let mut kept = None;
     if takes_images {
         let started = Instant::now();
-        let bytes = AgentImages::initial_bytes(&mut store.as_context_mut(), instance);
+        let plan = AgentImages::plan_initial(&mut store.as_context_mut(), instance);
+        let bytes = plan.bytes();
         let admission = admission(store.as_context().data().durable_ctx());
         match admission.try_acquire(bytes).await {
             Some(grant) => {
                 kept = Some(AgentImages::after_initializer(
                     &mut store.as_context_mut(),
                     instance,
+                    plan,
                     grant,
                 ));
                 tracing::debug!(
@@ -235,15 +237,18 @@ async fn restore_with<Ctx: WorkerCtx>(
     };
     let started = Instant::now();
     let admission = admission(store.as_context().data().durable_ctx());
-    let (chain, read_parts, mut grant) =
-        read_chain(store, index, &binding, &recorded, &admission).await?;
+    // The grant of the chain is declared first, so it is released only after the chain is dropped.
+    let (_chain_grant, chain, read_parts) = {
+        let (chain, read_parts, grant) =
+            read_chain(store, index, &binding, &recorded, &admission).await?;
+        (grant, chain, read_parts)
+    };
     let pages = restore_bytes(&chain);
-    let decoded = admission.try_acquire(pages).await.ok_or_else(|| {
+    let grant = admission.try_acquire(pages).await.ok_or_else(|| {
         RestoreFailure::Unavailable(format!(
             "the executor has no memory for the {pages} bytes of the image's pages"
         ))
     })?;
-    grant.merge(decoded);
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
 
@@ -331,8 +336,8 @@ const READ_COPIES: u64 = 3;
 
 /// Reads the image record at `index` and the records it is based on, back to a full image, and
 /// decodes each image against the digest and the index of its own entry. It reserves executor
-/// memory for the payloads that its entries record before it downloads them, and returns the
-/// part that the decoded chain keeps.
+/// memory for the payloads that its entries record before it downloads them, and returns a grant
+/// of what the decoded chain holds, which the caller keeps as long as the chain.
 async fn read_chain<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     index: OplogIndex,
@@ -444,8 +449,23 @@ async fn read_chain<Ctx: WorkerCtx>(
         chain.push((at, image));
     }
     times.parse = started.elapsed();
-    // The decoded chain keeps about the bytes of its payloads.
-    grant.shrink_to(payload_bytes);
+    let mut held = 0u64;
+    for (_, image) in &chain {
+        held += image
+            .held_bytes()
+            .map_err(|error| RestoreFailure::Miss(ImageMiss::Decode(error.to_string())))?
+            as u64;
+    }
+    let missing = held.saturating_sub(grant.bytes());
+    if missing > 0 {
+        let more = admission.try_acquire(missing).await.ok_or_else(|| {
+            RestoreFailure::Unavailable(format!(
+                "the executor has no memory for the {held} bytes of the decoded image chain"
+            ))
+        })?;
+        grant.merge(more);
+    }
+    grant.shrink_to(held);
     Ok((chain, times, grant))
 }
 

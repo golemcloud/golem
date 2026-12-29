@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::durable_host::runtime_image::codec::{FORMAT_VERSION, PAGE};
+use crate::durable_host::runtime_image::codec::{FORMAT_VERSION, FuncRef, PAGE};
 use golem_common::base_model::diff::Hash;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::component::ComponentRevision;
@@ -101,12 +101,37 @@ impl Agent {
     }
 
     fn images(&mut self) -> AgentImages {
-        let bytes = AgentImages::initial_bytes(&mut self.store.as_context_mut(), &self.instance);
+        let plan = AgentImages::plan_initial(&mut self.store.as_context_mut(), &self.instance);
+        let bytes = plan.bytes();
         AgentImages::after_initializer(
             &mut self.store.as_context_mut(),
             &self.instance,
+            plan,
             MemoryGrant::inert(bytes),
         )
+    }
+
+    /// Restores `chain` with a grant of exactly [`restore_bytes`], and checks that the bases
+    /// keep a grant of what they hold afterwards.
+    async fn restore(
+        &mut self,
+        images: &mut AgentImages,
+        chain: &[(OplogIndex, RuntimeImage)],
+    ) -> Restored {
+        let restored = images
+            .restore(
+                &mut self.store.as_context_mut(),
+                &self.instance,
+                chain,
+                &HashMap::new(),
+                1 << 30,
+                MemoryGrant::inert(restore_bytes(chain)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(images.retained.bytes(), images.retained_bytes());
+        restored
     }
 
     async fn capture(&mut self, images: &mut AgentImages, index: u64) -> RuntimeImage {
@@ -119,14 +144,20 @@ impl Agent {
         index: u64,
         links_per_full: u32,
     ) -> RuntimeImage {
-        let pending = images
+        let gc_heap_capacity = self.store.gc_heap_capacity();
+        let mut pending = images
             .capture(
                 &mut self.store.as_context_mut(),
                 &self.instance,
                 binding(),
                 links_per_full,
-                async |bytes| Some(MemoryGrant::inert(bytes)),
+                gc_heap_capacity,
+                |bytes| std::future::ready(Some(MemoryGrant::inert(bytes))),
             )
+            .await
+            .unwrap();
+        pending
+            .reserve_write(async |bytes| Some(MemoryGrant::inert(bytes)))
             .await
             .unwrap();
         let image = pending.image.clone();
@@ -201,19 +232,14 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
     ];
     let mut fresh = Agent::start(&engine, &component).await;
     let mut restored = fresh.images();
-    let restored_image = restored
-        .restore(
-            &mut fresh.store.as_context_mut(),
-            &fresh.instance,
-            &chain,
-            &HashMap::new(),
-            1 << 30,
-            MemoryGrant::inert(0),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let kept = restored.retained_bytes();
+    let restored_image = fresh.restore(&mut restored, &chain).await;
     assert!(restored_image.dropped.is_empty());
+    // The bases now also keep the pages of the full image, the base of the next link.
+    assert_eq!(
+        restored.retained_bytes(),
+        kept + (full_pages.len() * PAGE) as u64
+    );
     assert_eq!(fresh.load(PAGE).await, 0);
     assert_eq!(fresh.load(3 * PAGE).await, 31);
     assert_eq!(fresh.load(5 * PAGE).await, 50);
@@ -293,18 +319,7 @@ async fn an_agent_that_restarts_after_each_image_still_writes_a_full_image_every
                 agent.store_word(page * PAGE, page as u32).await;
             }
         } else {
-            images
-                .restore(
-                    &mut agent.store.as_context_mut(),
-                    &agent.instance,
-                    &chain,
-                    &HashMap::new(),
-                    1 << 30,
-                    MemoryGrant::inert(0),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+            agent.restore(&mut images, &chain).await;
         }
         agent.store_word(3 * PAGE, capture as u32).await;
         let index = OplogIndex::from_u64(10 * (capture + 1));
@@ -351,38 +366,65 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
     }
     let before = images.retained_bytes();
 
-    let declined = images
-        .capture(
-            &mut live.store.as_context_mut(),
-            &live.instance,
-            binding(),
-            2,
-            async |_| None,
-        )
-        .await;
-    assert!(declined.is_err());
+    // No memory for the copy of the state, and then none for the encoding.
+    for granted in 0..2 {
+        let mut calls = 0;
+        let declined = images
+            .capture(
+                &mut live.store.as_context_mut(),
+                &live.instance,
+                binding(),
+                2,
+                0,
+                |bytes| {
+                    calls += 1;
+                    std::future::ready((calls <= granted).then(|| MemoryGrant::inert(bytes)))
+                },
+            )
+            .await;
+        assert!(declined.is_err());
+        assert_eq!(calls, granted + 1);
+    }
 
-    let mut requested = 0;
-    let pending = images
+    let mut requested = Vec::new();
+    let mut pending = images
         .capture(
             &mut live.store.as_context_mut(),
             &live.instance,
             binding(),
             2,
-            async |bytes| {
-                requested = bytes;
-                Some(MemoryGrant::inert(bytes))
+            0,
+            |bytes| {
+                requested.push(bytes);
+                std::future::ready(Some(MemoryGrant::inert(bytes)))
             },
         )
         .await
         .unwrap();
-    // The declined capture changed nothing, so this image is still the first full image.
+    // The declined captures changed nothing, so this image is still the first full image.
     assert_eq!(pending.image.base, ImageBase::Full);
     let pages = pending.image.memories[0].pages.clone();
     assert_eq!(pages, vec![2, 5, 6]);
-    let encoded: usize = pending.image.memories.iter().map(|d| d.xored.len()).sum();
-    assert!(pending.grant.bytes() <= requested);
-    assert!(pending.grant.bytes() >= (encoded + pages.len() * PAGE) as u64);
+    // After the encoding, the grant holds what the image holds and the pages it adds to the bases.
+    let resident = (pending.image.held_bytes().unwrap() + pages.len() * PAGE) as u64;
+    assert_eq!(requested.len(), 2);
+    assert!(resident <= requested.iter().sum());
+    assert_eq!(pending.grant.bytes(), resident);
+
+    // Writing the image takes its bytes and the payload beside it.
+    let declined = pending.reserve_write(async |_| None).await;
+    assert!(declined.is_err());
+    assert_eq!(pending.grant.bytes(), resident);
+    let written = pending.image.serialized_len().unwrap();
+    assert_eq!(written, pending.image.to_bytes().unwrap().len());
+    pending
+        .reserve_write(async |bytes| Some(MemoryGrant::inert(bytes)))
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.grant.bytes(),
+        resident + (WRITTEN_COPIES * (written + PAYLOAD_PREFIX)) as u64
+    );
 
     images.adopt(
         &mut live.store.as_context_mut(),
@@ -395,4 +437,117 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
         before + (pages.len() * PAGE) as u64
     );
     assert_eq!(images.retained.bytes(), images.retained_bytes());
+}
+
+/// A guest whose state is mostly outside its memory: a large GC array and a full funcref table.
+const HEAP_GUEST: &str = r#"
+(component
+  (core module $m
+    (type $a (array (mut i8)))
+    (memory 1)
+    (global $big (mut (ref null $a)) (ref.null $a))
+    (table $tab 4096 funcref)
+    (elem declare func $f)
+    (func $f)
+    (func (export "init"))
+    (func (export "fill")
+      (global.set $big (array.new_default $a (i32.const 262144)))
+      (table.fill $tab (i32.const 0) (ref.func $f) (i32.const 4096)))
+    (func (export "len") (result i32) (array.len (ref.as_non_null (global.get $big)))))
+  (core instance $i (instantiate $m))
+  (func (export "init") (canon lift (core func $i "init")))
+  (func (export "fill") (canon lift (core func $i "fill")))
+  (func (export "len") (result u32) (canon lift (core func $i "len"))))
+"#;
+
+#[test]
+async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_tables() {
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, HEAP_GUEST).unwrap();
+
+    let mut live = Agent::start(&engine, &component).await;
+    let mut images = live.images();
+    live.call0("fill").await;
+    let gc_heap_capacity = live.store.gc_heap_capacity();
+    assert!(gc_heap_capacity >= 262144);
+
+    let mut requested = Vec::new();
+    let pending = images
+        .capture(
+            &mut live.store.as_context_mut(),
+            &live.instance,
+            binding(),
+            2,
+            gc_heap_capacity,
+            |bytes| {
+                requested.push(bytes);
+                std::future::ready(Some(MemoryGrant::inert(bytes)))
+            },
+        )
+        .await
+        .unwrap();
+    // The first reservation is made before the state is copied, and covers the copy.
+    let heap = pending.image.gc_heap.as_ref().unwrap();
+    let tables: usize = pending
+        .image
+        .tables
+        .iter()
+        .map(|table| table.entries.capacity() * std::mem::size_of::<Option<FuncRef>>())
+        .sum();
+    assert!(heap.bytes.len() >= 262144);
+    assert_eq!(tables, 4096 * std::mem::size_of::<Option<FuncRef>>());
+    assert!(requested[0] >= (heap.bytes.capacity() + tables) as u64);
+    // Admission that cannot hold the heap declines the capture at the first reservation, which
+    // comes before the state is copied.
+    let heap_len = heap.bytes.len() as u64;
+    let mut calls = 0;
+    let declined = images
+        .capture(
+            &mut live.store.as_context_mut(),
+            &live.instance,
+            binding(),
+            2,
+            gc_heap_capacity,
+            |bytes| {
+                calls += 1;
+                std::future::ready((bytes < heap_len).then(|| MemoryGrant::inert(bytes)))
+            },
+        )
+        .await;
+    assert!(declined.is_err());
+    assert_eq!(calls, 1);
+
+    let image = pending.image.clone();
+    images.adopt(
+        &mut live.store.as_context_mut(),
+        &live.instance,
+        pending,
+        OplogIndex::from_u64(10),
+    );
+    let chain = [(OplogIndex::from_u64(10), image)];
+    // A restore takes the pages and the copy of the GC heap that it hands to Wasmtime.
+    let pages: usize = chain[0]
+        .1
+        .memories
+        .iter()
+        .map(|delta| delta.pages.len())
+        .sum();
+    assert_eq!(
+        restore_bytes(&chain),
+        (2 * pages * PAGE + chain[0].1.gc_heap.as_ref().unwrap().bytes.len()) as u64
+    );
+    let mut fresh = Agent::start(&engine, &component).await;
+    let mut restored = fresh.images();
+    fresh.restore(&mut restored, &chain).await;
+    let len = fresh
+        .instance
+        .get_typed_func::<(), (u32,)>(&mut fresh.store, "len")
+        .unwrap()
+        .call_async(&mut fresh.store, ())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(len, 262144);
 }

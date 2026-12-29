@@ -62,6 +62,16 @@ pub fn serialize<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, String> {
     serialize_with_version(value, SERIALIZATION_VERSION_V3)
 }
 
+/// Serializes `value` as [`serialize`] does, into a buffer of exactly its length. It counts the
+/// length first, so it suits large values whose buffer would otherwise grow to twice their size.
+pub fn serialize_exact<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, String> {
+    let len = desert_rust::serialized_size(value)
+        .map_err(|e| format!("Failed to serialize value: {e}"))?;
+    let mut result = Vec::with_capacity(len + 1);
+    result.push(SERIALIZATION_VERSION_V3);
+    desert_rust::serialize(value, result).map_err(|e| format!("Failed to serialize value: {e}"))
+}
+
 pub fn deserialize<T: BinaryDeserializer>(bytes: &[u8]) -> Result<T, String> {
     decode(bytes).map_err(|error| error.to_string())
 }

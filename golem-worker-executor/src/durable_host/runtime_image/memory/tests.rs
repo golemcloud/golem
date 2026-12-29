@@ -66,12 +66,13 @@ async fn grow(store: &mut Store<()>, instance: &Instance) {
 }
 
 fn initial(store: &Store<()>, memory: &Memory) -> MemoryBase {
-    MemoryBase::initial(
+    let plan = InitialPlan::new(
         memory.data(store),
         memory
             .snapshot_data_image(store)
             .map_err(|error| error.to_string()),
-    )
+    );
+    MemoryBase::initial(memory.data(store), plan)
 }
 
 #[test]

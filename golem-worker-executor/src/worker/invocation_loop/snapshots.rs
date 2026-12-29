@@ -563,20 +563,25 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             return Err(CommandOutcome::Continue);
         };
         let started = std::time::Instant::now();
+        let admission = recovery::admission(store.data().durable_ctx());
         let images = store.data_mut().durable_ctx_mut().runtime_images.take();
         let result = match (
             images.as_ref(),
             recovery::binding(store.data().durable_ctx()),
         ) {
             (Some(images), Some(binding)) => {
-                let admission = recovery::admission(store.data().durable_ctx());
+                let gc_heap_capacity = store.gc_heap_capacity();
                 images
                     .capture(
                         &mut store.as_context_mut(),
                         instance,
                         binding,
                         links_per_full,
-                        async |bytes| admission.try_acquire(bytes).await,
+                        gc_heap_capacity,
+                        |bytes| {
+                            let admission = admission.clone();
+                            async move { admission.try_acquire(bytes).await }
+                        },
                     )
                     .await
             }
@@ -596,6 +601,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             pending.image.host_state = recovery::host_state(store.data().durable_ctx());
             Ok(pending)
         });
+        let result = match result {
+            Ok(mut pending) => pending
+                .reserve_write(async |bytes| admission.try_acquire(bytes).await)
+                .await
+                .map(|()| pending),
+            Err(decline) => Err(decline),
+        };
         match result {
             Ok(pending) => {
                 crate::metrics::workers::record_runtime_image_capture(match pending.image.base {
@@ -1026,8 +1038,11 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         };
         let size = bytes.len() as u64;
         let digest = RuntimeImage::digest(&bytes);
-        let serialized = golem_common::serialization::serialize(&bytes)
+        let serialized = golem_common::serialization::serialize_exact(&bytes)
             .map_err(|err| format!("Failed to serialize snapshot data: {err}"))?;
+        // The payload store copies the payload, so the bytes are dropped before the upload, as
+        // `PendingImage::reserve_write` counts.
+        drop(bytes);
         let payload = self
             .invocation
             .parent

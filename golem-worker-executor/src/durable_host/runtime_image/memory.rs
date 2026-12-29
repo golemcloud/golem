@@ -60,40 +60,57 @@ enum Under {
     Copy(Arc<[u8]>),
 }
 
-impl MemoryBase {
-    /// The base of `memory`, a live memory whose guest has not run since its instance was
+/// What [`MemoryBase::initial`] keeps of a memory. The pagemap is read once, so the bytes that
+/// the plan gives are the bytes that the base copies.
+pub struct InitialPlan {
+    byte_len: usize,
+    /// The data image and the written pages, or `None` when the base copies the whole memory.
+    image: Option<(Option<DataImage>, Vec<u32>)>,
+}
+
+impl InitialPlan {
+    /// The plan for `memory`, a live memory whose guest has not run since its instance was
     /// created except for the core initializer. `image` is the data image that Wasmtime mapped
     /// into it, `None` when it mapped none, or `Err` when Wasmtime cannot tell.
-    pub fn initial(memory: &[u8], image: Result<Option<DataImage>, String>) -> MemoryBase {
-        let (Some(written), Ok(image)) = (written_pages(memory), image) else {
+    pub fn new(memory: &[u8], image: Result<Option<DataImage>, String>) -> InitialPlan {
+        let page_count = memory.len() / PAGE;
+        let image = image.ok().and_then(|image| {
+            let written = written_pages(memory)?
+                .into_iter()
+                .filter(|page| (*page as usize) < page_count)
+                .collect();
+            Some((image, written))
+        });
+        InitialPlan {
+            byte_len: memory.len(),
+            image,
+        }
+    }
+
+    /// The bytes that the base of this plan keeps.
+    pub fn bytes(&self) -> usize {
+        match &self.image {
+            Some((_, written)) => written.len() * PAGE,
+            None => self.byte_len,
+        }
+    }
+}
+
+impl MemoryBase {
+    /// The base of `memory` that `plan` describes. The memory must not have changed since the
+    /// plan was made.
+    pub fn initial(memory: &[u8], plan: InitialPlan) -> MemoryBase {
+        let Some((image, written)) = plan.image else {
             return MemoryBase::copy(memory);
         };
-        let page_count = memory.len() / PAGE;
         let pages = written
             .into_iter()
-            .filter(|page| (*page as usize) < page_count)
             .map(|page| (page, page_of(memory, page as usize)))
             .collect();
         MemoryBase {
             byte_len: memory.len(),
             under: Under::DataImage(image),
             pages,
-        }
-    }
-
-    /// The bytes that [`MemoryBase::initial`] keeps for `memory`, where `knows_image` tells
-    /// whether Wasmtime can tell its data image.
-    pub fn initial_bytes(memory: &[u8], knows_image: bool) -> usize {
-        match written_pages(memory) {
-            Some(written) if knows_image => {
-                let page_count = memory.len() / PAGE;
-                written
-                    .iter()
-                    .filter(|page| (**page as usize) < page_count)
-                    .count()
-                    * PAGE
-            }
-            _ => memory.len(),
         }
     }
 
