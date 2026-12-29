@@ -6,12 +6,13 @@ use golem_common::base_model::deployment::DeploymentRevision;
 use golem_common::base_model::domain_registration::{Domain, DomainRegistrationCreation};
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::http_api_deployment::{
-    HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
+    HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation, HttpApiDeploymentToolOptions,
 };
 use golem_common::model::agent::{AgentMetadataDto, OwnedAgentId};
 use golem_common::model::application::Application;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::Environment;
+use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentFilter, AgentId, FilterComparator, ScanCursor};
 use golem_test_framework::config::dsl_impl::{TestUserContext, fixture_agent_secret_defaults};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
@@ -65,6 +66,7 @@ impl HttpTestContext {
             wasm_name: wasm_name.to_string(),
             package_name: package_name.to_string(),
             agents: Vec::new(),
+            tools: BTreeMap::new(),
             openapi_endpoint: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
             files: Vec::new(),
             before_component: None,
@@ -158,6 +160,7 @@ pub struct HttpTestContextBuilder {
     wasm_name: String,
     package_name: String,
     agents: Vec<(AgentTypeName, HttpApiDeploymentAgentOptions)>,
+    tools: BTreeMap<ToolName, HttpApiDeploymentToolOptions>,
     openapi_endpoint: String,
     files: Vec<(String, Vec<IFSEntry>)>,
     before_component: Option<BeforeComponent>,
@@ -166,6 +169,11 @@ pub struct HttpTestContextBuilder {
 // Three test binaries include this file, and each uses a subset of the options.
 #[allow(dead_code)]
 impl HttpTestContextBuilder {
+    pub fn tools(mut self, tools: BTreeMap<ToolName, HttpApiDeploymentToolOptions>) -> Self {
+        self.tools = tools;
+        self
+    }
+
     /// Deploys each agent type with the default HTTP options.
     pub fn agents<'a>(mut self, agent_types: impl IntoIterator<Item = &'a str>) -> Self {
         self.agents
@@ -233,6 +241,7 @@ impl HttpTestContextBuilder {
         let component = component.store().await?;
 
         let http_api_deployment_creation = HttpApiDeploymentCreation {
+            tools: self.tools,
             scheme: Default::default(),
             domain: domain.clone(),
             agents: BTreeMap::from_iter(self.agents),

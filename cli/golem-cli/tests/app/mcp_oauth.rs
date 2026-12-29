@@ -362,7 +362,7 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
     fs::write_str(ctx.cwd_path_join("src/counter_agent.rs"), indoc! {r#"
         use oauth_lookup_tool_guest_client::OauthLookupClient;
         use golem_rust::{agent_definition, agent_implementation};
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait OAuthConsumer { fn new(name: String) -> Self; async fn run(&mut self) -> String; fn status(&self) -> String; }
         struct Consumer { result: String }
         #[agent_implementation]

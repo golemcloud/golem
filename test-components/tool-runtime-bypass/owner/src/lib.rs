@@ -26,7 +26,7 @@ pub struct ToolRuntimeBypassOwnerConfig {
     pub context_secret: Secret<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolRuntimeBypassOwner {
     fn new(name: String, #[agent_config] config: Config<ToolRuntimeBypassOwnerConfig>) -> Self;
     async fn valid_transformation(&self) -> ValidationEvidence;

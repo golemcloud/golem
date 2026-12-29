@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation, description};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Update test agent V4 - always fails to load snapshot")]
 pub trait UpdateTest {
     fn new() -> Self;
@@ -27,7 +27,7 @@ impl UpdateTest for UpdateTestImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;
@@ -68,7 +68,7 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;

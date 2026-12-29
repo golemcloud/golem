@@ -49,7 +49,7 @@ Consider a durable actor vs an ephemeral one:
 
 ```rust
 // DURABLE (default) — state accumulates across calls
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait DurableCounter {
     fn new() -> Self;
     fn increment(&mut self) -> u32;
@@ -58,7 +58,7 @@ pub trait DurableCounter {
 // Call increment() three times → returns 1, 2, 3
 
 // EPHEMERAL — state resets every call
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralCounter {
     fn new() -> Self;
     fn increment(&mut self) -> u32;

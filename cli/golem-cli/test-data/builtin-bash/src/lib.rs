@@ -6,7 +6,7 @@ use golem_rust::{
     ToolError, agent_definition, agent_implementation, tool_definition, tool_implementation,
 };
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait BashOwner {
     fn new(name: String) -> Self;
     fn name(&self) -> String;
@@ -25,7 +25,7 @@ impl BashOwner for BashOwnerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait BashOnlyOwner {
     fn new(name: String) -> Self;
     fn name(&self) -> String;
@@ -44,7 +44,7 @@ impl BashOnlyOwner for BashOnlyOwnerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait DeniedFilesOwner {
     fn new(name: String) -> Self;
     fn name(&self) -> String;

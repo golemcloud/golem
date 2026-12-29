@@ -476,7 +476,7 @@ async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
             use golem_rust::agentic::spawn_local;
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait CounterAgent {
                 fn new(name: String) -> Self;
                 async fn fail_in_background(&self) -> String;
@@ -711,7 +711,7 @@ async fn invocation_cancel_awaits_the_outcome_of_a_running_invocation(_tracing: 
             use golem_rust::agentic::{Cancelled, InvocationContext};
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait CounterAgent {
                 fn new(name: String) -> Self;
                 async fn wait_for_cancel(&self, ctx: InvocationContext) -> Result<String, Cancelled>;

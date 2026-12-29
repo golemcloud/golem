@@ -80,6 +80,7 @@ mod volumes;
 // The platform TLS verifier honours SSL_CERT_FILE on Linux.
 #[cfg(target_os = "linux")]
 mod tls_endpoint;
+mod tool_http_routes;
 mod tool_metadata_conformance;
 mod tool_middleware;
 mod tool_middleware_conformance;

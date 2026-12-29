@@ -52,7 +52,11 @@ import golem.codegen.pipeline.CodegenPipeline
  */
 trait GolemAutoRegister extends ScalaJSConfigModule {
 
-  private final case class GuestArtifact(fileName: String)
+  private final case class GuestArtifact(fileName: String) {
+
+    /** The name table that `wasm-rquickjs decode-names` reads for components built from this template. */
+    def nameTableFileName: String = fileName.stripSuffix(".wasm") + ".names.json"
+  }
 
   private val AgentGuestArtifact = GuestArtifact("agent_guest.wasm")
   private val OplogProcessorGuestArtifact = GuestArtifact("oplog_processor_guest.wasm")
@@ -68,8 +72,8 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
     md.digest()
   }
 
-  private def embeddedGuestWasmBytes(artifact: GuestArtifact): Array[Byte] = {
-    val resourcePath = s"golem/wasm/${artifact.fileName}"
+  private def embeddedGuestBytes(fileName: String): Array[Byte] = {
+    val resourcePath = s"golem/wasm/$fileName"
     Option(getClass.getClassLoader.getResourceAsStream(resourcePath)) match {
       case Some(in) =>
         val bos = new ByteArrayOutputStream()
@@ -89,16 +93,23 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
     }
   }
 
+  /** Writes the guest runtime wasm and, next to it, its name table, when either is missing or out-of-date. */
   private def ensureGuestWasm(artifact: GuestArtifact, out: os.Path): (PathRef, Boolean) = {
-    val bytes       = embeddedGuestWasmBytes(artifact)
+    val wroteWasm  = ensureEmbeddedFile(artifact.fileName, out)
+    val wroteTable = ensureEmbeddedFile(artifact.nameTableFileName, out / os.up / artifact.nameTableFileName)
+    (PathRef(out), wroteWasm || wroteTable)
+  }
+
+  private def ensureEmbeddedFile(fileName: String, out: os.Path): Boolean = {
+    val bytes       = embeddedGuestBytes(fileName)
     val expectedSha = sha256(bytes)
     val currentSha  = if (os.exists(out) && os.size(out) > 0) Some(sha256(os.read.bytes(out))) else None
 
-    if (currentSha.exists(java.util.Arrays.equals(_, expectedSha))) (PathRef(out), false)
+    if (currentSha.exists(java.util.Arrays.equals(_, expectedSha))) false
     else {
       os.makeDir.all(out / os.up)
       os.write.over(out, bytes)
-      (PathRef(out), true)
+      true
     }
   }
 
@@ -150,7 +161,7 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
       val isAppManifest =
         os.exists(manifest) && os.read(manifest).linesIterator.exists(_.trim.startsWith("app:"))
       if (isAppManifest) Some(dir)
-      else if (dir == BuildCtx.workspaceRoot) None
+      else if (dir == BuildCtx.workspaceRoot || dir == os.root) None
       else findAppRoot(dir / os.up)
     }
 
@@ -160,11 +171,15 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
 
   // ─── Tasks ──────────────────────────────────────────────────────────────────
 
-  /** Ensures the base guest runtime wasm exists; writes the embedded resource if missing or out-of-date. */
+  /**
+   * Ensures the base guest runtime wasm and its name table exist next to each other; writes the embedded resources if
+   * missing or out-of-date.
+   */
   def golemEnsureAgentGuestWasm(): Command[PathRef] = Task.Command {
     val artifact = guestArtifact
     val (result, wrote) = ensureGuestWasm(artifact, golemAgentGuestWasmFile)
-    if (wrote) Task.log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${result.path}")
+    if (wrote)
+      Task.log.info(s"[golem] Wrote embedded ${artifact.fileName} and ${artifact.nameTableFileName} to ${result.path / os.up}")
     result
   }
 
@@ -172,7 +187,7 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
    * Prepares the app directory for golem-cli by ensuring the guest runtime exists and is up-to-date.
    */
   def golemPrepare(): Command[Unit] = Task.Command {
-    golemEnsureAgentGuestWasm()
+    golemEnsureAgentGuestWasm()()
     ()
   }
 
@@ -185,7 +200,7 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
    * }}}
    */
   def golemBuildComponent(component: String, outPath: String): Command[PathRef] = Task.Command {
-    golemPrepare()
+    golemPrepare()()
     Task.log.info(s"[golem] Building Scala.js bundle for $component ...")
     val report = fullLinkJS()
     val jsFile = report.dest.path / singleLinkedModule(report)

@@ -89,7 +89,7 @@ async fn test_go_generated_guest_streams_e2e() {
             pub siblings: Vec<AgentStream<StreamItem>>,
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamProvider {
             fn new(name: String) -> Self;
             async fn consume(&self, input: AgentStream<i8>) -> i32;

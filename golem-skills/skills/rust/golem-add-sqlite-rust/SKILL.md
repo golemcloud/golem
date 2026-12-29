@@ -31,7 +31,7 @@ those APIs. Build with `golem build --yes`, which targets `wasm32-wasip2`.
 use golem_rust::{agent_definition, agent_implementation};
 use rusqlite::{params, Connection};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NotesAgent {
     fn new(name: String) -> Self;
     fn add(&mut self, text: String) -> u64;
