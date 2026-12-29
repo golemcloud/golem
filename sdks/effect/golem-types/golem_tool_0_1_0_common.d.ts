@@ -27,7 +27,9 @@
  * literal side of `value-is` constraint refs) are `schema-value-tree`s
  * interpreted against the referenced type node in `tool.schema`; runtime
  * invocation inputs, results, and custom-error payloads are self-contained
- * `typed-schema-value`s.
+ * `typed-schema-value`s. A client that states the result type it expects
+ * awaits a successful result as a `schema-value-tree` without its schema
+ * (`invocation.await-tool` in `golem:agent/host`).
  * The remaining tool-specific recursion site is the command tree: a
  * flattened command hierarchy with the root at index 0 and children
  * referenced by `command-index`.

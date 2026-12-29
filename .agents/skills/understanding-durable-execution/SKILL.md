@@ -2235,7 +2235,13 @@ order and skips hints. Key kinds:
   refuses an entry that names no earlier contract. `AgentStatusRecord.tool_result_contracts` keeps each
   contract with its last use, also in reverted regions. `worker/tool_result_contracts.rs` finds or
   appends a contract by digest. Its index starts from the status and follows uncommitted appends;
-  concurrent first uses can append the same contract twice.
+  concurrent first uses can append the same contract twice. Nothing removes a contract today. A
+  retention cut must keep each contract that a kept entry names, also when the contract lies before
+  the cut, and a read of a kept contract below the retained start must succeed. The cut must commit
+  and fold the pending entries first, and then remove the dropped contracts from the status and from
+  the worker's index together. No writer may find a contract and append the entry that names it
+  while the cut does this. A status rebuild must get the kept contracts and their last uses from
+  what the cut retains.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
   `Restart`, `SimulatedCrash`, `ResumeRequested`.
