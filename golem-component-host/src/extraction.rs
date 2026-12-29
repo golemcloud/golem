@@ -714,6 +714,7 @@ fn is_secret_resource(interface_name: &str, resource_name: &str) -> bool {
                 | "golem:secrets/types@0.1.0"
                 | "golem:secrets/reveal@0.1.0"
                 | "golem:secrets/disguise@0.1.0"
+                | "golem:secrets/verify-mac@0.1.0"
                 | "golem:agent/durable-streams@2.0.0"
         )
 }

@@ -19708,6 +19708,7 @@ components:
       - scheme
       - hash
       - agents
+      - tools
       - webhooksPrefix
       - openapiEndpointPrefix
       - createdAt
@@ -19732,6 +19733,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
         webhooksPrefix:
           type: string
         openapiEndpointPrefix:
@@ -19812,11 +19817,39 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          default: {}
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
     HttpApiDeploymentScheme:
       type: string
       enum:
       - http
       - https
+    HttpApiDeploymentToolOptions:
+      type: object
+      title: HttpApiDeploymentToolOptions
+      properties:
+        securityScheme:
+          type: string
+        include:
+          type: array
+          items:
+            type: string
+        exclude:
+          type: array
+          items:
+            type: string
+        routes:
+          type: object
+          description: Code-declared route policy entries. These entries do not select routes.
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolRouteOptions'
+    HttpApiDeploymentToolRouteOptions:
+      type: object
+      title: HttpApiDeploymentToolRouteOptions
+      description: An empty route policy object. Route-level overrides are not supported.
     HttpApiDeploymentUpdate:
       type: object
       title: HttpApiDeploymentUpdate
@@ -19836,6 +19869,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
     HttpApiReadOnlyMethodBoundToNonGetVerb:
       type: object
       title: HttpApiReadOnlyMethodBoundToNonGetVerb
@@ -22233,6 +22270,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     ReadOnlyConfig:
       type: object
       title: ReadOnlyConfig

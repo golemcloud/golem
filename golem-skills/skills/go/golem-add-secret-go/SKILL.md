@@ -86,6 +86,20 @@ func init() {
 
 A `golem.Secret[T]` cannot be constructed from a plaintext: it comes from the actor's config, or from another actor. Its `String()`/`GoString()` render as `golem.Secret(redacted)`, so it stays out of logs formatted with `%v`/`%s`.
 
+## Verifying Webhook Signatures
+
+Use `.VerifyMac()` or `.MustVerifyMac()` to check an HMAC signature, such as a webhook's. Golem compares the signature in constant time, and the key never enters the actor: the actor needs the `hold` permission on the secret, but not `reveal`. It supports `golem.HmacSHA1` and `golem.HmacSHA256`. This example checks a GitHub webhook with a secret config field named `WebhookKey`:
+
+```go
+// X-Hub-Signature-256 of a GitHub webhook, such as "sha256=757107ea..."
+signature := golem.HexSignature(strings.TrimPrefix(header, "sha256="))
+valid := cfg.WebhookKey.MustVerifyMac(golem.HmacSHA256, body, signature)
+```
+
+Use `golem.HexSignature`, `golem.Base64Signature` or `golem.RawSignature` for the form of the signature. The result is `false` for a signature that does not match, does not decode, or is truncated.
+
+The key is the current value of the secret. A `string` secret is used as its UTF-8 bytes, including any prefix such as Stripe's `whsec_`, and a `[]byte` secret as its raw bytes. An empty key, or a key of another type, is an error, which `.VerifyMac()` returns and `.MustVerifyMac()` panics with. Pass the exact message that the sender signed, such as the unparsed request body, and remove any prefix such as `sha256=` from the signature.
+
 ## Passing a Secret to Another Actor
 
 A `golem.Secret[T]` can be a field of a method's input or its result. It travels as a secret handle, never as plaintext, and the receiver reveals it with `.Get()` / `.MustGet()`:

@@ -105,6 +105,9 @@ pub fn get_route_response_schema(
     let mut responses = Responses::default();
 
     match &route.behavior {
+        RichRouteBehaviour::CallTool(_) => {
+            return Err("Tool routes are not yet supported in domain OpenAPI".into());
+        }
         RichRouteBehaviour::CreateAgent(_) => {
             let reference = api_type_schema::<crate::api::agents::AgentReference>(components)?;
             responses.insert(201, ResponseBodyOpenApiSchema::Known {

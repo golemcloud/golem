@@ -55,7 +55,7 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/counters/{name}")]
+#[agent_definition(serial = true, mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 

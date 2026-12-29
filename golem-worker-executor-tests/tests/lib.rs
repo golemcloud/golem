@@ -625,3 +625,15 @@ test_component!(
     "golem_it_agent_sdk_moonbit_gc",
     "golem-it:agent-sdk-moonbit"
 );
+test_component!(
+    agent_sdk_effect,
+    "agent_sdk_effect",
+    "golem_it_agent_sdk_effect",
+    "golem-it:agent-sdk-effect"
+);
+test_component!(
+    agent_sdk_scala,
+    "agent_sdk_scala",
+    "golem_it_agent_sdk_scala",
+    "golem-it:agent-sdk-scala"
+);

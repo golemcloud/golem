@@ -5,7 +5,7 @@ use golem_rust::{agent_definition, agent_implementation, read_only};
 // However they are dynamic because it depends on agent identity (constructor)
 // and therefore become "resource templates" according to MCP.
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait DynamicResource {
     // The resource depends on the agent identity
     fn new(name: String) -> Self;

@@ -20,7 +20,7 @@
 //! Run before and after reader changes with:
 //!
 //! ```text
-//! cargo bench -p golem-worker-executor --bench oplog_read
+//! cargo bench -p golem-worker-executor --features test-utils --bench oplog_read
 //! ```
 
 use arc_swap::ArcSwap;
@@ -42,6 +42,7 @@ use golem_worker_executor::read_only_lock;
 use golem_worker_executor::services::oplog::{
     BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService, MultiLayerOplog,
     MultiLayerOplogService, Oplog, OplogArchiveService, OplogService, PrimaryOplogService,
+    TEST_READ,
 };
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use nonempty_collections::nev;
@@ -272,7 +273,11 @@ fn benchmark_fixture(
             |bencher, &count| {
                 bencher.iter(|| {
                     let entries: BTreeMap<OplogIndex, OplogEntry> = runtime
-                        .block_on(fixture.oplog.read_exact(black_box(start), black_box(count)))
+                        .block_on(fixture.oplog.read_exact(
+                            TEST_READ,
+                            black_box(start),
+                            black_box(count),
+                        ))
                         .unwrap();
                     black_box(entries);
                 });
@@ -301,7 +306,11 @@ fn benchmark_cold_fixture(
                     || runtime.block_on(fixture.reopen()),
                     |oplog| {
                         let entries: BTreeMap<OplogIndex, OplogEntry> = runtime
-                            .block_on(oplog.read_exact(black_box(start), black_box(count)))
+                            .block_on(oplog.read_exact(
+                                TEST_READ,
+                                black_box(start),
+                                black_box(count),
+                            ))
                             .unwrap();
                         black_box(entries);
                     },

@@ -55,7 +55,8 @@ describe('withReservation', () => {
       // `new-token` returns the opaque owned `quota-token` handle; an empty
       // object is a sufficient stand-in for it.
       newToken: vi.fn().mockImplementation(() => ({})),
-      reserve: async (_token: unknown, amount: bigint) => (reserveImpl ?? defaultReserveImpl)(amount),
+      reserve: async (_token: unknown, amount: bigint) =>
+        (reserveImpl ?? defaultReserveImpl)(amount),
       split: vi.fn().mockImplementation(() => ({})),
       merge: vi.fn(),
     }));

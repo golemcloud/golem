@@ -1,4 +1,4 @@
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StockAgent {
   fn new(sku: String) -> Self;
   fn restock(&mut self, n: u64);

@@ -164,7 +164,7 @@ async fn rust_tool_client_sends_text_refined_string_argument() {
                 {SLUG_DEFINITION}
             }}
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait SlugConsumerAgent {{
                 fn new(name: String) -> Self;
                 async fn call_all(&self) -> Vec<String>;

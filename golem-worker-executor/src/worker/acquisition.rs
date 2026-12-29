@@ -1227,6 +1227,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let card_event_boundary_lock = Arc::new(Mutex::new(()));
         let runtime_append_tasks = Arc::new(StdMutex::new(Arc::default()));
         let owner_execution = Arc::new(OwnerExecution::new(
+            deps.active_agents().agent_filesystems().replay_scratch(),
             owned_agent_id.clone(),
             oplog.clone(),
             state_actor.owner_commit_controller(),
@@ -1309,8 +1310,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
-            agent_work_window: Arc::default(),
-            held_invocations: Arc::default(),
             awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),

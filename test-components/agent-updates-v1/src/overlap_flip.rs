@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 /// Serial in this revision and `serial = false` in the next one (`agent-updates-v2`). Its
 /// snapshot holds the amounts added.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait OverlapFlipTest {
     fn new() -> Self;
     async fn create_release(&self) -> PromiseId;

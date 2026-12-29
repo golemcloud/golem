@@ -49,7 +49,7 @@ struct HookState {
     saved_by: String,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait HookEffect {
     fn new(effect: String, port: u16) -> Self;
     fn set(&mut self, value: u64) -> u64;

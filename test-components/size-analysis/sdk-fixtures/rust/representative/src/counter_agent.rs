@@ -9,7 +9,7 @@ pub struct Settings {
     pub label: String,
 }
 
-#[agent_definition(mount = "/counters/{name}")]
+#[agent_definition(serial = true, mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String, #[agent_config] config: Config<Settings>) -> Self;
     #[endpoint(get = "/value")]
@@ -76,7 +76,7 @@ impl CounterAgent for CounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SizeHelper {
     fn new(name: String) -> Self;
     fn add(&mut self, by: u32) -> u32;

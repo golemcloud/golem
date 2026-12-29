@@ -130,7 +130,7 @@ async fn installed_agent_calls_tools_as_the_installer() -> anyhow::Result<()> {
         use golem_rust::{agent_definition, agent_implementation, tool_definition, tool_implementation};
         use golem_rust::agentic::Principal;
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         trait InstalledPrincipalAgent {
             fn new(name: String) -> Self;
             async fn inspect(&self) -> String;
@@ -303,7 +303,7 @@ async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result
                 pub greeting: String,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait InstalledConfigAgent {
                 fn new(name: String, #[agent_config] config: Config<Settings>) -> Self;
                 fn read(&self) -> String;

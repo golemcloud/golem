@@ -15,6 +15,17 @@
 pub use crate::base_model::http_api_deployment::*;
 use crate::model::diff;
 
+impl HttpApiDeploymentToolOptions {
+    pub fn to_diffable(&self) -> diff::HttpApiDeploymentToolOptions {
+        diff::HttpApiDeploymentToolOptions {
+            security_scheme: self.security_scheme.as_ref().map(|name| name.0.clone()),
+            routes: self.routes.clone(),
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+        }
+    }
+}
+
 impl HttpApiDeploymentAgentOptions {
     pub fn to_diffable(&self) -> diff::HttpApiDeploymentAgentOptions {
         let mut security_scheme = None;
@@ -43,6 +54,11 @@ impl HttpApiDeployment {
             scheme: self.scheme,
             webhooks_prefix: self.webhooks_prefix.clone(),
             openapi_endpoint_prefix: self.openapi_endpoint_prefix.clone(),
+            tools: self
+                .tools
+                .iter()
+                .map(|(name, options)| (name.to_string(), options.to_diffable()))
+                .collect(),
             agents: self
                 .agents
                 .iter()

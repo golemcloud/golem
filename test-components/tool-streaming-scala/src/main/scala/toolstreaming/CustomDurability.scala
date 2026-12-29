@@ -97,7 +97,7 @@ final class ScalaCustomDurabilityImpl(name: String) extends ScalaCustomDurabilit
         case Some(value) => values += value; consume(source)
         case None => Future.successful(s"${values.mkString(",")}|completed")
       }
-    ScalaCustomDurabilityClient.upsert(target).produceOnCancellation(outcome).flatMap { source =>
+    ScalaCustomDurabilityClient.upsert(target).flatMap(_.produceOnCancellation(outcome)).flatMap { source =>
       consume(source).recover {
         case StreamError.Cancelled => s"${values.mkString(",")}|cancelled"
         case _: StreamError.Failed => s"${values.mkString(",")}|failed"

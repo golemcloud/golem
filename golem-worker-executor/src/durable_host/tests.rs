@@ -2920,6 +2920,13 @@ fn owner_with_promise(
     };
     let promise = PromiseRecord {
         schema_entry: OplogIndex::from_u64(2),
+        schema: golem_common::model::oplog::OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &golem_common::schema::SchemaGraph::empty(),
+            )
+            .unwrap(),
+            cached: None,
+        },
         state,
         creating_invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
     };

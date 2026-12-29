@@ -26,15 +26,15 @@ use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::worker::DERIVED_CACHE_EXPIRY;
 use crate::services::worker::DurableStreamRecoveryMetadata;
 use crate::services::worker_fork::lineage::StreamForkLineage;
-use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use crate::storage::keyvalue::{
-    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace, StreamIndexPublication,
+    StreamIndexStage,
 };
 use bytes::Bytes;
 use golem_common::base_model::durable_stream::{
     LocalStreamReaderId, StreamRegistrationInvocation, StreamSessionKey, StreamSessionRecord,
 };
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{AgentMode, InvocationPayloadRef};
 use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::{
     AgentFingerprint, DurableStreamSessionStatus, InvocationId, OwnedAgentId,
@@ -101,6 +101,41 @@ fn consumer_journal_index_field(
     ))
 }
 
+/// The last ordinal is inclusive so a partially consumed packed read still blocks disposal.
+#[derive(Clone, Copy, Debug, desert_rust::BinaryCodec)]
+pub struct ConsumerPosition {
+    pub index: OplogIndex,
+    pub guest_last_ordinal: Option<u64>,
+}
+
+impl ConsumerPosition {
+    pub fn new(index: OplogIndex, record: &StreamSessionRecord) -> Self {
+        use golem_common::model::durable_stream::StreamConsumerObservation;
+        let guest_last_ordinal = match record {
+            StreamSessionRecord::ConsumerItemValue(value)
+                if matches!(value.observation, StreamConsumerObservation::Guest { .. }) =>
+            {
+                value
+                    .consumer_read_ordinal
+                    .checked_add(value.logical_item_count() as u64 - 1)
+            }
+            StreamSessionRecord::ConsumerTerminal(terminal)
+                if matches!(
+                    terminal.observation,
+                    StreamConsumerObservation::Guest { .. }
+                ) =>
+            {
+                Some(terminal.consumer_read_ordinal)
+            }
+            _ => None,
+        };
+        Self {
+            index,
+            guest_last_ordinal,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, desert_rust::BinaryCodec)]
 pub(super) struct Metadata {
     pub(super) generation: Uuid,
@@ -122,11 +157,52 @@ pub struct ProducerIdentityLookup {
     pub producer_fingerprint: AgentFingerprint,
 }
 
+pub struct SessionFoldRead(());
+
 #[derive(Clone, Debug)]
 pub struct StreamSessionIndexService {
     kv: Arc<dyn KeyValueStorage + Send + Sync>,
     oplog: Weak<dyn OplogService>,
     locks: Arc<StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>>,
+    scratch: Option<StreamIndexStage>,
+}
+
+// Never wait for another fold while holding an index lock. Only the current chunk is in
+// flight: private rows live in a separate expiring namespace until the storage CAS.
+static REFOLDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+const REFOLD_CHUNK_SIZE: u64 = 128;
+
+struct PrivateFold {
+    kv: Arc<dyn KeyValueStorage + Send + Sync>,
+    stage: StreamIndexStage,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+impl PrivateFold {
+    // Keep the slot until the discard completes, even when the reader drops its wait.
+    fn start_discard(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let permit = self.permit.take()?;
+        tokio::runtime::Handle::try_current().ok()?;
+        let kv = self.kv.clone();
+        let stage = self.stage.clone();
+        Some(spawn_with_activity(async move {
+            if let Err(error) = kv.finish_stream_index(&stage, None).await {
+                tracing::warn!(
+                    agent_id = %stage.owned_agent_id,
+                    generation = %stage.generation,
+                    %error,
+                    "Failed to discard a private stream index"
+                );
+            }
+            drop(permit);
+        }))
+    }
+}
+
+impl Drop for PrivateFold {
+    fn drop(&mut self) {
+        self.start_discard();
+    }
 }
 
 struct IndexLock {
@@ -169,7 +245,7 @@ impl StreamSessionIndexService {
         fields: Arc<[String]>,
         decode_fields: impl Fn(&[Option<Bytes>]) -> Result<T, ProjectionError> + Sync,
     ) -> Result<(Bytes, Metadata, T), SessionError> {
-        let namespace = Self::namespace(id, fingerprint);
+        let namespace = self.fold_namespace(id, fingerprint);
         let mut minimum = OplogIndex::NONE;
         loop {
             let values = self
@@ -202,14 +278,7 @@ impl StreamSessionIndexService {
             let target = refold_target(minimum, coverage);
             minimum = minimum.max(coverage.unwrap_or(minimum));
             let through = self
-                .refold_and_publish(
-                    id,
-                    mode,
-                    fingerprint,
-                    target,
-                    &namespace,
-                    expected.as_deref(),
-                )
+                .refold_and_publish(id, mode, fingerprint, target, expected.as_deref())
                 .await?;
             minimum = minimum.max(through);
         }
@@ -594,6 +663,55 @@ impl StreamSessionIndexService {
         Ok(pages)
     }
 
+    /// Fetch only retained stream payload references. Deleted observations can still be the
+    /// original of a visible re-observation, but never appear in the reader's position pages.
+    pub async fn session_payloads(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        positions: &[OplogIndex],
+    ) -> Result<Vec<OplogPayload<StreamSessionRecord>>, SessionError> {
+        let oplog = self.oplog.upgrade().ok_or("oplog service is unavailable")?;
+        let retention = oplog.retention(id, mode).await?;
+        let mut fields = vec![METADATA_FIELD.into()];
+        for index in positions {
+            retention.check_agent_from(&id.agent_id, *index)?;
+            fields.push(format!("session-record:{index}"));
+        }
+        if let Some(&horizon) = positions.iter().max() {
+            self.catch_up(id, mode, fingerprint, horizon).await?;
+        }
+        let (_, metadata, records) = self
+            .cached_snapshot(
+                id,
+                mode,
+                fingerprint,
+                "read_session",
+                "payload",
+                fields.into(),
+                |values| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            let bytes = value
+                                .as_deref()
+                                .ok_or("session metadata points at a non-session record")?;
+                            Ok(decode(bytes)?)
+                        })
+                        .collect()
+                },
+            )
+            .await?;
+        if positions
+            .iter()
+            .any(|index| *index > metadata.covered_through)
+        {
+            return Err("session record exceeds index coverage".into());
+        }
+        Ok(records)
+    }
+
     pub async fn read_consumer_page(
         &self,
         id: &OwnedAgentId,
@@ -603,6 +721,23 @@ impl StreamSessionIndexService {
         reader: LocalStreamReaderId,
         page: u64,
     ) -> Result<Vec<OplogIndex>, SessionError> {
+        Ok(self
+            .consumer_positions(id, mode, fingerprint, key, reader, page)
+            .await?
+            .into_iter()
+            .map(|position| position.index)
+            .collect())
+    }
+
+    pub async fn consumer_positions(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        key: &StreamSessionKey,
+        reader: LocalStreamReaderId,
+        page: u64,
+    ) -> Result<Vec<ConsumerPosition>, SessionError> {
         page.checked_mul(CONSUMER_JOURNAL_INDEX_PAGE_SIZE)
             .ok_or("consumer journal page overflow")?;
         let (_, _, row) = self
@@ -620,7 +755,7 @@ impl StreamSessionIndexService {
                 |values| {
                     let row = values[0]
                         .as_deref()
-                        .map(decode::<Vec<OplogIndex>>)
+                        .map(decode::<Vec<ConsumerPosition>>)
                         .transpose()?;
                     if let Some(ref row) = row
                         && row.len() as u64 > CONSUMER_JOURNAL_INDEX_PAGE_SIZE
@@ -640,10 +775,10 @@ impl StreamSessionIndexService {
         key: &StreamSessionKey,
         reader: LocalStreamReaderId,
         page: u64,
-    ) -> Result<Option<Vec<OplogIndex>>, ProjectionError> {
+    ) -> Result<Option<Vec<ConsumerPosition>>, ProjectionError> {
         page.checked_mul(CONSUMER_JOURNAL_INDEX_PAGE_SIZE)
             .ok_or("consumer journal page overflow")?;
-        let row: Option<Vec<OplogIndex>> = read_projection(
+        let row: Option<Vec<ConsumerPosition>> = read_projection(
             self.kv.as_ref(),
             namespace.clone(),
             "read_consumer_journal",
@@ -718,7 +853,58 @@ impl StreamSessionIndexService {
             kv,
             oplog,
             locks: Arc::new(StdMutex::new(HashMap::new())),
+            scratch: None,
         }
+    }
+
+    fn fold_namespace(
+        &self,
+        id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> KeyValueStorageNamespace {
+        self.scratch
+            .as_ref()
+            .map(StreamIndexStage::namespace)
+            .unwrap_or_else(|| Self::namespace(id, fingerprint))
+    }
+
+    async fn private_fold<T, F: Future<Output = Result<T, SessionError>>>(
+        &self,
+        id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        publication: Option<StreamIndexPublication<'_>>,
+        fold: impl FnOnce(Self) -> F,
+    ) -> Result<T, SessionError> {
+        if self.scratch.is_some() {
+            return Err("a private stream index fold cannot refold itself".into());
+        }
+        let permit = REFOLDS
+            .try_acquire()
+            .map_err(|_| SessionError::RecoveryRequired)?;
+        let mut private = PrivateFold {
+            kv: self.kv.clone(),
+            stage: StreamIndexStage {
+                owned_agent_id: id.clone(),
+                fingerprint,
+                generation: Uuid::new_v4(),
+            },
+            permit: Some(permit),
+        };
+        let mut service = Self::new(self.kv.clone(), self.oplog.clone());
+        service.scratch = Some(private.stage.clone());
+        let result = fold(service).await;
+        if result.is_ok() && publication.is_some() {
+            self.kv
+                .finish_stream_index(&private.stage, publication)
+                .await
+                .map_err(String::from)?;
+            private.permit = None;
+        } else if let Some(discard) = private.start_discard()
+            && let Err(error) = join_or_park_at_runtime_shutdown(discard).await
+        {
+            tracing::warn!(agent_id = %id, %error, "Private stream index discard task failed");
+        }
+        result
     }
 
     pub async fn catch_up(
@@ -735,6 +921,35 @@ impl StreamSessionIndexService {
         }))
         .await
         .map_err(|err| format!("stream session index task failed: {err}"))?
+    }
+
+    /// Queued methods can attach before Prepared, across a commit boundary.
+    pub async fn lookup_pending(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        horizon: OplogIndex,
+        key: &InvocationId,
+    ) -> Result<Option<(OplogIndex, InvocationPayloadRef)>, SessionError> {
+        self.catch_up(id, mode, fingerprint, horizon).await?;
+        let (_, metadata, pending) = self
+            .cached_snapshot(
+                id,
+                mode,
+                fingerprint,
+                "lookup",
+                "pending",
+                vec![METADATA_FIELD.into(), format!("pending:{key}")].into(),
+                |values| Ok(values[0].as_deref().map(decode).transpose()?),
+            )
+            .await?;
+        if metadata.covered_through != horizon {
+            return Err(
+                "pending stream request coverage differs from the requested horizon".into(),
+            );
+        }
+        Ok(pending)
     }
 
     pub async fn lookup_persisted(
@@ -900,7 +1115,7 @@ impl StreamSessionIndexService {
         let lock = self.index_lock(id);
         let _guard = lock.inner.lock().await;
         let mut horizon = horizon;
-        let namespace = Self::namespace(id, fingerprint);
+        let namespace = self.fold_namespace(id, fingerprint);
         let oplog = self
             .oplog
             .upgrade()
@@ -911,6 +1126,11 @@ impl StreamSessionIndexService {
         // The index covers the retained oplog: the entries before its start are gone. The
         // `Create` entry is kept below the start, and names the producer.
         let retention = oplog.retention(id, mode).await?;
+        let chunk_size = if self.scratch.is_some() {
+            REFOLD_CHUNK_SIZE
+        } else {
+            1024
+        };
         loop {
             let mut expected = self
                 .kv
@@ -955,7 +1175,6 @@ impl StreamSessionIndexService {
                         mode,
                         fingerprint,
                         refold_target(horizon, None),
-                        &namespace,
                         expected.as_deref(),
                     )
                     .await?;
@@ -965,11 +1184,19 @@ impl StreamSessionIndexService {
                 return Ok(());
             }
             // A horizon below the retained start leaves nothing to index.
-            let Some(chunk) = retention.chunk(metadata.covered_through.next(), horizon, 1024)
+            let Some(chunk) = retention.chunk(metadata.covered_through.next(), horizon, chunk_size)
             else {
                 return Ok(());
             };
-            let mut entries = oplog.read_exact(id, mode, chunk.start, chunk.count).await?;
+            let mut entries = oplog
+                .read_exact(
+                    &SessionFoldRead(()).into(),
+                    id,
+                    mode,
+                    chunk.start,
+                    chunk.count,
+                )
+                .await?;
             if entries.is_empty() {
                 return Err(
                     format!("empty oplog range while indexing stream sessions for {id}").into(),
@@ -980,7 +1207,13 @@ impl StreamSessionIndexService {
                 let create = match retention.create_read() {
                     Some(create) => {
                         oplog
-                            .read_exact(id, mode, create.start, create.count)
+                            .read_exact(
+                                &SessionFoldRead(()).into(),
+                                id,
+                                mode,
+                                create.start,
+                                create.count,
+                            )
                             .await?
                     }
                     None => Default::default(),
@@ -1059,18 +1292,22 @@ impl StreamSessionIndexService {
                     mode,
                     fingerprint,
                     refold_target(horizon, Some(metadata.covered_through)),
-                    &namespace,
                     expected.as_deref(),
                 )
                 .await?;
                 continue;
             }
             let mut physical_chunk_end = *entries.keys().max().unwrap();
-            entries.retain(|index, _| {
-                !metadata
+            let mut originals = Vec::new();
+            entries.retain(|index, entry| {
+                let deleted = metadata
                     .stream_fork_lineage
                     .deleted_regions()
-                    .is_in_deleted_region(*index)
+                    .is_in_deleted_region(*index);
+                if deleted && matches!(entry, OplogEntry::StreamSession { .. }) {
+                    originals.push((*index, entry.clone()));
+                }
+                !deleted
             });
             while let Some((index, OplogEntry::StreamRegistered { record, .. })) =
                 entries.last_key_value()
@@ -1087,18 +1324,24 @@ impl StreamSessionIndexService {
                     break;
                 }
                 let next_index = physical_chunk_end.next();
-                let next = oplog.read_exact(id, mode, next_index, 1).await?;
+                let next = oplog
+                    .read_exact(&SessionFoldRead(()).into(), id, mode, next_index, 1)
+                    .await?;
                 if next.is_empty() {
                     return Err(
                         "missing enclosing item while extending producer metadata chunk".into(),
                     );
                 }
                 physical_chunk_end = next_index;
-                entries.extend(next.into_iter().filter(|(index, _)| {
-                    !metadata
+                entries.extend(next.into_iter().filter(|(index, entry)| {
+                    let deleted = metadata
                         .stream_fork_lineage
                         .deleted_regions()
-                        .is_in_deleted_region(*index)
+                        .is_in_deleted_region(*index);
+                    if deleted && matches!(entry, OplogEntry::StreamSession { .. }) {
+                        originals.push((*index, entry.clone()));
+                    }
+                    !deleted
                 }));
             }
             if let Some((marker, _)) = metadata
@@ -1119,6 +1362,11 @@ impl StreamSessionIndexService {
                 });
                 physical_chunk_end = *entries.keys().max().unwrap();
             }
+            entries.extend(
+                originals
+                    .into_iter()
+                    .filter(|(index, _)| *index <= physical_chunk_end),
+            );
             let fields = async {
                 let producer_fields = if let Some(fingerprint) = metadata.producer_fingerprint {
                     project_producer_metadata(
@@ -1137,63 +1385,151 @@ impl StreamSessionIndexService {
                     ProducerMetadataProjection::default()
                 };
                 let mut updates = HashMap::<InvocationId, DurableStreamSessionStatus>::new();
+                let mut pending = HashMap::new();
+                let mut removals = HashSet::new();
                 let mut controls = HashMap::<StreamSessionKey, SessionControlMetadata>::new();
-                let mut journal_pages = HashMap::<String, Vec<OplogIndex>>::new();
+                let mut journal_pages = HashMap::<String, Vec<ConsumerPosition>>::new();
                 let mut resume_offsets = HashMap::<String, OplogIndex>::new();
                 let mut consumer_deleting = None;
+                let mut payloads = Vec::new();
                 for (idx, entry) in &entries {
+                    if let OplogEntry::StreamSession { record, .. } = entry {
+                        payloads.push((
+                            format!("session-record:{idx}"),
+                            serialize(&record.reference())?,
+                        ));
+                        if metadata
+                            .stream_fork_lineage
+                            .deleted_regions()
+                            .is_in_deleted_region(*idx)
+                        {
+                            continue;
+                        }
+                    }
                     if let OplogEntry::PendingAgentInvocation {
-                        invocation_id: idempotency_key, ..
+                        invocation_id: idempotency_key,
+                        operation,
+                        ..
                     } = entry
                     {
+                        // Manual updates have only a storage key and never start a stream session.
+                        if operation.manual_update_target().is_some() {
+                            continue;
+                        }
                         if !updates.contains_key(idempotency_key) {
                             let old: Option<DurableStreamSessionStatus> = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(idempotency_key),
-                            ).await?;
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read",
+                                "session",
+                                &Self::field(idempotency_key),
+                            )
+                            .await?;
                             if let Some(old) = old {
                                 updates.insert(*idempotency_key, old);
                             }
                         }
-                        if let Some(status) = updates.get_mut(idempotency_key) {
-                            status.apply_pending_invocation(*idx, idempotency_key);
+                        let request =
+                            InvocationPayloadRef::from_entry(entry).expect("pending invocation");
+                        if let Some(status) = updates
+                            .get_mut(idempotency_key)
+                            .filter(|s| s.first_prepared.is_some())
+                        {
+                            status.apply_pending_request(*idx, &request);
+                        } else {
+                            removals.remove(&format!("pending:{idempotency_key}"));
+                            pending.insert(*idempotency_key, (*idx, request));
                         }
                         continue;
+                    }
+                    if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+                    | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+                    {
+                        pending.remove(invocation_id);
+                        removals.insert(format!("pending:{invocation_id}"));
+                        if metadata.session_invocations.contains(invocation_id)
+                            && let std::collections::hash_map::Entry::Vacant(slot) =
+                                updates.entry(*invocation_id)
+                            && let Some(old) = read_projection(
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read",
+                                "session",
+                                &Self::field(invocation_id),
+                            )
+                            .await?
+                        {
+                            slot.insert(old);
+                        }
+                        if let Some(status) = updates.get_mut(invocation_id) {
+                            status.consume_pending_request();
+                        }
                     }
                     if let OplogEntry::AgentInvocationFailed { invocation_id, .. } = entry {
                         metadata.session_invocations.remove(invocation_id);
                         continue;
                     }
                     if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
-                    | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry {
-                        let has_session = if matches!(entry, OplogEntry::AgentInvocationFinished { .. }) {
-                            metadata.session_invocations.remove(invocation_id)
-                        } else {
-                            metadata.session_invocations.contains(invocation_id)
-                        };
+                    | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry
+                    {
+                        let has_session =
+                            if matches!(entry, OplogEntry::AgentInvocationFinished { .. }) {
+                                metadata.session_invocations.remove(invocation_id)
+                            } else {
+                                metadata.session_invocations.contains(invocation_id)
+                            };
                         if !has_session {
                             continue;
                         }
-                        let fingerprint = metadata.producer_fingerprint.ok_or("invocation result requires producer fingerprint metadata")?;
-                        let key = StreamRegistrationInvocation::Local(*invocation_id).qualify(id.environment_id, &id.agent_id, fingerprint);
+                        let fingerprint = metadata
+                            .producer_fingerprint
+                            .ok_or("invocation result requires producer fingerprint metadata")?;
+                        let key = StreamRegistrationInvocation::Local(*invocation_id).qualify(
+                            id.environment_id,
+                            &id.agent_id,
+                            fingerprint,
+                        );
                         if !updates.contains_key(invocation_id) {
                             let old: Option<DurableStreamSessionStatus> = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(invocation_id),
-                            ).await?;
-                            if let Some(old) = old { updates.insert(*invocation_id, old); }
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read",
+                                "session",
+                                &Self::field(invocation_id),
+                            )
+                            .await?;
+                            if let Some(old) = old {
+                                updates.insert(*invocation_id, old);
+                            }
                         }
                         if let Some(status) = updates.get_mut(invocation_id) {
                             status.apply_invocation_result(*idx, *invocation_id);
                         }
                         if !controls.contains_key(&key) {
                             let old: Option<SessionControlMetadata> = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read_control", "session", &stream_control_index_field(&key)?,
-                            ).await?;
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read_control",
+                                "session",
+                                &stream_control_index_field(&key)?,
+                            )
+                            .await?;
                             controls.insert(key.clone(), old.unwrap_or_default());
                         }
-                        let bindings = if let OplogEntry::AgentInvocationReturned { result, .. } = entry {
-                            oplog.download_payload(id, mode, result.clone()).await.map_err(|error| payload_error(*idx, error))?.stream_bindings
-                        } else { Vec::new() };
-                        controls.get_mut(&key).unwrap().apply_invocation_returned(*idx, &bindings);
+                        let bindings =
+                            if let OplogEntry::AgentInvocationReturned { result, .. } = entry {
+                                oplog
+                                    .download_payload(id, mode, result.clone())
+                                    .await
+                                    .map_err(|error| payload_error(*idx, error))?
+                                    .stream_bindings
+                            } else {
+                                Vec::new()
+                            };
+                        controls
+                            .get_mut(&key)
+                            .unwrap()
+                            .apply_invocation_returned(*idx, &bindings);
                         continue;
                     }
                     let OplogEntry::StreamSession { record, .. } = entry else {
@@ -1217,11 +1553,19 @@ impl StreamSessionIndexService {
                             bytes,
                             cached: None,
                         } => {
-                            decoded = decode(bytes).map_err(|error| payload_error(*idx, OplogPayloadDownloadError::Corrupt(anyhow::Error::new(error))))?;
+                            decoded = decode(bytes).map_err(|error| {
+                                payload_error(
+                                    *idx,
+                                    OplogPayloadDownloadError::Corrupt(anyhow::Error::new(error)),
+                                )
+                            })?;
                             &decoded
                         }
                         OplogPayload::External { cached: None, .. } => {
-                            decoded = oplog.download_payload(id, mode, record.clone()).await.map_err(|error| payload_error(*idx, error))?;
+                            decoded = oplog
+                                .download_payload(id, mode, record.clone())
+                                .await
+                                .map_err(|error| payload_error(*idx, error))?;
                             &decoded
                         }
                     };
@@ -1232,10 +1576,17 @@ impl StreamSessionIndexService {
                     }
                     if let StreamSessionRecord::ForkCut(cut) = record {
                         for key in metadata.export_fork_initialized_sessions.clone() {
-                            if let std::collections::hash_map::Entry::Vacant(entry) = updates.entry(key) {
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                updates.entry(key)
+                            {
                                 let status: Option<DurableStreamSessionStatus> = read_projection(
-                                    self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(&key),
-                                ).await?;
+                                    self.kv.as_ref(),
+                                    namespace.clone(),
+                                    "read",
+                                    "session",
+                                    &Self::field(&key),
+                                )
+                                .await?;
                                 if let Some(status) = status {
                                     entry.insert(status);
                                 }
@@ -1250,18 +1601,30 @@ impl StreamSessionIndexService {
                                     control
                                 } else {
                                     read_projection(
-                                        self.kv.as_ref(), namespace.clone(), "read_control", "session", &stream_control_index_field(key)?,
+                                        self.kv.as_ref(),
+                                        namespace.clone(),
+                                        "read_control",
+                                        "session",
+                                        &stream_control_index_field(key)?,
                                     )
-                                        .await?
-                                        .unwrap_or_default()
+                                    .await?
+                                    .unwrap_or_default()
                                 };
                                 let mut projected = old.for_fork(cut)?;
                                 projected.assign_recovery_slot(old.recovery_slot());
                                 controls.insert(key.clone(), projected);
-                                if let std::collections::hash_map::Entry::Vacant(entry) = updates.entry(key.idempotency_key) {
-                                    let status: Option<DurableStreamSessionStatus> = read_projection(
-                                        self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(&key.idempotency_key),
-                                    ).await?;
+                                if let std::collections::hash_map::Entry::Vacant(entry) =
+                                    updates.entry(key.idempotency_key)
+                                {
+                                    let status: Option<DurableStreamSessionStatus> =
+                                        read_projection(
+                                            self.kv.as_ref(),
+                                            namespace.clone(),
+                                            "read",
+                                            "session",
+                                            &Self::field(&key.idempotency_key),
+                                        )
+                                        .await?;
                                     if let Some(status) = status {
                                         entry.insert(status);
                                     }
@@ -1294,8 +1657,13 @@ impl StreamSessionIndexService {
                             resume_offsets.entry(field)
                         {
                             let old: Option<OplogIndex> = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read_resume", "attempt", entry.key(),
-                            ).await?;
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read_resume",
+                                "attempt",
+                                entry.key(),
+                            )
+                            .await?;
                             entry.insert(old.unwrap_or(*idx));
                         }
                     }
@@ -1307,8 +1675,13 @@ impl StreamSessionIndexService {
                     ) {
                         if !controls.contains_key(&key) {
                             let old: Option<SessionControlMetadata> = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read_control", "session", &stream_control_index_field(&key)?,
-                            ).await?;
+                                self.kv.as_ref(),
+                                namespace.clone(),
+                                "read_control",
+                                "session",
+                                &stream_control_index_field(&key)?,
+                            )
+                            .await?;
                             controls.insert(key.clone(), old.unwrap_or_default());
                         }
                         let control = controls.get_mut(&key).unwrap();
@@ -1333,7 +1706,14 @@ impl StreamSessionIndexService {
                                 count / CONSUMER_JOURNAL_INDEX_PAGE_SIZE,
                             )?;
                             if !journal_pages.contains_key(&field) {
-                                let old = self.read_consumer_page_inner(&namespace, &key, reader, count / CONSUMER_JOURNAL_INDEX_PAGE_SIZE).await?;
+                                let old = self
+                                    .read_consumer_page_inner(
+                                        &namespace,
+                                        &key,
+                                        reader,
+                                        count / CONSUMER_JOURNAL_INDEX_PAGE_SIZE,
+                                    )
+                                    .await?;
                                 journal_pages.insert(field.clone(), old.unwrap_or_default());
                             }
                             let page = journal_pages.get_mut(&field).unwrap();
@@ -1343,7 +1723,7 @@ impl StreamSessionIndexService {
                                         .into(),
                                 );
                             }
-                            page.push(*idx);
+                            page.push(ConsumerPosition::new(*idx, record));
                         }
                         control.apply(
                             *idx,
@@ -1359,51 +1739,41 @@ impl StreamSessionIndexService {
                     };
                     if let std::collections::hash_map::Entry::Vacant(entry) = updates.entry(key) {
                         let old: Option<DurableStreamSessionStatus> = read_projection(
-                            self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(&key),
-                        ).await?;
+                            self.kv.as_ref(),
+                            namespace.clone(),
+                            "read",
+                            "session",
+                            &Self::field(&key),
+                        )
+                        .await?;
                         entry.insert(old.unwrap_or_default());
                     }
                     let status = updates.get_mut(&key).unwrap();
                     let had_lifecycle = status.first_prepared.is_some()
                         || status.initial_attachment_epoch.is_some()
                         || status.export_fork_initialized;
-                    if let StreamSessionRecord::Attached(attached) = record
-                        && status.lifecycle_error.is_none()
+                    if matches!(record, StreamSessionRecord::Attached(_))
                         && status.validated_initial_pending_invocation.is_none()
                     {
-                        if !status.validate_initial_attachment_reference(*idx, attached) {
-                            continue;
-                        }
-                        let persisted_referent;
-                        let referent = if let Some(entry) =
-                            entries.get(&attached.pending_invocation_oplog_index)
-                        {
-                            Some(entry)
-                        } else {
-                            persisted_referent = oplog
-                                .read_exact(
-                                    id,
-                                    mode,
-                                    attached.pending_invocation_oplog_index,
-                                    1,
+                        let field = format!("pending:{key}");
+                        let request = match pending.remove(&key) {
+                            Some(request) => Some(request),
+                            None if removals.contains(&field) => None,
+                            None => {
+                                read_projection(
+                                    self.kv.as_ref(),
+                                    namespace.clone(),
+                                    "read",
+                                    "pending",
+                                    &field,
                                 )
-                                .await?;
-                            persisted_referent.get(&attached.pending_invocation_oplog_index)
-                        };
-                        match referent {
-                            Some(OplogEntry::PendingAgentInvocation {
-                                invocation_id: idempotency_key, ..
-                            }) => status.apply_pending_invocation(
-                                attached.pending_invocation_oplog_index,
-                                idempotency_key,
-                            ),
-                            _ => {
-                                status.lifecycle_error = Some(
-                                    "durable Attached record references a missing or invalid pending invocation"
-                                        .into(),
-                                )
+                                .await?
                             }
+                        };
+                        if let Some((index, request)) = request {
+                            status.apply_pending_request(index, &request);
                         }
+                        removals.insert(field);
                     }
                     if status.first_prepared.is_some()
                         || status.initial_attachment_epoch.is_some()
@@ -1433,11 +1803,17 @@ impl StreamSessionIndexService {
                 let mut fields: Vec<(String, Vec<u8>)> = updates
                     .into_iter()
                     .filter(|(_, value)| {
-                        value.first_prepared.is_some() || value.initial_attachment_epoch.is_some() || value.export_fork_initialized
+                        value.first_prepared.is_some()
+                            || value.initial_attachment_epoch.is_some()
+                            || value.export_fork_initialized
                     })
                     .map(|(key, value)| Ok((Self::field(&key), serialize(&value)?)))
                     .collect::<Result<_, SessionError>>()?;
                 fields.extend(producer_fields.rows);
+                fields.extend(payloads);
+                for (key, request) in pending {
+                    fields.push((format!("pending:{key}"), serialize(&request)?));
+                }
                 for (key, value) in controls {
                     fields.push((stream_control_index_field(&key)?, serialize(&value)?));
                 }
@@ -1454,10 +1830,10 @@ impl StreamSessionIndexService {
                     fields.push(("consumer-deleting".into(), serialize(&record)?));
                 }
                 fields.push((METADATA_FIELD.into(), serialize(&metadata)?));
-                Ok::<_, ProjectionError>(fields)
+                Ok::<_, ProjectionError>((fields, removals))
             }
             .await;
-            let fields = match fields {
+            let (fields, removals) = match fields {
                 Ok(fields) => fields,
                 Err(ProjectionError::CacheMiss) => {
                     self.refold_and_publish(
@@ -1465,7 +1841,6 @@ impl StreamSessionIndexService {
                         mode,
                         fingerprint,
                         refold_target(horizon, Some(metadata.covered_through)),
-                        &namespace,
                         expected.as_deref(),
                     )
                     .await?;
@@ -1496,7 +1871,7 @@ impl StreamSessionIndexService {
                     METADATA_FIELD,
                     expected.as_deref(),
                     &refs,
-                    &[],
+                    &removals.iter().map(String::as_str).collect::<Vec<_>>(),
                     DERIVED_CACHE_EXPIRY,
                 )
                 .await
@@ -1513,7 +1888,6 @@ impl StreamSessionIndexService {
         mode: AgentMode,
         fingerprint: AgentFingerprint,
         target: RefoldTarget,
-        namespace: &KeyValueStorageNamespace,
         expected: Option<&[u8]>,
     ) -> Result<OplogIndex, SessionError> {
         let horizon = match target {
@@ -1523,56 +1897,18 @@ impl StreamSessionIndexService {
                 minimum.max(oplog.get_last_index(id, mode).await?)
             }
         };
-        let scratch: Arc<dyn KeyValueStorage + Send + Sync> =
-            Arc::new(InMemoryKeyValueStorage::new());
-        let scratch_service = Self::new(scratch.clone(), self.oplog.clone());
-        Box::pin(scratch_service.catch_up_inner(id, mode, fingerprint, horizon)).await?;
-
-        let scratch_keys = scratch
-            .with("stream_session_index", "refold_read")
-            .keys(namespace.clone())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let scratch_values = scratch
-            .with_entity("stream_session_index", "refold_read", "session")
-            .get_many_raw(namespace.clone(), scratch_keys.clone().into())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let retained = scratch_keys.iter().cloned().collect::<HashSet<_>>();
-        let old_keys = self
-            .kv
-            .with("stream_session_index", "refold_publish")
-            .keys(namespace.clone())
-            .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
-        let deletes = old_keys
-            .iter()
-            .filter(|key| !retained.contains(*key))
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let pairs = scratch_keys
-            .iter()
-            .zip(scratch_values.iter())
-            .map(|(key, value)| {
-                Ok((
-                    key.as_str(),
-                    value
-                        .as_deref()
-                        .ok_or("scratch stream index row is missing")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, SessionError>>()?;
-        self.kv
-            .with_entity("stream_session_index", "refold_publish", "session")
-            .compare_and_mutate_many_raw(
-                namespace.clone(),
-                METADATA_FIELD,
+        self.private_fold(
+            id,
+            fingerprint,
+            Some(StreamIndexPublication {
+                marker: METADATA_FIELD,
                 expected,
-                &pairs,
-                &deletes,
-                DERIVED_CACHE_EXPIRY,
-            )
-            .await?;
+            }),
+            |scratch| async move {
+                Box::pin(scratch.catch_up_inner(id, mode, fingerprint, horizon)).await
+            },
+        )
+        .await?;
         // The next read uses shared storage, whether the CAS won or lost.
         Ok(horizon)
     }
@@ -1587,8 +1923,10 @@ impl StreamSessionIndexService {
         key: &InvocationId,
         lookup: SessionLookup,
     ) -> Result<Option<DurableStreamSessionStatus>, SessionError> {
-        let scratch = Self::new(Arc::new(InMemoryKeyValueStorage::new()), self.oplog.clone());
-        Box::pin(scratch.lookup_in(id, mode, fingerprint, key, lookup, false)).await
+        self.private_fold(id, fingerprint, None, |scratch| async move {
+            Box::pin(scratch.lookup_in(id, mode, fingerprint, key, lookup, false)).await
+        })
+        .await
     }
 
     async fn lookup_inner(
@@ -1716,6 +2054,7 @@ impl StreamSessionIndexService {
                 value.initial_attachment_attempt_id = None;
                 value.initial_pending_invocation_oplog_index = None;
                 value.validated_initial_pending_invocation = None;
+                value.initial_request = None;
                 value.attachment_epoch = None;
                 value.attachment_attempt_id = None;
                 value.attachment_attached = None;

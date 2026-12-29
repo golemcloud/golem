@@ -72,6 +72,7 @@ async fn http_api_deployment_revision_is_readable_after_deletion_and_recreation(
         .update_http_api_deployment(
             &created.id.0,
             &HttpApiDeploymentUpdate {
+                tools: None,
                 scheme: None,
                 current_revision: created.revision,
                 agents: Some(agents::<HttpApiDeploymentAgentOptions>(&[

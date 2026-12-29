@@ -126,8 +126,14 @@ impl RedisKeyValueStorage {
                 owned_agent_id,
                 fingerprint,
             } => Some(format!(
-                "agent:durable_stream_session_index:{}:{fingerprint}",
+                "agent:durable_stream_session_index:{{{}:{fingerprint}}}",
                 owned_agent_id.storage_key()
+            )),
+            // RENAME and the marker comparison must run in the same cluster slot.
+            KeyValueStorageNamespace::StreamIndexStage(stage) => Some(format!(
+                "{}:stage:{}",
+                Self::use_hash(&stage.destination())?,
+                stage.generation
             )),
             KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => Some(format!(
                 "agent:oplog_retention:{}",
@@ -308,6 +314,38 @@ impl KeyValueStorage for RedisKeyValueStorage {
                     .to_string(),
             )),
         }
+    }
+
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        const SCRIPT: &str = r#"
+if #ARGV > 0 and redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+  local current = redis.call('HGET', KEYS[2], ARGV[1])
+  if (#ARGV == 1 and current == false) or current == ARGV[2] then
+    return redis.call('RENAME', KEYS[1], KEYS[2])
+  end
+end
+return redis.call('UNLINK', KEYS[1])
+"#;
+        let keys = [
+            Self::use_hash(&stage.namespace()).unwrap(),
+            Self::use_hash(&stage.destination()).unwrap(),
+        ];
+        let mut args = Vec::new();
+        if let Some(publication) = publication {
+            args.push(publication.marker.into());
+            if let Some(expected) = publication.expected {
+                args.push(expected.into());
+            }
+        }
+        self.redis
+            .with("stream_session_index", "refold_publish")
+            .eval(SCRIPT, &keys, args, None)
+            .await?;
+        Ok(())
     }
 
     async fn set_if_not_exists(
