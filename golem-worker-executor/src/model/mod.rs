@@ -797,6 +797,25 @@ pub struct InvocationContext {
     pub trace_states: Vec<String>,
 }
 
+/// The stack of `span` and its parents.
+pub fn span_stack(
+    span: Arc<InvocationContextSpan>,
+    trace_id: TraceId,
+    trace_states: Vec<String>,
+) -> InvocationContextStack {
+    let mut spans = NEVec::new(span.clone());
+    let mut current = span;
+    while let Some(parent) = current.parent() {
+        spans.push(parent.clone());
+        current = parent;
+    }
+    InvocationContextStack {
+        trace_id,
+        spans,
+        trace_states,
+    }
+}
+
 impl InvocationContext {
     pub fn new(trace_id: Option<TraceId>) -> Self {
         let trace_id = trace_id.unwrap_or(TraceId::generate());
@@ -957,19 +976,49 @@ impl InvocationContext {
         self.spans.insert(span.span_id().clone(), span);
     }
 
+    /// A copy without the spans that `omitted` names. The root, and the span `current_span_id`
+    /// with its ancestors, always stay.
+    pub fn without_spans(
+        &self,
+        current_span_id: &SpanId,
+        omitted: impl Fn(&SpanId) -> bool,
+    ) -> Self {
+        let stack = std::iter::successors(self.spans.get(current_span_id).cloned(), |span| {
+            span.parent()
+        })
+        .map(|span| span.span_id().clone())
+        .collect::<HashSet<_>>();
+        let stays = |span_id: &SpanId| {
+            span_id == self.root.span_id() || stack.contains(span_id) || !omitted(span_id)
+        };
+        Self {
+            trace_id: self.trace_id.clone(),
+            spans: self
+                .spans
+                .iter()
+                .filter(|(span_id, _)| stays(span_id))
+                .map(|(span_id, span)| (span_id.clone(), span.clone()))
+                .collect(),
+            span_traces: self
+                .span_traces
+                .iter()
+                .filter(|(span_id, _)| stays(span_id))
+                .map(|(span_id, origin)| (span_id.clone(), origin.clone()))
+                .collect(),
+            root: self.root.clone(),
+            trace_states: self.trace_states.clone(),
+        }
+    }
+
     pub fn span_origin(&self, span_id: &SpanId) -> Option<(TraceId, Vec<String>)> {
         self.span_traces.get(span_id).cloned()
     }
 
-    pub fn finish_span(&mut self, span_id: &SpanId) -> Result<Option<SpanId>, String> {
-        let span = self.span(span_id)?;
-        let parent_id = span
-            .parent()
-            .as_ref()
-            .map(|parent| parent.span_id().clone());
-        self.spans.remove(span_id);
+    /// Removes the span `span_id` and returns it. `None` when the context does not have it.
+    pub fn finish_span(&mut self, span_id: &SpanId) -> Option<Arc<InvocationContextSpan>> {
+        let span = self.spans.remove(span_id)?;
         self.span_traces.remove(span_id);
-        Ok(parent_id)
+        Some(span)
     }
 
     pub fn add_link(&self, span_id: &SpanId, target_span_id: &SpanId) -> Result<(), String> {
@@ -1030,30 +1079,22 @@ impl InvocationContext {
     }
 
     pub fn get_stack(&self, current_span_id: &SpanId) -> Result<InvocationContextStack, String> {
-        let mut result = Vec::new();
-        let mut current = self.span(current_span_id)?.clone();
-        loop {
-            result.push(current.clone());
-            match current.parent() {
-                Some(parent) => {
-                    current = parent;
-                }
-                None => break,
-            }
-        }
-        Ok(InvocationContextStack {
-            trace_id: self.trace_id.clone(),
-            spans: NEVec::try_from_vec(result).unwrap(), // result is always non-empty
-            trace_states: self.trace_states.clone(),
-        })
+        Ok(span_stack(
+            self.span(current_span_id)?.clone(),
+            self.trace_id.clone(),
+            self.trace_states.clone(),
+        ))
     }
 
-    /// Clones every element of the stack belonging to the given current span id, and sets
-    /// the inherited flag to true on them, without changing the spans in this invocation context.
-    pub fn clone_as_inherited_stack(&self, current_span_id: &SpanId) -> InvocationContextStack {
+    /// Clones every element of the stack of the span `current`, and sets the inherited flag to true
+    /// on them, without changing the original spans. This invocation context does not need to have
+    /// `current`: the span of a guest resource can belong to another invocation.
+    pub fn clone_as_inherited_stack(
+        &self,
+        mut current: Arc<InvocationContextSpan>,
+    ) -> InvocationContextStack {
         let mut clones = HashMap::new();
         let mut result = Vec::new();
-        let mut current = self.span(current_span_id).unwrap().clone();
         loop {
             let clone = current.as_inherited();
             clones.insert(clone.span_id().clone(), clone.clone());
@@ -1962,7 +2003,7 @@ mod tests {
         let stack = example_stack_1();
         let (ctx, current_id) = InvocationContext::from_stack(stack).unwrap();
 
-        let inherited_stack = ctx.clone_as_inherited_stack(&current_id);
+        let inherited_stack = ctx.clone_as_inherited_stack(ctx.get(&current_id).unwrap());
         let original_stack = ctx.get_stack(&current_id).unwrap();
 
         assert_eq!(inherited_stack.spans.len().get(), 4);

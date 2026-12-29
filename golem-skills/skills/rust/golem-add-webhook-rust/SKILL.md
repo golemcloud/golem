@@ -141,7 +141,7 @@ struct WebhookEvent {
     data: String,
 }
 
-#[agent_definition(mount = "/integrations/{name}")]
+#[agent_definition(serial = true, mount = "/integrations/{name}")]
 pub trait IntegrationAgent {
     fn new(name: String) -> Self;
 

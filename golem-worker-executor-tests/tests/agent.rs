@@ -1042,7 +1042,9 @@ async fn a2a_handler_rejection(
         "the agent must keep serving messages after a rejection"
     );
 
-    // Lookup by the same key after a restart returns the recorded rejection.
+    // Lookup by the same key after a restart returns the recorded rejection. The reply arrives
+    // at the result, before the `AgentInvocationSettled` of the invocation.
+    crate::http::settled_oplog(&executor, &worker).await?;
     let before = executor.get_oplog_last_index(&worker).await?;
     executor = executor.restart(Teardown::Release).await?;
     let reply = executor

@@ -15,7 +15,7 @@
 use golem_rust::quota::QuotaToken;
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait QuotaRpcReceiver {
     fn new(name: String) -> Self;
 
@@ -62,7 +62,7 @@ impl QuotaRpcReceiver for QuotaRpcReceiverImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait QuotaRpcSender {
     fn new(name: String) -> Self;
 

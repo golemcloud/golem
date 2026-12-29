@@ -127,6 +127,9 @@
       "golem:secrets/types@0.1.0": [
         "golem-types/golem_secrets_0_1_0_types.d.ts"
       ],
+      "golem:secrets/verify-mac@0.1.0": [
+        "golem-types/golem_secrets_0_1_0_verify_mac.d.ts"
+      ],
       "golem:tool/common@0.1.0": [
         "golem-types/golem_tool_0_1_0_common.d.ts"
       ],

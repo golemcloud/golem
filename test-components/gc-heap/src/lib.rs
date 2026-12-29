@@ -13,7 +13,7 @@ mod bindings {
 use bindings::golem_it::gc_probe::heap;
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait GcHeapAgent {
     fn new(name: String) -> Self;
     fn retain(&mut self, kib: u32) -> u32;

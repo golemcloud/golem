@@ -437,7 +437,7 @@ async fn udp_receive(port: u16, ready_port: u16) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("{error:?}"))
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralNetworking {
     fn new(name: String) -> Self;
     fn tcp_inputs_poll_p2(
@@ -517,7 +517,7 @@ impl EphemeralNetworking for EphemeralNetworkingImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Networking {
     fn new(name: String) -> Self;
     fn tcp_blocking_splice_p2(&self, port: u16) -> Result<(u32, u64), String>;

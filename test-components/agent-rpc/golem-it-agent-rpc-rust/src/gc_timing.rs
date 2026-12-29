@@ -14,7 +14,7 @@ use golem_rust::{
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait GcTimingTarget {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u64;
@@ -114,7 +114,7 @@ pub struct GcTimingReport {
     pub retained_futures: u32,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait GcTimingCaller {
     fn new(name: String) -> Self;
     fn configure(&mut self, release: ReleaseSchedule, release_after_restore: ReleaseSchedule);

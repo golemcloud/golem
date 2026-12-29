@@ -17,7 +17,7 @@ pub trait OverlapFlipTest {
 
 /// Serial in this revision and `serial = false` in the previous one (`agent-updates-v1`). Its
 /// snapshot holds the amounts added.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait OverlapFlipBackTest {
     fn new() -> Self;
     async fn create_release(&self) -> PromiseId;

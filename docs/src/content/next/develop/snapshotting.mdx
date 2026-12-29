@@ -97,7 +97,7 @@ These counters use the default JSON implementation, without custom byte encoding
         use golem_rust::{agent_definition, agent_implementation};
         use golem_rust::serde::{Deserialize, Serialize};
 
-        #[agent_definition(snapshotting = "every(1)")]
+        #[agent_definition(serial = true, snapshotting = "every(1)")]
         trait Counter {
             fn new(name: String) -> Self;
             fn increment(&mut self) -> u32;
@@ -380,7 +380,7 @@ You can implement custom saving and restoration to control exactly how actor sta
         use golem_rust::{agent_definition, agent_implementation};
         use golem_rust::agentic::SnapshotRestoreContext;
 
-        #[agent_definition(snapshotting = "every(1)")]
+        #[agent_definition(serial = true, snapshotting = "every(1)")]
         trait Counter {
             fn new(name: String) -> Self;
             fn increment(&mut self) -> u32;
@@ -597,7 +597,7 @@ These examples save a revision counter and an in-memory binary index. The loader
             MultipartSnapshot, SnapshotPart, SnapshotRestoreContext,
         };
 
-        #[agent_definition(snapshotting = "every(10)")]
+        #[agent_definition(serial = true, snapshotting = "every(10)")]
         trait Index {
             fn new(name: String) -> Self;
             fn advance(&mut self) -> u32;

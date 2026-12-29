@@ -4,7 +4,7 @@ use golem_rust::agentic::Config;
 use golem_rust::bindings::golem::agent::host;
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait WalletReplayProbe {
     fn new(name: String, #[agent_config] _config: Config<WalletReplayConfig>) -> Self;
     async fn create_release_promise(&self) -> PromiseId;

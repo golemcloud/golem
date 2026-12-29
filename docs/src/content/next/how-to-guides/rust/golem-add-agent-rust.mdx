@@ -16,6 +16,7 @@ An **actor** is a durable, stateful unit of computation in Golem. Each actor typ
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
+use std::cell::Cell;
 
 #[agent_definition]
 pub trait MyAgent {
@@ -25,28 +26,28 @@ pub trait MyAgent {
 
     // Actor methods — can be sync or async
     fn get_count(&self) -> u32;
-    fn increment(&mut self) -> u32;
+    fn increment(&self) -> u32;
     async fn fetch_data(&self, url: String) -> String;
 }
 
 struct MyAgentImpl {
     name: String,
-    count: u32,
+    count: Cell<u32>,
 }
 
 #[agent_implementation]
 impl MyAgent for MyAgentImpl {
     fn new(name: String) -> Self {
-        Self { name, count: 0 }
+        Self { name, count: Cell::new(0) }
     }
 
     fn get_count(&self) -> u32 {
-        self.count
+        self.count.get()
     }
 
-    fn increment(&mut self) -> u32 {
-        self.count += 1;
-        self.count
+    fn increment(&self) -> u32 {
+        self.count.set(self.count.get() + 1);
+        self.count.get()
     }
 
     async fn fetch_data(&self, url: String) -> String {
@@ -88,7 +89,7 @@ pub enum WithdrawError {
     AccountClosed,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Wallet {
     fn new(owner: String) -> Self;
 
@@ -128,5 +129,7 @@ Returning `Err(WithdrawError::...)` completes the invocation successfully — th
 - All custom types need the `Schema` derive
 - Constructor parameters form the actor's key — `MyAgent("name")` and `MyAgentClient::upsert(...)` with the same parameters reach the same keyed actor. Every actor also has an actor ID, a UUID that Golem issues
 - Keyed actors are created implicitly on first invocation — no separate creation step; `golem actor create` without `--keyed` and the client's `create` without `keyed` make actors without a key (see [`golem-multi-instance-agent-rust`](/next/how-to-guides/rust/golem-multi-instance-agent-rust))
-- Invocations are processed sequentially. Async I/O and stream tasks can overlap cooperatively within one invocation; this does not provide CPU-thread parallelism.
+- Invocations overlap by default on one thread. Use `&self` with `Cell`, `RefCell` or an async mutex for changing state. Release `RefCell` borrows before `.await`; enable Clippy's `await_holding_refcell_ref` lint under `[lints.clippy]` in `Cargo.toml`.
+- Use `#[agent_definition(serial = true)]` to admit one invocation at a time and allow `&mut self`. Webhook deliveries still run while a serial method waits.
+- `golem_rust::agentic::spawn_local` starts `'static` work that may outlive the method result and retains the invocation that spawned it.
 - **Never use `block_on`** — all actor methods run in an async context. Use `async` methods and `.await` instead of blocking on futures

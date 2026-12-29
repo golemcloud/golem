@@ -4,3 +4,4 @@ export function reveal(): never {
 }
 export const id = reveal
 export const metadata = reveal
+export const verifyMac = reveal

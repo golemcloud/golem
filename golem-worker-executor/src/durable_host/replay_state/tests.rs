@@ -17344,6 +17344,71 @@ async fn stopped_settlement_fails_closed_on_an_unknown_owner() {
     );
 }
 
+#[test]
+async fn a_cancel_request_counts_for_late_work_only_when_it_precedes_the_settlement() {
+    let id = |n: u128| -> golem_common::model::InvocationId { uuid::Uuid::from_u128(n).into() };
+    let [before, after, never, terminal_only, reverted] = [11, 12, 13, 14, 15].map(id);
+    let request = |id| OplogEntry::invocation_cancel_requested(id, None);
+    let (owner, oplog) = cursor::open_primary_oplog("late-cancel-request").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started_for(before, unpinned_wallet_pin()),
+            invocation_started_for(after, unpinned_wallet_pin()),
+            invocation_started_for(never, unpinned_wallet_pin()),
+            invocation_started_for(terminal_only, unpinned_wallet_pin()),
+            invocation_started_for(reverted, unpinned_wallet_pin()),
+        ],
+    )
+    .await;
+    let live = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    for entry in [
+        // The request of an entity body is not a request of its invocation.
+        OplogEntry::invocation_cancel_requested(never, Some(OplogIndex::from_u64(4))),
+        request(before),
+        invocation_settled_for(before),
+        invocation_settled_for(after),
+        request(after),
+        invocation_settled_for(never),
+        invocation_finished_for(terminal_only),
+        request(terminal_only),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let reverted_request = oplog.add(request(reverted)).await.unwrap();
+    oplog.add(invocation_settled_for(reverted)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let requested = |replay: &ReplayState| {
+        [before, after, never, terminal_only, reverted]
+            .map(|id| replay.cancel_requested_before_settlement(id))
+    };
+    assert_eq!(requested(&live), [true, false, false, false, true]);
+
+    let rebuilt = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(requested(&rebuilt), [true, false, false, false, true]);
+
+    let after_revert = test_replay_state(
+        owner,
+        oplog,
+        DeletedRegions::from_regions([OplogRegion {
+            start: reverted_request,
+            end: reverted_request,
+        }]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(requested(&after_revert), [true, false, false, false, false]);
+}
+
 fn anchored_claim(anchor: u64, ordinal: u64) -> StartClaim {
     StartClaim::unowned(
         &HostFunctionName::MonotonicClockNow,
@@ -21311,4 +21376,36 @@ async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
         error.to_string().contains("is delivered at 3 and at 5"),
         "unexpected error: {error}"
     );
+}
+
+/// A result recorded at the export's return awaits its settlement, so a cancel request can still
+/// reach the background work after it. Any other terminal settles the invocation.
+#[test]
+async fn a_terminal_settles_its_invocation_unless_it_awaits_the_settlement() {
+    let finished = |awaits| {
+        let mut entry = invocation_finished();
+        if let OplogEntry::AgentInvocationFinished {
+            awaits_settlement, ..
+        } = &mut entry
+        {
+            *awaits_settlement = awaits;
+        }
+        entry
+    };
+    let settled = invocation_settled_for(replayed_invocation_id());
+    for (history, settles) in [
+        (vec![], false),
+        (vec![finished(false)], true),
+        (vec![finished(true)], false),
+        (vec![finished(true), settled], true),
+    ] {
+        let mut entries = vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+        ];
+        entries.extend(history);
+        let rs = replay_state_over(entries).await;
+        assert_eq!(rs.settles_in_history(replayed_invocation_id()), settles);
+        assert!(!rs.settles_in_history(other_invocation_id()));
+    }
 }
