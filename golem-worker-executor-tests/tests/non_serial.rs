@@ -11609,6 +11609,53 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
     Ok(())
 }
 
+/// A serial agent becomes idle even with a spawned task parked on an in-guest channel.
+/// Its next method must be admitted so it can wake that task.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_parked_rust_task_allows_a_serial_agent_to_become_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("BackgroundWork", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+
+    let result: String = executor
+        .invoke_and_await_typed(&component, &agent, "leave_waiter", data_value!())
+        .await?;
+    assert_eq!(result, "returned");
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(started_and_settled(&oplog, "leave_waiter").1.is_some());
+    OplogShape::of(&oplog).assert_settled();
+
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
+    assert_eq!(woken, 1, "the next serial method wakes the parked task");
+    let completions: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "completions", data_value!())
+        .await?;
+    assert_eq!(
+        completions, 1,
+        "the serial gate runs the woken task to its end before the next method starts"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
 /// Work that resumes after its invocation settled is agent-level work, and it keeps running
 /// after the last invocation of the busy period settled (D8: the agent is busy while it runs). A
 /// leaves background work that waits on in-guest state, so A settles at idle; B wakes it and
@@ -13507,7 +13554,7 @@ async fn serial_flip_survives_a_restart(
     Ok(())
 }
 
-/// The serial gate on a default agent: `Tally` keeps `serial = true`, so B starts only after A
+/// The serial gate on an explicit serial agent: `Tally` has `serial = true`, so B starts only after A
 /// ended, even though A waits on a promise.
 #[test]
 #[timeout("180s")]
@@ -15929,6 +15976,86 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_
         .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
         .await?;
     assert_eq!(replayed, live);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A settled task must not inspect the scope card of the invocation that wakes it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_parked_rust_task_cannot_use_the_waking_invocations_scope_card(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .grant(
+            "SharedTally",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let cast = Cast::new(&agent_id.agent_id);
+    let scope = || ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
+    let alice_scope = scope();
+    let bob_scope = scope();
+    assert_ne!(alice_scope.scope_card_id, bob_scope.scope_card_id);
+
+    let before: u64 = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.alice),
+            &alice_scope,
+            "leave_scope_waiter",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(before, 1, "Alice can inspect her scope before her result");
+    await_settled(&executor, &agent_id, "leave_scope_waiter").await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    OplogShape::of(&executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?).assert_settled();
+
+    // Bob remains in this method until Alice's task finishes its wallet and inspect calls.
+    let woken: u64 = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.bob),
+            &bob_scope,
+            "wake_until_woken_line",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(woken, 1);
+    let reports: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
+    assert_eq!(
+        reports,
+        vec!["scope=0 original=0"],
+        "Alice's settled task has no usable lent scope, including Bob's"
+    );
 
     drop(executor);
     Ok(())

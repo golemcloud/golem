@@ -108,7 +108,7 @@ fn write_rust_target(ctx: &TestContext) {
                 pub all: Vec<Quantity<Length>>,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustQuantityTarget {
                 fn new(name: String) -> Self;
                 fn echo(&self, value: Quantity<Length>) -> Quantity<Length>;
@@ -167,7 +167,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 }};
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustQuantityCaller {
                 fn new(name: String) -> Self;
                 async fn run(&self, target: String) -> String;

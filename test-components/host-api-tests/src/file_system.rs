@@ -92,7 +92,7 @@ pub struct HashResult {
     pub lower: u64,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait FileSystem {
     fn new(name: String) -> Self;
 

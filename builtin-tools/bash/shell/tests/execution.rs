@@ -1344,11 +1344,16 @@ fn a_sender_waits_while_the_input_is_full() {
     futures::executor::block_on(async {
         assert!(futures::poll!(send.as_mut()).is_pending());
     });
-    assert_eq!(read(&mut reader), 64 << 10, "the input holds 64 KiB");
+    // The bytes are queued at once; the sender waits while more than 64 KiB is left unread.
+    assert_eq!(reader.read(&mut vec![0; 35 << 10]).unwrap(), 35 << 10);
+    futures::executor::block_on(async {
+        assert!(futures::poll!(send.as_mut()).is_pending());
+    });
+    assert_eq!(reader.read(&mut vec![0; 1 << 10]).unwrap(), 1 << 10);
     futures::executor::block_on(async {
         assert!(futures::poll!(send.as_mut()).is_ready());
     });
-    assert_eq!(read(&mut reader), 36 << 10);
+    assert_eq!(read(&mut reader), 64 << 10);
 }
 
 #[test]

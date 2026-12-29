@@ -26,9 +26,9 @@ An actor can also run a [shell](/next/cli/ssh) when the appropriate command is b
 
 ## One invocation at a time
 
-With serial admission, an actor runs one invocation at a time. Its methods can update private state without locks against other invocations. Other calls wait in the actor's queue. MoonBit admits overlapping invocations by default; use `#derive.agent(serial)` for serial admission or `@actors.Mutex` to protect shared state across waits. For CPU-parallel work, use more actors, such as one per user or per task.
+With serial admission, an actor runs one invocation at a time. Its methods can update private state without locks against other invocations. Other calls wait in the actor's queue. For CPU-parallel work, use more actors, such as one per user or per task.
 
-MoonBit supports [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations) by default. TypeScript and Rust can opt in. In this mode, methods share the same state and can interleave across waits. Recheck assumptions about shared state after a wait.
+Rust, Go and MoonBit support [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations) by default. Select `serial = true` in Rust, `Serial: true` in Go, or `#derive.agent(serial)` in MoonBit for serial admission. TypeScript can opt into overlap with `serial: false`. When invocations overlap, methods share the same state and can interleave across waits. Recheck assumptions about shared state after a wait.
 
 To keep an interactive actor responsive, [trigger a separate actor](/next/concepts/communication#run-a-background-job) for a long job. The caller can continue before the job finishes.
 
@@ -103,7 +103,7 @@ export const CounterAgent = defineAgent({
 ```rust
 use golem_rust::{agent_definition, agent_implementation, read_only};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 

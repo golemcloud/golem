@@ -41,7 +41,7 @@ const PROBE_SOURCE: &str = indoc! { r#"
         pub mark: String,
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait ExportProbe {
         fn new(name: String, #[agent_config] config: Config<ProbeConfig>) -> Self;
         fn echo(&self, text: String) -> String;
@@ -122,7 +122,7 @@ const PROBE_SOURCE: &str = indoc! { r#"
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait ExportHelper {
         fn new(name: String) -> Self;
         fn measure(&self, text: String) -> u64;
@@ -1366,7 +1366,7 @@ async fn oplog_export_serves_obfuscated_pages() {
 const GRAPH_SOURCE: &str = indoc! { r#"
     use golem_rust::{agent_definition, agent_implementation};
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphRoot {
         fn new(name: String) -> Self;
         async fn call_relay(&self, text: String) -> u64;
@@ -1400,7 +1400,7 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphRelay {
         fn new(name: String) -> Self;
         async fn relay(&self, text: String) -> u64;
@@ -1422,7 +1422,7 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphLeaf {
         fn new(name: String) -> Self;
         fn measure(&self, text: String) -> u64;

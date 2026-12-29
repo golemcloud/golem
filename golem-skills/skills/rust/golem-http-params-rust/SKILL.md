@@ -15,7 +15,7 @@ Path variables `{var_name}` in mount or endpoint paths map to parameters by name
 
 ```rust
 // Mount path variables → constructor parameters
-#[agent_definition(mount = "/api/tasks/{task_name}")]
+#[agent_definition(serial = true, mount = "/api/tasks/{task_name}")]
 pub trait TaskAgent {
     fn new(task_name: String) -> Self;
 

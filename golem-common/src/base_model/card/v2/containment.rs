@@ -1436,7 +1436,7 @@ fn condition_kept(condition: &Condition, kept: &[Condition]) -> bool {
 
 /// `end` with whole milliseconds since 1970, as the binary codec of a card keeps it. The count
 /// of milliseconds drops its fraction toward 1970, so the result lies between 1970 and `end`.
-fn whole_milliseconds(end: Timestamp) -> Timestamp {
+pub(super) fn whole_milliseconds(end: Timestamp) -> Timestamp {
     let millis = end
         .0
         .duration_since(iso8601_timestamp::Timestamp::UNIX_EPOCH)

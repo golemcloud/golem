@@ -128,7 +128,7 @@ fn encode_tool_input(
     encode_typed_schema_value(&input).map_err(|error| format!("{error:?}"))
 }
 
-#[agent_definition()]
+#[agent_definition(serial = true)]
 pub trait GolemHostApi {
     fn new(name: String) -> Self;
 
@@ -401,7 +401,7 @@ pub trait GolemHostApi {
     ) -> (Result<(), String>, Vec<u8>, Option<String>);
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralPromise {
     fn new(name: String) -> Self;
     async fn create_and_await_promise(&self) -> Vec<u8>;
@@ -502,7 +502,7 @@ fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
     )
 }
 
-#[agent_definition()]
+#[agent_definition(serial = true)]
 pub trait ToolDiscoveryOther {
     fn new(name: String) -> Self;
 

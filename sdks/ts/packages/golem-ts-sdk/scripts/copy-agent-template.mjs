@@ -45,4 +45,25 @@ for (const template of templateMatrix) {
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   fs.copyFileSync(sourcePath, targetPath);
+
+  // The `preinitializeJs` build step removes core Wasm names; this table resolves the function
+  // indexes of trap backtraces with `wasm-rquickjs decode-names`.
+  execFileSync(
+    'cargo',
+    [
+      'run',
+      '--manifest-path',
+      path.resolve(packageDir, '../../../../Cargo.toml'),
+      '-p',
+      'golem-component-host',
+      '--features',
+      'javascript',
+      '--bin',
+      'golem-js-name-table',
+      '--',
+      targetPath,
+      path.join(packageDir, 'wasm', template.nameTableFile),
+    ],
+    { stdio: 'inherit' },
+  );
 }

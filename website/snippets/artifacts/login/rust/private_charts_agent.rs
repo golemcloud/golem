@@ -1,4 +1,5 @@
-#[agent_definition(mount = "/private/{team}", auth = true)]
+#[agent_definition(serial = true,
+  mount = "/private/{team}", auth = true)]
 pub trait PrivateChartsAgent {
   fn new(team: String) -> Self;
   #[endpoint(post = "/ask")]

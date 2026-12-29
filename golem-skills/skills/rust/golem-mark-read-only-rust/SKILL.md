@@ -21,7 +21,7 @@ Mark a method read-only with the `#[read_only]` attribute.
 ```rust
 use golem_rust::{agent_definition, agent_implementation, read_only};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
