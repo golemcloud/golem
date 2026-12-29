@@ -10004,6 +10004,7 @@ async fn send_every_owner_id_request(
                         AgentUpdateMode::Automatic,
                         harness.component_revision,
                         false,
+                        golem_service_base::model::UpdateDrainOptions::default(),
                         None,
                         None,
                         auth.clone(),
