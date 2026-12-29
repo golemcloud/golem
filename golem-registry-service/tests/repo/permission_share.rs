@@ -97,7 +97,7 @@ async fn assert_invalidation(
 ) {
     let events = deps
         .registry_change_repo
-        .get_events_since(baseline)
+        .get_events_since(baseline, u32::MAX)
         .await
         .unwrap();
     let invalidated: Vec<_> = events
@@ -238,7 +238,7 @@ pub async fn invalidation_failure_rolls_back_mutations(deps: &Deps, db: &SqliteD
     );
     assert!(
         deps.registry_change_repo
-            .get_events_since(baseline)
+            .get_events_since(baseline, u32::MAX)
             .await
             .unwrap()
             .is_empty()

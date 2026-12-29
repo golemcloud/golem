@@ -904,13 +904,65 @@ async fn test_registry_change_cleanup(deps: &Deps) {
 }
 
 #[test]
+async fn test_registry_change_rollback_leaves_no_gap(deps: &Deps) {
+    crate::repo::common::test_registry_change_rollback_leaves_no_gap(deps).await;
+}
+
+#[test]
+async fn test_registry_change_concurrent_writers_take_consecutive_numbers(deps: &Deps) {
+    crate::repo::common::test_registry_change_concurrent_writers_take_consecutive_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_lease_policy_is_stored_once(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_policy_is_stored_once(deps).await;
+}
+
+#[test]
+async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps: &Deps) {
+    crate::repo::common::test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_card_events_round_trip(deps: &Deps) {
+    crate::repo::common::test_registry_change_card_events_round_trip(deps).await;
+}
+
+#[test]
+async fn test_registry_change_lease_card_store_writes_its_events(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_writes_its_events(deps).await;
+}
+
+#[test]
+async fn test_registry_change_lease_card_store_keeps_no_change_without_its_event(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_keeps_no_change_without_its_event(
+        deps,
+    )
+    .await;
+}
+
+#[test]
+async fn test_registry_change_lease_card_store_removals_wait_for_the_fence(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_card_store_removals_wait_for_the_fence(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_lease_removal_fences_a_stopped_subscriber_on_one_node(deps: &Deps) {
+    crate::repo::notifier_reconnect::test_registry_change_lease_removal_fences_a_stopped_subscriber_on_one_node(deps)
+        .await;
+}
+
+#[test]
 async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     crate::repo::common::test_registry_change_replay_and_broadcast(deps).await;
 }
 
 #[test]
-async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
-    crate::repo::common::test_registry_change_cursor_expired_detection(deps).await;
+async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
+    crate::repo::common::test_registry_change_events_since_and_latest_id(deps).await;
 }
 
 #[test]
@@ -989,8 +1041,13 @@ async fn test_account_tree_cache_expiry_backup(deps: &Deps) {
 }
 
 #[test]
-async fn test_account_tree_cache_eviction_and_lag(deps: &Deps) {
-    crate::repo::account_tree::test_account_tree_cache_eviction_and_lag(deps).await;
+async fn test_account_tree_cache_eviction_and_reload(deps: &Deps) {
+    crate::repo::account_tree::test_account_tree_cache_eviction_and_reload(deps).await;
+}
+
+#[test]
+async fn test_account_tree_cache_reads_through_without_lease(deps: &Deps) {
+    crate::repo::account_tree::test_account_tree_cache_reads_through_without_lease(deps).await;
 }
 
 #[test]

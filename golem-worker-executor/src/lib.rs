@@ -62,6 +62,9 @@ pub(crate) mod test_callers;
 pub(crate) mod test_tools;
 
 #[cfg(test)]
+pub(crate) mod test_registry_lease;
+
+#[cfg(test)]
 use span_test_support::Tracing;
 #[cfg(test)]
 use test_r::test_dep;

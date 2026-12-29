@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::repo::notifier_reconnect::{
+    CuttableProxy, RecordingCaches, stored_read_card, wait_until,
+};
+use golem_common::base_model::caller::Pair;
 use golem_common::model::VersionInfo;
 use golem_common::model::card::{Card, CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
@@ -21,7 +25,7 @@ use golem_common::model::{AgentId, InvocationId, OplogIndex};
 use golem_registry_service::api::make_open_api_service;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
-    ComponentCompilationConfig, LoginConfig, RegistryServiceConfig,
+    ComponentCompilationConfig, LoginConfig, RegistryLeaseConfig, RegistryServiceConfig,
 };
 use golem_registry_service::repo::application::{ApplicationRepo, DbApplicationRepo};
 use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
@@ -41,13 +45,18 @@ use golem_service_base::clients::registry::{
 };
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::sqlite::SqlitePool;
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use golem_service_base::repo::Blob;
 use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use jiff::Timestamp;
 use poem::test::TestClient;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use test_r::{test, timeout};
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 fn runtime_card(card_id: CardId, parent_ids: Vec<CardId>) -> StoredCard {
     StoredCard::Concrete(Card {
@@ -90,6 +99,27 @@ async fn start_registry_with_issuer(
     JoinSet<Result<(), anyhow::Error>>,
     u16,
 ) {
+    let registry = start_configured_registry(|config| config.golem_issuer = golem_issuer).await;
+    (
+        registry.temp_dir,
+        registry.db_config,
+        registry.join_set,
+        registry.port,
+    )
+}
+
+/// A registry on SQLite with its gRPC port open.
+struct StartedRegistry {
+    temp_dir: TempDir,
+    db_config: DbSqliteConfig,
+    join_set: JoinSet<Result<(), anyhow::Error>>,
+    port: u16,
+    services: Services,
+}
+
+async fn start_configured_registry(
+    configure: impl FnOnce(&mut RegistryServiceConfig),
+) -> StartedRegistry {
     let temp_dir = tempfile::tempdir().unwrap();
     let db_config = DbSqliteConfig {
         database: temp_dir
@@ -100,8 +130,7 @@ async fn start_registry_with_issuer(
         max_connections: 4,
         foreign_keys: true,
     };
-    let config = RegistryServiceConfig {
-        golem_issuer,
+    let mut config = RegistryServiceConfig {
         grpc: golem_registry_service::config::GrpcApiConfig {
             port: 0,
             ..Default::default()
@@ -112,6 +141,7 @@ async fn start_registry_with_issuer(
         component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
         ..Default::default()
     };
+    configure(&mut config);
     let mut join_set = JoinSet::new();
     let services = golem_registry_service::bootstrap::Services::new_without_component_builtins(
         &config,
@@ -128,7 +158,13 @@ async fn start_registry_with_issuer(
     .await
     .unwrap();
 
-    (temp_dir, db_config, join_set, port)
+    StartedRegistry {
+        temp_dir,
+        db_config,
+        join_set,
+        port,
+        services,
+    }
 }
 
 #[test]
@@ -627,7 +663,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
     let registry_change_repo =
         DbRegistryChangeRepo::new(SqlitePool::configured(&db_config).await.unwrap());
     let events = registry_change_repo
-        .get_events_since(ChangeEventId(0))
+        .get_events_since(ChangeEventId(0), u32::MAX)
         .await
         .unwrap();
     let emitted_card_ids = events
@@ -1225,4 +1261,131 @@ async fn agent_secret_grpc_rejects_missing_or_invalid_read_parameters() {
             Some(ReadResult::Error(error)) if matches!(error.error, Some(Error::BadRequest(_)))));
     }
     join_set.abort_all();
+}
+
+/// Runs the subscription of a service that reaches the registry's gRPC port at `port`.
+fn subscribe_over_grpc(
+    port: u16,
+    caches: Arc<RecordingCaches>,
+) -> (Arc<RegistryFreshness>, AbortOnDropHandle<()>) {
+    let freshness = Arc::new(RegistryFreshness::new());
+    let client = registry_client(port);
+    let task = tokio::spawn({
+        let freshness = freshness.clone();
+        async move {
+            client
+                .run_registry_invalidation_event_subscriber(
+                    "grpc-removal-fence-test",
+                    None,
+                    freshness,
+                    caches,
+                )
+                .await
+        }
+    });
+    (freshness, AbortOnDropHandle::new(task))
+}
+
+/// Two subscribers reach the registry over gRPC, one of them through a proxy that the test can
+/// cut. The second subscriber stops applying events, and a revoke returns after the lease period
+/// and the margin. Then its stream breaks, and an installation commits while it is away. Its
+/// lease returns only after the new stream replayed that installation and the subscriber applied
+/// it.
+#[test]
+#[timeout("120s")]
+async fn a_revoke_fences_a_stopped_grpc_subscriber_until_it_reconnects_and_catches_up() {
+    let lease = RegistryLeaseConfig {
+        heartbeat_interval: Duration::from_millis(100),
+        lease_duration: Duration::from_millis(1500),
+        clock_rate_margin: Duration::from_millis(100),
+    };
+    let registry = start_configured_registry(|config| {
+        config.registry_change_lease = lease.clone();
+    })
+    .await;
+    let proxy = CuttableProxy::start(registry.port).await;
+    let applying = Arc::new(RecordingCaches::default());
+    let stopping = Arc::new(RecordingCaches::default());
+    let (applying_lease, _applying) = subscribe_over_grpc(registry.port, applying.clone());
+    let (stopping_lease, _stopping) = subscribe_over_grpc(proxy.port, stopping.clone());
+    assert!(
+        wait_until(Duration::from_secs(10), || applying_lease.is_current()
+            && stopping_lease.is_current())
+        .await,
+        "both subscribers must get a lease"
+    );
+
+    let store = registry.services.card_store_service.clone();
+    let holder = Pair::new(
+        "https://login.acme.example",
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let revoked = stored_read_card();
+    let missed = stored_read_card();
+    store.store(revoked.clone()).await.unwrap();
+    store.store(missed.clone()).await.unwrap();
+    store.install(&holder, &revoked.id).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || applying
+            .applied_install_of(&revoked.id)
+            && stopping.applied_install_of(&revoked.id))
+        .await,
+        "both subscribers must apply the installation"
+    );
+
+    // The revoke waits for no subscriber.
+    stopping.stalled.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    assert!(store.revoke(&revoked.id).await.unwrap());
+    let elapsed = started.elapsed();
+    let leases_at_return = (applying_lease.is_current(), stopping_lease.is_current());
+    assert!(
+        elapsed >= lease.removal_wait(),
+        "the revoke returned after {elapsed:?}"
+    );
+    assert!(
+        elapsed < lease.removal_wait() + Duration::from_secs(5),
+        "the revoke waited for the stopped subscriber: {elapsed:?}"
+    );
+    assert!(
+        leases_at_return.0,
+        "the subscriber that applied the tombstone must keep its lease"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || stopping
+            .started_tombstone_of(&revoked.id))
+        .await,
+        "the stopped subscriber must receive the tombstone over gRPC"
+    );
+    assert!(
+        !leases_at_return.1,
+        "the subscriber that did not apply the tombstone must not hold a lease"
+    );
+
+    // The stream of the stopped subscriber breaks, and the second installation commits while it
+    // has no stream.
+    proxy.cut_and_hold().await;
+    store.install(&holder, &missed.id).await.unwrap();
+    stopping.release.notify_one();
+    proxy.release();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || stopping
+            .started_install_of(&missed.id))
+        .await,
+        "the new stream must replay the installation that the subscriber missed"
+    );
+    tokio::time::sleep(lease.heartbeat_interval * 5).await;
+    assert!(
+        !stopping_lease.is_current(),
+        "the subscriber must not hold a lease while the replayed installation waits"
+    );
+
+    stopping.stalled.store(false, Ordering::SeqCst);
+    stopping.release.notify_one();
+    assert!(
+        wait_until(Duration::from_secs(10), || stopping_lease.is_current()).await,
+        "the subscriber must get a lease again after it caught up"
+    );
+    assert!(stopping.applied_install_of(&missed.id));
 }

@@ -920,6 +920,7 @@ impl WorkerApi {
 
         // The stream captured this when it was built, inside the request span.
         let origin = worker_stream.origin();
+        let cancel = worker_stream.cancellation();
         let agent_id = agent_id.agent_id;
 
         let upgraded: BoxWebSocketUpgraded = websocket
@@ -931,6 +932,7 @@ impl WorkerApi {
                     let _ = proxy_worker_connection(
                         agent_id,
                         origin,
+                        cancel,
                         worker_stream,
                         sink,
                         stream,
@@ -950,12 +952,21 @@ impl WorkerApi {
         expected_fingerprint: Option<AgentFingerprint>,
         token: TokenSecret,
     ) -> Result<ConnectWorkerStream> {
+        // Noted before the token check, so a token revocation that this service applies during
+        // the check refuses the connection.
+        let generation = self.worker_service.connection_generation();
         let auth = self.auth_service.authenticate_token(token).await?;
         let record = recorded_http_api_request!("connect_worker", agent_id = agent_id.to_string());
 
         let response = self
             .worker_service
-            .connect(agent_id, expected_fingerprint, auth, Surface::Rest)
+            .connect(
+                agent_id,
+                expected_fingerprint,
+                auth,
+                generation,
+                Surface::Rest,
+            )
             .instrument(record.span.clone())
             .await
             .map_err(Into::into);

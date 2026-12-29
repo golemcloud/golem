@@ -17,19 +17,24 @@
 //! holder pair. No query lists the wallets that hold a card or the descendants of a card, and
 //! a revocation writes one tombstone and deletes nothing.
 
+use crate::repo::registry_change::{
+    DbRegistryChangeRepo, NewRegistryChangeEvent, RequiresNotificationSignal, RequiresSignalExt,
+};
 use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
+use futures::future::BoxFuture;
 use golem_common::base_model::caller::Pair;
 use golem_common::base_model::card::v2::{Card, CardId};
 use golem_common::error_forwarding;
 use golem_common::model::Timestamp;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
-use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::db::{LabelledPoolApi, Pool, PoolApi};
 use golem_service_base::repo::{Blob, RepoError, RepoResult, ResultExt, SqlDateTime};
 use indoc::indoc;
 use sha2::{Digest, Sha256};
 use sqlx::QueryBuilder;
+use std::fmt::Debug;
 use tracing::{Instrument, info_span};
 use uuid::Uuid;
 
@@ -116,24 +121,35 @@ pub trait CardStoreRepo: Send + Sync {
 
     async fn get(&self, card_id: &CardId) -> Result<Option<StoredCardRecord>, CardStoreRepoError>;
 
-    /// Adds one installation of a stored card to the holder's wallet. A wallet that already
-    /// holds the card stays as it is.
-    async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreRepoError>;
+    /// Adds one installation of a stored card to the holder's wallet, and records
+    /// `WalletCardInstalled` in the same transaction. A wallet that already holds the card stays
+    /// as it is, and records no event.
+    async fn install(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<()>, CardStoreRepoError>;
 
     /// Removes the card from this holder's wallet only, and returns whether the wallet held it.
-    /// The record, its tombstone and the card's other installations stay.
-    async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreRepoError>;
+    /// A removal records `WalletCardUninstalled` in the same transaction. The record, its
+    /// tombstone and the card's other installations stay.
+    async fn uninstall(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError>;
 
     /// The stored cards in the holder's wallet, revoked cards included.
     async fn wallet(&self, holder: &Pair) -> RepoResult<Vec<StoredCardRecord>>;
 
     /// Writes the tombstone of a stored card, an initial card or a narrowing, and returns
-    /// whether the card was live before. A creation card's tombstone lives with its entity.
+    /// whether the card was live before. A new tombstone records `CardTombstoned` in the same
+    /// transaction. A creation card's tombstone lives with its entity.
     async fn revoke(
         &self,
         card_id: &CardId,
         revoked_at: &SqlDateTime,
-    ) -> Result<bool, CardStoreRepoError>;
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError>;
 
     /// The cards of `card_ids` that have a tombstone in this store, read by ID.
     async fn revoked(&self, card_ids: &[CardId]) -> RepoResult<Vec<CardId>>;
@@ -168,14 +184,22 @@ impl<Repo: CardStoreRepo> CardStoreRepo for LoggedCardStoreRepo<Repo> {
             .await
     }
 
-    async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreRepoError> {
+    async fn install(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<()>, CardStoreRepoError> {
         self.repo
             .install(holder, card_id)
             .instrument(info_span!(SPAN_NAME, %holder, %card_id))
             .await
     }
 
-    async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreRepoError> {
+    async fn uninstall(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError> {
         self.repo
             .uninstall(holder, card_id)
             .instrument(info_span!(SPAN_NAME, %holder, %card_id))
@@ -193,7 +217,7 @@ impl<Repo: CardStoreRepo> CardStoreRepo for LoggedCardStoreRepo<Repo> {
         &self,
         card_id: &CardId,
         revoked_at: &SqlDateTime,
-    ) -> Result<bool, CardStoreRepoError> {
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError> {
         self.repo
             .revoke(card_id, revoked_at)
             .instrument(info_span!(SPAN_NAME, %card_id))
@@ -233,13 +257,27 @@ impl<DBP: Pool> DbCardStoreRepo<DBP> {
     fn with_rw(&self, api_name: &'static str) -> DBP::LabelledApi {
         self.db_pool.with_rw(METRICS_SVC_NAME, api_name)
     }
+
+    async fn with_tx_err<R, E, F>(&self, api_name: &'static str, f: F) -> Result<R, E>
+    where
+        R: Send,
+        E: Debug + Send + From<RepoError>,
+        F: for<'f> FnOnce(
+                &'f mut <DBP::LabelledApi as LabelledPoolApi>::LabelledTransaction,
+            ) -> BoxFuture<'f, Result<R, E>>
+            + Send,
+    {
+        self.db_pool
+            .with_tx_err(METRICS_SVC_NAME, api_name, f)
+            .await
+    }
 }
 
 #[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
 impl DbCardStoreRepo<PostgresPool> {
     /// Writes a tombstone row of a card that is not stored, and returns whether it is new.
     async fn insert_tombstone(
-        &self,
+        tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
         table: &'static str,
         card_id: &CardId,
         revoked_at: &SqlDateTime,
@@ -248,8 +286,7 @@ impl DbCardStoreRepo<PostgresPool> {
             "INSERT INTO {table} (card_key, card_id, revoked_at) VALUES ($1, $2, $3) ON CONFLICT (card_key) DO NOTHING"
         );
         let text = card_id.to_string();
-        let result = self
-            .with_rw("revoke")
+        let result = tx
             .execute(
                 sqlx::query(&statement)
                     .bind(text_key(&text))
@@ -260,10 +297,39 @@ impl DbCardStoreRepo<PostgresPool> {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Writes the tombstone of a stored card, and returns whether the card was live. The update
+    /// may find no live record: the card is unknown, already revoked, or stored after the update
+    /// ran. A record is never deleted and its revoked_at only goes from null to set, so after the
+    /// read finds a live record, a second update decides.
+    async fn revoke_stored(
+        tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
+        card_id: &CardId,
+        revoked_at: &SqlDateTime,
+    ) -> Result<bool, CardStoreRepoError> {
+        let stored = stored_id(card_id)?;
+        if Self::set_revoked_at(tx, stored, revoked_at).await? {
+            return Ok(true);
+        }
+        let record: Option<(Option<SqlDateTime>,)> = tx
+            .fetch_optional_as(
+                sqlx::query_as("SELECT revoked_at FROM stored_cards WHERE card_id = $1")
+                    .bind(stored),
+            )
+            .await?;
+        match record {
+            None => Err(CardStoreRepoError::UnknownCard(card_id.clone())),
+            Some((Some(_),)) => Ok(false),
+            Some((None,)) => Ok(Self::set_revoked_at(tx, stored, revoked_at).await?),
+        }
+    }
+
     /// Sets the tombstone of a live stored card, and returns whether it was live.
-    async fn set_revoked_at(&self, card_id: Uuid, revoked_at: &SqlDateTime) -> RepoResult<bool> {
-        let result = self
-            .with_rw("revoke")
+    async fn set_revoked_at(
+        tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
+        card_id: Uuid,
+        revoked_at: &SqlDateTime,
+    ) -> RepoResult<bool> {
+        let result = tx
             .execute(
                 sqlx::query(indoc! { r#"
                     UPDATE stored_cards SET revoked_at = $2
@@ -366,50 +432,88 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
     /// Reads the card's record before the insert, so an unknown card adds no row even when the
     /// database does not enforce foreign keys. A record is never deleted, so once the read finds
     /// it, an insert that adds no row means the wallet already holds the card.
-    async fn install(&self, holder: &Pair, card_id: &CardId) -> Result<(), CardStoreRepoError> {
+    async fn install(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<()>, CardStoreRepoError> {
         let stored = stored_id(card_id)?;
-        let record: Option<(Uuid,)> = self
-            .with_ro("install")
-            .fetch_optional_as(
-                sqlx::query_as("SELECT card_id FROM stored_cards WHERE card_id = $1").bind(stored),
-            )
-            .await?;
-        if record.is_none() {
-            return Err(CardStoreRepoError::UnknownCard(card_id.clone()));
-        }
-        self.with_rw("install")
-            .execute(
-                sqlx::query(indoc! { r#"
-                    INSERT INTO wallet_entries (holder_key, holder_issuer, holder_subject, card_id)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (holder_key, card_id) DO NOTHING
-                "#})
-                .bind(text_key(&holder.to_string()))
-                .bind(&holder.issuer)
-                .bind(&holder.subject)
-                .bind(stored),
-            )
-            .await?;
-        Ok(())
+        let holder = holder.clone();
+        let card_id = card_id.clone();
+        self.with_tx_err("install", |tx| {
+            Box::pin(async move {
+                let record: Option<(Uuid,)> = tx
+                    .fetch_optional_as(
+                        sqlx::query_as("SELECT card_id FROM stored_cards WHERE card_id = $1")
+                            .bind(stored),
+                    )
+                    .await?;
+                if record.is_none() {
+                    return Err(CardStoreRepoError::UnknownCard(card_id));
+                }
+                let result = tx
+                    .execute(
+                        sqlx::query(indoc! { r#"
+                            INSERT INTO wallet_entries (holder_key, holder_issuer, holder_subject, card_id)
+                            VALUES ($1, $2, $3, $4)
+                            ON CONFLICT (holder_key, card_id) DO NOTHING
+                        "#})
+                        .bind(text_key(&holder.to_string()))
+                        .bind(&holder.issuer)
+                        .bind(&holder.subject)
+                        .bind(stored),
+                    )
+                    .await?;
+                if result.rows_affected() == 1 {
+                    DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(
+                        tx,
+                        &NewRegistryChangeEvent::wallet_card_installed(holder, card_id),
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map(RequiresSignalExt::requires_notification_signal)
     }
 
-    async fn uninstall(&self, holder: &Pair, card_id: &CardId) -> Result<bool, CardStoreRepoError> {
-        let card_id = stored_id(card_id)?;
-        let result = self
-            .with_rw("uninstall")
-            .execute(
-                sqlx::query(indoc! { r#"
-                    DELETE FROM wallet_entries
-                    WHERE holder_key = $1 AND holder_issuer = $2 AND holder_subject = $3
-                        AND card_id = $4
-                "#})
-                .bind(text_key(&holder.to_string()))
-                .bind(&holder.issuer)
-                .bind(&holder.subject)
-                .bind(card_id),
-            )
-            .await?;
-        Ok(result.rows_affected() == 1)
+    async fn uninstall(
+        &self,
+        holder: &Pair,
+        card_id: &CardId,
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError> {
+        let stored = stored_id(card_id)?;
+        let holder = holder.clone();
+        let card_id = card_id.clone();
+        self.with_tx_err("uninstall", |tx| {
+            Box::pin(async move {
+                let result = tx
+                    .execute(
+                        sqlx::query(indoc! { r#"
+                            DELETE FROM wallet_entries
+                            WHERE holder_key = $1 AND holder_issuer = $2 AND holder_subject = $3
+                                AND card_id = $4
+                        "#})
+                        .bind(text_key(&holder.to_string()))
+                        .bind(&holder.issuer)
+                        .bind(&holder.subject)
+                        .bind(stored),
+                    )
+                    .await?;
+                let removed = result.rows_affected() == 1;
+                if removed {
+                    DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(
+                        tx,
+                        &NewRegistryChangeEvent::wallet_card_uninstalled(holder, card_id),
+                    )
+                    .await?;
+                }
+                Ok::<_, CardStoreRepoError>(removed)
+            })
+        })
+        .await
+        .map(RequiresSignalExt::requires_notification_signal)
     }
 
     async fn wallet(&self, holder: &Pair) -> RepoResult<Vec<StoredCardRecord>> {
@@ -433,39 +537,35 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
         &self,
         card_id: &CardId,
         revoked_at: &SqlDateTime,
-    ) -> Result<bool, CardStoreRepoError> {
-        match card_id {
-            CardId::Stored(stored) => {
-                if self.set_revoked_at(*stored, revoked_at).await? {
-                    return Ok(true);
-                }
-                // The update found no live record. Either the card is unknown, already revoked,
-                // or stored after the update ran. A record is never deleted and its revoked_at
-                // only goes from null to set, so after this read finds a live record, a second
-                // update decides.
-                let record: Option<(Option<SqlDateTime>,)> = self
-                    .with_ro("revoke")
-                    .fetch_optional_as(
-                        sqlx::query_as("SELECT revoked_at FROM stored_cards WHERE card_id = $1")
-                            .bind(*stored),
+    ) -> Result<RequiresNotificationSignal<bool>, CardStoreRepoError> {
+        let tombstone_table = match card_id {
+            CardId::Stored(_) => None,
+            CardId::Initial { .. } => Some("initial_card_revocations"),
+            CardId::Narrowing { .. } => Some("narrowing_revocations"),
+            CardId::Creation { .. } | CardId::Lent { .. } => {
+                return Err(CardStoreRepoError::NoTombstoneHere(card_id.clone()));
+            }
+        };
+        let card_id = card_id.clone();
+        let revoked_at = revoked_at.clone();
+        self.with_tx_err("revoke", |tx| {
+            Box::pin(async move {
+                let tombstoned = match tombstone_table {
+                    Some(table) => Self::insert_tombstone(tx, table, &card_id, &revoked_at).await?,
+                    None => Self::revoke_stored(tx, &card_id, &revoked_at).await?,
+                };
+                if tombstoned {
+                    DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(
+                        tx,
+                        &NewRegistryChangeEvent::card_tombstoned(card_id),
                     )
                     .await?;
-                match record {
-                    None => Err(CardStoreRepoError::UnknownCard(card_id.clone())),
-                    Some((Some(_),)) => Ok(false),
-                    Some((None,)) => Ok(self.set_revoked_at(*stored, revoked_at).await?),
                 }
-            }
-            CardId::Initial { .. } => Ok(self
-                .insert_tombstone("initial_card_revocations", card_id, revoked_at)
-                .await?),
-            CardId::Narrowing { .. } => Ok(self
-                .insert_tombstone("narrowing_revocations", card_id, revoked_at)
-                .await?),
-            CardId::Creation { .. } | CardId::Lent { .. } => {
-                Err(CardStoreRepoError::NoTombstoneHere(card_id.clone()))
-            }
-        }
+                Ok::<_, CardStoreRepoError>(tombstoned)
+            })
+        })
+        .await
+        .map(RequiresSignalExt::requires_notification_signal)
     }
 
     async fn revoked(&self, card_ids: &[CardId]) -> RepoResult<Vec<CardId>> {

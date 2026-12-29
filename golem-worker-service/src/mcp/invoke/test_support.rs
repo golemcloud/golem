@@ -56,7 +56,6 @@ use golem_service_base::model::component::Component;
 use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
 use jiff::Timestamp;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -286,18 +285,9 @@ impl RegistryService for HarnessRegistryService {
 
     async fn subscribe_registry_invalidations(
         &self,
-        _: Option<u64>,
+        _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
+        golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -307,6 +297,7 @@ impl RegistryService for HarnessRegistryService {
         &self,
         _: &'static str,
         _: Option<tokio_util::sync::CancellationToken>,
+        _freshness: std::sync::Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
         _: Arc<dyn golem_service_base::clients::registry::RegistryInvalidationHandler>,
     ) {
         unimplemented!()
@@ -1505,6 +1496,7 @@ impl InvocationHarness {
                 )),
                 "https://golem.test".parse().unwrap(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             )),
             component_id,
             environment_id,

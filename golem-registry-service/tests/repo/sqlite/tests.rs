@@ -81,6 +81,10 @@ async fn card_store_install_refuses_an_unknown_card_without_foreign_keys(db: &Sq
     let store = CardStoreService::new(
         Arc::new(DbCardStoreRepo::logged(pool.clone())),
         GolemIssuer::generate(),
+        golem_registry_service::services::registry_change_notifier::RegistryChangeFence::new(
+            Arc::new(crate::repo::NoopRegistryChangeNotifier::new()),
+            &golem_registry_service::config::RegistryLeaseConfig::default(),
+        ),
     );
     let holder = Pair::new("https://login.acme.example", Uuid::new_v4().to_string());
 

@@ -741,7 +741,7 @@ async fn cdc_refreshes_definition_in_live_entry() {
 }
 
 #[test]
-async fn cursor_expired_refreshes_live_entries() {
+async fn registry_reload_refreshes_live_entries() {
     let fetcher = Arc::new(InMemoryFetcher::new());
     let env = env_id();
     let id = ResourceDefinitionId(uuid::Uuid::new_v4());
@@ -759,7 +759,7 @@ async fn cursor_expired_refreshes_live_entries() {
     let v2 = make_definition_with_id(id, env, "tokens", rev1);
     fetcher.put(v2).await;
 
-    svc.on_cursor_expired().await;
+    svc.on_registry_reload().await;
 
     // Lease should reflect updated definition after refresh.
     let lease = svc
@@ -770,7 +770,7 @@ async fn cursor_expired_refreshes_live_entries() {
 }
 
 #[test]
-async fn cursor_expired_clears_definition_cache() {
+async fn registry_reload_clears_definition_cache() {
     let fetcher = Arc::new(InMemoryFetcher::new());
     let env = env_id();
     let svc = QuotaService::new(test_config(), fetcher.clone(), test_repo());
@@ -785,7 +785,7 @@ async fn cursor_expired_clears_definition_cache() {
     let def = make_definition(env, "missing");
     fetcher.put(def.clone()).await;
 
-    svc.on_cursor_expired().await;
+    svc.on_registry_reload().await;
 
     // Cache was cleared, so re-fetches successfully.
     let lease = svc

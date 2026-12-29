@@ -15,6 +15,10 @@
 use crate::base_model::AgentId;
 use crate::base_model::account::{AccountEmail, AccountId};
 use crate::base_model::application::ApplicationId;
+use crate::base_model::auth::TokenId;
+use crate::base_model::authority::CardTokenId;
+use crate::base_model::caller::Pair;
+use crate::base_model::card::v2::{CardId, LimitTarget};
 use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::base_model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::base_model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
@@ -263,10 +267,8 @@ pub struct ResolvedAgentType {
 }
 
 /// Event received from the registry service when any registry state changes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RegistryInvalidationEvent {
-    /// The client's cursor is older than the server's retention window.
-    CursorExpired { event_id: u64 },
     /// A deployment changed for an environment.
     DeploymentChanged {
         event_id: u64,
@@ -339,12 +341,46 @@ pub enum RegistryInvalidationEvent {
     },
     /// A permission card was revoked or deleted.
     CardRevoked { event_id: u64, card_ids: Vec<Uuid> },
+    /// The account's tree node changed: its segment, display name or lifecycle.
+    AccountChanged {
+        event_id: u64,
+        account_id: AccountId,
+    },
+    /// A stored card was installed in a holder's wallet.
+    WalletCardInstalled {
+        event_id: u64,
+        holder: Pair,
+        card_id: CardId,
+    },
+    /// A card was removed from a holder's wallet.
+    WalletCardUninstalled {
+        event_id: u64,
+        holder: Pair,
+        card_id: CardId,
+    },
+    /// A card was revoked. Its descendants end with it.
+    CardTombstoned { event_id: u64, card_id: CardId },
+    /// A card token was revoked.
+    CardTokenRevoked {
+        event_id: u64,
+        token_id: CardTokenId,
+    },
+    /// One API token of an account was revoked.
+    AccountTokenRevoked {
+        event_id: u64,
+        account_id: AccountId,
+        token_id: TokenId,
+    },
+    /// The card limit of a target was replaced.
+    CardLimitChanged { event_id: u64, target: LimitTarget },
+    /// Declared initial cards changed. Declarations have no card IDs, so a subscriber drops every
+    /// cache entry derived from a declaration.
+    CardDeclarationsChanged { event_id: u64 },
 }
 
 impl RegistryInvalidationEvent {
     pub fn event_id(&self) -> u64 {
         match self {
-            Self::CursorExpired { event_id } => *event_id,
             Self::DeploymentChanged { event_id, .. } => *event_id,
             Self::DomainRegistrationChanged { event_id, .. } => *event_id,
             Self::AccountTokensInvalidated { event_id, .. } => *event_id,
@@ -356,6 +392,14 @@ impl RegistryInvalidationEvent {
             Self::ApplicationDeleted { event_id, .. } => *event_id,
             Self::EnvironmentDeleted { event_id, .. } => *event_id,
             Self::CardRevoked { event_id, .. } => *event_id,
+            Self::AccountChanged { event_id, .. } => *event_id,
+            Self::WalletCardInstalled { event_id, .. } => *event_id,
+            Self::WalletCardUninstalled { event_id, .. } => *event_id,
+            Self::CardTombstoned { event_id, .. } => *event_id,
+            Self::CardTokenRevoked { event_id, .. } => *event_id,
+            Self::AccountTokenRevoked { event_id, .. } => *event_id,
+            Self::CardLimitChanged { event_id, .. } => *event_id,
+            Self::CardDeclarationsChanged { event_id } => *event_id,
         }
     }
 }

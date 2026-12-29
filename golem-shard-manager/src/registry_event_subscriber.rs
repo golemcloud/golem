@@ -15,6 +15,7 @@
 use crate::quota::{QuotaService, ResourceDefinitionFetcher};
 use golem_common::model::agent::RegistryInvalidationEvent;
 use golem_service_base::clients::registry::{RegistryInvalidationHandler, RegistryService};
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -33,6 +34,7 @@ impl ShardManagerRegistryInvalidationHandler {
             .run_registry_invalidation_event_subscriber(
                 "shard-manager",
                 None,
+                Arc::new(RegistryFreshness::new()),
                 Arc::new(Self {
                     fetcher,
                     quota_service,
@@ -44,13 +46,8 @@ impl ShardManagerRegistryInvalidationHandler {
 
 #[async_trait::async_trait]
 impl RegistryInvalidationHandler for ShardManagerRegistryInvalidationHandler {
-    async fn on_event(&self, event: RegistryInvalidationEvent) {
+    async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
         match &event {
-            RegistryInvalidationEvent::CursorExpired { .. } => {
-                warn!("Registry invalidation cursor expired, refreshing all entries");
-                self.fetcher.invalidate_all().await;
-                self.quota_service.on_cursor_expired().await;
-            }
             RegistryInvalidationEvent::ResourceDefinitionChanged {
                 environment_id,
                 resource_definition_id,
@@ -79,7 +76,26 @@ impl RegistryInvalidationHandler for ShardManagerRegistryInvalidationHandler {
             | RegistryInvalidationEvent::AgentSecretChanged { .. }
             | RegistryInvalidationEvent::ApplicationDeleted { .. }
             | RegistryInvalidationEvent::EnvironmentDeleted { .. }
-            | RegistryInvalidationEvent::CardRevoked { .. } => {}
+            | RegistryInvalidationEvent::CardRevoked { .. }
+            | RegistryInvalidationEvent::AccountChanged { .. }
+            | RegistryInvalidationEvent::WalletCardInstalled { .. }
+            | RegistryInvalidationEvent::WalletCardUninstalled { .. }
+            | RegistryInvalidationEvent::CardTombstoned { .. }
+            | RegistryInvalidationEvent::CardTokenRevoked { .. }
+            | RegistryInvalidationEvent::AccountTokenRevoked { .. }
+            | RegistryInvalidationEvent::CardLimitChanged { .. }
+            | RegistryInvalidationEvent::CardDeclarationsChanged { .. } => {}
         }
+        Ok(())
+    }
+
+    async fn on_reload(&self, through_event_id: u64) -> anyhow::Result<()> {
+        warn!(
+            through_event_id,
+            "Registry requires a reload, refreshing all entries"
+        );
+        self.fetcher.invalidate_all().await;
+        self.quota_service.on_registry_reload().await;
+        Ok(())
     }
 }

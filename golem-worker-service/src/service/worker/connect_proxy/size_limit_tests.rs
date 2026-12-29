@@ -27,6 +27,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data as FrameData, OpCode};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 type Client =
@@ -55,6 +56,7 @@ async fn connect(
             let _ = proxy_worker_connection(
                 AgentId::from_parts(7, 1),
                 TraceOrigin::none(),
+                CancellationToken::new(),
                 futures::stream::pending(),
                 sink,
                 stream,

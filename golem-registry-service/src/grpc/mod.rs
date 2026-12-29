@@ -77,6 +77,7 @@ pub async fn start_grpc_server(
                     services.environment_state_service.clone(),
                     services.registry_change_notifier.clone(),
                     services.registry_change_repo.clone(),
+                    services.registry_change_lease.clone(),
                     services.resource_definition_service.clone(),
                     services.mcp_oauth_service.clone(),
                     services.mcp_import_resolver.clone(),

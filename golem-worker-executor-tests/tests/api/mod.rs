@@ -96,7 +96,6 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use std::io::Write;
-use std::pin::Pin;
 
 use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
 use golem_common::model::InvocationRequestOperation;
@@ -479,18 +478,9 @@ impl RegistryService for MutableResourceLimitsRegistry {
 
     async fn subscribe_registry_invalidations(
         &self,
-        _last_seen_event_id: Option<u64>,
+        _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
+        golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -500,6 +490,7 @@ impl RegistryService for MutableResourceLimitsRegistry {
         &self,
         _service_name: &'static str,
         _shutdown_token: Option<CancellationToken>,
+        _freshness: std::sync::Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
         _handler: Arc<dyn golem_service_base::clients::registry::RegistryInvalidationHandler>,
     ) {
         unimplemented!()

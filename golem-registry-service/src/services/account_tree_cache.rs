@@ -22,9 +22,12 @@
 //!
 //! Dependencies and freshness:
 //!
-//! - Every committed tree change appends an `AccountChanged` journal event, and the registry
-//!   change notifier delivers it after the commit. [`AccountTreeCache::handle_event`] evicts the
-//!   node and its sibling-index entry.
+//! - Every committed tree change appends an `AccountChanged` journal event. The cache follows the
+//!   journal through [`AccountTreeCache::run_invalidation`], under the same lease protocol as the
+//!   registry's remote subscribers, and each `AccountChanged` event evicts the node and its
+//!   sibling-index entry.
+//! - The cache serves a cached node only while its lease holds. Without a lease, every read loads
+//!   from the database, so a cache that missed a removal never serves the removed state.
 //! - A miss loads the whole chain in one database statement. The cache has a generation that
 //!   every installation and every invalidation advances. A load notes the generation before it
 //!   reads and installs its result only if the generation has not moved; otherwise it returns
@@ -32,10 +35,8 @@
 //!   value that an event removed, nor nodes that a later-starting load installed, and the
 //!   sibling index always comes from the snapshot of one load. Concurrent cold loads of
 //!   overlapping chains may therefore skip installation and read again on the next miss.
-//! - A lagged subscription, a closed notifier channel or a notifier resync clears the cache,
-//!   because events may have been missed. The PostgreSQL notifier replays the journal from its
-//!   cursor after its listener reconnects and signals a resync when the journal no longer
-//!   holds every event after the cursor.
+//! - After a gap the subscription reconnects and the registry replays the missed events. When
+//!   the journal no longer holds them, the registry requires a reload, which clears the cache.
 //! - Capacity eviction removes the least recently used nodes; a later read reloads them.
 //! - As a backup to the journal, every node has a maximum age counted from the database load
 //!   that installed it. A hit does not renew it. A read that meets an expired node reloads the
@@ -59,13 +60,21 @@
 
 use crate::repo::account_tree::AccountTreeRepo;
 use crate::repo::model::account_tree::AccountNode;
-use crate::repo::registry_change::RegistryChangeEvent;
 use golem_common::model::account_path::AccountPath;
+use golem_common::model::agent::RegistryInvalidationEvent;
+use golem_service_base::clients::registry::{
+    RegistryInvalidationEventSubscriberConfig, RegistryInvalidationHandler, RegistryServiceError,
+};
+use golem_service_base::clients::registry_subscription::{
+    RegistrySubscriptionRequests, RegistrySubscriptionResponses, run_registry_subscription,
+};
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use golem_service_base::repo::RepoError;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 type SiblingKey = (Option<Uuid>, String);
@@ -189,6 +198,7 @@ pub struct AccountTreeCache {
     capacity: usize,
     max_age: Duration,
     state: Mutex<State>,
+    freshness: Arc<RegistryFreshness>,
 }
 
 impl AccountTreeCache {
@@ -199,14 +209,22 @@ impl AccountTreeCache {
             capacity: capacity.max(AccountPath::MAX_DEPTH + 1),
             max_age,
             state: Mutex::new(State::default()),
+            freshness: Arc::new(RegistryFreshness::new()),
         }
+    }
+
+    /// The lease state of the cache's subscription. It is closed until the first lease.
+    pub fn freshness(&self) -> &RegistryFreshness {
+        &self.freshness
     }
 
     /// The node and its ancestors, root first, or `None` when the account does not exist.
     pub async fn ancestry(&self, account_id: Uuid) -> Result<Option<Vec<AccountNode>>, RepoError> {
         let generation = {
             let mut state = self.state.lock().unwrap();
-            if let Some(chain) = state.ancestry(account_id, self.max_age) {
+            if self.freshness.is_current()
+                && let Some(chain) = state.ancestry(account_id, self.max_age)
+            {
                 return Ok(Some(chain));
             }
             state.generation
@@ -220,7 +238,9 @@ impl AccountTreeCache {
     pub async fn resolve(&self, path: &AccountPath) -> Result<Option<Vec<AccountNode>>, RepoError> {
         let generation = {
             let mut state = self.state.lock().unwrap();
-            if let Some(chain) = state.resolve(path, self.max_age) {
+            if self.freshness.is_current()
+                && let Some(chain) = state.resolve(path, self.max_age)
+            {
                 return Ok(Some(chain));
             }
             state.generation
@@ -263,47 +283,28 @@ impl AccountTreeCache {
         state.children.clear();
     }
 
-    pub fn handle_event(&self, event: &RegistryChangeEvent) {
-        if let RegistryChangeEvent::AccountChanged { account_id, .. } = event {
-            self.invalidate(*account_id);
-        }
-    }
-
-    /// Applies journal events until the event channel closes. Clears the cache whenever events
-    /// may have been missed: when the subscription lags, when it closes, and whenever the
-    /// notifier signals a resync.
-    pub async fn run_invalidation(
-        &self,
-        mut events: broadcast::Receiver<RegistryChangeEvent>,
-        resyncs: watch::Receiver<u64>,
-    ) {
-        let mut resyncs = Some(resyncs);
-        loop {
-            let resync = async {
-                match resyncs.as_mut() {
-                    Some(resyncs) => resyncs.changed().await.is_ok(),
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                event = events.recv() => match event {
-                    Ok(event) => self.handle_event(&event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.clear(),
-                    Err(broadcast::error::RecvError::Closed) => {
-                        self.clear();
-                        return;
-                    }
-                },
-                signalled = resync => {
-                    if signalled {
-                        self.clear();
-                    } else {
-                        // The notifier has no resync source.
-                        resyncs = None;
-                    }
-                }
-            }
-        }
+    /// Applies registry changes until `shutdown_token` is cancelled. `subscribe` opens one
+    /// subscription stream; inside the registry it serves the stream locally with
+    /// `serve_local_registry_subscription`.
+    pub async fn run_invalidation<S, F>(
+        self: Arc<Self>,
+        config: &RegistryInvalidationEventSubscriberConfig,
+        shutdown_token: Option<CancellationToken>,
+        subscribe: S,
+    ) where
+        S: Fn(RegistrySubscriptionRequests) -> F,
+        F: Future<Output = Result<RegistrySubscriptionResponses, RegistryServiceError>>,
+    {
+        let freshness = self.freshness.clone();
+        run_registry_subscription(
+            "registry-account-tree-cache",
+            config,
+            shutdown_token,
+            freshness,
+            self,
+            subscribe,
+        )
+        .await
     }
 
     pub fn len(&self) -> usize {
@@ -312,5 +313,20 @@ impl AccountTreeCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[async_trait::async_trait]
+impl RegistryInvalidationHandler for AccountTreeCache {
+    async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
+        if let RegistryInvalidationEvent::AccountChanged { account_id, .. } = event {
+            self.invalidate(account_id.0);
+        }
+        Ok(())
+    }
+
+    async fn on_reload(&self, _through_event_id: u64) -> anyhow::Result<()> {
+        self.clear();
+        Ok(())
     }
 }

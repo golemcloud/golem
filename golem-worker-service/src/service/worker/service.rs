@@ -14,8 +14,8 @@
 
 use super::WorkerResult;
 use super::{
-    ConnectWorkerStream, FoundAgents, InvocationRequestStream, InvocationResponseStream,
-    OplogRangeRead, WorkerClient, WorkerServiceError,
+    ConnectWorkerStream, ConnectionCountIncrement, FoundAgents, InvocationRequestStream,
+    InvocationResponseStream, OplogRangeRead, WorkerClient, WorkerServiceError,
 };
 use crate::api::agents::{
     AgentInvocationMode, AgentInvocationRequest, AgentInvocationResult, AgentKeyRequest,
@@ -28,6 +28,7 @@ use crate::service::agent_resolution_cache::AgentResolutionCache;
 use crate::service::agent_types::AgentTypeResolver;
 use crate::service::auth::{AuthService, AuthServiceError};
 use crate::service::component::ComponentService;
+use crate::service::connection_registry::ConnectionRegistry;
 use crate::service::limit::LimitService;
 use crate::service::worker::RoutedTarget;
 use bytes::Bytes;
@@ -1026,6 +1027,7 @@ pub struct WorkerService {
     agent_types: Arc<AgentTypeResolver>,
     golem_issuer: GolemIssuer,
     audit: DecisionAudit,
+    connections: Arc<ConnectionRegistry>,
     /// The decision requests that this service made. Only its unit tests read them; production
     /// builds do not compile this field.
     #[cfg(test)]
@@ -1109,6 +1111,7 @@ impl WorkerService {
         agent_types: Arc<AgentTypeResolver>,
         golem_issuer: GolemIssuer,
         audit: DecisionAudit,
+        connections: Arc<ConnectionRegistry>,
     ) -> Self {
         Self {
             component_service,
@@ -1119,6 +1122,7 @@ impl WorkerService {
             agent_types,
             golem_issuer,
             audit,
+            connections,
             #[cfg(test)]
             decisions: Arc::default(),
         }
@@ -1949,11 +1953,22 @@ impl WorkerService {
         Ok((agent_id, component.revision, fingerprint))
     }
 
+    /// Note this before the authentication of a connection, and give it to `connect`.
+    pub fn connection_generation(&self) -> u64 {
+        self.connections.generation()
+    }
+
+    /// Opens the event stream of an agent. `generation_before_decision` is the
+    /// `connection_generation` from before the caller's authentication: a removal of authority
+    /// since then refuses the connection. A removal or a registry reload that closes the
+    /// connection while it opens the executor stream or counts the connection fails the connect,
+    /// so the removal or the reload does not wait for the executor or the registry.
     pub async fn connect(
         &self,
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        generation_before_decision: u64,
         surface: Surface,
     ) -> WorkerResult<ConnectWorkerStream> {
         let agent = self
@@ -1970,23 +1985,48 @@ impl WorkerService {
             )
             .await?;
         let account_id = agent.component.account_id;
+        let registration = self
+            .connections
+            .register(
+                generation_before_decision,
+                &[],
+                &[],
+                auth_ctx.authenticated_by(),
+            )
+            .map_err(|error| {
+                WorkerServiceError::Internal(format!("The agent connection was refused: {error}"))
+            })?;
 
-        let stream = self
-            .worker_client
-            .connect(
+        let closed = registration.cancellation();
+        let closed_during_setup = || {
+            WorkerServiceError::Internal(
+                "A registry change closed the agent connection while it opened".to_string(),
+            )
+        };
+
+        let stream = tokio::select! {
+            stream = self.worker_client.connect(
                 &agent_id.agent_id,
                 agent_id.environment_id,
                 account_id,
                 auth_ctx,
-            )
-            .await?;
+            ) => stream?,
+            _ = closed.cancelled() => return Err(closed_during_setup()),
+        };
 
-        self.limit_service
-            .update_worker_connection_limit(account_id, &agent_id.agent_id, true)
-            .await?;
+        let mut increment = ConnectionCountIncrement::start(
+            self.limit_service.clone(),
+            account_id,
+            agent_id.agent_id,
+        );
+        tokio::select! {
+            result = increment.finished() => result?,
+            _ = closed.cancelled() => return Err(closed_during_setup()),
+        }
 
         Ok(ConnectWorkerStream::new(
             stream,
+            registration,
             agent_id.agent_id,
             account_id,
             self.limit_service.clone(),

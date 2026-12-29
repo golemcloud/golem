@@ -186,6 +186,8 @@ impl WorkerService {
         let route_resolver = self.services.route_resolver.clone();
         let auth_service = self.services.auth_service.clone();
         let mcp_capability_lookup = self.services.mcp_capability_lookup.clone();
+        let registry_freshness = self.services.registry_freshness.clone();
+        let connections = self.services.connections.clone();
         join_set.spawn(async move {
             WorkerServiceRegistryInvalidationHandler::run(
                 registry_service,
@@ -195,6 +197,8 @@ impl WorkerService {
                 route_resolver,
                 auth_service,
                 mcp_capability_lookup,
+                connections,
+                registry_freshness,
                 None,
             )
             .await;

@@ -105,7 +105,6 @@ use golem_service_base::model::component::Component;
 use golem_service_base::model::{ComponentFileSystemNode, GetOplogResponse};
 use jiff::Timestamp as JiffTimestamp;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::test;
@@ -520,18 +519,9 @@ impl RegistryService for TestRegistryService {
 
     async fn subscribe_registry_invalidations(
         &self,
-        _: Option<u64>,
+        _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
+        golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -541,6 +531,7 @@ impl RegistryService for TestRegistryService {
         &self,
         _: &'static str,
         _: Option<tokio_util::sync::CancellationToken>,
+        _freshness: std::sync::Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
         _: Arc<dyn golem_service_base::clients::registry::RegistryInvalidationHandler>,
     ) {
         unimplemented!()
@@ -799,6 +790,8 @@ struct RecordingWorkerClient {
     oplog_page_requests: Mutex<Vec<(Option<OplogIndex>, ClaimVisibility)>>,
     oplog_page_error: Mutex<Option<WorkerExecutorError>>,
     metadata_retention_requests: Mutex<Vec<bool>>,
+    /// Notified when a connect reaches this executor, which never answers it.
+    connect_started: tokio::sync::Notify,
 }
 
 impl RecordingWorkerClient {
@@ -854,6 +847,7 @@ impl RecordingWorkerClient {
             oplog_page_requests: Mutex::new(Vec::new()),
             oplog_page_error: Mutex::new(None),
             metadata_retention_requests: Mutex::new(Vec::new()),
+            connect_started: tokio::sync::Notify::new(),
         }
     }
 
@@ -1148,7 +1142,8 @@ impl WorkerClient for RecordingWorkerClient {
         _: AccountId,
         _: AuthCtx,
     ) -> WorkerResult<WorkerStream<LogEvent>> {
-        unimplemented!()
+        self.connect_started.notify_one();
+        std::future::pending().await
     }
 
     async fn delete(
@@ -2132,6 +2127,7 @@ impl RestHarness {
                 agent_types,
                 test_golem_issuer(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             ),
             worker_client,
             registry,
@@ -2231,6 +2227,7 @@ impl RestHarness {
                 agent_types,
                 test_golem_issuer(),
                 crate::service::worker::test_audit::test_audit(),
+                crate::service::connection_registry::tests::unleased_registry(),
             ),
             worker_client,
             registry,
@@ -6611,6 +6608,7 @@ async fn new_invocations_resolve_the_deployed_type_and_existing_inputs_reach_exe
             agent_types,
             test_golem_issuer(),
             crate::service::worker::test_audit::test_audit(),
+            harness.worker_service.connections.clone(),
         ));
         let handler = CallAgentHandler::new(worker_service.clone());
         let mut request = RichRequest::new(
@@ -10427,3 +10425,106 @@ fn the_fresh_owner_and_listing_checks_belong_to_their_parts() {
 mod provisional_dynamic_retry;
 #[path = "tool_lookup/tests.rs"]
 mod tool_lookup;
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_reload_does_not_wait_for_a_connect_that_waits_for_its_executor() {
+    let mut harness = RestHarness::new(AgentMode::Durable);
+    harness
+        .worker_client
+        .set_metadata_component_revision(ComponentRevision::INITIAL);
+    let connections =
+        Arc::new(crate::service::connection_registry::tests::current_registry().await);
+    harness.worker_service.connections = connections.clone();
+    let agent_id = harness.keyed_agent_id();
+    let owned = harness.owned(&agent_id);
+    let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+        &agent_id,
+        AgentVerb::View,
+        AgentResourcePattern::Empty,
+    )]);
+    let generation = harness.worker_service.connection_generation();
+
+    let (connected, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            harness
+                .worker_service
+                .connect(&owned, None, auth_ctx, generation, Surface::Rest),
+            async {
+                harness.worker_client.connect_started.notified().await;
+                connections.close_all().await;
+            }
+        )
+    })
+    .await
+    .expect("the reload waited for the executor");
+
+    assert!(connected.is_err());
+}
+
+/// A limit service whose increments wait until the test releases them.
+struct GatedLimitService {
+    increments: tokio::sync::Semaphore,
+    updates: Mutex<Vec<bool>>,
+}
+
+impl GatedLimitService {
+    fn new() -> Self {
+        Self {
+            increments: tokio::sync::Semaphore::new(0),
+            updates: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl LimitService for GatedLimitService {
+    async fn update_worker_connection_limit(
+        &self,
+        _: AccountId,
+        _: &AgentId,
+        added: bool,
+    ) -> Result<(), LimitServiceError> {
+        if added {
+            self.increments.acquire().await.unwrap().forget();
+        }
+        self.updates.lock().unwrap().push(added);
+        Ok(())
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn an_increment_that_a_connect_stopped_waiting_for_is_taken_back() {
+    use crate::service::worker::ConnectionCountIncrement;
+
+    let harness = RestHarness::new(AgentMode::Durable);
+    let agent_id = harness.keyed_agent_id();
+    let limits = Arc::new(GatedLimitService::new());
+    let until_updates = |expected: Vec<bool>| {
+        let limits = limits.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while *limits.updates.lock().unwrap() != expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the updates did not become {expected:?}"))
+        }
+    };
+
+    // The connect stops while the registry still applies the increment.
+    let increment = ConnectionCountIncrement::start(limits.clone(), AccountId::new(), agent_id);
+    drop(increment);
+    limits.increments.add_permits(1);
+    until_updates(vec![true, false]).await;
+
+    // Control: a connect that waited for its increment leaves the count to its stream.
+    let mut increment = ConnectionCountIncrement::start(limits.clone(), AccountId::new(), agent_id);
+    limits.increments.add_permits(1);
+    increment.finished().await.unwrap();
+    drop(increment);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*limits.updates.lock().unwrap(), vec![true, false, true]);
+}

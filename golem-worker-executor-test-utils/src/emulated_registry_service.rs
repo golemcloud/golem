@@ -31,8 +31,13 @@
 //! - `RevokeCard` removes the card and its stored descendants and gives the IDs it removed. For
 //!   a card that is unknown or revoked already, it answers `NotFound`.
 //!
-//! It does not check which cards may be revoked (`managed_by`, system cards). Tests can send
-//! registry invalidations explicitly; card mutations do not send them automatically.
+//! It does not check which cards may be revoked (`managed_by`, system cards).
+//!
+//! `SubscribeRegistryInvalidations` serves a change journal that holds no event, because card
+//! mutations write none. It asks a subscriber without a cursor to reload, sends a heartbeat every
+//! second and grants every lease renewal. A test can ask the subscribers to reload with
+//! [`EmulatedRegistryService::require_reload`].
+//!
 //! Every other RPC answers `Status::unimplemented` with its name.
 
 use futures::stream::BoxStream;
@@ -46,15 +51,21 @@ use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard}
 use golem_service_base::clients::registry::{GrpcRegistryService, GrpcRegistryServiceConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_util::task::AbortOnDropHandle;
 use tonic::codec::CompressionEncoding;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
-type InvalidationSubscribers =
-    Arc<Mutex<Vec<mpsc::Sender<Result<RegistryInvalidationEvent, Status>>>>>;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// The lease of every grant. It is long, so that a slow test machine keeps its lease between
+/// heartbeats.
+const LEASE_DURATION: Duration = Duration::from_secs(30);
+
+type InvalidationSubscriber = mpsc::Sender<Result<RegistrySubscriptionResponse, Status>>;
+type InvalidationSubscribers = Arc<Mutex<Vec<InvalidationSubscriber>>>;
 
 #[derive(Default)]
 struct Cards {
@@ -200,8 +211,10 @@ impl EmulatedRegistryService {
             .count()
     }
 
-    /// Sends a live event to every connected subscriber. Events are not retained for reconnects.
-    pub fn emit_invalidation(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
+    /// Asks every connected subscriber to reload, as the registry does when its journal lost
+    /// events that a subscriber did not receive. The executor then clears its registry caches
+    /// and checks every tracked card against this service again.
+    pub fn require_reload(&self) -> anyhow::Result<()> {
         let mut subscribers = self.invalidations.lock().unwrap();
         subscribers.retain(|sender| !sender.is_closed());
         anyhow::ensure!(
@@ -209,7 +222,7 @@ impl EmulatedRegistryService {
             "no registry invalidation subscriber"
         );
         for sender in subscribers.iter() {
-            sender.try_send(Ok(event.clone()))?;
+            sender.try_send(reload_required())?;
         }
         Ok(())
     }
@@ -328,6 +341,62 @@ impl Handler {
     }
 }
 
+fn reload_required() -> Result<RegistrySubscriptionResponse, Status> {
+    Ok(RegistrySubscriptionResponse {
+        frame: Some(registry_subscription_response::Frame::ReloadRequired(
+            RegistryReloadRequired {
+                committed_event_id: 0,
+            },
+        )),
+    })
+}
+
+/// Serves one subscription over a journal that holds no event. Every heartbeat reports event 0,
+/// so the subscriber has always applied every event, and every renewal gets a lease.
+async fn serve_subscription(
+    mut requests: Streaming<RegistrySubscriptionRequest>,
+    responses: InvalidationSubscriber,
+) {
+    let Ok(Some(RegistrySubscriptionRequest {
+        frame: Some(registry_subscription_request::Frame::Open(open)),
+    })) = requests.message().await
+    else {
+        return;
+    };
+    if open.last_applied_event_id.is_none() && responses.send(reload_required()).await.is_err() {
+        return;
+    }
+    let mut heartbeats = tokio::time::interval(HEARTBEAT_INTERVAL);
+    loop {
+        let frame = tokio::select! {
+            request = requests.message() => match request {
+                Ok(Some(RegistrySubscriptionRequest {
+                    frame: Some(registry_subscription_request::Frame::Renew(renew)),
+                })) => registry_subscription_response::Frame::LeaseGranted(RegistryLeaseGranted {
+                    renewal_id: renew.renewal_id,
+                    through_event_id: renew.applied_event_id,
+                    ttl: Some(
+                        LEASE_DURATION
+                            .try_into()
+                            .expect("the lease duration fits a protobuf duration"),
+                    ),
+                }),
+                _ => return,
+            },
+            _ = heartbeats.tick() => {
+                registry_subscription_response::Frame::Heartbeat(RegistryChangeHeartbeat {
+                    committed_event_id: 0,
+                    pending_fence_event_id: 0,
+                })
+            }
+        };
+        let response = RegistrySubscriptionResponse { frame: Some(frame) };
+        if responses.send(Ok(response)).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Implements `RegistryService` for [`Handler`] with the given methods, and answers every RPC
 /// in the `unimplemented` list with `Status::unimplemented`.
 macro_rules! registry_service {
@@ -340,7 +409,7 @@ macro_rules! registry_service {
             type DownloadComponentStream =
                 BoxStream<'static, Result<DownloadComponentResponse, Status>>;
             type SubscribeRegistryInvalidationsStream =
-                BoxStream<'static, Result<RegistryInvalidationEvent, Status>>;
+                BoxStream<'static, Result<RegistrySubscriptionResponse, Status>>;
 
             $($emulated)*
 
@@ -363,12 +432,15 @@ registry_service! {
     {
         async fn subscribe_registry_invalidations(
             &self,
-            _request: Request<SubscribeRegistryInvalidationsRequest>,
+            request: Request<Streaming<RegistrySubscriptionRequest>>,
         ) -> Result<Response<Self::SubscribeRegistryInvalidationsStream>, Status> {
             let (sender, receiver) = mpsc::channel(16);
-            let mut subscribers = self.1.lock().unwrap();
-            subscribers.retain(|sender| !sender.is_closed());
-            subscribers.push(sender);
+            {
+                let mut subscribers = self.1.lock().unwrap();
+                subscribers.retain(|sender| !sender.is_closed());
+                subscribers.push(sender.clone());
+            }
+            tokio::spawn(serve_subscription(request.into_inner(), sender));
             Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
         }
 
