@@ -734,19 +734,24 @@ async fn a_restart_restores_the_gc_heap_from_the_runtime_image(
             .await
     };
 
-    assert_eq!(retain(&executor, 64).await?, 64);
-    assert_eq!(retain(&executor, 32).await?, 96);
+    // The initialization is an invocation too, so the image is due after the first call.
+    assert_eq!(retain(&executor, 96).await?, 96);
     let oplog = executor
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime image after the second invocation",
+            "the runtime image after the first call",
             |oplog| image_records(oplog).len() == 1,
         )
         .await?;
     let image = image_records(&oplog)[0].0;
-    // The tail, which the restart replays on top of the restored heap.
+    // The tail, which the restart replays on top of the restored heap. No image is due after it.
     assert_eq!(retain(&executor, 16).await?, 112);
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let live_memory = executor
         .get_worker_metadata(&worker_id)
         .await?
@@ -789,7 +794,7 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
     #[tagged_as("gc_heap")] gc_heap: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    /// One retain and two garbage allocations come before the image.
+    /// The initialization, one retain and one garbage allocation come before the image.
     const BEFORE_IMAGE: u16 = 3;
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
@@ -827,7 +832,7 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
 
     // A large retained array, then garbage.
     call(&executor, "retain", Some(410)).await?;
-    for _ in 1..BEFORE_IMAGE {
+    for _ in 2..BEFORE_IMAGE {
         call(&executor, "garbage", Some(4)).await?;
     }
     let oplog = executor
@@ -841,9 +846,14 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
     let image = image_records(&oplog)[0].0;
     let before_tail = memory(&executor).await?;
 
-    // The tail, which grows the heap.
+    // The tail, which grows the heap. Its two calls are fewer than the next image needs.
     call(&executor, "release", None).await?;
     call(&executor, "retain", Some(176)).await?;
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let live_memory = memory(&executor).await?;
     assert!(
         live_memory > before_tail,
@@ -879,7 +889,7 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
         .await?;
     let control_id = agent_key!("GcHeapImageAgent", "growth-control");
     let control_worker = executor.keyed_agent_id(component.environment_id, &control_id)?;
-    let garbage = (1..BEFORE_IMAGE).map(|_| ("garbage", Some(4u32)));
+    let garbage = (2..BEFORE_IMAGE).map(|_| ("garbage", Some(4u32)));
     let calls = std::iter::once(("retain", Some(410u32)))
         .chain(garbage)
         .chain([("release", None), ("retain", Some(176u32))]);
@@ -892,6 +902,9 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
             .invoke_and_await_agent(&component, &control_id, method, input)
             .await?;
     }
+    executor
+        .wait_for_status(&control_worker, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let executor = executor
         .restart_with(Teardown::Drop, no_snapshots())
         .await?;
