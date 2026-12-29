@@ -51,6 +51,7 @@ use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
     SecuritySchemeAgentSecurity, TestSessionHeaderAgentSecurity,
 };
+use golem_common::model::security_scheme::SecuritySchemeName;
 use golem_common::model::tool::DEFAULT_TOOLS;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
@@ -729,6 +730,15 @@ impl AppBuilder {
                                 ),
                                 openapi_prefix: HttpApiDeploymentCreation::normalize_openapi_endpoint_prefix(api_deployment.openapi_endpoint.unwrap_or(HttpApiDeploymentCreation::default_openapi_endpoint_prefix())),
                                 agents,
+                                tools: api_deployment.tools.into_iter().map(|(name, options)| (name,
+                                    golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions {
+                                        security_scheme: options.security_scheme.map(SecuritySchemeName),
+                                        include: options.include,
+                                        exclude: options.exclude,
+                                        routes: options.routes.map(|routes| routes.into_keys().map(|id| (id,
+                                            golem_common::model::http_api_deployment::HttpApiDeploymentToolRouteOptions {})).collect()),
+                                    }
+                                )).collect(),
                             };
                             match deployments.entry(domain) {
                                 btree_map::Entry::Vacant(entry) => {
@@ -1925,6 +1935,20 @@ fn merge_http_api_deployment(
             source.display(),
         ));
         return;
+    }
+    for (tool, options) in properties.tools {
+        match existing.value.tools.entry(tool) {
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(options);
+            }
+            btree_map::Entry::Occupied(entry) if entry.get() != &options => {
+                validation.add_error(format!(
+                    "Tool {} in HTTP API deployment {} in environment {} has different options in {} and {}",
+                    entry.key(), domain.0, environment.0, existing.source.display(), source.display(),
+                ));
+            }
+            _ => {}
+        }
     }
     for (agent, options) in properties.agents {
         match existing.value.agents.entry(agent) {
