@@ -25,7 +25,7 @@ use crate::invocation_session_token::{
     SessionAgentIdentity, SessionInvocationTarget, SessionTokenPayload,
 };
 use crate::service::agent_resolution_cache::AgentResolutionCache;
-use crate::service::agent_types::AgentTypeResolver;
+use crate::service::agent_types::{AgentTypeResolver, TaggedAddress};
 use crate::service::auth::{AuthService, AuthServiceError};
 use crate::service::component::ComponentService;
 use crate::service::limit::LimitService;
@@ -869,6 +869,33 @@ impl AgentAccess {
             }
         }
     }
+
+    /// The decision's operation on the standalone invocation `invocation_id` of `tool`, and
+    /// today's answer for its one part: an `allowed` caller gets it without a card, and no card
+    /// gives it to any other caller.
+    fn tool_invocation_decision(
+        &self,
+        tool: ToolTarget,
+        invocation_id: InvocationId,
+        allowed: bool,
+    ) -> Result<(Operation, Vec<PartChecks>), OperationShapeError> {
+        let checks = if allowed {
+            PartChecks::NotCheckedToday
+        } else {
+            PartChecks::Checks(Vec::new())
+        };
+        Ok((
+            Operation::single(
+                self.operation,
+                self.resource.clone(),
+                DecisionTarget::Invocation(InvocationTarget {
+                    invocation_id,
+                    owner: DecisionInvocationOwner::Tool(tool),
+                }),
+            )?,
+            vec![checks],
+        ))
+    }
 }
 
 /// The text of a request's key, which a lookup's final key holds as an invocation ID.
@@ -918,9 +945,9 @@ fn session_start_access(start: &InvocationStart) -> AgentAccess {
 }
 
 /// An agent owner without an agent type has no decision target yet. Its requests keep the 1.6
-/// card check, outside `decide`, and so write no audit record: the owner of a standalone tool call
-/// until standalone tool invocations get a decision target of their own, and an oplog processor
-/// until processor installations become a caller kind of their own.
+/// card check, outside `decide`, and so write no audit record. Only an oplog processor reaches
+/// this check, until processor installations become a caller kind of their own: a request on the
+/// owner of a standalone tool invocation is refused before any check.
 fn authorize_typeless_owner_with_1_6_check(
     auth: &AuthCtx,
     owner: &AgentOwnerPattern,
@@ -936,8 +963,7 @@ fn authorize_typeless_owner_with_1_6_check(
 struct DecidedAgent<'a> {
     environment_id: EnvironmentId,
     agent_id: AgentId,
-    /// `None` for an owner without an agent type: the owner of a standalone tool call, or an
-    /// oplog processor.
+    /// `None` for an owner without an agent type, which only an oplog processor is here.
     agent_type: Option<&'a AgentTypeName>,
     /// `None` when the request makes a new lifetime, or reaches the agent by its key without its
     /// metadata.
@@ -1465,6 +1491,16 @@ impl WorkerService {
         {
             Ok(existing) => {
                 let retained_start = existing.retained_start;
+                let access = access(retained_start);
+                if let Some(pin) = &existing.standalone_tool {
+                    return Err(self.refuse_standalone_owner(
+                        agent_id,
+                        existing.component_id,
+                        pin,
+                        auth_ctx,
+                        &access,
+                    ));
+                }
                 if include_retained_start
                     && !retained_start.is_some_and(|start| start >= OplogIndex::INITIAL)
                 {
@@ -1479,7 +1515,6 @@ impl WorkerService {
                         existing.metadata.component_revision,
                     )
                     .await?;
-                let access = access(retained_start);
                 let agent = ManagedAgent {
                     agent_id: agent_id.clone(),
                     component,
@@ -1531,6 +1566,31 @@ impl WorkerService {
         Ok(agent)
     }
 
+    /// The refusal of a request that names the owner of the standalone tool invocation `pin` by
+    /// its agent ID. A caller other than the starter gets the denial of `access`, which answers
+    /// as the unknown target that the request names, so the answer does not tell that the owner
+    /// exists. The starter and the system get `NotAnAgent`. Nothing is decided, so no audit
+    /// record is written.
+    fn refuse_standalone_owner(
+        &self,
+        id: &OwnedAgentId,
+        component_id: Option<ComponentId>,
+        pin: &golem_common::model::oplog::StandaloneToolInvocation,
+        auth: &AuthCtx,
+        access: &AgentAccess,
+    ) -> WorkerServiceError {
+        if let Err(error) = pin.validate_owner(id.agent_id, id.environment_id, component_id) {
+            return WorkerServiceError::Internal(error);
+        }
+        if !auth.is_system() && !pin.caller.is_same_starter(&self.rest_caller(auth)) {
+            return access.denied(id.agent_id);
+        }
+        WorkerExecutorError::NotAnAgent {
+            agent_id: id.agent_id,
+        }
+        .into()
+    }
+
     async fn authorize_missing(
         &self,
         agent_id: &OwnedAgentId,
@@ -1551,12 +1611,16 @@ impl WorkerService {
                 | RegistryServiceError::CouldNotAuthenticate(_) => denied(),
                 other => other.into(),
             })?;
-        let Some(tagged) = self
+        let tagged = match self
             .agent_types
             .tagged(agent_id.environment_id, agent_id.agent_id)
             .await?
-        else {
-            return Ok(());
+        {
+            TaggedAddress::NoType => return Ok(()),
+            // A missing owner of a standalone tool invocation has no starter, so every caller
+            // gets the denial that an existing owner gives a caller other than its starter.
+            TaggedAddress::OtherType => return Err(denied()),
+            TaggedAddress::AgentType(tagged) => tagged,
         };
         let Some(implementer) = tagged.implemented_by else {
             return Ok(());
@@ -5331,6 +5395,15 @@ impl WorkerService {
             .await
         {
             Ok(existing) => {
+                if let Some(pin) = &existing.standalone_tool {
+                    return Err(self.refuse_standalone_owner(
+                        id,
+                        existing.component_id,
+                        pin,
+                        auth,
+                        &access,
+                    ));
+                }
                 let component = self
                     .component_service
                     .get_revision(

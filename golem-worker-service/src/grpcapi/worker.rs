@@ -56,6 +56,7 @@ use golem_common::model::{
     InvocationRequestKey, OwnedAgentId, PromiseId,
 };
 use golem_schema::proto::golem::common::Empty;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::proto_agent_id_string;
 use golem_service_base::model::UpdateDrainOptions;
 use golem_service_base::model::auth::AuthCtx;
@@ -666,7 +667,10 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     | WorkerServiceError::AgentAccessDenied { .. }
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     error if error.is_not_found() => InvocationRejectionReason::NotFound,
-                    WorkerServiceError::TypeChecker(_) => InvocationRejectionReason::Validation,
+                    WorkerServiceError::TypeChecker(_)
+                    | WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent { .. }) => {
+                        InvocationRejectionReason::Validation
+                    }
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };

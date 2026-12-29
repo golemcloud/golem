@@ -35,6 +35,7 @@ use golem_common::base_model::caller::{GolemSubject, Pair};
 use golem_common::base_model::card::v2;
 use golem_common::base_model::card::v2::{AgentPlace, Directory, EntityOwner, EnvironmentPlace};
 use golem_common::base_model::component_metadata::KnownExports;
+use golem_common::base_model::entity::{AgentEntity, EntityInvocationRef};
 use golem_common::base_model::volume::{VolumeAuthPath, VolumeConfig, VolumeKind, VolumeRevision};
 use golem_common::model::Timestamp as GolemTimestamp;
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
@@ -2615,8 +2616,7 @@ pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
     assert_eq!(store.wallet(&person_pair()).await.unwrap(), Vec::new());
     assert_eq!(store.get(&bob_card.id).await.unwrap(), Some(bob_card));
 
-    let tables =
-        "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations')";
+    let tables = "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations', 'invocation_creation_revocations')";
     let indexes: Vec<(String, bool)> = match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_ro("test", "card_store_indexes")
@@ -2633,7 +2633,7 @@ pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
             .await
             .unwrap(),
     };
-    assert!(indexes.len() >= 4, "{indexes:?}");
+    assert!(indexes.len() >= 5, "{indexes:?}");
     for (name, primary) in indexes {
         assert!(primary, "index {name} serves a read that is not by its key");
     }
@@ -2785,6 +2785,105 @@ pub async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
             .await,
         Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_)))
     ));
+}
+
+pub async fn test_card_store_keeps_invocation_creation_tombstones(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let (agent_id, fingerprint) = agent_v2();
+    let environment_id = EnvironmentId(Uuid::new_v4());
+    let hosted_tool = |start: u64| {
+        v2::InvocationRef::Entity(
+            EntityInvocationRef::new(
+                environment_id,
+                agent_id,
+                fingerprint,
+                AgentEntity::Tool(ToolName::try_from("search").unwrap()),
+                OplogIndex::from_u64(start),
+            )
+            .unwrap(),
+        )
+    };
+    let creation = |entity: v2::EntityRef, issuance: u32| v2::CardId::Creation { entity, issuance };
+    let acceptance = creation(v2::EntityRef::Invocation(hosted_tool(41)), 0);
+    let same_owner = creation(v2::EntityRef::Invocation(hosted_tool(59)), 0);
+    let next_issuance = creation(v2::EntityRef::Invocation(hosted_tool(41)), 1);
+    let standalone = creation(
+        v2::EntityRef::Invocation(v2::InvocationRef::Tool {
+            environment_id,
+            tool_name: ToolName::try_from("search").unwrap(),
+            invocation_id: InvocationId(Uuid::new_v4()),
+        }),
+        0,
+    );
+    let agent_invocation = creation(
+        v2::EntityRef::Invocation(v2::InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id: InvocationId(Uuid::new_v4()),
+        }),
+        0,
+    );
+
+    assert!(store.revoke(&acceptance).await.unwrap());
+    assert!(!store.revoke(&acceptance).await.unwrap());
+    assert!(store.revoke(&standalone).await.unwrap());
+    assert!(store.revoke(&agent_invocation).await.unwrap());
+
+    let query = "SELECT COUNT(*) FROM invocation_creation_revocations WHERE card_id = $1";
+    for card_id in [&acceptance, &standalone, &agent_invocation] {
+        let (rows,): (i64,) = match &deps.test_db {
+            TestDb::Postgres(pool) => pool
+                .with_ro("test", "invocation_creation_revocations")
+                .fetch_one_as(sqlx::query_as(query).bind(card_id.to_string()))
+                .await
+                .unwrap(),
+            TestDb::Sqlite(pool) => pool
+                .with_ro("test", "invocation_creation_revocations")
+                .fetch_one_as(sqlx::query_as(query).bind(card_id.to_string()))
+                .await
+                .unwrap(),
+        };
+        assert_eq!(rows, 1, "{card_id}");
+    }
+
+    for (ancestor, revoked) in [
+        (&acceptance, true),
+        (&standalone, true),
+        (&agent_invocation, true),
+        (&same_owner, false),
+        (&next_issuance, false),
+    ] {
+        let card = stored_card_v2(vec![ancestor.clone()]);
+        store.store(card.clone()).await.unwrap();
+        let stored = store.get(&card.id).await.unwrap().unwrap();
+        assert_eq!(
+            store.is_revoked(&stored).await.unwrap(),
+            revoked,
+            "{ancestor}"
+        );
+    }
+
+    for entity in [
+        v2::EntityRef::Promise(EntityIdText("promise-7".to_string())),
+        v2::EntityRef::Agent {
+            agent_id,
+            fingerprint,
+        },
+    ] {
+        let card_id = creation(entity, 0);
+        assert!(matches!(
+            store.revoke(&card_id).await,
+            Err(CardStoreError::Store(CardStoreRepoError::NoTombstoneHere(
+                _
+            )))
+        ));
+        assert!(
+            !store
+                .is_revoked(&stored_card_v2(vec![card_id]))
+                .await
+                .unwrap()
+        );
+    }
 }
 
 pub async fn test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps: &Deps) {
