@@ -55,6 +55,26 @@ const ZSTD_LEVEL: i32 = 1;
 /// its input: the frame header and the epilogue of a streamed frame.
 pub const ENCODE_SLACK: usize = 1024;
 
+/// A buffer that takes writes only up to the capacity that it was made with, so it never
+/// allocates more than that.
+struct CappedBuffer(Vec<u8>);
+
+impl std::io::Write for CappedBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.0.capacity() - self.0.len() {
+            return Err(std::io::Error::other(
+                "the encoded pages outgrow the buffer that the capture reserved",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The most bytes that one node of a retry policy tree, with its allocation, holds in memory.
 /// Each node takes at least one byte of its serialized form, so a policy holds at most this many
 /// bytes per serialized byte.
@@ -225,10 +245,11 @@ impl MemoryDelta {
                 .collect(),
         };
         let encode_error = |error: std::io::Error| EncodeError(error.to_string());
-        // The output buffer holds the most that zstd writes, so it never grows past what the
+        // The output buffer holds the most that zstd writes, and it refuses to grow past what the
         // capture reserved for it.
-        let output =
-            Vec::with_capacity(zstd::zstd_safe::compress_bound(pages.len() * PAGE) + ENCODE_SLACK);
+        let output = CappedBuffer(Vec::with_capacity(
+            zstd::zstd_safe::compress_bound(pages.len() * PAGE) + ENCODE_SLACK,
+        ));
         let mut encoder = zstd::stream::Encoder::new(output, ZSTD_LEVEL).map_err(encode_error)?;
         encoder
             .set_pledged_src_size(Some((pages.len() * PAGE) as u64))
@@ -245,7 +266,7 @@ impl MemoryDelta {
             }
             encoder.write_all(&xored).map_err(encode_error)?;
         }
-        let mut xored = encoder.finish().map_err(encode_error)?;
+        let CappedBuffer(mut xored) = encoder.finish().map_err(encode_error)?;
         xored.shrink_to_fit();
         Ok(MemoryDelta {
             instance,
