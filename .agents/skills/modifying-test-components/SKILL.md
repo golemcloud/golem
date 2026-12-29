@@ -48,7 +48,7 @@ with Golem.
 
 - Rust SDK change: rebuild only components whose manifests resolve to the changed local SDK.
 - TypeScript SDK change: from `sdks/ts`, install dependencies, run `pnpm run build`, then `pnpm run build-agent-template` before affected TS components. Current tooling also needs the repository's configured Node/pnpm, WASI SDK, `wasm-rquickjs-cli`, Rust `wasm32-wasip2`, and other prerequisites documented by `sdks/ts/AGENTS.md`/CI.
-- `cargo make build-sdk-ts` skips when both `packages/golem-ts-sdk/dist` and `packages/golem-ts-sdk/wasm/agent_guest.wasm` exist; that is an existence cache, not freshness validation. Clean/rebuild explicitly after TS SDK source changes.
+- `cargo make build-sdk-ts` skips when `packages/golem-ts-sdk/dist`, `packages/golem-ts-sdk/wasm/agent_guest.wasm`, `agent_guest.names.json` and `oplog_processor_guest.names.json` in the same `wasm` directory all exist; that is an existence cache, not freshness validation. Clean/rebuild explicitly after TS SDK source changes.
 
 ## Tracked Concurrent Fixtures
 
