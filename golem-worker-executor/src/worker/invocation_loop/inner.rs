@@ -223,18 +223,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                                 // Continue draining the queue
                                 continue;
                             }
-                            CommandOutcome::WaitForWakeup => {
-                                // The fairness yield after an invocation whose settlement waits
-                                // for the next start wakes the loop again at once, so it does not
-                                // wait with the settlement uncommitted.
-                                if self.parent.settlement_commit_deferred() {
-                                    InvocationLoop::<Ctx>::defer_wakeup(
-                                        self.deferred_wakeups,
-                                        WorkerCommand::WorkAvailable,
-                                    );
-                                }
-                                break CommandOutcome::Continue;
-                            }
+                            CommandOutcome::WaitForWakeup => break CommandOutcome::Continue,
                             other => {
                                 // Break out of the drain loop and handle the outcome
                                 break other;
@@ -704,22 +693,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 }
                 // Fairness: after completing one external durable
                 // invocation, yield to the scheduler so other same-account
-                // agents get a chance to run. The worker will self-wake
-                // and re-acquire its permit through the FIFO queue if
-                // more durable work remains.
+                // agents get a chance to run. If more durable work remains,
+                // the loop wakes itself, releases the permit (entering
+                // idle) and re-enters through the FIFO queue.
                 if !self.busy.is_empty() {
                     return CommandOutcome::Continue;
                 }
                 let status = self.parent.get_last_known_status().await;
-                let now = Timestamp::now_utc();
-                if status
-                    .pending_invocations
-                    .iter()
-                    .any(|pending| pending.is_due(now))
-                {
-                    // More durable work remains — self-wake so we return
-                    // to the outer loop, release the permit (entering
-                    // idle), and re-enter through the scheduler queue.
+                if InvocationLoop::<Ctx>::yields_to_due_work(
+                    self.deferred_wakeups,
+                    &status.pending_invocations,
+                    Timestamp::now_utc(),
+                ) {
                     return CommandOutcome::WaitForWakeup;
                 }
                 // Revisit commands that arrived during execution before entering idle.

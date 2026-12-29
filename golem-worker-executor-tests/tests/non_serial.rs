@@ -12868,6 +12868,93 @@ async fn a_third_invocation_waits_for_a_free_running_slot(
     Ok(())
 }
 
+/// A manual update that arrives while an invocation runs starts after the end of that invocation. The
+/// invocation loop takes the command of the update before the guest goes on, and no other request
+/// comes after it, so only the loop itself can start the update.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_starts_after_the_invocation_that_was_running(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let overrides = TestExecutorOverrides::configured(|config| {
+        // The agent stays loaded while it waits for the promise.
+        config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+    });
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let updated = executor
+        .update_component(&component.id, &agent_sdk_rust.wasm_name)
+        .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let running = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &agent,
+        &IdempotencyKey::fresh(),
+        "observe_when_released",
+        data_value!(Some(release.clone()), 1u64),
+    );
+    wait_for_started(&executor, &agent_id, "observe_when_released", 1).await?;
+
+    executor
+        .manual_update_worker(&agent_id, updated.revision, false)
+        .await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        oplog.iter().any(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                if matches!(params.invocation, PublicAgentInvocation::ManualUpdate(_)))
+        }),
+        "the update is accepted"
+    );
+    assert_eq!(
+        observed_invocations(&executor, &agent_id).await?[0].2,
+        None,
+        "the invocation runs when the update is accepted"
+    );
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    running.await??;
+
+    // Reads the storage, because a request to the agent could wake its loop. An update that starts
+    // writes one of these entries, whether or not the agent can save its state.
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the start of the update",
+        || async {
+            let oplog = executor.stored_oplog(&agent_id.agent_id).await;
+            let started = oplog.iter().any(|entry| {
+                matches!(
+                    entry,
+                    OplogEntry::PendingUpdate { .. } | OplogEntry::FailedUpdate { .. }
+                )
+            });
+            Ok(if started {
+                Ok(())
+            } else {
+                Err("the update waits".to_string())
+            })
+        },
+    )
+    .await?;
+
+    drop(executor);
+    Ok(())
+}
+
 /// A real restart while A and B both wait: replay hands both over, each finishes once with its
 /// own addition after its promise is completed, and the next invocation sees both.
 #[test]

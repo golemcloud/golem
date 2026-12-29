@@ -95,4 +95,20 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             deferred_wakeups.push_back(command);
         }
     }
+
+    /// Whether an invocation of `pending` is due, for which the loop then wakes itself. The command
+    /// that came with the invocation does not wake it when the busy period took it from the queue
+    /// before the invocation could start. A settlement whose commit waits for the next start also
+    /// needs the wakeup.
+    pub(super) fn yields_to_due_work(
+        deferred_wakeups: &mut VecDeque<WorkerCommand>,
+        pending: &[PendingInvocationRef],
+        now: Timestamp,
+    ) -> bool {
+        let is_due = pending.iter().any(|pending| pending.is_due(now));
+        if is_due {
+            Self::defer_wakeup(deferred_wakeups, WorkerCommand::WorkAvailable);
+        }
+        is_due
+    }
 }
