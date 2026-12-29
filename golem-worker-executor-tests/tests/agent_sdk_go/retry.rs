@@ -24,7 +24,7 @@ use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::routing::get;
 use golem_common::data_value;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
@@ -33,6 +33,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::{Semaphore, mpsc};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -114,6 +115,93 @@ async fn go_retry_policy_retries_matching_status(
         hits.load(Ordering::Acquire),
         FAIL_COUNT + 1,
         "the endpoint should have been hit once per attempt"
+    );
+    Ok(())
+}
+
+/// The first invocation retries while the second invocation holds a no-retry
+/// scope with the same name. The policies must stay with their component tasks.
+#[test]
+#[timeout("2m")]
+async fn go_retry_scopes_are_isolated_between_overlapping_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let hits = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+    let releases = Arc::new([Semaphore::new(0), Semaphore::new(0)]);
+    let (entered, mut arrivals) = mpsc::unbounded_channel();
+    let server_hits = hits.clone();
+    let server_releases = releases.clone();
+    let server = LocalHttpServer::serve(Router::new().route(
+        "/callback",
+        get(move |query: Query<QueryParams>| {
+            let hits = server_hits.clone();
+            let releases = server_releases.clone();
+            let entered = entered.clone();
+            async move {
+                if let Some(label) = query.payload.strip_prefix("gate-") {
+                    let idx = usize::from(label != "Alice");
+                    entered.send(label.to_string()).expect("arrival receiver");
+                    releases[idx]
+                        .acquire()
+                        .await
+                        .expect("release gate")
+                        .forget();
+                    return (StatusCode::OK, "gate released");
+                }
+                let idx = usize::from(query.payload != "Alice");
+                let n = hits[idx].fetch_add(1, Ordering::AcqRel);
+                if n < 2 {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                } else {
+                    (StatusCode::OK, "recovered")
+                }
+            }
+        }),
+    ))
+    .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let http = go_agent(&test, "HttpAgent", "retry-isolation", server.env()).await?;
+    let alice = test.executor.spawn_invoke_and_await(
+        &test.component,
+        &http.key,
+        "scoped-callback",
+        data_value!("Alice", 2u32),
+    );
+    assert_eq!(
+        within(GATE_TIMEOUT, "Alice reaches HTTP", arrivals.recv()).await?,
+        Some("Alice".to_string())
+    );
+    let bob = test.executor.spawn_invoke_and_await(
+        &test.component,
+        &http.key,
+        "scoped-callback",
+        data_value!("Bob", 0u32),
+    );
+    assert_eq!(
+        within(
+            GATE_TIMEOUT,
+            "Bob holds a different retry scope",
+            arrivals.recv()
+        )
+        .await?,
+        Some("Bob".to_string())
+    );
+    releases[0].add_permits(1);
+    assert_eq!(alice.await??.into_typed::<String>()?, "recovered");
+    assert_eq!(
+        hits[0].load(Ordering::Acquire),
+        3,
+        "Bob's no-retry scope must not suppress Alice's retries"
+    );
+    releases[1].add_permits(1);
+    assert_eq!(bob.await??.into_typed::<String>()?, "boom");
+    assert_eq!(
+        hits[1].load(Ordering::Acquire),
+        1,
+        "Alice's retry scope must not retry Bob's request"
     );
     Ok(())
 }

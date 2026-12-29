@@ -11,6 +11,7 @@ type EmitIn struct{ Tag string }
 
 var Agent = golem.DefineAgent[Id](golem.Spec{
 	Name: "LogAgent", Description: "Exercises the Go SDK logging", Mode: golem.Durable,
+	Serial: true,
 })
 
 var Emit = Agent.Method[EmitIn, golem.Unit]("emit", golem.Description("Log one record per level"))

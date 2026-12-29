@@ -3,6 +3,7 @@
 package impl
 
 import (
+	"fmt"
 	"iter"
 	"log"
 	"log/slog"
@@ -23,6 +24,17 @@ type state struct {
 
 var agent = logger.Agent.Implement(func(logger.Id) *state { return &state{} })
 
+func scopeCount() int {
+	n := 0
+	for _, card := range golem.Wallet() {
+		if _, ok := card.Scope(); ok {
+			n++
+		}
+		card.Release()
+	}
+	return n
+}
+
 func init() {
 	agent.Handle(logger.Park, func(ctx *golem.Context[state], target logger.Id) string {
 		ctx.State.wake = make(chan struct{})
@@ -30,8 +42,10 @@ func init() {
 		entered := make(chan string)
 		go func() {
 			peer := logger.Agent.Upsert(target)
+			logging.Log(logging.Info, "park-authority", fmt.Sprint(scopeCount()))
 			entered <- logger.Who.MustCall(ctx, peer, golem.Unit{})
 			<-ctx.State.wake
+			logging.Log(logging.Info, "park-authority", fmt.Sprint(scopeCount()))
 			callers := []string{logger.Who.MustCall(ctx, peer, golem.Unit{})}
 			child := make(chan string)
 			go func() { child <- logger.Who.MustCall(ctx, peer, golem.Unit{}) }()
@@ -48,6 +62,7 @@ func init() {
 		return <-entered
 	})
 	agent.Handle(logger.Wake, func(ctx *golem.Context[state], _ golem.Unit) []string {
+		logging.Log(logging.Info, "wake-authority", fmt.Sprint(scopeCount()))
 		close(ctx.State.wake)
 		return <-ctx.State.done
 	})

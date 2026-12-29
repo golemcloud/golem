@@ -58,7 +58,7 @@ pub mod build_tool {
 // downloaded archive against these hashes before it unpacks it.
 pub mod go_toolchain {
     pub const REPO: &str = "golemcloud/go";
-    pub const TAG: &str = "go1.27.1-golem.6";
+    pub const TAG: &str = "go1.27.1-golem.7";
 
     /// The bootstrap archive the release publishes for each platform, as Go's
     /// os and arch, with its sha256 (the release's `.sha256` assets).
@@ -66,27 +66,27 @@ pub mod go_toolchain {
         (
             "linux",
             "amd64",
-            "c179447b00aa0a444ac811e710d734de3b09f7302aac6ebffe8c15a0a1d5c338",
+            "c561503b4cbccdde0d2974ba60ad5ec94a70c1d79dac1af5d6fc77c32784bcb5",
         ),
         (
             "linux",
             "arm64",
-            "e9f2cfeab35c7388863dbf94e66f387e9f2953702ef987c4ff650d6baeeb748b",
+            "11b2c9c58fb60416779b8f961d59610e5b8ea355c28cae02bea476cdc29602db",
         ),
         (
             "darwin",
             "amd64",
-            "21de094ce4d0bf3f5f0cd50ef1d6c12cd0c8243596da046ea83c416b8eb69fae",
+            "cae338c9c04b61d6e81890f97b82715f6f11acb9c3398c74be25cb34bf7eef41",
         ),
         (
             "darwin",
             "arm64",
-            "2fcd5d593968a4d91ac7a6ba571559cb30183d2b8297982014f92468cae16d53",
+            "58409b323588c410f4a0d5a350c5135cd8d6d7de28c1d8a44fa550b7ec2191b6",
         ),
         (
             "windows",
             "amd64",
-            "9b494024acc44f171281124a2a35aa9fadc4e3be0aac6c09f4a842542a1d614c",
+            "57c7bd878d8ddab93087ef84cd9dc89525a25663a48c62a720c985cadd802e79",
         ),
     ];
 }

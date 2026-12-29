@@ -1,14 +1,18 @@
 # Invocation task ownership
 
-Go agent types remain serial until the async runtime preserves the component task
-that owns each goroutine. Serial admission does not serialize goroutines within
-one invocation. Use `sync.Mutex` to protect shared state across RPC waits.
+Go agent types admit concurrent invocations by default. Set `Serial: true` in
+`golem.Spec` for serial admission. Serial admission does not serialize goroutines
+within one invocation. Use `sync.Mutex` to protect shared state across RPC waits.
 
 A handler's goroutine can park on an in-guest channel after the result without
-keeping the agent busy. A later invocation can wake it without a deadlock panic,
-but its subsequent host calls run on the waking invocation's component task. They
-can borrow that invocation's caller and authority. Join handler goroutines before
-returning. Passing `ctx` shares cancellation; it does not change host attribution.
+keeping the agent busy. A later invocation can wake it. The goroutine, its children,
+timer callbacks and iterators retain their owning component task and outgoing
+RPC caller. Capture `ctx.Caller()` before a non-stream handler returns if a child
+will read it later: a first local read after the result is rejected.
+Pass `ctx` to share the invocation's cancellation signal. After settlement,
+background work uses the agent's authority and cannot borrow a later invocation's
+scope card. Background work parked only on guest state is not saved in an
+application snapshot; save any state needed to reconstruct it in the actor.
 
 # Results and tool outputs
 

@@ -20,12 +20,14 @@ use crate::Tracing;
 use golem_common::data_value;
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
+use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
 use golem_common::model::oplog::{LogLevel, OplogIndex, PublicOplogEntry};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl};
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies, callers,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies,
+    callers, start,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -394,16 +396,40 @@ async fn go_parked_goroutine_retains_invocation_attribution(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_go)
+        .grant(
+            "LogAgent",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
+        .store()
+        .await?;
+    let test = ExecutorTest {
+        context,
+        executor,
+        component,
+    };
     let logger = go_agent(&test, "LogAgent", "go-task-attribution", HashMap::new()).await?;
     let alice = AccountId::new();
     let bob = AccountId::new();
+    let scope = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
     let before = test
         .executor
-        .invoke_and_await_agent_as_caller(
+        .invoke_and_await_agent_with_scope_card(
             &test.component,
             &logger.key,
             callers::account(alice),
+            &scope,
             "park",
             data_value!("go-attribution-peer"),
         )
@@ -414,10 +440,14 @@ async fn go_parked_goroutine_retains_invocation_attribution(
         .await?;
     let after = test
         .executor
-        .invoke_and_await_agent_as_caller(
+        .invoke_and_await_agent_with_scope_card(
             &test.component,
             &logger.key,
             callers::account(bob),
+            &ScopeCard {
+                scope_card_id: CardId::new(),
+                ..scope
+            },
             "wake",
             data_value!(),
         )
@@ -429,6 +459,30 @@ async fn go_parked_goroutine_retains_invocation_attribution(
         after,
         vec![before; 4],
         "the resumed goroutine, its child, timer callback and iterator must call out as Alice, not Bob"
+    );
+    let oplog = test
+        .executor
+        .get_oplog(&logger.id, OplogIndex::INITIAL)
+        .await?;
+    let authority: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log)
+                if log.context == "park-authority" || log.context == "wake-authority" =>
+            {
+                Some((log.context.as_str(), log.message.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        authority,
+        vec![
+            ("park-authority", "1"),
+            ("wake-authority", "1"),
+            ("park-authority", "0")
+        ],
+        "a settled child must not borrow the waking invocation's scope card"
     );
     Ok(())
 }

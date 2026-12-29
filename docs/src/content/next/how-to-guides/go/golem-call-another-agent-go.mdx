@@ -39,7 +39,7 @@ func init() {
 }
 ```
 
-`Call` and `MustCall` block until the callee returns. Because a single actor processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) fails with a `reentrant-call` RPC error — use `Trigger`/`Schedule` for self-messaging (see [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go)).
+`Call` and `MustCall` await the callee's result. A concurrent actor can admit a synchronous self-call while the calling invocation waits. With `Serial: true`, a callback blocked by an active ancestor fails with `reentrant-call`. Use `Trigger` or `Schedule` when the caller should continue without waiting (see [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go)).
 
 ### Plain vs Result returns
 
