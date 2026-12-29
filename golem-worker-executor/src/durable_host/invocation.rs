@@ -1439,7 +1439,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
     async fn set_current_idempotency_key(&mut self, key: golem_common::model::InvocationId) {
-        self.state.set_current_idempotency_key(key);
+        if self.state.set_current_idempotency_key(key) {
+            // The late work can have stored tool results and then changed what those tools read,
+            // after the settlement of its invocation dropped the results.
+            self.public_state
+                .worker()
+                .tool_results()
+                .mutation_finished();
+        }
         if matches!(
             self.state.store_replay_state,
             replay_to_live::StoreReplayState::Primary

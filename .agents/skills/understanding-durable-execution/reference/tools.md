@@ -550,19 +550,22 @@ every time. Only a successful result is stored.
 - **The key** is `ResultCacheKey::tool` (`worker/read_only_cache/mod.rs`): environment, agent whose
   files the tool uses (none for a standalone tool), tool, digest of the called layer and every layer
   inside it, command path, input, env overlay, request authority and caller.
-- **The freshness** (`ToolResultFreshness`) is the state that a body can read without the host seeing
-  it in the call: the filesystem generation with its count of changes, the generation of the owner's
-  wallet, and the count of finished mutating invocations. An invocation that drops the read-only
-  method cache drops the tool results too, except a hosted call of a read-only command
-  (`InvocationExecutionState::reads_with_tool`), which would drop its own result. The settlement of a
-  mutating method drops them again, because its background work can call tools after the result was
-  recorded. A result that a method got is thus not reused after the method ends. An external effect of
-  a method that still runs does not drop a result.
-  `settled_tree` returns nothing while a call that can change the tree runs, and the wallet returns
-  nothing while the card event connection is lost. The body then runs and its result is not stored.
-  Every reconstruction makes a new filesystem generation, so no entry is reused after it. A secret
-  that a body reads is not part of the freshness; the documentation tells authors to omit the TTL when
-  a rotation must take effect at once.
+- **The freshness** (`ToolResultFreshness`) is the state that a body can read without the host
+  seeing it in the call: the filesystem generation with its count of changes, the generation of the
+  owner's wallet, and the count of finished mutating invocations. An invocation that drops the
+  read-only method cache drops the tool results too, except a hosted call of a read-only command
+  (`InvocationExecutionState::reads_with_tool`), which would drop its own result. The settlement of
+  a mutating method drops them again, because its background work can call tools after the result
+  was recorded. A task that a mutating method leaves waiting can run again during a later
+  invocation. The close of the method marks it (`Invocations::mark_late_writer`), and the first
+  invocation that begins after the task ended drops the results once more. A result that a method
+  got is thus not reused after the method and the tasks that it left end. An external effect of a
+  method that still runs does not drop a result. `settled_tree` returns nothing while a call that
+  can change the tree runs, and the wallet returns nothing while the card event connection is lost.
+  The body then runs and its result is not stored. Every reconstruction makes a new filesystem
+  generation, so no entry is reused after it. A secret that a body reads is not part of the
+  freshness; the documentation tells authors to omit the TTL when a rotation must take effect at
+  once.
 - **Memory.** The first stored result creates the cache. Each stored result, and a sweep every
   `cache_eviction_interval`, remove the entries that expired or have another freshness. The sweep does
   not synchronize the wallet: it removes all entries when card events are queued or a card expired. It

@@ -1,6 +1,7 @@
 use cache_probe_tool_guest_client::CacheProbeClient;
+use futures::channel::oneshot;
 use futures_concurrency::future::Join;
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{agent_definition, agent_implementation, read_only};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -8,16 +9,21 @@ use std::rc::Rc;
 /// `write:<file>=<content>` for a write by the agent itself. `read-twice-at-once` makes two calls
 /// before it waits for either. `read-after-return` starts a read that the invocation makes after it
 /// returned its results, and `take-read-after-return` gives the result of that read.
+/// `read-when-woken` leaves a task that makes such a read only when `wake` runs.
 #[agent_definition(serial = true)]
 pub trait ToolCacheCaller {
     fn new(name: String) -> Self;
 
     /// The result of each step that is a tool call.
     async fn run(&self, steps: Vec<String>) -> Vec<String>;
+
+    #[read_only]
+    fn wake(&self) -> bool;
 }
 
 struct ToolCacheCallerImpl {
     read_after_return: Rc<RefCell<Option<String>>>,
+    waiting: RefCell<Option<oneshot::Sender<()>>>,
 }
 
 #[agent_implementation]
@@ -25,6 +31,7 @@ impl ToolCacheCaller for ToolCacheCallerImpl {
     fn new(_name: String) -> Self {
         Self {
             read_after_return: Rc::default(),
+            waiting: RefCell::default(),
         }
     }
 
@@ -44,6 +51,18 @@ impl ToolCacheCaller for ToolCacheCallerImpl {
                     let read_after_return = self.read_after_return.clone();
                     golem_rust::agentic::spawn_local(async move {
                         golem_rust::wasip3::clocks::monotonic_clock::wait_for(500_000_000).await;
+                        let result = CacheProbeClient::new().read(file).await;
+                        *read_after_return.borrow_mut() =
+                            Some(result.unwrap_or_else(|error| format!("{error:?}")));
+                    });
+                    continue;
+                }
+                "read-when-woken" => {
+                    let read_after_return = self.read_after_return.clone();
+                    let (wake, woken) = oneshot::channel();
+                    self.waiting.replace(Some(wake));
+                    golem_rust::agentic::spawn_local(async move {
+                        woken.await.expect("the agent wakes the task");
                         let result = CacheProbeClient::new().read(file).await;
                         *read_after_return.borrow_mut() =
                             Some(result.unwrap_or_else(|error| format!("{error:?}")));
@@ -86,5 +105,11 @@ impl ToolCacheCaller for ToolCacheCallerImpl {
             results.push(result.unwrap_or_else(|error| error));
         }
         results
+    }
+
+    fn wake(&self) -> bool {
+        self.waiting
+            .take()
+            .is_some_and(|waiting| waiting.send(()).is_ok())
     }
 }

@@ -89,7 +89,8 @@ impl ToolResultCache {
     }
 
     /// Makes all results unusable. Runs when a mutating invocation of the agent is recorded as
-    /// finished, before its result is visible, and when its background work ends.
+    /// finished, before its result is visible, when its background work ends, and, if a task that
+    /// it left waiting continued later, when the next invocation begins after that task ended.
     pub(crate) fn mutation_finished(&self) {
         self.finished_mutations.fetch_add(1, Ordering::SeqCst);
     }

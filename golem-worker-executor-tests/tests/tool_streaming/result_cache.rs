@@ -411,6 +411,43 @@ async fn a_result_that_a_method_got_after_its_return_is_not_reused_by_the_next(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
+async fn a_result_of_a_task_that_a_read_only_method_woke_is_not_reused_after_the_task_ends(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
+
+    fixture.run(["read-when-woken:note"]).await?;
+    // The first method settled, because its task waits only for another method. The end of a
+    // read-only method drops no results, so only the end of the task can.
+    let woken: bool = within(
+        CALL_TIMEOUT,
+        "the method that wakes the task",
+        fixture.runtime.executor.invoke_and_await_typed(
+            &fixture.runtime.caller,
+            &fixture.key,
+            "wake",
+            data_value!(),
+        ),
+    )
+    .await??;
+    // The owner is serial, so this method starts when the woken task has ended.
+    let next = fixture
+        .run(["take-read-after-return:", "read:note"])
+        .await?;
+
+    assert!(woken);
+    assert!(next[0].starts_with("missing#"), "{next:?}");
+    assert_ne!(next[1], next[0]);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
 async fn callers_and_authorities_do_not_share_a_tool_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
