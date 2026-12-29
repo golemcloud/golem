@@ -52,24 +52,28 @@ fn written(entry: u64) -> bool {
     entry & SWAPPED != 0 || (entry & PRESENT != 0 && entry & FILE_OR_SHARED_ANON == 0)
 }
 
-/// Expands host page numbers that [`written`] accepted into [`PAGE`] numbers.
+/// Appends to `out` the [`PAGE`] numbers of the host pages that [`written`] accepts in
+/// `entries`, the pagemap entries of the host pages from number `first` on.
 #[cfg(any(target_os = "linux", test))]
-fn expand(entries: &[u64], host_page: usize) -> Vec<u32> {
+fn expand(entries: &[u64], first: usize, host_page: usize, out: &mut Vec<u32>) {
     let per_host_page = host_page / PAGE;
-    entries
+    for (host, _) in entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| written(**entry))
-        .flat_map(|(host, _)| {
-            (host * per_host_page..(host + 1) * per_host_page).map(|page| page as u32)
-        })
-        .collect()
+    {
+        let host = first + host;
+        out.extend((host * per_host_page..(host + 1) * per_host_page).map(|page| page as u32));
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    /// The pagemap entries read at once.
+    pub(super) const CHUNK: usize = 1024;
 
     pub(super) fn written_pages(start: usize, len: usize) -> Option<Vec<u32>> {
         // SAFETY: `sysconf` has no preconditions.
@@ -82,16 +86,21 @@ mod linux {
         }
         let file = std::fs::File::open("/proc/self/pagemap").ok()?;
         let count = len / host_page;
-        let mut bytes = vec![0u8; count * 8];
-        file.read_exact_at(&mut bytes, (start / host_page * 8) as u64)
-            .ok()?;
-        let entries: Vec<u64> = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|entry| u64::from_ne_bytes(*entry))
-            .collect();
-        Some(expand(&entries, host_page))
+        let first = start / host_page;
+        // The entries are read in chunks, so the scratch stays the same size for any memory.
+        let mut bytes = [0u8; CHUNK * 8];
+        let mut entries = [0u64; CHUNK];
+        let mut pages = Vec::new();
+        for chunk in (0..count).step_by(CHUNK) {
+            let len = CHUNK.min(count - chunk);
+            file.read_exact_at(&mut bytes[..len * 8], ((first + chunk) * 8) as u64)
+                .ok()?;
+            for (entry, bytes) in entries.iter_mut().zip(bytes[..len * 8].as_chunks::<8>().0) {
+                *entry = u64::from_ne_bytes(*bytes);
+            }
+            expand(&entries[..len], chunk, host_page, &mut pages);
+        }
+        Some(pages)
     }
 }
 
@@ -112,10 +121,16 @@ mod tests {
             PRESENT,                                   // written, shared with a forked child
             SWAPPED | FILE_OR_SHARED_ANON,             // written, then swapped out
         ];
-        assert_eq!(expand(&entries, PAGE), vec![3, 4, 5]);
+        let expanded = |first, host_page| {
+            let mut out = vec![99];
+            expand(&entries, first, host_page, &mut out);
+            out
+        };
+        assert_eq!(expanded(0, PAGE), vec![99, 3, 4, 5]);
+        assert_eq!(expanded(10, PAGE), vec![99, 13, 14, 15]);
         assert_eq!(
-            expand(&entries, 4 * PAGE),
-            vec![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+            expanded(0, 4 * PAGE),
+            vec![99, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
         );
     }
 
@@ -125,7 +140,9 @@ mod tests {
         use std::io::Write;
         // SAFETY: `sysconf` has no preconditions.
         let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let len = 8 * host_page;
+        // More than two chunks of pagemap entries, so the reader crosses chunk boundaries.
+        let host_pages = 2 * linux::CHUNK + 3;
+        let len = host_pages * host_page;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![7u8; len]).unwrap();
         // SAFETY: a fresh private mapping of a file this test owns.
@@ -142,17 +159,19 @@ mod tests {
         assert_ne!(ptr, libc::MAP_FAILED);
         // SAFETY: the mapping is `len` bytes long and lives until the munmap below.
         let memory = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) };
-        let read: u32 = memory.iter().map(|byte| u32::from(*byte)).sum();
-        assert_eq!(read, 7 * len as u32);
-        memory[2 * host_page + 1] = 1;
-        memory[5 * host_page] = 1;
+        let read: u64 = memory.iter().map(|byte| u64::from(*byte)).sum();
+        assert_eq!(read, 7 * len as u64);
+        let hosts = [2, linux::CHUNK + 1, 2 * linux::CHUNK + 2];
+        for host in hosts {
+            memory[host * host_page + 1] = 1;
+        }
         let found = written_pages(memory);
         // SAFETY: unmaps the mapping created above; `memory` is not used afterwards.
         assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
         let per = (host_page / PAGE) as u32;
-        let expected: Vec<u32> = [2u32, 5]
+        let expected: Vec<u32> = hosts
             .iter()
-            .flat_map(|host| host * per..(host + 1) * per)
+            .flat_map(|host| *host as u32 * per..(*host as u32 + 1) * per)
             .collect();
         assert_eq!(found, Some(expected));
     }

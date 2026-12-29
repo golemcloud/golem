@@ -50,6 +50,28 @@ pub struct StateImage<'a> {
     pub handles: &'a [InstanceHandles],
 }
 
+/// An allowance for the parts of a capture that neither the GC heap nor the tables bound: the
+/// globals, the dropped segments, the handle tables, and the function and type lists of the GC
+/// heap, which hold one entry for each distinct function or type that the heap refers to.
+const STATE_ALLOWANCE: usize = 4 << 20;
+
+/// A bound of the executor memory that [`capture`] copies from `instance`, read before the copy:
+/// the GC heap, which is at most `gc_heap_capacity` bytes, the entries of every table, and
+/// [`STATE_ALLOWANCE`] for the rest.
+pub fn copy_bound<T: Send>(
+    store: &mut StoreContextMut<'_, T>,
+    instance: &Instance,
+    gc_heap_capacity: usize,
+) -> usize {
+    let mut table_entries = 0;
+    for core in instance.snapshot_core_instances(&mut *store) {
+        for (_, table) in core.snapshot_tables(&mut *store) {
+            table_entries += table.size(&*store) as usize;
+        }
+    }
+    gc_heap_capacity + table_entries * std::mem::size_of::<Option<FuncRef>>() + STATE_ALLOWANCE
+}
+
 /// Captures the state of `instance`, which must be idle. The GC heap is imaged as it is, dead
 /// objects included: a collection here is not in the oplog, and it would change how the live
 /// heap grows after it compared with a restore or a replay.

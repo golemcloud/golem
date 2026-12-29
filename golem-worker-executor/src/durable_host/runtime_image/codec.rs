@@ -441,8 +441,73 @@ pub struct RuntimeImage {
 }
 
 impl RuntimeImage {
+    /// The bytes of the image, in a buffer of exactly their length.
     pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        desert_rust::serialize_to_byte_vec(self).map_err(|error| EncodeError(error.to_string()))
+        desert_rust::serialize_to_byte_vec_exact(self)
+            .map_err(|error| EncodeError(error.to_string()))
+    }
+
+    /// The length of [`Self::to_bytes`], counted without writing the bytes.
+    pub fn serialized_len(&self) -> Result<usize, EncodeError> {
+        desert_rust::serialized_size(self).map_err(|error| EncodeError(error.to_string()))
+    }
+
+    /// The bytes that the buffers of the image hold, by their capacity. The host state is counted
+    /// as twice its serialized length, which bounds its maps and strings.
+    pub fn held_bytes(&self) -> Result<usize, EncodeError> {
+        use std::mem::size_of;
+        let capacity = |len: usize, element: usize| len * element;
+        let memories: usize = self
+            .memories
+            .iter()
+            .map(|delta| delta.xored.capacity() + capacity(delta.pages.capacity(), 4))
+            .sum();
+        let tables: usize = self
+            .tables
+            .iter()
+            .map(|table| capacity(table.entries.capacity(), size_of::<Option<FuncRef>>()))
+            .sum();
+        let dropped: usize = self
+            .dropped_segments
+            .iter()
+            .map(|dropped| capacity(dropped.data.capacity() + dropped.elements.capacity(), 4))
+            .sum();
+        let gc_heap = self.gc_heap.as_ref().map_or(0, |heap| {
+            heap.bytes.capacity()
+                + capacity(heap.func_refs.capacity(), size_of::<Option<FuncRef>>())
+                + capacity(heap.types.capacity(), size_of::<(u32, TypeKey)>())
+        });
+        let handles: usize = self
+            .handles
+            .iter()
+            .map(|handles| capacity(handles.slots.capacity(), size_of::<HandleSlot>()))
+            .sum();
+        let host_resources: usize = self
+            .host_resources
+            .iter()
+            .map(|record| record.recipe.capacity() + record.payload.capacity())
+            .sum();
+        let host_state = 2 * desert_rust::serialized_size(&self.host_state)
+            .map_err(|error| EncodeError(error.to_string()))?;
+        Ok(memories
+            + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
+            + capacity(self.globals.capacity(), size_of::<GlobalImage>())
+            + tables
+            + capacity(self.tables.capacity(), size_of::<TableImage>())
+            + dropped
+            + capacity(
+                self.dropped_segments.capacity(),
+                size_of::<DroppedSegments>(),
+            )
+            + gc_heap
+            + handles
+            + capacity(self.handles.capacity(), size_of::<InstanceHandles>())
+            + host_resources
+            + capacity(
+                self.host_resources.capacity(),
+                size_of::<HostResourceRecord>(),
+            )
+            + host_state)
     }
 
     /// The digest the `Snapshot` entry records for the image bytes.

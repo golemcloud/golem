@@ -27,7 +27,7 @@ use super::codec::Decline;
 use super::codec::{
     HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage, apply_chain,
 };
-use super::memory::{MemoryBase, MemoryBases};
+use super::memory::{InitialPlan, MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
 use crate::services::active_agents::MemoryGrant;
 use golem_common::model::oplog::OplogIndex;
@@ -62,14 +62,93 @@ struct LastFull {
 pub struct PendingImage {
     pub image: RuntimeImage,
     pub host_handles: Vec<HandleInfo>,
-    /// The executor memory for the image, its stored copies while it is written, and the pages
-    /// that its full image adds to the bases.
+    /// The executor memory for the image and the pages that its full image adds to the bases,
+    /// and after [`Self::reserve_write`] for its stored copies while it is written.
     pub(crate) grant: MemoryGrant,
 }
 
-/// The copies of an image that exist at once while it is written: the image, its bytes and the
-/// serialized payload.
-const WRITTEN_COPIES: usize = 3;
+/// The stored copies of an image that exist at once beside it while it is written: its bytes and
+/// the serialized payload, then the payload and the copy that the payload store makes.
+const WRITTEN_COPIES: usize = 2;
+
+/// The bytes that the serialized payload adds to the bytes of an image: its version byte and the
+/// length of the bytes.
+const PAYLOAD_PREFIX: usize = 16;
+
+/// The memories of all core instances of an instance right after the core initializer, as
+/// [`AgentImages::after_initializer`] keeps them.
+pub struct InitialBases(Vec<((u32, u32), InitialPlan)>);
+
+impl InitialBases {
+    /// The executor memory that the bases keep.
+    pub fn bytes(&self) -> u64 {
+        self.0.iter().map(|(_, plan)| plan.bytes() as u64).sum()
+    }
+}
+
+/// Makes `grant` hold `target` bytes: it shrinks, or takes the missing bytes from `acquire`.
+/// Returns `false`, with `grant` unchanged, when `acquire` gives none.
+async fn fit(
+    grant: &mut MemoryGrant,
+    target: u64,
+    acquire: impl AsyncFnOnce(u64) -> Option<MemoryGrant>,
+) -> bool {
+    match target.checked_sub(grant.bytes()) {
+        Some(missing) if missing > 0 => match acquire(missing).await {
+            Some(more) => {
+                grant.merge(more);
+                true
+            }
+            None => false,
+        },
+        _ => {
+            grant.shrink_to(target);
+            true
+        }
+    }
+}
+
+impl PendingImage {
+    /// The executor memory that the image and the pages that its full image adds to the bases
+    /// take.
+    fn resident_bytes(&self) -> Result<u64, Decline> {
+        let held = self
+            .image
+            .held_bytes()
+            .map_err(|error| Decline(error.to_string()))?;
+        let base = match self.image.base {
+            ImageBase::Full => self
+                .image
+                .memories
+                .iter()
+                .map(|delta| delta.pages.len() * PAGE)
+                .sum(),
+            ImageBase::Link { .. } => 0,
+        };
+        Ok((held + base) as u64)
+    }
+
+    /// Makes the grant hold the complete image, and its stored copies while it is written, by
+    /// their exact sizes. It is called after the last field of the image is set, and declines
+    /// when `acquire` gives no memory for it.
+    pub(crate) async fn reserve_write(
+        &mut self,
+        acquire: impl AsyncFnOnce(u64) -> Option<MemoryGrant>,
+    ) -> Result<(), Decline> {
+        let written = self
+            .image
+            .serialized_len()
+            .map_err(|error| Decline(error.to_string()))?;
+        let target = self.resident_bytes()? + (WRITTEN_COPIES * (written + PAYLOAD_PREFIX)) as u64;
+        if fit(&mut self.grant, target, acquire).await {
+            Ok(())
+        } else {
+            Err(Decline(format!(
+                "the executor has no memory for the {target} bytes that writing the image takes"
+            )))
+        }
+    }
+}
 
 /// The compressed page bytes of `image`, which decide when a link has grown as large as its full
 /// image.
@@ -94,34 +173,43 @@ pub struct Restored {
 pub struct BrokenRestore(pub String);
 
 impl AgentImages {
-    /// The executor memory that [`Self::after_initializer`] keeps for `instance`.
-    pub fn initial_bytes<T: Send + 'static>(
+    /// What [`Self::after_initializer`] keeps of `instance`, whose core initializer has just run.
+    pub fn plan_initial<T: Send + 'static>(
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
-    ) -> u64 {
-        memories(store, instance)
-            .into_iter()
-            .map(|(_, _, memory)| {
-                let knows_image = memory.snapshot_data_image(&*store).is_ok();
-                MemoryBase::initial_bytes(memory.data(&*store), knows_image) as u64
-            })
-            .sum()
+    ) -> InitialBases {
+        InitialBases(
+            memories(store, instance)
+                .into_iter()
+                .map(|(position, index, memory)| {
+                    let image = memory
+                        .snapshot_data_image(&*store)
+                        .map_err(|error| error.to_string());
+                    (
+                        (position, index),
+                        InitialPlan::new(memory.data(&*store), image),
+                    )
+                })
+                .collect(),
+        )
     }
 
-    /// Keeps the memories of `instance`, whose core initializer has just run, as the base of full
-    /// images. `grant` is the executor memory that [`Self::initial_bytes`] gave for `instance`.
+    /// Keeps the memories of `instance` that `plan` describes as the base of full images. No
+    /// guest code may run between [`Self::plan_initial`] and this. `grant` is the executor memory
+    /// for [`InitialBases::bytes`] of the plan.
     pub(crate) fn after_initializer<T: Send + 'static>(
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
+        plan: InitialBases,
         grant: MemoryGrant,
     ) -> AgentImages {
+        // No guest code ran since the plan, so the instance has the same memories in its order.
         let initial = memories(store, instance)
             .into_iter()
-            .map(|(position, index, memory)| {
-                let image = memory
-                    .snapshot_data_image(&*store)
-                    .map_err(|error| error.to_string());
-                let base = MemoryBase::initial(memory.data(&*store), image);
+            .zip(plan.0)
+            .map(|((position, index, memory), (key, plan))| {
+                debug_assert_eq!(key, (position, index));
+                let base = MemoryBase::initial(memory.data(&*store), plan);
                 ((position, index), base)
             })
             .collect();
@@ -153,26 +241,37 @@ impl AgentImages {
     /// fewer than `links_per_full` links follow it and its last link holds fewer page bytes than
     /// it, and a full image otherwise. `binding` names what the image restores into.
     ///
-    /// `acquire` gives executor memory. Before the pages are encoded, the capture takes a bound of
-    /// what the image, its stored copies and the pages its full image adds to the bases need, and
-    /// it declines when `acquire` gives none. The state is copied before that, so its bytes are
-    /// in the bound but not reserved during the copy. The GC heap is the only large part of it,
-    /// and the agent's own memory admission already covers the heap that it copies.
-    pub(crate) async fn capture<T: Send + 'static>(
+    /// `acquire` gives executor memory, and the capture declines when it gives none. Before the
+    /// state is copied, the capture takes a bound of the copy and of the candidate page lists,
+    /// from `gc_heap_capacity`, the capacity of the store's GC heap, and the table sizes. Before
+    /// the pages are encoded, it takes a bound of the encoded pages and of the pages its full
+    /// image adds to the bases. After the encoding, the grant shrinks to what the image holds.
+    /// The caller reserves the stored copies with [`PendingImage::reserve_write`].
+    pub(crate) async fn capture<T: Send + 'static, A: Future<Output = Option<MemoryGrant>>>(
         &self,
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
         binding: ImageBinding,
         links_per_full: u32,
-        acquire: impl AsyncFnOnce(u64) -> Option<MemoryGrant>,
+        gc_heap_capacity: usize,
+        mut acquire: impl FnMut(u64) -> A,
     ) -> Result<PendingImage, Decline> {
+        let candidate_lists: usize = memories(store, instance)
+            .iter()
+            .map(|(_, _, memory)| memory.data_size(&*store) / PAGE * 4)
+            .sum();
+        let copy = state::copy_bound(store, instance, gc_heap_capacity) + candidate_lists;
+        let mut grant = acquire(copy as u64).await.ok_or_else(|| {
+            Decline(format!(
+                "the executor has no memory for the {copy} bytes that copying the state may take"
+            ))
+        })?;
         let captured = state::capture(store, instance).await?;
         let link = self
             .last
             .as_ref()
             .filter(|last| last.links < links_per_full && last.link_bytes < last.full_bytes);
         let bases = link.map_or(&self.initial, |last| &last.bases);
-        let state_bytes = captured.gc_heap.as_ref().map_or(0, |heap| heap.bytes.len());
         let mut planned = Vec::with_capacity(captured.memories.len());
         let mut page_bytes_bound = 0;
         let mut base_bytes_bound = 0;
@@ -193,12 +292,13 @@ impl AgentImages {
             }
             planned.push((*position, *index, *memory, base, candidates));
         }
-        let bound = WRITTEN_COPIES * (page_bytes_bound + state_bytes) + base_bytes_bound;
-        let mut grant = acquire(bound as u64).await.ok_or_else(|| {
+        let bound = page_bytes_bound + base_bytes_bound;
+        let encoding = acquire(bound as u64).await.ok_or_else(|| {
             Decline(format!(
-                "the executor has no memory for the {bound} bytes that the image may need"
+                "the executor has no memory for the {bound} bytes that encoding the image may take"
             ))
         })?;
+        grant.merge(encoding);
         let mut memories = Vec::with_capacity(planned.len());
         for (position, index, memory, base, candidates) in planned {
             let delta = MemoryDelta::encode(
@@ -211,17 +311,11 @@ impl AgentImages {
             .map_err(|error| Decline(error.to_string()))?;
             memories.push(delta);
         }
-        let encoded: usize = memories.iter().map(|delta| delta.xored.len()).sum();
-        let base_bytes: usize = match link {
-            Some(_) => 0,
-            None => memories.iter().map(|delta| delta.pages.len() * PAGE).sum(),
-        };
-        grant.shrink_to((WRITTEN_COPIES * (encoded + state_bytes) + base_bytes) as u64);
         let (base, links) = match link {
             Some(last) => (ImageBase::Link { base: last.index }, last.links + 1),
             None => (ImageBase::Full, 0),
         };
-        Ok(PendingImage {
+        let mut pending = PendingImage {
             image: RuntimeImage {
                 binding,
                 base,
@@ -237,7 +331,10 @@ impl AgentImages {
             },
             host_handles: captured.host_handles,
             grant,
-        })
+        };
+        let resident = pending.resident_bytes()?;
+        pending.grant.shrink_to(resident);
+        Ok(pending)
     }
 
     /// Records that the image of `pending` is written at `index`: a full image becomes the base
@@ -289,8 +386,9 @@ impl AgentImages {
     /// into `instance`, whose core initializer has just run and whose memories are the bases
     /// `self` was made from. `host_reps` gives the representation of each recreated host
     /// resource; `max_bytes` bounds the total length of the restored memories. `grant` is the
-    /// executor memory for the decoded pages, at least [`restore_bytes`] of `chain`; the bases
-    /// keep what they need of it.
+    /// executor memory for the decoded pages and the copy of the GC heap, at least
+    /// [`restore_bytes`] of `chain`; the bases keep what they need of it. The caller keeps the
+    /// memory of the chain itself until it drops the chain.
     ///
     /// A miss is found before the first write. Any other failure leaves the instance broken.
     pub(crate) async fn restore<T: Send + 'static>(
@@ -396,14 +494,19 @@ impl AgentImages {
 }
 
 /// A bound of the executor memory that restoring `chain` takes beside its decoded images: the
-/// pages that the full image and the last image of the chain hold.
+/// pages that the full image and the last image of the chain hold, and the copy of the last
+/// image's GC heap that the restore hands to Wasmtime.
 pub fn restore_bytes(chain: &[(OplogIndex, RuntimeImage)]) -> u64 {
     let pages = |image: &RuntimeImage| -> usize {
         image.memories.iter().map(|delta| delta.pages.len()).sum()
     };
     let full = chain.first().map_or(0, |(_, image)| pages(image));
     let all: usize = chain.iter().map(|(_, image)| pages(image)).sum();
-    ((full + all) * PAGE) as u64
+    let gc_heap = chain
+        .last()
+        .and_then(|(_, image)| image.gc_heap.as_ref())
+        .map_or(0, |heap| heap.bytes.len());
+    ((full + all) * PAGE + gc_heap) as u64
 }
 
 fn memories<T>(store: &mut StoreContextMut<'_, T>, instance: &Instance) -> Vec<(u32, u32, Memory)> {
