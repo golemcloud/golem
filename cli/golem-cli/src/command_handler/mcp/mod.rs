@@ -1088,7 +1088,8 @@ async fn run_call<Hooks: CommandHandlerHooks + 'static>(
         }
     };
     let mut lazy = LazyContext::with_context(global_flags.clone(), hooks, ctx.clone());
-    let result = CommandHandler::<Hooks>::handle_subcommand(&mut lazy, command.subcommand).await;
+    let result =
+        CommandHandler::<Hooks>::handle_subcommand(&mut lazy, command.subcommand, None).await;
     match result {
         Ok(()) => {
             discard_held_log();

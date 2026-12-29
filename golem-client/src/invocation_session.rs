@@ -99,6 +99,12 @@ pub enum SessionTransportError {
     EndpointUnavailable { endpoint: String, message: String },
     #[error("invalid invocation session message: {0}")]
     Protocol(String),
+    #[error("{}", failure_text(*code, message, stderr.as_deref()))]
+    CompletionFailure {
+        code: PublicErrorCode,
+        message: String,
+        stderr: Option<String>,
+    },
     #[error("native {role} terminated: {outcome:?}")]
     StreamTerminal {
         role: &'static str,
@@ -2615,9 +2621,13 @@ where
             if finished
                 && admitted_frames == 0
                 && pending_output.is_none()
-                && let Some(message) = completion_failure.take()
+                && let Some((code, message, stderr)) = completion_failure.take()
             {
-                return Err(SessionTransportError::Protocol(message));
+                return Err(SessionTransportError::CompletionFailure {
+                    code,
+                    message,
+                    stderr,
+                });
             }
             if finished
                 && completion_failure.is_none()
@@ -2906,7 +2916,7 @@ where
                                 }
                                 PublicInvocationOutcome::Failure { code, message, stderr } => {
                                     completion_failure =
-                                        Some(failure_text(*code, message, stderr.as_deref()));
+                                        Some((*code, message.clone(), stderr.clone()));
                                 }
                             }
                             finished = true;
@@ -5572,7 +5582,7 @@ mod tests {
                             PublicInvocationOutcome::Failure {
                                 code: golem_common::model::invocation_session_public::PublicErrorCode::InternalError,
                                 message: "worker failed".to_string(),
-                                stderr: None,
+                                stderr: Some("worker diagnostic".to_string()),
                             }
                         } else {
                             PublicInvocationOutcome::Success
@@ -5621,12 +5631,21 @@ mod tests {
             PublicByteStreamRole::Stderr => "stderr",
             PublicByteStreamRole::Stdin => unreachable!(),
         };
-        let expected = if completion_failure {
-            "internal-error: worker failed".to_string()
+        if completion_failure {
+            assert!(matches!(
+                error,
+                SessionTransportError::CompletionFailure {
+                    code: golem_common::model::invocation_session_public::PublicErrorCode::InternalError,
+                    message,
+                    stderr: Some(stderr),
+                } if message == "worker failed" && stderr == "worker diagnostic"
+            ));
         } else {
-            format!("native invocation finished before {channel}")
-        };
-        assert!(matches!(error, SessionTransportError::Protocol(message) if message == expected));
+            let expected = format!("native invocation finished before {channel}");
+            assert!(
+                matches!(error, SessionTransportError::Protocol(message) if message == expected)
+            );
+        }
         server.await.unwrap();
     }
 

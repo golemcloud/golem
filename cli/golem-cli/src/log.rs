@@ -217,6 +217,17 @@ impl RawOutputReservation {
         }
         Self { stdout, stderr }
     }
+
+    pub(crate) fn narrow_to(&mut self, stdout: bool, stderr: bool) {
+        if self.stdout && !stdout {
+            STDOUT_RESERVATIONS.fetch_sub(1, Ordering::Relaxed);
+            self.stdout = false;
+        }
+        if self.stderr && !stderr {
+            STDERR_RESERVATIONS.fetch_sub(1, Ordering::Relaxed);
+            self.stderr = false;
+        }
+    }
 }
 
 impl Drop for RawOutputReservation {
@@ -239,7 +250,10 @@ impl Drop for RawOutputReservation {
 pub(crate) fn reservation_aware_output(output: Output) -> Output {
     if RAW_OUTPUT_DIAGNOSTICS.load(Ordering::Relaxed) != 0 {
         return match output {
-            Output::Stdout | Output::Stderr if !RAW_OUTPUT_STARTED.load(Ordering::Relaxed) => {
+            Output::Stdout | Output::Stderr
+                if !RAW_OUTPUT_STARTED.load(Ordering::Relaxed)
+                    || STDERR_RESERVATIONS.load(Ordering::Relaxed) == 0 =>
+            {
                 Output::Stderr
             }
             Output::Stdout | Output::Stderr => Output::None,
@@ -270,7 +284,7 @@ pub(crate) fn mark_raw_output_started() {
     }
 }
 
-/// Terminal diagnostics may use stderr only until the tool emits raw output.
+/// Diagnostics may use stderr before raw output starts or when the tool leaves stderr free.
 pub(crate) struct RawOutputDiagnostics {
     enabled: bool,
 }

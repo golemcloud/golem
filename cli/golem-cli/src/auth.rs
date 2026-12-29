@@ -21,7 +21,7 @@ use crate::config::{
 use crate::error::LoginRequired;
 use crate::error::service::{MapServiceError, ServiceError};
 use crate::log::LogColorize;
-use crate::log::{log_warn_action, logln, release_held_log};
+use crate::log::{RawOutputDiagnostics, log_warn_action, logln, release_held_log};
 use anyhow::{Context, bail};
 use colored::Colorize;
 use golem_client::Security;
@@ -235,6 +235,7 @@ impl Auth {
 
 fn inform_user(data: &OAuth2WebflowData) {
     // The link has to be seen while the CLI waits for it to be used.
+    let _diagnostics = RawOutputDiagnostics::new();
     release_held_log();
     let url = &data.url.underline();
 

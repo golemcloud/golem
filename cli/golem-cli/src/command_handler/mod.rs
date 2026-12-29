@@ -206,7 +206,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 }
 
                 let raw_outputs = raw_tool_outputs(&command.subcommand);
-                let _raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
+                let mut raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
                     RawOutputReservation::new(raw_stdout, raw_stderr)
                 });
                 let _tracing_suppression = raw_outputs
@@ -243,9 +243,13 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let follows_ssh = matches!(command.subcommand, GolemCliSubcommand::Ssh { .. });
 
                 let mut lazy_context = LazyContext::new(command.global_flags.clone(), hooks);
-                let result = Self::handle_subcommand(&mut lazy_context, command.subcommand)
-                    .await
-                    .map(|()| ExitCode::SUCCESS);
+                let result = Self::handle_subcommand(
+                    &mut lazy_context,
+                    command.subcommand,
+                    raw_output_guard.as_mut(),
+                )
+                .await
+                .map(|()| ExitCode::SUCCESS);
                 let succeeded = result.is_ok();
                 let _diagnostics = raw_outputs.map(|_| RawOutputDiagnostics::new());
 
@@ -332,10 +336,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
         })
     }
 
-    fn handle_subcommand(
-        ctx: &mut LazyContext<Hooks>,
+    fn handle_subcommand<'a>(
+        ctx: &'a mut LazyContext<Hooks>,
         subcommand: GolemCliSubcommand,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
+        raw_output_guard: Option<&'a mut RawOutputReservation>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
         Box::pin(async move {
             match subcommand {
                 // App scoped root commands
@@ -524,7 +529,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     ctx.get_or_init()
                         .await?
                         .tool_handler()
-                        .handle_command(subcommand)
+                        .handle_command(subcommand, raw_output_guard)
                         .await
                 }
                 GolemCliSubcommand::Component { subcommand } => {
