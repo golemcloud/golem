@@ -73,11 +73,13 @@ use uuid::Uuid;
 pub(super) const HANDLER: &str = "handle";
 
 /// The authorizer of the tests: it records every decision request, denies them all with
-/// `deny` when it is set, and hides the tasks of `hidden` from listings.
+/// `deny` when it is set, denies only the operation of `deny_only` when it is set, and hides the
+/// tasks of `hidden` from listings.
 #[derive(Default)]
 pub(super) struct TestAuthorizer {
     pub(super) requests: Mutex<Vec<AuthorizationRequest>>,
     pub(super) deny: Mutex<Option<Denial>>,
+    pub(super) deny_only: Mutex<Option<(CatalogOperation, Denial)>>,
     pub(super) hidden: Mutex<Vec<String>>,
 }
 
@@ -85,6 +87,11 @@ pub(super) struct TestAuthorizer {
 impl Authorizer for TestAuthorizer {
     async fn decide(&self, request: &AuthorizationRequest) -> Decision {
         self.requests.lock().unwrap().push(request.clone());
+        if let Some((operation, denial)) = self.deny_only.lock().unwrap().clone()
+            && request.operation.name() == operation
+        {
+            return Decision::Deny(denial);
+        }
         match self.deny.lock().unwrap().clone() {
             Some(denial) => Decision::Deny(denial),
             None => Decision::Allow(Grantors::default()),
@@ -998,7 +1005,7 @@ async fn a_repeated_attempt_whose_session_detaches_answers_the_first_task_that_f
 }
 
 #[test]
-async fn a_session_that_breaks_after_acceptance_answers_the_running_task() {
+async fn a_blocking_send_whose_session_breaks_after_acceptance_answers_the_finished_task() {
     let fixture = fixture(standard_multimodal_schema_type(), false).await;
     let context = fixture.agent(1);
     fixture.session(
@@ -1019,23 +1026,23 @@ async fn a_session_that_breaks_after_acceptance_answers_the_running_task() {
     assert_eq!(task.id, task_of(context, 1));
     assert_eq!(
         task.status.state,
-        TaskState::Working,
-        "the task runs on without the session"
+        TaskState::Completed,
+        "a blocking send waits for the task, which runs on without the session"
     );
+    assert_eq!(artifacts(&task).len(), 1);
 }
 
 /// The task that `message_id` keys for `caller` on `context`, as the executor derives it, in
-/// `state`, and a next session that refuses its attempt because an earlier attempt admitted
-/// the key.
-fn admitted_task(
+/// `state` with the result `["done"]`, or with no result when it failed.
+fn keyed(
     fixture: &Fixture,
     caller: &Caller,
     context: AgentId,
     message_id: &str,
     state: State,
-) -> InvocationId {
+) -> ScriptedInvocation {
     let fingerprint = fixture.harness.metadata.lock().unwrap()[&context].fingerprint;
-    let admitted = OwnedInvocationId::external(
+    let id = OwnedInvocationId::external(
         context,
         fingerprint,
         HANDLER,
@@ -1043,28 +1050,89 @@ fn admitted_task(
         Some(&IdempotencyKey::new(message_id.to_string())),
     )
     .id();
-    fixture.known(ScriptedInvocation {
-        id: admitted,
-        ..with_result(invocation(0, state, 100), multimodal(&["done"]))
-    });
-    fixture.session(
-        invocation(9, State::Running, 100),
-        ScriptedSession::Rejects(InvocationRejectionReason::AttemptConflict),
-    );
-    admitted
+    let scripted = match state {
+        State::Failed => invocation(0, state, 100),
+        _ => with_result(invocation(0, state, 100), multimodal(&["done"])),
+    };
+    ScriptedInvocation { id, ..scripted }
+}
+
+/// Makes `invocation` finish in `finished` after `reads` more status reads, so that only a read
+/// after them sees it finished.
+fn settles(fixture: &Fixture, invocation: &ScriptedInvocation, finished: State, reads: usize) {
+    fixture.harness.invocations.lock().unwrap().settling.push((
+        ScriptedInvocation {
+            state: finished,
+            ..invocation.clone()
+        },
+        reads,
+    ));
 }
 
 #[test]
-async fn a_retry_refused_for_its_attempt_answers_the_task_of_its_messageid() {
-    for (state, return_immediately, expected) in [
-        (State::Completed, false, TaskState::Completed),
-        (State::Running, false, TaskState::Working),
-        (State::Running, true, TaskState::Working),
+async fn a_retry_answers_the_known_task_of_its_messageid_without_starting_anything() {
+    for (state, return_immediately, settled, expected) in [
+        (State::Completed, false, None, TaskState::Completed),
+        (State::Failed, false, None, TaskState::Failed),
+        (State::Running, true, None, TaskState::Working),
+        (
+            State::Running,
+            false,
+            Some(State::Completed),
+            TaskState::Completed,
+        ),
     ] {
         let fixture = fixture(standard_multimodal_schema_type(), false).await;
         let context = fixture.agent(1);
         let caller = signed_in();
-        let admitted = admitted_task(&fixture, &caller, context, "m-1", state);
+        let known = keyed(&fixture, &caller, context, "m-1", state);
+        fixture.known(known.clone());
+        // The lookup before dispatch and the first read of the wait still see it running.
+        if let Some(finished) = settled {
+            settles(&fixture, &known, finished, 2);
+        }
+
+        let task = fixture
+            .send(
+                &caller,
+                message("m-1", Some(context), vec![Part::text("hi")]),
+                return_immediately,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let case = format!("{state:?}, returnImmediately {return_immediately}");
+        assert_eq!(
+            task.id,
+            OwnedInvocationId::new(context, known.id).to_string(),
+            "{case}: the retry answers the task that its messageId keys under the caller's scope"
+        );
+        assert_eq!(task.status.state, expected, "{case}");
+        assert!(
+            fixture.sessions().is_empty(),
+            "{case}: the retry starts nothing"
+        );
+        assert!(
+            fixture.decided().contains(&CatalogOperation::ReadTask),
+            "{case}: an existing task is answered only as GetTask answers it"
+        );
+    }
+}
+
+#[test]
+async fn a_first_send_that_loses_the_race_for_its_messageid_answers_the_winning_task() {
+    for return_immediately in [false, true] {
+        let fixture = fixture(standard_multimodal_schema_type(), false).await;
+        let context = fixture.agent(1);
+        let caller = signed_in();
+        let winner = keyed(&fixture, &caller, context, "m-1", State::Running);
+        // The first read of the wait still sees it running.
+        settles(&fixture, &winner, State::Completed, 1);
+        fixture.session(
+            winner.clone(),
+            ScriptedSession::Rejects(InvocationRejectionReason::AttemptConflict),
+        );
 
         let task = fixture
             .send(
@@ -1078,15 +1146,96 @@ async fn a_retry_refused_for_its_attempt_answers_the_task_of_its_messageid() {
 
         assert_eq!(
             task.id,
-            OwnedInvocationId::new(context, admitted).to_string(),
-            "the retry answers the task that its messageId keys under the caller's scope"
+            OwnedInvocationId::new(context, winner.id).to_string()
         );
         assert_eq!(
-            task.status.state, expected,
-            "{state:?}, {return_immediately}"
+            task.status.state,
+            if return_immediately {
+                TaskState::Working
+            } else {
+                TaskState::Completed
+            },
+            "returnImmediately {return_immediately}: a blocking send waits for the winning task"
         );
-        assert_eq!(known_tasks(&fixture), 1, "the retry starts nothing");
+        assert_eq!(fixture.sessions().len(), 1);
+        assert_eq!(known_tasks(&fixture), 1, "the losing send starts nothing");
+        assert!(fixture.decided().contains(&CatalogOperation::ReadTask));
     }
+}
+
+#[test]
+async fn a_blocking_retry_of_a_running_first_send_answers_the_task_once_it_finished() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    let caller = signed_in();
+    let first = keyed(&fixture, &caller, context, "m-1", State::Completed);
+    fixture.starts(first.clone(), false);
+
+    let sent = fixture
+        .send(
+            &caller,
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    // The lookup before dispatch and the first read of the wait still see it running.
+    settles(&fixture, &first, State::Completed, 2);
+    let retried = fixture
+        .send(
+            &caller,
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sent.status.state, TaskState::Working);
+    assert_eq!(retried.id, sent.id, "the retry answers the first task");
+    assert_eq!(
+        retried.status.state,
+        TaskState::Completed,
+        "a blocking retry waits until the task is terminal"
+    );
+    assert_eq!(artifacts(&retried).len(), 1);
+    assert_eq!(fixture.sessions().len(), 1, "one execution");
+}
+
+#[test]
+async fn a_denied_read_of_the_known_task_answers_as_a_hidden_context_and_starts_nothing() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    let caller = signed_in();
+    fixture.known(keyed(&fixture, &caller, context, "m-1", State::Completed));
+    *fixture.authorizer.deny_only.lock().unwrap() = Some((
+        CatalogOperation::ReadTask,
+        Denial::Forbidden {
+            missing_grant: None,
+        },
+    ));
+
+    let failure = protocol(
+        fixture
+            .send(
+                &caller,
+                message("m-1", Some(context), vec![Part::text("hi")]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        (failure.code, failure.message.as_str()),
+        (
+            A2AError::invalid_params("").code,
+            crate::a2a::denial::UNKNOWN_CONTEXT_MESSAGE
+        )
+    );
+    assert!(fixture.sessions().is_empty());
 }
 
 #[test]
@@ -1094,7 +1243,10 @@ async fn a_refused_attempt_whose_messageid_keys_no_task_is_an_internal_error() {
     let fixture = fixture(standard_multimodal_schema_type(), false).await;
     let context = fixture.agent(1);
     let caller = signed_in();
-    admitted_task(&fixture, &caller, context, "m-1", State::Completed);
+    fixture.session(
+        keyed(&fixture, &caller, context, "m-1", State::Completed),
+        ScriptedSession::Rejects(InvocationRejectionReason::AttemptConflict),
+    );
 
     let failure = fixture
         .send(

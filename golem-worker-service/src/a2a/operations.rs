@@ -78,6 +78,29 @@ use prost::Message as _;
 use std::sync::Arc;
 use tracing::{error, warn};
 
+/// The first and the longest pause between two status reads of a blocking send that waits for
+/// a task that another call started.
+const SETTLE_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+const SETTLE_LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How a send reached its task.
+enum StartedTask {
+    /// Started by this call, and finished as its session reported.
+    Finished(OwnedInvocationId),
+    /// Started by this call, or by a repeated attempt of it, and not known to be finished.
+    Accepted(OwnedInvocationId),
+    /// Admitted under the key of the message before this call.
+    Existing(OwnedInvocationId),
+}
+
+impl StartedTask {
+    fn task(&self) -> &OwnedInvocationId {
+        match self {
+            Self::Finished(task) | Self::Accepted(task) | Self::Existing(task) => task,
+        }
+    }
+}
+
 /// The most items that one read of a task's stream asks for.
 pub const STREAM_PAGE_ITEMS: u32 = 256;
 /// The most bytes that one read of a task's stream asks for: the largest stream item, because
@@ -362,29 +385,65 @@ impl A2aOperations {
             }
         };
 
-        let task = self
-            .start_task(
-                served,
-                &handler,
+        let existing = match &scope {
+            Some(scope) => {
+                let task = self
+                    .keyed_task(served, &handler, agent_id, scope, &key)
+                    .await?;
+                match self.invocation(served, &task, &task.to_string()).await {
+                    Ok(_) => Some(task),
+                    Err(A2aFailure::Protocol(error))
+                        if error.code == A2AError::task_not_found("").code =>
+                    {
+                        None
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            }
+            None => None,
+        };
+        let started = match existing {
+            Some(task) => StartedTask::Existing(task),
+            None => {
+                self.start_task(
+                    served,
+                    &handler,
+                    caller,
+                    agent_id,
+                    scope,
+                    &key,
+                    &message.parts,
+                    return_immediately,
+                )
+                .await?
+            }
+        };
+        let task = started.task().clone();
+        if let StartedTask::Existing(task) = &started {
+            // The answer shows work that this request did not start, so it needs the same
+            // decision as a `GetTask` of it. The request named the context, or created it.
+            self.decide(
                 caller,
-                agent_id,
-                scope,
-                &key,
-                &message.parts,
-                return_immediately,
+                CatalogOperation::ReadTask,
+                Resource::None,
+                served.task_target(task, agent_id),
+                &[UnknownId::new(DesignatedKind::Agent, agent_id.to_string())],
             )
             .await?;
+        }
         // The request named no task, and the task that it started or retried exists.
-        let invocation = self
-            .invocation(served, &task, &task.to_string())
-            .await
-            .map_err(|failure| match failure {
-                A2aFailure::Protocol(error) if error.code == A2AError::task_not_found("").code => {
-                    error!(%task, "The task of an A2A message is not found");
-                    A2aFailure::internal("the task of the message is not found")
-                }
-                failure => failure,
-            })?;
+        let invocation = if return_immediately || matches!(started, StartedTask::Finished(_)) {
+            self.invocation(served, &task, &task.to_string()).await
+        } else {
+            self.settled(served, &task).await
+        }
+        .map_err(|failure| match failure {
+            A2aFailure::Protocol(error) if error.code == A2AError::task_not_found("").code => {
+                error!(%task, "The task of an A2A message is not found");
+                A2aFailure::internal("the task of the message is not found")
+            }
+            failure => failure,
+        })?;
         Ok(SendMessageResponse::Task(
             self.task_of(served, &handler, &task, &invocation, history_length, true)
                 .await?,
@@ -470,21 +529,17 @@ impl A2aOperations {
     }
 
     /// Starts the handler with `parts` as its one standard multimodal parameter through the
-    /// invocation-session path, so that its stream output is readable by the invocation, and
-    /// answers the task. A `return_immediately` call answers at acceptance; a blocking call
-    /// answers when its session reports the task finished. Losing the session never cancels the
-    /// invocation, and a session that ends after acceptance answers the task in its current
-    /// state.
+    /// invocation-session path, so that its stream output is readable by the invocation. A
+    /// `return_immediately` call ends at acceptance; a blocking call ends when its session
+    /// reports the task finished, or when the session ends after acceptance. Losing the session
+    /// never cancels the invocation.
     ///
     /// The request stream stays open until this call returns, because the executor ends a
     /// session whose request stream ends. Each call is a new attempt. A caller with a scope keys
-    /// the invocation by its `messageId`, so a retry reaches the task of the first call: the
-    /// executor accepts the retry on that invocation, or refuses its attempt because an earlier
-    /// attempt admitted the key. Either way the call answers that task by its ID, in its current
-    /// state, because only the session of the first attempt reports when it finishes. The
+    /// the invocation by its `messageId`. When two first sends of that key race, the executor
+    /// refuses the attempt of the later one, and the call answers the task of the key. The
     /// executor does not say whether a refused attempt carried the same message, so another
-    /// message under the same `messageId`, or the same message from another sign-in, also
-    /// answers the first task.
+    /// message under the same `messageId` also answers the first task.
     #[allow(clippy::too_many_arguments)]
     async fn start_task(
         &self,
@@ -496,7 +551,7 @@ impl A2aOperations {
         key: &IdempotencyKey,
         parts: &[Part],
         return_immediately: bool,
-    ) -> Result<OwnedInvocationId, A2aFailure> {
+    ) -> Result<StartedTask, A2aFailure> {
         let parts = parts.iter().map(standard_part_from_a2a).collect::<Vec<_>>();
         let input = ProtoSchemaValue::try_from(SchemaValue::Record {
             fields: vec![standard_multimodal_value(&parts)],
@@ -555,7 +610,7 @@ impl A2aOperations {
                     let accepted =
                         OwnedInvocationId::new(agent_id, InvocationId(uuid::Uuid::from(id)));
                     if return_immediately {
-                        return Ok(accepted);
+                        return Ok(StartedTask::Accepted(accepted));
                     }
                     task = Some(accepted);
                 }
@@ -566,19 +621,45 @@ impl A2aOperations {
                         return Err(rejection(rejected));
                     };
                     // An earlier attempt admitted the key, so its invocation is the task.
-                    return self.keyed_task(served, handler, agent_id, scope, key).await;
+                    return Ok(StartedTask::Existing(
+                        self.keyed_task(served, handler, agent_id, scope, key)
+                            .await?,
+                    ));
                 }
                 Some(invocation_response::Response::Finished(_)) => {
-                    return task.ok_or_else(|| {
+                    return task.map(StartedTask::Finished).ok_or_else(|| {
                         A2aFailure::internal("the invocation finished before it was accepted")
                     });
                 }
                 _ => {}
             }
         }
-        // A retry whose earlier session detached is accepted on the first invocation, and its
-        // own attachment is revoked; a lost session also ends here. The task is known by its ID.
-        task.ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))
+        // A repeated attempt whose earlier session detached is accepted on the first
+        // invocation, and its own attachment is revoked; a lost session also ends here. The task
+        // is known by its ID.
+        task.map(StartedTask::Accepted)
+            .ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))
+    }
+
+    /// The invocation of `task` once it is terminal. Only the session of the call that started
+    /// an invocation reports when it finishes, and the executor answers an invocation handle
+    /// only for an agent or a tool, so this reads the folded status of `task` until it is
+    /// terminal. The wait has no deadline of its own, as an A2A exchange has none; it ends with
+    /// the call.
+    async fn settled(
+        &self,
+        served: &A2aExport,
+        task: &OwnedInvocationId,
+    ) -> Result<Invocation, A2aFailure> {
+        let mut pause = SETTLE_FIRST_PAUSE;
+        loop {
+            let invocation = self.invocation(served, task, &task.to_string()).await?;
+            if invocation.summary.state.is_terminal() {
+                return Ok(invocation);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(SETTLE_LONGEST_PAUSE);
+        }
     }
 
     /// The invocation of the handler that `key` names under `scope` on `agent_id`.

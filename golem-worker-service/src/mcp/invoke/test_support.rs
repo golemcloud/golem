@@ -507,9 +507,11 @@ pub(crate) enum ScriptedSession {
     /// worker client sends the opening frame of a session again. A new attempt of that request
     /// is refused with `AttemptConflict` instead.
     Detaches,
-    /// Accepted, then a transport error.
+    /// Accepted, then a transport error. The invocation runs on, and finishes after its next
+    /// status read.
     Breaks,
-    /// Rejected before acceptance with `reason`.
+    /// Rejected before acceptance with `reason`. An `AttemptConflict` names a key that a racing
+    /// send admitted, so the scripted invocation joins the table when it is not known.
     Rejects(golem_api_grpc::proto::golem::worker::InvocationRejectionReason),
 }
 
@@ -534,6 +536,8 @@ pub(crate) struct InvocationTable {
     /// What the next [`NativeSessions::Scripted`] sessions accept, and whether each finishes at
     /// once.
     pub(crate) starts: VecDeque<(ScriptedInvocation, ScriptedSession)>,
+    /// The invocations that finish after that many more status reads, in their finished state.
+    pub(crate) settling: Vec<(ScriptedInvocation, usize)>,
     pub(crate) gets: Vec<golem_common::model::InvocationId>,
     pub(crate) lists: Vec<golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest>,
     pub(crate) cancels: Vec<golem_common::model::InvocationId>,
@@ -1054,6 +1058,17 @@ impl WorkerClient for RecordingWorkerClient {
         let mut table = self.invocations.lock().unwrap();
         table.gets.push(*id);
         let summary = table.find(id)?.summary();
+        if let Some(position) = table
+            .settling
+            .iter()
+            .position(|(settling, _)| settling.id == *id)
+        {
+            table.settling[position].1 -= 1;
+            if table.settling[position].1 == 0 {
+                let (finished, _) = table.settling.remove(position);
+                *table.find(id)? = finished;
+            }
+        }
         Ok(
             golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
                 invocation: Some(summary),
@@ -1134,7 +1149,18 @@ impl WorkerClient for RecordingWorkerClient {
             WorkerServiceError::Internal("the test client looks up invocations only".into())
         })?);
         let mut table = self.invocations.lock().unwrap();
-        let output = table.find(&id)?.result.clone().ok_or_else(|| {
+        let invocation = table.find(&id)?;
+        // As the executor does, the lookup of a failed invocation answers its recorded failure.
+        if invocation.state
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState::Failed
+        {
+            return Err(WorkerServiceError::GolemError(
+                golem_service_base::error::worker_executor::WorkerExecutorError::invalid_request(
+                    "the handler failed",
+                ),
+            ));
+        }
+        let output = invocation.result.clone().ok_or_else(|| {
             WorkerServiceError::Internal("the invocation has no recorded result".into())
         })?;
         Ok(AgentInvocationOutput {
@@ -1311,6 +1337,12 @@ impl WorkerClient for RecordingWorkerClient {
                     .pop_front()
                     .expect("a scripted invocation start");
                 if let ScriptedSession::Rejects(reason) = session {
+                    // A refused attempt names a key that a racing send admitted.
+                    if reason == InvocationRejectionReason::AttemptConflict
+                        && table.find(&finished.id).is_err()
+                    {
+                        table.invocations.insert(0, finished);
+                    }
                     let rejected = respond(invocation_response::Response::Rejected(
                         InvocationRejected {
                             reason: reason as i32,
@@ -1357,12 +1389,15 @@ impl WorkerClient for RecordingWorkerClient {
                             futures::stream::once(async move { revoked }),
                         ))
                     }
-                    ScriptedSession::Breaks => Box::pin(futures::StreamExt::chain(
-                        accepted,
-                        futures::stream::once(async {
-                            Err(tonic::Status::unavailable("the session's transport broke"))
-                        }),
-                    )),
+                    ScriptedSession::Breaks => {
+                        table.settling.push((finished, 1));
+                        Box::pin(futures::StreamExt::chain(
+                            accepted,
+                            futures::stream::once(async {
+                                Err(tonic::Status::unavailable("the session's transport broke"))
+                            }),
+                        ))
+                    }
                     ScriptedSession::Finishes => {
                         let invocations = self.invocations.clone();
                         // As the executor does, a session whose request stream ended before the
