@@ -41,8 +41,11 @@ use std::fmt::Debug;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
-use test_r::{test, test_dep};
+use std::time::Duration;
+use test_r::{test, test_dep, timeout};
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, info};
 use uuid::Uuid;
 
@@ -2948,6 +2951,61 @@ async fn mysql_connection_err_test(rdbms_service: &RdbmsServiceDefault) {
         ),
     )
     .await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn postgres_connection_of_a_cancelled_caller_does_not_block_the_next_caller(
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    rdbms_cancelled_connection_test(rdbms_service.postgres(), "postgres").await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn mysql_connection_of_a_cancelled_caller_does_not_block_the_next_caller(
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    rdbms_cancelled_connection_test(rdbms_service.mysql(), "mysql").await;
+}
+
+/// The server accepts the connection of the first caller and does not answer it. The caller is
+/// cancelled at that point. The server then closes every connection, so the next caller must get
+/// a connection failure instead of waiting for the cancelled one.
+async fn rdbms_cancelled_connection_test<T: RdbmsType + 'static>(
+    rdbms: Arc<dyn Rdbms<T> + Send + Sync>,
+    scheme: &str,
+) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let db_address = format!("{scheme}://user:password@127.0.0.1:{port}/db");
+
+    let first = tokio::spawn({
+        let rdbms = rdbms.clone();
+        let db_address = db_address.clone();
+        async move { rdbms.create(&db_address, &new_agent_id()).await }
+    });
+    let (first_connection, _) = server.accept().await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    drop(first_connection);
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((connection, _)) = server.accept().await {
+            drop(connection);
+        }
+    }));
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        rdbms.create(&db_address, &new_agent_id()),
+    )
+    .await
+    .expect("the next caller gets an answer");
+    assert!(
+        matches!(result, Err(RdbmsError::ConnectionFailure(_))),
+        "{result:?}"
+    );
 }
 
 async fn rdbms_connection_err_test<T: RdbmsType>(
