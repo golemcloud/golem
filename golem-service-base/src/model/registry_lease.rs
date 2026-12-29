@@ -131,8 +131,8 @@ impl RegistryFreshness {
     }
 
     pub(crate) fn grant(&self, expires_at: Instant) {
-        let now = Instant::now();
         self.state.send_modify(|state| {
+            let now = Instant::now();
             state.expires_at = Some(match state.expires_at {
                 // The lease expired before the deadline task closed the gate. The gate was
                 // closed in between, so the generation moves for that closure here, and the
@@ -312,6 +312,40 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(task.is_finished());
             assert_eq!(freshness.generation(), before + 2);
+        });
+    }
+
+    #[test]
+    fn a_grant_that_waits_for_the_gate_lock_while_the_lease_expires_moves_the_generation() {
+        paused(async {
+            let freshness = std::sync::Arc::new(RegistryFreshness::new());
+            let start = Instant::now();
+            freshness.grant(start + LEASE);
+            let before = freshness.generation();
+            tokio::time::advance(Duration::from_millis(245)).await;
+
+            // A held read of the gate makes the grant wait for its lock.
+            let read = freshness.state.borrow();
+            let grant = std::thread::spawn({
+                let freshness = freshness.clone();
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let _clock = runtime.enter();
+                    freshness.grant(start + RENEWAL_SENT + LEASE);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            tokio::time::advance(Duration::from_millis(15)).await;
+            assert!(Instant::now() >= start + LEASE);
+            drop(read);
+            grant.join().unwrap();
+
+            assert!(freshness.is_current());
+            assert_eq!(
+                freshness.generation(),
+                before + 1,
+                "the lease expired while the grant waited for the lock"
+            );
         });
     }
 
