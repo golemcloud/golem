@@ -34,7 +34,7 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Declining, Plain, Recipe, Recorded, declined, decode, delete,
+    Declining, Plain, RECORD_ALLOWANCE, Recipe, Recorded, declined, decode, delete, fixed,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
@@ -94,6 +94,13 @@ fn field_entries(map: &HeaderMap) -> FieldEntries {
         .collect()
 }
 
+/// The bytes of the names and values of `map`, which [`field_entries`] copies.
+fn field_bytes(map: &HeaderMap) -> usize {
+    map.iter()
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum()
+}
+
 fn header_map(entries: FieldEntries) -> Result<HeaderMap, String> {
     let mut map = HeaderMap::new();
     for (name, value) in entries {
@@ -125,6 +132,14 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<Response>()
+    }
+
+    fn record_bound(&self, ctx: &DurableWorkerCtx<Ctx>, rep: u32) -> Result<u64, Decline> {
+        let table = ctx.table.lock().map_err(declined)?;
+        let response = table
+            .get(&Resource::<Response>::new_borrow(rep))
+            .map_err(declined)?;
+        Ok(RECORD_ALLOWANCE + 2 * field_bytes(&response.headers) as u64)
     }
 
     fn record<'a>(
@@ -253,6 +268,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, FieldMap, FieldsRecord> {
         name: "wasi:http/types.fields",
+        copies: |fields| field_bytes(fields),
         record: |_, fields| {
             Ok(FieldsRecord {
                 entries: field_entries(fields),
@@ -286,6 +302,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         RequestOptionsRecord,
     > {
         name: "wasi:http/types.request-options",
+        copies: fixed,
         record: |_, options| {
             let (options, mutable) = match options {
                 MaybeMutable::Mutable(options) => (options, true),

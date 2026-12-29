@@ -29,7 +29,7 @@ use super::{
     HostRequestDurableStreamWriterOpen, StreamAuth, StreamDescriptor,
 };
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::oplog::payload::external_durable_stream::{
@@ -90,6 +90,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         StreamRecord<DurableStreamReaderOptions>,
     > {
         name: "golem:agent/durable-streams.durable-stream-reader",
+        copies: fixed,
         record: |_, entry| {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),
@@ -116,6 +117,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         StreamRecord<DurableStreamWriterOptions>,
     > {
         name: "golem:agent/durable-streams.durable-stream-writer",
+        copies: fixed,
         record: |_, entry| {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),
