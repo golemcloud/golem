@@ -34,12 +34,15 @@ pub(super) fn stream_session_failure(
     }
 }
 
-/// How the failure `trap_type`, after which the executor gives up, ends the guest call. An interrupt
-/// only stops the Store: the invocation has no outcome, and a resume continues it.
-pub(super) fn give_up_call_end(trap_type: &TrapType) -> GuestCallEnd {
-    match trap_type {
-        TrapType::Interrupt(_) => GuestCallEnd::Undecided,
-        TrapType::Exit | TrapType::Error { .. } => GuestCallEnd::FinalOutcome,
+/// How the failure `trap_type`, after which the executor gives up, ends the guest call of an agent
+/// of `mode`. An interrupt only stops the Store of a durable agent: the invocation has no outcome,
+/// and a resume continues it. An ephemeral agent is never resumed, so the interrupt ends its
+/// invocation.
+pub(super) fn give_up_call_end(mode: AgentMode, trap_type: &TrapType) -> GuestCallEnd {
+    match (mode, trap_type) {
+        (AgentMode::Durable, TrapType::Interrupt(_)) => GuestCallEnd::Undecided,
+        (AgentMode::Ephemeral, TrapType::Interrupt(_))
+        | (_, TrapType::Exit | TrapType::Error { .. }) => GuestCallEnd::FinalOutcome,
     }
 }
 
@@ -427,7 +430,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             )
             || decision == RetryDecision::None;
         if giving_up {
-            on_give_up(give_up_call_end(trap_type)).await;
+            on_give_up(give_up_call_end(self.worker.agent_mode(), trap_type)).await;
         }
         // Persist the session failure after trap conversion and before notifying observers.
         if let Some((key, details)) = streaming_session

@@ -557,6 +557,46 @@ async fn a_streaming_invocation_with_too_many_streams_does_not_reach_its_owner(
     Ok(())
 }
 
+/// A streaming invocation whose session record is malformed was never accepted, so its owner does
+/// not learn of it. The malformed part here is the empty public session ID, of an invocation whose
+/// input stream is registered with it.
+#[test]
+#[timeout("2m")]
+async fn a_malformed_streaming_invocation_does_not_reach_its_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = ExternalPayloadAgent::start(last_unique_id, deps, host_api_tests).await?;
+    let fingerprint = fixture
+        .executor
+        .agent_fingerprint(&fixture.agent.agent_id)
+        .await?;
+    let id = InvocationId::new();
+
+    let mut malformed = streaming_invocation(&fixture.agent, fingerprint, id, 1);
+    malformed.public_session_id = String::new();
+    fixture
+        .executor
+        .accept_durable_streaming_invocation(&fixture.agent, malformed)
+        .await
+        .unwrap_err();
+    assert_eq!(fixture.supplier.supplied_for(&id), []);
+    assert_eq!(
+        stored_records(&fixture.executor, &fixture.agent, id).await,
+        []
+    );
+
+    let valid = streaming_invocation(&fixture.agent, fingerprint, id, 1);
+    fixture
+        .executor
+        .accept_durable_streaming_invocation(&fixture.agent, valid)
+        .await?;
+    fixture.assert_accepted_once(id).await;
+    Ok(())
+}
+
 /// An owner that refuses a streaming invocation leaves neither its pending entry nor its uploaded
 /// request, and the agent accepts the next start of the session.
 #[test]

@@ -250,18 +250,14 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                             // The acceptance of this invocation is already stored.
                             |_| Ok(()),
                             request.acceptance_committed,
-                            move |bindings| StreamSessionPreparedRecord {
+                            StreamSessionPreparedRecord {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 session_key: idempotency_key,
                                 public_session_id: request.public_session_id,
                                 route_scope,
                                 expiry_policy: request.expiry_policy,
                                 expiry_deadline_millis: request.expiry_deadline_millis,
-                                stream_mappings: if foreign.is_empty() {
-                                    bindings
-                                } else {
-                                    foreign
-                                },
+                                stream_mappings: foreign,
                                 attempt,
                             },
                         )

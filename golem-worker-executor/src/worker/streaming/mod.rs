@@ -968,7 +968,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     acceptance_committed
                         .take()
                         .expect("fresh durable session has a commit notification"),
-                    move |_| prepared,
+                    prepared,
                 )
                 .await
                 .map_err(|error| {
@@ -984,11 +984,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .expect("fresh durable session has an invocation"),
                 )
                 .await?;
-            let attempt = request.attempt.clone();
-            let local_session_key = session_key.idempotency_key;
-            let public_session_id = request.public_session_id.clone();
-            let expiry_policy = request.expiry_policy;
-            let expiry_deadline_millis = request.expiry_deadline_millis;
             let prepared = producer
                 .prepare_session(
                     None,
@@ -1002,15 +997,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     acceptance_committed
                         .take()
                         .expect("fresh durable session has a commit notification"),
-                    move |bindings| StreamSessionPreparedRecord {
+                    StreamSessionPreparedRecord {
                         format_version: 1,
-                        public_session_id,
+                        session_key: session_key.idempotency_key,
+                        public_session_id: request.public_session_id.clone(),
                         route_scope,
-                        session_key: local_session_key,
-                        expiry_policy,
-                        expiry_deadline_millis,
-                        stream_mappings: bindings,
-                        attempt,
+                        expiry_policy: request.expiry_policy,
+                        expiry_deadline_millis: request.expiry_deadline_millis,
+                        stream_mappings: Vec::new(),
+                        attempt: request.attempt.clone(),
                     },
                 )
                 .await

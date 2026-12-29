@@ -464,31 +464,35 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
     }
 }
 
-/// A resume continues an interrupted invocation, so the interrupt is not its final outcome, also
-/// when the executor gives up on the Store. An exit and an error that gives up are.
+/// A resume continues an interrupted invocation of a durable agent, so the interrupt is not its
+/// final outcome, also when the executor gives up on the Store. An ephemeral agent is never resumed,
+/// so there it is. An exit and an error that gives up are the final outcome of both.
 #[test]
-fn an_interrupt_that_gives_up_is_not_the_final_outcome() {
+fn an_interrupt_that_gives_up_is_the_final_outcome_only_without_a_resume() {
     use super::invocation::give_up_call_end;
     use crate::workerctx::GuestCallEnd;
 
-    let interrupt = InterruptKind::Interrupt(Timestamp::now_utc());
+    let interrupt = TrapType::Interrupt(InterruptKind::Interrupt(Timestamp::now_utc()));
     assert_eq!(
-        give_up_call_end(&TrapType::Interrupt(interrupt)),
+        give_up_call_end(AgentMode::Durable, &interrupt),
         GuestCallEnd::Undecided
     );
     assert_eq!(
-        give_up_call_end(&TrapType::Exit),
+        give_up_call_end(AgentMode::Ephemeral, &interrupt),
         GuestCallEnd::FinalOutcome
     );
-    assert_eq!(
-        give_up_call_end(&TrapType::Error {
-            error: AgentError::Unknown("boom".to_string()),
-            retry_from: OplogIndex::from_u64(37),
-            semantic_trap_retry_override: None,
-            provenance: crate::model::FailureProvenance::Host,
-        }),
-        GuestCallEnd::FinalOutcome
-    );
+
+    let error = TrapType::Error {
+        error: AgentError::Unknown("boom".to_string()),
+        retry_from: OplogIndex::from_u64(37),
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::Host,
+    };
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for trap in [&TrapType::Exit, &error] {
+            assert_eq!(give_up_call_end(mode, trap), GuestCallEnd::FinalOutcome);
+        }
+    }
 }
 
 #[test]

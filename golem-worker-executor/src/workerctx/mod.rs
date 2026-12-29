@@ -542,11 +542,12 @@ pub trait StatusManagement {
 /// Whether the end of an invocation's guest call is the invocation's final outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestCallEnd {
-    /// The call ended with the invocation's result.
+    /// The call ended with the invocation's result, or with a failure or an interrupt after which
+    /// the invocation never continues.
     FinalOutcome,
     /// The invocation has no outcome yet: the call did not start, was suspended, interrupted or
     /// stopped with its Store, or trapped. [`InvocationHooks::on_invocation_failure`] decides
-    /// whether a trap is the outcome or is retried.
+    /// whether a trap or an interrupt is the outcome.
     Undecided,
 }
 

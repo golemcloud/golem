@@ -21,8 +21,8 @@ use super::external_tool_stdio::{
     stdout_of_a_successful_run,
 };
 use super::support::{
-    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
-    merge_deployment, reach_awaiting_promise, set_filesystem_access,
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, RustProviderFixture, StreamEvidence,
+    extracted_metadata, merge_deployment, reach_awaiting_promise, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
@@ -318,27 +318,12 @@ impl ChainHarness {
         Ok(String::from_utf8(evidence.output)?)
     }
 
-    /// The creation records in the stored `Start` entries of the tool invocations of `agent`, one
-    /// per entry.
+    /// The [`stored_tool_start_records`] of the durable agent `agent`.
     async fn tool_start_records(
         &self,
         agent: &OwnedAgentId,
     ) -> Vec<Option<InvocationCreationRecord>> {
-        self.executor
-            .stored_oplog(&agent.agent_id)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::Start {
-                    function_name,
-                    creation_record,
-                    ..
-                } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => {
-                    Some(creation_record.map(|record| *record))
-                }
-                _ => None,
-            })
-            .collect()
+        stored_tool_start_records(&self.executor, agent, AgentMode::Durable).await
     }
 
     /// The `count` of the agent `CallerReport(name)` of the provider component.
@@ -353,6 +338,30 @@ impl ChainHarness {
             .await?
             .into_typed::<u32>()
     }
+}
+
+/// The creation records in the stored `Start` entries of the tool invocations of `agent`, one per
+/// entry.
+async fn stored_tool_start_records(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    mode: AgentMode,
+) -> Vec<Option<InvocationCreationRecord>> {
+    executor
+        .stored_oplog_in_mode(&agent.agent_id, mode)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::Start {
+                function_name,
+                creation_record,
+                ..
+            } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => {
+                Some(creation_record.map(|record| *record))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The callers that the tool invocations of `streaming` recorded in their `Start`, in order.
@@ -803,6 +812,65 @@ async fn a_tool_body_runs_only_after_its_creation_record_is_stored(
     assert_eq!(output?, callers::caller_text(&tool_caller));
     let accepted = supplier.tool_invocations();
     assert_eq!(accepted.len(), 1, "one acceptance: {accepted:?}");
+    Ok(())
+}
+
+/// An ephemeral agent also stores the `Start` of a tool invocation, with its creation record, before
+/// the tool's body runs.
+#[test]
+#[timeout("3m")]
+async fn a_tool_body_of_an_ephemeral_agent_runs_only_after_its_creation_record_is_stored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        streaming,
+        caller,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment_bound_to("EphemeralStreamingCaller"));
+    let executor = &fixture.executor;
+    let agent_key = agent_key!("EphemeralStreamingCaller");
+    let key = IdempotencyKey::fresh();
+    let agent = crate::agent::ephemeral_agent_id(
+        executor,
+        fixture.context.default_environment_id,
+        &agent_key,
+        &key,
+        "echo",
+    );
+    let mut body = executor.gate_next_entity_body_start(&agent.agent_id);
+
+    let echo = executor.invoke_and_await_typed_with_key::<String>(
+        &fixture.caller,
+        &agent_key,
+        &key,
+        "echo",
+        data_value!("hello"),
+    );
+    let check = async {
+        within(GATE_TIMEOUT, "the start of the tool's body", body.entered()).await?;
+        let accepted = supplier.tool_invocations();
+        let [(_, record)] = &accepted[..] else {
+            panic!("the agent accepts one tool invocation: {accepted:?}");
+        };
+        assert_eq!(
+            stored_tool_start_records(executor, &agent, AgentMode::Ephemeral).await,
+            [Some(record.clone())]
+        );
+        body.release();
+        anyhow::Ok(())
+    };
+    let (echoed, checked) = tokio::join!(echo, check);
+    checked?;
+    assert_eq!(echoed?, "hello");
     Ok(())
 }
 

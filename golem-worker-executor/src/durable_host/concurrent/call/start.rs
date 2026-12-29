@@ -694,13 +694,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .await;
                         drop(boundary);
                         let result = result?;
-                        if custom {
+                        // The body of a tool must not run under a creation record that a crash
+                        // can still lose. An ephemeral agent stores it only at `Always`.
+                        if custom || result.0.has_creation_record() {
                             worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
-                        } else if initiation_type == DurableFunctionType::WriteRemote
-                            || result.0.has_creation_record()
-                        {
-                            // The body of a tool must not run under a creation record that a
-                            // crash can still lose.
+                        } else if initiation_type == DurableFunctionType::WriteRemote {
                             worker
                                 .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                                 .await?;

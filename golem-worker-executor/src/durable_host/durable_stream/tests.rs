@@ -6432,7 +6432,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                     pending,
                     |_| Ok(()),
                     committed,
-                    move |bindings| StreamSessionPreparedRecord {
+                    StreamSessionPreparedRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
                         public_session_id: session_key.idempotency_key.to_string(),
                         route_scope: None,
@@ -6460,7 +6460,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                             effective_identity: vec![3],
                             live_join_buffer_events: 8,
                         },
-                        stream_mappings: bindings,
+                        stream_mappings: Vec::new(),
                     },
                 )
                 .await
@@ -6639,7 +6639,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
                 pending,
                 |_| Ok(()),
                 committed,
-                move |_| prepared,
+                prepared,
             )
             .await
         }
