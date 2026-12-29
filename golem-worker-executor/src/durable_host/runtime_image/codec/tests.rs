@@ -621,6 +621,28 @@ fn the_bytes_of_an_image_record_what_its_decoded_image_holds() {
 }
 
 #[test]
+fn the_decoded_bound_counts_the_dependencies_of_host_resource_records() {
+    let mut stored = image(ImageBase::Full, vec![]);
+    let without = stored.held_bytes().unwrap();
+    stored.host_resources = vec![HostResourceRecord {
+        instance: 0,
+        handle: 1,
+        rep: 5,
+        recipe: String::new(),
+        payload: Vec::new(),
+        depends: (0..4096).collect(),
+    }];
+    let held = stored.held_bytes().unwrap();
+    assert!(held >= without + 4096 * std::mem::size_of::<u32>());
+    let bytes = stored.to_bytes().unwrap();
+    let digest = RuntimeImage::digest(&bytes);
+    let bound = RuntimeImage::decoded_bound(&bytes, &digest).unwrap();
+    let decoded = RuntimeImage::decode(&bytes, &binding()).unwrap();
+    assert_eq!(decoded, stored);
+    assert!(bound >= decoded.held_bytes().unwrap() as u64);
+}
+
+#[test]
 fn a_retry_policy_node_fits_the_bound_of_the_host_state() {
     use golem_common::model::retry_policy::PredicateValue;
     // A named policy sits inline in its map entry, which the bound counts by its size; the

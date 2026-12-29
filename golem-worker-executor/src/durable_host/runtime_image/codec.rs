@@ -551,7 +551,11 @@ impl RuntimeImage {
         let host_resources: usize = self
             .host_resources
             .iter()
-            .map(|record| record.recipe.capacity() + record.payload.capacity())
+            .map(|record| {
+                record.recipe.capacity()
+                    + record.payload.capacity()
+                    + capacity(record.depends.capacity(), size_of::<u32>())
+            })
             .sum();
         let host_state = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
         Ok(memories
