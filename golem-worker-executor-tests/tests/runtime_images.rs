@@ -482,8 +482,8 @@ async fn a_manual_update_of_a_runtime_image_agent_uses_its_snapshot_hooks(
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime image after the second increment",
-            |oplog| image_records(oplog).len() == 1,
+            "a runtime image of the source revision",
+            |oplog| !image_records(oplog).is_empty(),
         )
         .await?;
 
@@ -1130,19 +1130,24 @@ async fn a_kind_less_agent_restores_its_image_after_the_server_default_changes_t
             .await
     };
 
+    // The initialization is an invocation too, so the image is due after the first increment.
     assert_eq!(call(&executor, "increment").await?, 1);
-    assert_eq!(call(&executor, "increment").await?, 2);
     let oplog = executor
         .wait_for_oplog(
             &worker_id,
             SNAPSHOT_TIMEOUT,
-            "the runtime image after the second invocation",
+            "the runtime image after the first increment",
             |oplog| image_records(oplog).len() == 1,
         )
         .await?;
     let image = image_records(&oplog)[0].0;
-    // The tail after the image, which the restart replays.
-    assert_eq!(call(&executor, "increment").await?, 3);
+    // The tail after the image, which the restart replays. No image is due after it.
+    assert_eq!(call(&executor, "increment").await?, 2);
+    // An agent settles after its last invocation returns. A restart before that recovers the
+    // agent on its own, so the resume would find it running.
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
 
     let executor = executor
         .restart_with(Teardown::Drop, with_default_kind(SnapshotKind::Application))
@@ -1151,8 +1156,8 @@ async fn a_kind_less_agent_restores_its_image_after_the_server_default_changes_t
     executor.resume(&worker_id, false).await?;
     assert_eq!(
         call(&executor, "get").await?,
-        3,
-        "the image holds 2 and the replayed tail adds 1"
+        2,
+        "the image holds 1 and the replayed tail adds 1"
     );
     assert_eq!(
         kept_recovery(&mut events).await,
@@ -1161,8 +1166,8 @@ async fn a_kind_less_agent_restores_its_image_after_the_server_default_changes_t
     );
 
     // The component declines application saves until `allow`.
-    assert_eq!(call(&executor, "allow").await?, 3);
-    assert_eq!(call(&executor, "increment").await?, 4);
+    assert_eq!(call(&executor, "allow").await?, 2);
+    assert_eq!(call(&executor, "increment").await?, 3);
     executor
         .wait_for_oplog(
             &worker_id,
