@@ -3,7 +3,7 @@ use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RawWasiHttp {
     fn new(name: String) -> Self;
     async fn run(&self) -> String;

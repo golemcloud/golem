@@ -1,7 +1,7 @@
 use golem_rust::{agent_definition, agent_implementation};
 use std::io;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Io {
     fn new(name: String) -> Self;
     fn run(&self) -> Result<String, String>;

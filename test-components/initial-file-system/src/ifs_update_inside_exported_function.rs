@@ -9,7 +9,7 @@ use golem_rust::{
     },
 };
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait IfsUpdateInsideExportedFunction {
     fn new(name: String) -> Self;
     async fn run(&self) -> (String, String);

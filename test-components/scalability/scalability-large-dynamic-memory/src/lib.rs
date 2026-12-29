@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 const PAGE_SIZE: usize = 1_048_576; // 1 MB
 const COUNT: usize = 512;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LargeDynamicMemoryAgent {
     fn new(name: String) -> Self;
     fn run(&self) -> u64;

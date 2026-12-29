@@ -54,7 +54,7 @@ pub struct WalletRecoveryConfig {
     pub control: Option<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait WalletRecoveryProbe {
     fn new(name: String, #[agent_config] config: Config<WalletRecoveryConfig>) -> Self;
     async fn change(&self, card: CardId, target: Option<AgentId>) -> (bool, u64, bool, bool);

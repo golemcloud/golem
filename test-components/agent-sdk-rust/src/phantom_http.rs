@@ -2,6 +2,7 @@ use golem_rust::agentic::{AgentStream, create_webhook};
 use golem_rust::{ForkResult, agent_definition, agent_implementation, endpoint, fork};
 
 #[agent_definition(
+    serial = true,
     mount = "/selected-query",
     agent_id(query = "instance"),
     create_route = "/selected-query/create",
@@ -96,7 +97,7 @@ impl SelectedQueryAgent for SelectedQueryAgentImpl {
 
 macro_rules! selector_counter {
     ($agent:ident, $implementation:ident, $mount:tt, $create:tt, $($selector:tt)*) => {
-        #[agent_definition(mount = $mount, create_route = $create, agent_id($($selector)*))]
+        #[agent_definition(serial = true, mount = $mount, create_route = $create, agent_id($($selector)*))]
         pub trait $agent {
             fn new(id: String) -> Self;
 

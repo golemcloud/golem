@@ -147,7 +147,7 @@ request, so replay and repair resend the recorded tree. There is no self-call tr
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
 stays. An import that keeps the calling invocation waiting for another agent must hold the calling
-invocation for its wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+invocation for its wait (`ResidentWork::hold`), as the creating path of `upsert` does
 (`upsert_access`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
@@ -406,3 +406,13 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Work that resumes after its invocation settled still belongs to that invocation. It reads the record
+that `Invocations::close` keeps: the invocation's ID, caller, ancestry, strictness, call counts,
+ordinals and retry point. Its authority is the agent's own, with no scope card, and its streams are
+agent-level streams. It never reads the entry of the invocation the loop runs. Read this state
+through `invocation_state()`, `authority()`, `streams()` and `get_current_idempotency_key()`. Do not
+add a side table of what late work keeps: put per-invocation state in `InvocationExecutionState`.
+Host work that outlives its invocation must hold a `CapturedAttribution` or be `Attributed`, because
+that keeps the record alive. Scope-card transitions of the loop write the loop's entry, and a change
+to what every authority derives from the wallet goes over `Invocations::authorities_mut()`.

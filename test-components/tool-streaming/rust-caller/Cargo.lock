@@ -526,6 +526,7 @@ dependencies = [
  "ctor",
  "env-overlay-probe-tool-guest-client",
  "environment-probe-tool-guest-client",
+ "futures",
  "futures-concurrency",
  "golem-rust",
  "matrix-core-tool-guest-client",

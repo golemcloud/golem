@@ -33237,6 +33237,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
         webhooksPrefix:
           type: string
         openapiEndpointPrefix:
@@ -33252,6 +33256,7 @@ components:
       - scheme
       - hash
       - agents
+      - tools
       - webhooksPrefix
       - openapiEndpointPrefix
       - createdAt
@@ -33323,6 +33328,11 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          default: {}
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
       required:
       - domain
       - webhooksPrefix
@@ -33333,6 +33343,29 @@ components:
       enum:
       - http
       - https
+    HttpApiDeploymentToolOptions:
+      title: HttpApiDeploymentToolOptions
+      type: object
+      properties:
+        securityScheme:
+          type: string
+        include:
+          type: array
+          items:
+            type: string
+        exclude:
+          type: array
+          items:
+            type: string
+        routes:
+          description: Code-declared route policy entries. These entries do not select routes.
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolRouteOptions'
+    HttpApiDeploymentToolRouteOptions:
+      title: HttpApiDeploymentToolRouteOptions
+      description: An empty route policy object. Route-level overrides are not supported.
+      type: object
     HttpApiDeploymentUpdate:
       title: HttpApiDeploymentUpdate
       type: object
@@ -33350,6 +33383,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
       required:
       - currentRevision
     HttpApiReadOnlyMethodBoundToNonGetVerb:

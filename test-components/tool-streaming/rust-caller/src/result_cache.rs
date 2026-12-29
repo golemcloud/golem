@@ -8,7 +8,7 @@ use std::rc::Rc;
 /// `write:<file>=<content>` for a write by the agent itself. `read-twice-at-once` makes two calls
 /// before it waits for either. `read-after-return` starts a read that the invocation makes after it
 /// returned its results, and `take-read-after-return` gives the result of that read.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolCacheCaller {
     fn new(name: String) -> Self;
 

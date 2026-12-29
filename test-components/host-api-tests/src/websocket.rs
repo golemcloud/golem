@@ -5,7 +5,7 @@ use golem_rust::{
 };
 use std::cell::RefCell;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait WebsocketTest {
     fn new(name: String) -> Self;
     async fn connect_report_loss(&self, url: String) -> String;
@@ -84,7 +84,7 @@ pub trait WebsocketTest {
     ) -> Result<String, String>;
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralWebsocketTest {
     fn new(name: String) -> Self;
     async fn connect_and_receive_first(&self, url: String) -> String;

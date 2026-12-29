@@ -379,6 +379,8 @@ func TestSecretErrorToGo(t *testing.T) {
 	}{
 		{"unavailable", secrets.MakeSecretErrorUnavailable("source down"), "unavailable"},
 		{"internal", secrets.MakeSecretErrorInternal("boom"), "internal error"},
+		{"hold", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorHoldDenied()), "hold-denied"},
+		{"owner", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorUnsupportedOwner()), "unsupported-owner"},
 	}
 	for _, c := range cases {
 		got := secretErrorToGo([]string{"api", "key"}, c.in).Error()
@@ -388,6 +390,10 @@ func TestSecretErrorToGo(t *testing.T) {
 		if !strings.Contains(got, "api") {
 			t.Errorf("%s: error should name the path: %q", c.name, got)
 		}
+	}
+	received := secretErrorToGo(nil, secrets.MakeSecretErrorUnavailable("source down")).Error()
+	if received != "golem/secret: unavailable: source down" {
+		t.Errorf("a received secret has no path to name: %q", received)
 	}
 }
 

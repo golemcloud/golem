@@ -407,7 +407,7 @@ pub async fn resolve_new_request<Ctx: WorkerCtx>(
             .await?;
         let resolution = match resolution {
             Ok(SecretEgressResolution::HostClient(resolution)) => resolution,
-            Ok(SecretEgressResolution::Disguise) => unreachable!("a host client resolution"),
+            Ok(_) => unreachable!("a host client resolution"),
             Err(error) => return Ok(Err(refusal(error, Some(&path), &destination))),
         };
         let SchemaValue::String(value) = *resolution.material.0 else {
@@ -494,7 +494,7 @@ pub async fn recheck_recorded_request<T: 'static, D: HasData + ?Sized, Ctx: Work
             .await?;
         let resolution = match resolution {
             Ok(SecretEgressResolution::HostClient(resolution)) => resolution,
-            Ok(SecretEgressResolution::Disguise) => unreachable!("a host client resolution"),
+            Ok(_) => unreachable!("a host client resolution"),
             Err(error) => return Ok(Err(refusal(error, Some(&recorded.path), &destination))),
         };
         let SchemaValue::String(value) = *resolution.material.0 else {

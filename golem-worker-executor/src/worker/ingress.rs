@@ -2057,29 +2057,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors_here,
             operation,
             caller_waits,
-            agent_work_runs: self.agent_work_window.clone(),
-            held: self.held_invocations.clone(),
+            resident: self.resident_work().clone(),
             pending_bound: limits.max_pending_invocations_per_agent,
             pending_bound_retry_after: limits.pending_bound_retry_after,
         })
     }
 
-    /// Whether an `await()` on the pending invocation `key` from the call tree `ancestors` would
-    /// wait for an invocation of that call tree on this agent
+    /// Whether an `await()` on the pending invocation `key`, from a call tree that lists
+    /// `ancestors_here` on this agent, would wait for an invocation of that call tree
     /// ([`super::invocation_loop::AdmissionPolicy::await_reenters`]).
-    pub(crate) async fn await_reenters(
+    pub(super) async fn await_reenters(
         &self,
         key: &InvocationId,
-        ancestors: &golem_common::base_model::InvocationAncestors,
+        ancestors_here: &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
     ) -> Result<bool, WorkerExecutorError> {
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        let agent_work_runs = self.agent_work_runs();
-        let status = self.state_actor.try_status().await?;
-        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
-            && !self.held_invocations.holds_any(&ancestors_here)
+        if ancestors_here.is_empty() {
+            return Ok(false);
+        }
+        let resident = self.resident_work();
+        let status = self.get_pinned_status().await?;
+        if !resident.occupied_by(ancestors_here, &status.running)
+            && !resident.holds_any(ancestors_here)
         {
             return Ok(false);
         }
@@ -2088,14 +2086,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.invocation_overlap_at(status.component_revision)
                 .await?,
         );
-        Ok(policy.await_reenters(
-            &status,
-            key,
-            &ancestors_here,
-            agent_work_runs,
-            &self.held_invocations,
-            Timestamp::now_utc(),
-        ))
+        Ok(policy.await_reenters(&status, key, ancestors_here, resident, Timestamp::now_utc()))
     }
 
     /// Whether the invocations of the agent overlap at `component_revision`.
