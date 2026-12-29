@@ -321,7 +321,7 @@ async fn refused_connection_is_not_an_unknown_result() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/mcp", listener.local_addr().unwrap());
     let timeout = Duration::from_millis(200);
-    let http = HttpClient::with_new_connections(timeout, Arc::new(|_| true), None).unwrap();
+    let http = HttpClient::with_new_connections(timeout, Arc::new(|_| true), None);
     let mut sender = http.sender(Policy::new(&url));
     let client = Client::new(&url, None, Limits::default()).unwrap();
     assert_eq!(
@@ -334,7 +334,9 @@ async fn refused_connection_is_not_an_unknown_result() {
 #[timeout("10s")]
 async fn requests_that_must_not_be_lost_never_share_a_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    // A name, so that the request connects to the addresses that were checked.
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://localhost:{port}/token");
     let (accepted, mut connections) = mpsc::unbounded_channel();
     let _server = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -352,7 +354,7 @@ async fn requests_that_must_not_be_lost_never_share_a_connection() {
         }
     });
     let http = HttpClient::with_new_connections(Duration::from_secs(5), Arc::new(|_| true), None);
-    let mut sender = http.unwrap().sender(Policy::new(&url));
+    let mut sender = http.sender(Policy::new(&url));
     for _ in 0..3 {
         let request = Request::post(&url).body(Bytes::new()).unwrap();
         let response = sender.send(request).await.unwrap();
@@ -367,11 +369,11 @@ async fn requests_that_must_not_be_lost_never_share_a_connection() {
 
 #[test]
 #[timeout("10s")]
-async fn refused_address_gets_no_connection() {
+async fn refused_address_gets_no_connection_and_costs_nothing() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let public_only: AddressCheck = Arc::new(|ip| !ip.is_loopback());
-    let http = HttpClient::with_new_connections(Duration::from_secs(5), public_only, None).unwrap();
+    let http = HttpClient::with_new_connections(Duration::from_secs(5), public_only, None);
     // An address in the URL is not resolved, so it takes another path than a name.
     for host in ["127.0.0.1", "127.1", "[::1]", "localhost"] {
         let url = format!("http://{host}:{port}/token");
@@ -382,6 +384,7 @@ async fn refused_address_gets_no_connection() {
             Some(TestError::Transport(TransportError::Denied)),
             "{host}"
         );
+        assert_eq!(sender.policy.charges, 0, "{host}");
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())

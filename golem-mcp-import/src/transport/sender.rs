@@ -4,7 +4,6 @@ use super::{HttpSend, TransportError};
 use bytes::Bytes;
 use http::{Request, Response, Uri};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::error::Error;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,7 +13,8 @@ pub trait HttpPolicy: Send {
     type Error: From<TransportError> + Send;
 
     /// Recheck the calling context's authority, then charge one HTTP attempt.
-    /// Denied requests must not consume quota. Do not admit replayed effects.
+    /// Denied requests must not consume quota, so a client with an [`AddressCheck`] applies it
+    /// first. Do not admit replayed effects.
     fn admit(&mut self, target: &Uri) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -28,106 +28,110 @@ pub struct HttpSender<P> {
 /// Decides whether the host may connect to an address.
 pub type AddressCheck = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
-/// Refuses a name when any of its addresses is refused. The client connects only to the
-/// returned addresses, so a later DNS answer cannot change the destination.
-struct CheckedResolver(AddressCheck);
+/// Answers every name with the addresses that were checked for the one request of its client,
+/// so another DNS answer cannot change the destination.
+struct CheckedAddresses(Vec<SocketAddr>);
 
-#[derive(Debug, thiserror::Error)]
-#[error("the address of the server is not allowed")]
-struct AddressRefused;
-
-impl Resolve for CheckedResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let allows = self.0.clone();
-        Box::pin(async move {
-            let addresses: Vec<SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if !addresses.iter().all(|address| allows(address.ip())) {
-                return Err(AddressRefused.into());
-            }
-            Ok(Box::new(addresses.into_iter()) as Addrs)
-        })
+impl Resolve for CheckedAddresses {
+    fn resolve(&self, _: Name) -> Resolving {
+        let addresses: Addrs = Box::new(self.0.clone().into_iter());
+        Box::pin(std::future::ready(Ok(addresses)))
     }
 }
 
-fn is_address_refused(error: &reqwest::Error) -> bool {
-    std::iter::successors(Some(error as &(dyn Error + 'static)), |error| {
-        (*error).source()
-    })
-    .any(|error| error.is::<AddressRefused>())
+struct NewConnections {
+    connect_timeout: Duration,
+    allows: AddressCheck,
+    root_certificate: Option<reqwest::Certificate>,
 }
 
-/// A cloneable, contract-preserving HTTP client for sharing connection pools.
+impl NewConnections {
+    /// A client for one request to `url`. Refuses a host when any of its addresses is refused.
+    async fn client(&self, url: &url::Url) -> Result<reqwest::Client, TransportError> {
+        let started = tokio::time::Instant::now();
+        let addresses: Vec<SocketAddr> = match url.host() {
+            Some(url::Host::Ipv4(address)) => vec![(address, 0).into()],
+            Some(url::Host::Ipv6(address)) => vec![(address, 0).into()],
+            Some(url::Host::Domain(name)) => {
+                tokio::time::timeout(self.connect_timeout, tokio::net::lookup_host((name, 0)))
+                    .await
+                    .map_err(|_| TransportError::Unreachable)?
+                    .map_err(|_| TransportError::Unreachable)?
+                    .collect()
+            }
+            None => return Err(TransportError::InvalidInput("missing HTTP host".into())),
+        };
+        if !addresses.iter().all(|address| (self.allows)(address.ip())) {
+            return Err(TransportError::Denied);
+        }
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(self.connect_timeout.saturating_sub(started.elapsed()))
+            .dns_resolver(Arc::new(CheckedAddresses(addresses)));
+        if let Some(certificate) = &self.root_certificate {
+            builder = builder.add_root_certificate(certificate.clone());
+        }
+        // Nothing was sent, so the caller must be able to keep what the request would use up.
+        build(builder).map_err(|_| TransportError::Unreachable)
+    }
+}
+
+#[derive(Clone)]
+enum Connections {
+    Pooled(reqwest::Client),
+    New(Arc<NewConnections>),
+}
+
+/// A cloneable, contract-preserving HTTP client. Clones share a connection pool, unless the
+/// client opens a new connection for each request.
 /// Its underlying reqwest client cannot be supplied by callers.
 #[derive(Clone)]
-pub struct HttpClient {
-    client: reqwest::Client,
-    allows: Option<AddressCheck>,
+pub struct HttpClient(Connections);
+
+fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, TransportError> {
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .no_proxy()
+        .referer(false)
+        .build()
+        .map_err(|_| TransportError::Configuration("HTTP client initialization failed".into()))
 }
 
 impl HttpClient {
     pub fn new() -> Result<Self, TransportError> {
-        Self::build(reqwest::Client::builder())
+        Ok(Self(Connections::Pooled(
+            build(reqwest::Client::builder())?,
+        )))
     }
 
     pub fn with_root_certificate(
         certificate: reqwest::Certificate,
     ) -> Result<Self, TransportError> {
-        Self::build(reqwest::Client::builder().add_root_certificate(certificate))
+        let builder = reqwest::Client::builder().add_root_certificate(certificate);
+        Ok(Self(Connections::Pooled(build(builder)?)))
     }
 
     /// A client for requests that must not be lost, to servers that a user chose.
     ///
     /// Each request opens its own connection, because a pooled one that the server closed in the
     /// meantime would lose the request and leave its result unknown. A server that does not
-    /// accept a connection within `connect_timeout` is `Unreachable`. Without this limit, only
-    /// the limit of the whole operation ends the attempt, and its result is unknown. A server at
-    /// an address that `allows` refuses is `Denied`.
+    /// accept a connection within `connect_timeout`, including the DNS lookup, is `Unreachable`.
+    /// Without this limit, only the limit of the whole operation ends the attempt, and its result
+    /// is unknown. A server at an address that `allows` refuses is `Denied`.
     pub fn with_new_connections(
         connect_timeout: Duration,
         allows: AddressCheck,
         root_certificate: Option<reqwest::Certificate>,
-    ) -> Result<Self, TransportError> {
-        let builder = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .pool_max_idle_per_host(0)
-            .dns_resolver(Arc::new(CheckedResolver(allows.clone())));
-        let client = Self::build(match root_certificate {
-            Some(certificate) => builder.add_root_certificate(certificate),
-            None => builder,
-        })?;
-        Ok(Self {
-            allows: Some(allows),
-            ..client
-        })
-    }
-
-    fn build(builder: reqwest::ClientBuilder) -> Result<Self, TransportError> {
-        builder
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .no_proxy()
-            .referer(false)
-            .build()
-            .map(|client| Self {
-                client,
-                allows: None,
-            })
-            .map_err(|_| TransportError::Configuration("HTTP client initialization failed".into()))
-    }
-
-    /// The client does not resolve a host that is an address, so the resolver cannot check it.
-    fn refuses_literal(&self, url: &url::Url) -> bool {
-        let address = match url.host() {
-            Some(url::Host::Ipv4(address)) => IpAddr::V4(address),
-            Some(url::Host::Ipv6(address)) => IpAddr::V6(address),
-            _ => return false,
-        };
-        self.allows.as_ref().is_some_and(|allows| !allows(address))
+    ) -> Self {
+        Self(Connections::New(Arc::new(NewConnections {
+            connect_timeout,
+            allows,
+            root_certificate,
+        })))
     }
 
     pub fn sender<P: HttpPolicy>(&self, policy: P) -> HttpSender<P> {
@@ -159,14 +163,13 @@ impl<P: HttpPolicy> HttpSend for HttpSender<P> {
         let target = request.uri().clone();
         let request = reqwest::Request::try_from(request)
             .map_err(|_| TransportError::InvalidInput("invalid HTTP request".into()))?;
-        if self.client.refuses_literal(request.url()) {
-            return Err(TransportError::Denied.into());
-        }
+        let client = match &self.client.0 {
+            Connections::Pooled(client) => client.clone(),
+            Connections::New(connections) => connections.client(request.url()).await?,
+        };
         self.policy.admit(&target).await?;
-        let response = self.client.client.execute(request).await.map_err(|error| {
-            if is_address_refused(&error) {
-                TransportError::Denied
-            } else if error.is_connect() {
+        let response = client.execute(request).await.map_err(|error| {
+            if error.is_connect() {
                 TransportError::Unreachable
             } else {
                 TransportError::Network

@@ -225,10 +225,7 @@ impl OAuthSecretService {
         *self.trusted_certificate.write().unwrap() = Some(certificate);
     }
 
-    fn sender(
-        &self,
-        owner: AccountId,
-    ) -> Result<SharedSender<HttpSender<OAuthSecretHttpPolicy>>, TransportError> {
+    fn sender(&self, owner: AccountId) -> SharedSender<HttpSender<OAuthSecretHttpPolicy>> {
         let policy = OAuthSecretHttpPolicy {
             owner,
             usage: self.usage.clone(),
@@ -241,8 +238,8 @@ impl OAuthSecretService {
             self.connect_timeout(),
             self.allowed_addresses.clone(),
             certificate,
-        )?;
-        Ok(Arc::new(Mutex::new(client.sender(policy))))
+        );
+        Arc::new(Mutex::new(client.sender(policy)))
     }
 
     fn connect_timeout(&self) -> Duration {
@@ -258,7 +255,7 @@ impl OAuthSecretService {
         auth: &AuthCtx,
     ) -> Result<Url, OAuthSecretError> {
         let (secret, owner) = self.secrets.get_for_update(id, auth).await?;
-        self.begin(&secret, redirect_url, auth, self.sender(owner)?)
+        self.begin(&secret, redirect_url, auth, self.sender(owner))
             .await
     }
 
@@ -325,7 +322,7 @@ impl OAuthSecretService {
         auth: &AuthCtx,
     ) -> Result<AgentSecret, OAuthSecretError> {
         let (secret, owner) = self.secrets.get_for_update(id, auth).await?;
-        self.exchange(&secret, callback, auth, self.sender(owner)?)
+        self.exchange(&secret, callback, auth, self.sender(owner))
             .await?;
         self.reload(id).await
     }
@@ -466,7 +463,7 @@ impl OAuthSecretService {
         if secret.oauth.as_ref().is_none_or(has_usable_token) {
             return Ok(Some(secret));
         }
-        let sender = self.sender(AccountId(record.owner_account_id))?;
+        let sender = self.sender(AccountId(record.owner_account_id));
         self.clone().usable(id, self.deadline(), sender).await
     }
 
@@ -601,8 +598,9 @@ impl OAuthSecretService {
             .and_then(|client| {
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 // Otherwise this limit could end a connection attempt, and it would be unknown
-                // whether the server received the refresh token.
-                if timeout <= self.connect_timeout() {
+                // whether the server received the refresh token. The second half is for the
+                // work between the DNS lookup and the connection, such as the usage record.
+                if timeout <= 2 * self.connect_timeout() {
                     return Err(TransportError::Timeout.into());
                 }
                 Ok((client, timeout))

@@ -641,7 +641,7 @@ async fn refresh_refused_before_it_is_sent_keeps_the_refresh_token() {
     // Too little time is left to tell a failed connection from a lost response.
     let fixture = Fixture::expired().await;
     let provider = server([tokens("access-1", "refresh-1")]);
-    let deadline = Instant::now() + fixture.service.connect_timeout();
+    let deadline = Instant::now() + 2 * fixture.service.connect_timeout();
     let service = fixture.service.clone();
     let read = service.usable(fixture.id, deadline, provider.clone()).await;
     assert_eq!(refusal(read.unwrap()), OAuthSecretRefusal::TokenEndpoint);
@@ -806,16 +806,17 @@ async fn rejected_or_missing_refresh_token_needs_a_new_consent() {
 #[test]
 async fn requests_count_against_the_owner_of_the_environment() {
     let fixture = Fixture::configured(Duration::from_secs(2), 0).await;
-    fixture.consent("access-0", "refresh-0").await;
-    fixture.expire().await;
-    // The real sender refuses the request because the owner has no HTTP calls left.
-    let read = fixture.service.current(fixture.id).await.unwrap();
-    assert_eq!(refusal(read), OAuthSecretRefusal::TokenEndpoint);
-    assert_eq!(fixture.status().await, OAuthSecretStatus::Granted);
+    // The owner has no HTTP calls left, so the real sender refuses the request before it
+    // connects. An address needs no DNS lookup.
+    let address = OAuthDefinition {
+        authorization_server: "https://8.8.8.8".into(),
+        ..definition()
+    };
+    let id = fixture.create("address", address).await;
     assert!(matches!(
         fixture
             .service
-            .authorize(fixture.id, REDIRECT, &fixture.operator)
+            .authorize(id, REDIRECT, &fixture.operator)
             .await,
         Err(OAuthSecretError::AccountUsage(
             AccountUsageError::LimitExceeded(_)
@@ -940,9 +941,11 @@ async fn unexpired_token_needs_no_time() {
 }
 
 #[test]
-#[test_r::timeout("10s")]
+#[test_r::timeout("20s")]
 async fn refresh_after_waiting_uses_the_remaining_time() {
-    let fixture = Fixture::expired().await;
+    let fixture = Fixture::configured(Duration::from_secs(4), 100).await;
+    fixture.consent("access-0", "refresh-0").await;
+    fixture.expire().await;
     let repo = &fixture.service.oauth_repo;
     let generation = fixture.state().await.generation;
     let claim = repo
@@ -960,7 +963,7 @@ async fn refresh_after_waiting_uses_the_remaining_time() {
     };
     let (read, ()) = tokio::join!(fixture.read(&provider), restore);
     assert_eq!(refusal(read), OAuthSecretRefusal::TokenEndpoint);
-    assert!(started.elapsed() < Duration::from_millis(2500));
+    assert!(started.elapsed() < Duration::from_millis(4500));
     assert_eq!(request_count(&provider).await, 1);
     assert_eq!(
         fixture.status().await,
