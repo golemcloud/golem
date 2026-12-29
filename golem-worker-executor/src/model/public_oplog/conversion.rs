@@ -19,10 +19,13 @@ use crate::services::oplog::{
 };
 use golem_common::model::RecordedInvocationResult;
 use golem_common::model::durable_stream::StreamSessionRecord;
-use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
+use golem_common::model::oplog::payload::public_egress::{
+    host_request_to_public_value, secret_revision_marker,
+};
 use golem_common::model::oplog::payload::types::{
-    PublicInvocationAwait, PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal,
-    RecordedRpcResult, RecordedSecretHoldValue, RecordedToolResult, RemoteResultReference,
+    PublicInvocationAwait, PublicRpcResponse, PublicSecretDisguised, PublicSecretMacVerdict,
+    PublicSecretMacVerified, PublicToolOperationTerminal, RecordedRpcResult,
+    RecordedSecretHoldValue, RecordedToolResult, RemoteResultReference,
     SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
 };
 use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
@@ -63,6 +66,14 @@ pub(super) fn host_response_to_public_value(
             result: response
                 .result
                 .map(|reference| format!("‹secret {}›", reference.path.join("."))),
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
+        HostResponse::SecretMacVerified(response) => PublicSecretMacVerified {
+            result: response.result.map(|verdict| PublicSecretMacVerdict {
+                key: secret_revision_marker(&verdict.path, verdict.revision),
+                valid: verdict.valid,
+            }),
         }
         .into_typed_schema_value()
         .map_err(|error| error.to_string()),

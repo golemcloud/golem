@@ -18,11 +18,12 @@ use super::{
 use super::{CorsOptions, SecuritySchemeDetails};
 use super::{PathSegment, PathSegmentType, RequestBodySchema, RouteBehaviour};
 use crate::custom_api::{
-    AgentSelection, CallAgentBehaviour, CompiledInputSchema, CompiledOutputSchema, CompiledSchema,
-    ConstructorParameter, CorsPreflightBehaviour, CorsPreflightMethodPolicy, CreateAgentBehaviour,
-    DurableStreamRepresentation, DurableStreamRouteLoadPolicy, DurableStreamRoutePolicy,
-    DurableStreamSlot, DurableStreamSlotDirection, MethodParameter, MountAgent, MountAgentMethod,
-    MountBehaviour, MountFileSource, MountTarget, OriginPattern, QueryOrHeaderType, RouteMatch,
+    AgentSelection, CallAgentBehaviour, CallToolBehaviour, CompiledInputSchema,
+    CompiledOutputSchema, CompiledSchema, ConstructorParameter, CorsPreflightBehaviour,
+    CorsPreflightMethodPolicy, CreateAgentBehaviour, DurableStreamRepresentation,
+    DurableStreamRouteLoadPolicy, DurableStreamRoutePolicy, DurableStreamSlot,
+    DurableStreamSlotDirection, MethodParameter, MountAgent, MountAgentMethod, MountBehaviour,
+    MountFileSource, MountTarget, OriginPattern, QueryOrHeaderType, RouteMatch,
     RouterFileIndexEntry, RouterMethod, SecuritySchemeRouteSecurity,
     SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
 };
@@ -227,6 +228,20 @@ impl TryFrom<proto::golem::customapi::RouteBehaviour> for RouteBehaviour {
         use proto::golem::customapi::route_behaviour::Kind;
 
         match value.kind.ok_or("RouteBehaviour.kind missing")? {
+            Kind::CallTool(call) => Ok(RouteBehaviour::CallTool(CallToolBehaviour {
+                application_name: golem_common::model::application::ApplicationName(
+                    call.application_name,
+                ),
+                environment_name: golem_common::model::environment::EnvironmentName(
+                    call.environment_name,
+                ),
+                tool_name: call.tool_name.try_into()?,
+                command_path: call.command_path,
+                input: call.input.ok_or("Missing tool input schema")?.try_into()?,
+                result: call.result.map(TryInto::try_into).transpose()?,
+                stderr: call.stderr,
+                response_headers: call.response_headers.into_iter().map(Into::into).collect(),
+            })),
             Kind::CallAgent(call_agent) => Ok(RouteBehaviour::CallAgent(CallAgentBehaviour {
                 base_path_variables: call_agent.base_path_variables,
                 durable_streams: call_agent
@@ -577,6 +592,18 @@ impl From<RouteBehaviour> for proto::golem::customapi::RouteBehaviour {
         use proto::golem::customapi::route_behaviour::Kind;
 
         match value {
+            RouteBehaviour::CallTool(call) => Self {
+                kind: Some(Kind::CallTool(proto::golem::customapi::route_behaviour::CallTool {
+                    application_name: call.application_name.0,
+                    environment_name: call.environment_name.0,
+                    tool_name: call.tool_name.to_string(),
+                    command_path: call.command_path,
+                    input: Some(call.input.into()),
+                    result: call.result.map(Into::into),
+                    stderr: call.stderr,
+                    response_headers: call.response_headers.into_iter().map(Into::into).collect(),
+                })),
+            },
             RouteBehaviour::CallAgent(CallAgentBehaviour {
                 route_mode,
                 base_path_variables,

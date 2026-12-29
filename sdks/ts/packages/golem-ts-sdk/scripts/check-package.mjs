@@ -42,13 +42,17 @@ try {
       name,
     );
   }
-  for (const { wasmFile } of templateMatrix) {
+  for (const { wasmFile, nameTableFile } of templateMatrix) {
     assert.equal(
       readFileSync(join(installed, 'wasm', wasmFile))
         .subarray(0, 4)
         .toString('hex'),
       '0061736d',
       wasmFile,
+    );
+    assert.ok(
+      JSON.parse(readFileSync(join(installed, 'wasm', nameTableFile), 'utf8')).modules,
+      nameTableFile,
     );
   }
   const nodeTypesRange = manifest.peerDependencies['@types/node'];

@@ -702,6 +702,7 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
         .await?;
 
     let http_api_deployment_creation = HttpApiDeploymentCreation {
+        tools: BTreeMap::new(),
         scheme: Default::default(),
         domain: domain.clone(),
         agents: BTreeMap::from_iter([(
