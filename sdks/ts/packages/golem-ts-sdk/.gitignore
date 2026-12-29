@@ -8,6 +8,7 @@ tool-middleware-template/
 dist/
 node_modules/
 wasm/*.wasm
+wasm/*.names.json
 
 # QuickJS benchmark harness build artifacts
 tests/bench/quickjs/dist/

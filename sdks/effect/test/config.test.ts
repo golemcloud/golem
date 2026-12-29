@@ -28,6 +28,7 @@ const secretsLayer = (
       reveal: async (secret, expected) => reveal(secret, expected),
       id: () => ({}) as never,
       metadata: () => ({}) as never,
+      verifyMac: () => Promise.reject(new Error("verifyMac is not used here")),
     }),
   )
 

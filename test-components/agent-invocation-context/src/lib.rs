@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use wasip3::http::{client, types};
 use wasip3::{wit_future, wit_stream};
 
-#[agent_definition(mount = "/{name}")]
+#[agent_definition(serial = true, mount = "/{name}")]
 pub trait InvocationContextAgent {
     fn new(name: String) -> Self;
 

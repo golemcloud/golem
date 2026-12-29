@@ -67,7 +67,7 @@ fn initializer_environment_size() -> u32 {
     initializer_state().environment_size
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 trait SnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -145,7 +145,7 @@ impl SnapshotCounter for SnapshotCounterImpl {
 
 /// A durable counter that snapshots every 10 invocations whatever the executor policy is, so
 /// density benchmarks can size their replay work around a fixed snapshot interval.
-#[agent_definition(snapshotting = "every(10)")]
+#[agent_definition(serial = true, snapshotting = "every(10)")]
 trait PeriodicSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -235,7 +235,7 @@ fn count_of(bytes: Vec<u8>) -> Result<u32, String> {
 
 /// An ephemeral counter with snapshot hooks. An ephemeral agent cannot enable snapshots in its
 /// definition; the hooks run only if the executor takes a snapshot of the agent.
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait EphemeralSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -270,7 +270,7 @@ impl EphemeralSnapshotCounter for EphemeralSnapshotCounterImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 trait JsonSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;

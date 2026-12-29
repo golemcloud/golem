@@ -324,7 +324,9 @@ where
             (span, recorded)
         };
         let ownership = with_import_access(accessor, |mut access| {
-            super::UndeliveredRpcBinding::new(access.get(), span.span_id().clone())
+            let ctx = access.get();
+            ctx.state.keep_resource_span(span.span_id());
+            super::UndeliveredRpcBinding::new(ctx, span.span_id().clone())
         });
         Ok::<_, anyhow::Error>((span, recorded, ownership))
     }

@@ -144,7 +144,7 @@ pub fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream>
     let provider_option = openapi.then(|| quote! { openapi_provider_method = "openapi", });
     let agent_definition = expand_agent_definition(
         quote! {
-            ephemeral, snapshotting = "disabled", #provider_option #options
+            ephemeral, serial, snapshotting = "disabled", #provider_option #options
         },
         quote! {
             trait #agent_trait {

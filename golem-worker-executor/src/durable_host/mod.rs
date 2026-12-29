@@ -20,7 +20,7 @@ pub(crate) mod authorization;
 pub mod blobstore;
 mod call_coordinator;
 mod calls;
-mod cancel_delivery;
+pub(crate) mod cancel_delivery;
 mod construction;
 mod entity_context;
 mod error_history;
@@ -368,7 +368,7 @@ pub(crate) struct LiveAuthorizationPermit {
 }
 
 /// The inputs from which [`Self::derive`] derives the idempotency key of one durable call once its
-/// `Start` index is known: the current invocation key, and the logical position that an entity
+/// `Start` index is known: the invocation the call belongs to, and the logical position that an entity
 /// Store assigns to the call. Without a logical position the key derives from the `Start` index,
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
@@ -1160,9 +1160,6 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
-    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
-    /// [`outgoing_caller::InvocationCallers`].
-    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1244,7 +1241,6 @@ struct PrivateDurableWorkerState {
     wallet_generation: u64,
     published_authority_generation: Arc<AtomicU64>,
 
-    forward_trace_context_headers: bool,
     set_outgoing_http_idempotency_key: bool,
 
     worker_fork: Arc<dyn WorkerForkService>,
@@ -1539,7 +1535,7 @@ impl PrivateDurableWorkerState {
     /// add a tier here: with overlapping sibling scopes there is no meaningful "innermost" scope, so
     /// grouping is driven by the explicitly-maintained `current_retry_point` instead.
     fn effective_retry_point(&self) -> OplogIndex {
-        self.invocation_state().retry_point
+        self.invocations.retry_point(self.attribution.resolve())
     }
 
     pub fn current_idempotency_key_oplog_index(&mut self, oplog_index: OplogIndex) -> OplogIndex {
@@ -1775,12 +1771,15 @@ impl PrivateDurableWorkerState {
         !self.is_live()
     }
 
-    /// The idempotency key of the invocation the running host code belongs to.
+    /// The invocation that the running host code belongs to, for the state it uses, the identities
+    /// it builds and the ownership it checks. The work of a closed invocation still belongs to that
+    /// invocation, so the answer does not depend on the invocation the loop runs. Unattributed
+    /// work, which is the loop's own, counts as the loop's invocation, and agent-level work as none.
     pub fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
         self.attributed_key().invocation_id()
     }
 
-    /// The invocation whose entry the running host code reads; see [`Invocations::key`].
+    /// The invocation that the running host code belongs to; see [`Invocations::key`].
     pub fn attributed_key(&self) -> attribution::InvocationKey {
         self.invocations.key(self.attribution.resolve())
     }
@@ -1837,16 +1836,15 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
-    /// invocations whose tasks all exited.
+    /// has the agent's own authority, which no return cuts off. Forgets the records of the closed
+    /// invocations once their work all ended.
     fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
-        let running = self.attribution.task_group_keys();
-        self.invocations
-            .retain_closed_numbering(|key| running.contains(&key));
+        let working = self.attribution.working_invocations();
+        self.invocations.retain_closed(|key| working.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
@@ -1900,22 +1898,82 @@ impl PrivateDurableWorkerState {
     /// final outcome hides (see [`execution_state::AuthorityView`]).
     pub fn authority(&self) -> execution_state::AuthorityView<'_> {
         let attributed = self.attribution.resolve();
-        let key = self.invocations.key(attributed);
         execution_state::AuthorityView::new(
-            &self.invocations.get(attributed).authority,
-            attributed == Some(key) && self.attribution.issued_before_cut_off(),
+            self.invocations.authority(attributed),
+            attributed.is_some() && self.attribution.issued_before_cut_off(),
         )
     }
 
     pub fn authority_mut(&mut self) -> &mut execution_state::InvocationAuthority {
-        &mut self.invocation_state_mut().authority
+        let attributed = self.attribution.resolve();
+        self.invocations.authority_mut(attributed)
+    }
+
+    /// The delivery of the cancel request of the invocation the calling code is attributed to.
+    /// Closing an invocation closes its delivery, so the work of a closed one has none.
+    pub fn cancel_delivery(&self) -> Option<&Arc<cancel_delivery::CancelDelivery>> {
+        self.invocation_state().cancel_delivery()
+    }
+
+    /// The schema streams of the running host code; see [`execution_state::Invocations::streams`].
+    pub fn streams(&self) -> &stream_outcome::InvocationStreams {
+        self.invocations.streams(self.attribution.resolve())
+    }
+
+    pub fn streams_mut(&mut self) -> &mut stream_outcome::InvocationStreams {
+        let attributed = self.attribution.resolve();
+        self.invocations.streams_mut(attributed)
+    }
+
+    /// Keeps the span that a new guest resource owns, for its use by other invocations.
+    fn keep_resource_span(&mut self, span_id: &SpanId) {
+        let attributed = self.attribution.resolve();
+        self.invocations.keep_resource_span(attributed, span_id);
+    }
+
+    /// The span `span_id` for the calling code; see [`execution_state::Invocations::span`].
+    fn span(&self, span_id: &SpanId) -> Result<Arc<InvocationContextSpan>, String> {
+        self.invocations.span(self.attribution.resolve(), span_id)
+    }
+
+    /// The trace of the span `span_id`; see [`execution_state::Invocations::span_origin`].
+    fn span_origin(
+        &self,
+        span_id: &SpanId,
+    ) -> Option<(
+        golem_common::model::invocation_context::TraceId,
+        Vec<String>,
+    )> {
+        self.invocations
+            .span_origin(self.attribution.resolve(), span_id)
+    }
+
+    /// Ends a span whose owner, a guest resource or a host operation, ended it. The invocation
+    /// that ends it can be another one than its creator.
+    fn end_owned_span(&mut self, span_id: &SpanId) {
+        self.invocations.end_span(span_id);
+    }
+
+    /// Takes the mint ordinal of the next scope card that the calling code derives; see
+    /// [`execution_state::Invocations::take_scope_card_mint_ordinal`].
+    pub fn take_scope_card_mint_ordinal(&mut self) -> Option<u64> {
+        let attributed = self.attribution.resolve();
+        self.invocations.take_scope_card_mint_ordinal(attributed)
+    }
+
+    /// Forgets a scope-card handle that the guest dropped or the host took back. The calling code
+    /// can belong to another invocation than the one that holds the handle.
+    pub fn forget_scope_handle(&mut self, rep: u32) {
+        for authority in self.invocations.authorities_mut() {
+            authority.forget_scope_handle(rep);
+        }
     }
 
     /// Marks the authority of every invocation as not synchronized, after a change to the
     /// agent's wallet.
     pub fn invalidate_authority(&mut self) {
-        for entry in self.invocations.entries_mut() {
-            entry.authority.invalidate();
+        for authority in self.invocations.authorities_mut() {
+            authority.invalidate();
         }
     }
 

@@ -203,7 +203,7 @@ enum Slot {
     },
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait SocketSession {
     fn new(name: String) -> Self;
 

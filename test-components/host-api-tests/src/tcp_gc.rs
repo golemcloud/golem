@@ -3,7 +3,7 @@
 
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait TcpGc {
     fn new(name: String, early: bool) -> Self;
     async fn prepare(&self) -> PromiseId;

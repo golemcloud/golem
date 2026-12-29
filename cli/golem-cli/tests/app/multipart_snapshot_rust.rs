@@ -7,7 +7,7 @@ struct Saved {
     revision: u32,
 }
 
-#[agent_definition(snapshotting = "every(10)")]
+#[agent_definition(serial = true, snapshotting = "every(10)")]
 pub trait MultipartIndex {
     fn new(name: String) -> Self;
     fn append(&mut self, byte: u8);

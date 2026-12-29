@@ -20,6 +20,7 @@
 //! over RPC.
 
 use crate::Tracing;
+use crate::background_work::start_flaky_http_server;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::caller::Caller;
@@ -44,6 +45,7 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -1339,6 +1341,111 @@ async fn t9_bad_remote_read_traps(
         "expected ReadOnlyViolation for `bad_remote_read`, got: {err:?}"
     );
 
+    Ok(())
+}
+
+/// An ordinary invocation leaves a task and settles; a read-only method wakes it and waits for it.
+/// The task still belongs to the ordinary invocation (1.2 Rules 8 and 18), so it may write.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t9_a_task_of_a_settled_writer_writes_while_a_read_only_method_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let peer = start_flaky_http_server(0).await;
+    let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "leave_worker",
+            data_value!("http", peer.url.clone()),
+        )
+        .await?;
+    wait_until_settled(&executor, &worker_id).await?;
+
+    let woken = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "read_until_woken_work",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(woken, 1);
+    assert_eq!(peer.answered.load(Ordering::SeqCst), 1);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        read_total(&executor, &component, &agent_id).await?,
+        1,
+        "the replayed task adds once"
+    );
+    assert_eq!(
+        peer.connections.load(Ordering::SeqCst),
+        1,
+        "the replay sends no request again"
+    );
+    Ok(())
+}
+
+/// A read-only method leaves a task and settles; an ordinary invocation wakes it and waits for it.
+/// The task stays read-only, so its write is a violation of the method that left it.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t9_a_task_of_a_settled_read_only_method_stays_read_only_while_a_writer_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let peer = start_flaky_http_server(0).await;
+    let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "read_and_leave_worker",
+            data_value!("http", peer.url.clone()),
+        )
+        .await?;
+    wait_until_settled(&executor, &worker_id).await?;
+
+    let err = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "wake_until_woken_line",
+            data_value!(),
+        )
+        .await
+        .expect_err("the write of the read-only method's task stops the agent");
+    assert!(
+        is_read_only_violation(&err, "read_and_leave_worker"),
+        "expected ReadOnlyViolation for `read_and_leave_worker`, got: {err:?}"
+    );
+    assert_eq!(peer.connections.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

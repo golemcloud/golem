@@ -59,6 +59,11 @@ async fn test_ts_tool_middleware_component_roles() {
             preinitialized_component(&ctx, role).is_file(),
             "optimized preset did not preinitialize the {role} component"
         );
+        let preinitialized = std::fs::read(preinitialized_component(&ctx, role)).unwrap();
+        assert!(
+            wasm_rquickjs::names::strip_core_names(&preinitialized).unwrap() == preinitialized,
+            "the preinitializeJs step left core name sections in the {role} component"
+        );
     }
 
     std::fs::remove_dir_all(ctx.cwd_path_join("golem-temp")).unwrap();

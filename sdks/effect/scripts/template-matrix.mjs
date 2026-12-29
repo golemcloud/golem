@@ -7,6 +7,7 @@ export const templateMatrix = [
     sdkEntry: "build/exports.mjs",
     cargoArtifact: "agent_guest.wasm",
     wasmFile: "agent_guest.wasm",
+    nameTableFile: "agent_guest.names.json",
     declarationFile: "exports.d.ts",
   },
   {
@@ -17,6 +18,7 @@ export const templateMatrix = [
     sdkEntry: "build/oplog-processor-exports.mjs",
     cargoArtifact: "oplog_processor_guest.wasm",
     wasmFile: "oplog_processor_guest.wasm",
+    nameTableFile: "oplog_processor_guest.names.json",
     declarationFile: "oplog-processor-exports.d.ts",
   },
 ]

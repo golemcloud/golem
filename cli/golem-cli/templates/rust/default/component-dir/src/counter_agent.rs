@@ -1,4 +1,5 @@
 use golem_rust::{agent_definition, agent_implementation, endpoint};
+use std::cell::Cell;
 
 #[agent_definition(mount = "/counters/{name}")]
 pub trait CounterAgent {
@@ -6,21 +7,21 @@ pub trait CounterAgent {
     fn new(name: String) -> Self;
 
     #[endpoint(post = "/increment")]
-    fn increment(&mut self) -> u32;
+    fn increment(&self) -> u32;
 
     #[endpoint(get = "/value")]
     fn value(&self) -> u32;
 
     #[endpoint(post = "/add")]
-    fn add(&mut self, by: u32) -> u32;
+    fn add(&self, by: u32) -> u32;
 
     #[endpoint(post = "/reset")]
-    fn reset(&mut self);
+    fn reset(&self);
 }
 
 struct CounterImpl {
     _name: String,
-    count: u32,
+    count: Cell<u32>,
 }
 
 #[agent_implementation]
@@ -28,25 +29,24 @@ impl CounterAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self {
             _name: name,
-            count: 0,
+            count: Cell::new(0),
         }
     }
 
-    fn increment(&mut self) -> u32 {
-        self.count += 1;
-        self.count
+    fn increment(&self) -> u32 {
+        self.add(1)
     }
 
     fn value(&self) -> u32 {
-        self.count
+        self.count.get()
     }
 
-    fn add(&mut self, by: u32) -> u32 {
-        self.count += by;
-        self.count
+    fn add(&self, by: u32) -> u32 {
+        self.count.set(self.count.get() + by);
+        self.count.get()
     }
 
-    fn reset(&mut self) {
-        self.count = 0;
+    fn reset(&self) {
+        self.count.set(0);
     }
 }

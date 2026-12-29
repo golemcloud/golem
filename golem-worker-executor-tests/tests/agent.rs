@@ -1042,7 +1042,9 @@ async fn a2a_handler_rejection(
         "the agent must keep serving messages after a rejection"
     );
 
-    // Lookup by the same key after a restart returns the recorded rejection.
+    // Lookup by the same key after a restart returns the recorded rejection. The reply arrives
+    // at the result, before the `AgentInvocationSettled` of the invocation.
+    crate::http::settled_oplog(&executor, &worker).await?;
     let before = executor.get_oplog_last_index(&worker).await?;
     executor = executor.restart(Teardown::Release).await?;
     let reply = executor
@@ -1997,13 +1999,7 @@ async fn fatal_control_stays_fatal(
             .invoke_and_await_agent(&component, &agent, "value", data_value!())
             .await
             .expect_err("a fatal control must reject a later invocation");
-        let expected = if !cold {
-            None
-        } else if matches!(agent_type, "ScalaMethodFailure" | "EffectMethodFailure") {
-            Some("golem:agent/guest@2.0.0#initialize")
-        } else {
-            Some(detail)
-        };
+        let expected = cold.then_some(detail);
         // Warm, the variant is the whole check; cold, the recorded failure must also name its
         // cause.
         assert_worker_error!(

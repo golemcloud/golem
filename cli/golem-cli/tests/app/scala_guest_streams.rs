@@ -61,7 +61,7 @@ async fn deployed_scala_streams_context() -> TestContext {
         #[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
         pub struct Bundle { pub optional: Option<AgentStream<Item>>, pub siblings: Vec<AgentStream<Item>> }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamProvider {
             fn new(name: String) -> Self;
             fn exchange(&self, input: AgentStream<Item>) -> AgentStream<Item>;
