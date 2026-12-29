@@ -794,8 +794,8 @@ async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
     #[tagged_as("gc_heap")] gc_heap: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    /// The initialization, one retain and one garbage allocation come before the image.
-    const BEFORE_IMAGE: u16 = 3;
+    /// The initialization, one retain and two garbage allocations come before the image.
+    const BEFORE_IMAGE: u16 = 4;
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
