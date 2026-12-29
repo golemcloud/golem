@@ -25,7 +25,8 @@
 
 use super::codec::Decline;
 use super::codec::{
-    HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage, apply_chain,
+    ENCODE_SLACK, HostState, ImageBase, ImageBinding, ImageMiss, MemoryDelta, PAGE, RuntimeImage,
+    apply_chain,
 };
 use super::memory::{InitialPlan, MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
@@ -125,7 +126,29 @@ impl PendingImage {
                 .sum(),
             ImageBase::Link { .. } => 0,
         };
-        Ok((held + base) as u64)
+        let handles = self.host_handles.capacity() * std::mem::size_of::<HandleInfo>();
+        Ok((held + base + handles) as u64)
+    }
+
+    /// Adds `bytes` to the grant before the caller copies that much into the image, and declines
+    /// when `acquire` gives no memory for them.
+    pub(crate) async fn reserve_more(
+        &mut self,
+        bytes: u64,
+        acquire: impl AsyncFnOnce(u64) -> Option<MemoryGrant>,
+    ) -> Result<(), Decline> {
+        let more = acquire(bytes).await.ok_or_else(|| {
+            Decline(format!(
+                "the executor has no memory for the {bytes} bytes that the image takes next"
+            ))
+        })?;
+        self.grant.merge(more);
+        Ok(())
+    }
+
+    /// Drops the host handles, once the caller recorded their resources.
+    pub(crate) fn recorded_host_handles(&mut self) {
+        self.host_handles = Vec::new();
     }
 
     /// Makes the grant hold the complete image, and its stored copies while it is written, by
@@ -267,6 +290,18 @@ impl AgentImages {
             ))
         })?;
         let captured = state::capture(store, instance).await?;
+        // The allowance of the bound covers the lists whose length the capture learns only from
+        // the copy, such as the handle tables; more than it must still be reserved.
+        let copied = captured.held_bytes() + candidate_lists;
+        if copied as u64 > grant.bytes() {
+            let missing = copied as u64 - grant.bytes();
+            let more = acquire(missing).await.ok_or_else(|| {
+                Decline(format!(
+                    "the executor has no memory for the {copied} bytes of the copied state"
+                ))
+            })?;
+            grant.merge(more);
+        }
         let link = self
             .last
             .as_ref()
@@ -286,7 +321,7 @@ impl AgentImages {
             let bytes = candidates
                 .as_ref()
                 .map_or(current.len(), |candidates| candidates.len() * PAGE);
-            page_bytes_bound += zstd::zstd_safe::compress_bound(bytes);
+            page_bytes_bound += zstd::zstd_safe::compress_bound(bytes) + ENCODE_SLACK;
             if link.is_none() {
                 base_bytes_bound += bytes;
             }

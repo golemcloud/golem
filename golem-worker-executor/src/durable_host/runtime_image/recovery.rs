@@ -238,7 +238,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     let started = Instant::now();
     let admission = admission(store.as_context().data().durable_ctx());
     // The grant of the chain is declared first, so it is released only after the chain is dropped.
-    let (_chain_grant, chain, read_parts) = {
+    let (_chain_grant, mut chain, read_parts) = {
         let (chain, read_parts, grant) =
             read_chain(store, index, &binding, &recorded, &admission).await?;
         (grant, chain, read_parts)
@@ -268,6 +268,18 @@ async fn restore_with<Ctx: WorkerCtx>(
             ))));
         }
     }
+    // A recreation decodes its record beside the payload. The resource it makes is then held in
+    // the resource table like any resource of the agent.
+    let record_bytes: u64 = last
+        .host_resources
+        .iter()
+        .map(|record| record.payload.len() as u64)
+        .sum();
+    let records_grant = admission.try_acquire(record_bytes).await.ok_or_else(|| {
+        RestoreFailure::Unavailable(format!(
+            "the executor has no memory for the {record_bytes} bytes of the host resource records"
+        ))
+    })?;
     let host_reps = recipes::recreate(
         store.as_context_mut().data_mut().durable_ctx_mut(),
         &recipes,
@@ -275,6 +287,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     )
     .await
     .map_err(RestoreFailure::Miss)?;
+    drop(records_grant);
     let recipes_time = started.elapsed();
 
     let budget = memory_budget(store, instance);
@@ -301,11 +314,16 @@ async fn restore_with<Ctx: WorkerCtx>(
             recipe.discard(ctx, info.rep);
         }
     }
-    restore_host_state(ctx, &last.host_state);
+    let images = chain.len();
+    // The chain is no longer needed, so its last image gives its host state to the context
+    // without a copy, inside the grant of the decoded chain.
+    let (_, last) = chain.pop().expect("a chain holds at least one image");
+    drop(chain);
+    restore_host_state(ctx, last.host_state);
     Ok(RestoreTimes {
         read,
         read_parts,
-        images: chain.len(),
+        images,
         recipes: recipes_time,
         decode: restored.decode,
         write: restored.write,
@@ -321,18 +339,25 @@ pub(crate) fn host_state<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> HostSta
     }
 }
 
+/// A bound of the bytes that [`host_state`] copies from `ctx`.
+pub(crate) fn host_state_bytes<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Result<u64, super::codec::Decline> {
+    super::codec::retry_policy_mutation_bytes(&ctx.state.runtime_retry_policy_mutations)
+        .map(|bytes| bytes as u64)
+        .map_err(|error| super::codec::Decline(error.to_string()))
+}
+
 /// Sets the agent-wide host state of `ctx` to the state of an image, which replaces what the
 /// core initializer set before the image.
-fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: &HostState) {
-    ctx.state
-        .runtime_retry_policy_mutations
-        .clone_from(&state.retry_policy_mutations);
+fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: HostState) {
+    ctx.state.runtime_retry_policy_mutations = state.retry_policy_mutations;
     ctx.state.forward_trace_context_headers = state.forward_trace_context_headers;
 }
 
-/// The copies of a payload that exist at once while it is downloaded and decoded: the
-/// downloaded bytes, the payload bytes and the decoded image.
-const READ_COPIES: u64 = 3;
+/// The copies of a payload that exist at once while it is downloaded: the downloaded bytes and
+/// the payload bytes. The decoded image is reserved by the bound its writer recorded.
+const READ_COPIES: u64 = 2;
 
 /// Reads the image record at `index` and the records it is based on, back to a full image, and
 /// decodes each image against the digest and the index of its own entry. It reserves executor
@@ -438,9 +463,22 @@ async fn read_chain<Ctx: WorkerCtx>(
 
     let started = Instant::now();
     let mut chain = Vec::with_capacity(entries.len());
-    for ((at, base, digest), bytes) in entries.into_iter().zip(payloads) {
-        let image =
-            RuntimeImage::from_bytes(&bytes, &digest, binding).map_err(RestoreFailure::Miss)?;
+    // Each payload records the bytes its decoded image holds, so they are reserved before any
+    // image is decoded.
+    let mut decoded = 0u64;
+    for ((_, _, digest), bytes) in entries.iter().zip(&payloads) {
+        decoded = decoded.saturating_add(
+            RuntimeImage::decoded_bound(bytes, digest).map_err(RestoreFailure::Miss)?,
+        );
+    }
+    let more = admission.try_acquire(decoded).await.ok_or_else(|| {
+        RestoreFailure::Unavailable(format!(
+            "the executor has no memory for the {decoded} bytes of the decoded image chain"
+        ))
+    })?;
+    grant.merge(more);
+    for ((at, base, _), bytes) in entries.into_iter().zip(payloads) {
+        let image = RuntimeImage::decode(&bytes, binding).map_err(RestoreFailure::Miss)?;
         if image.base != image_base(&base) {
             return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the image at {at} has another base than its entry records"

@@ -77,6 +77,16 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
     }
 }
 
+/// Checks and decodes `bytes` as a start that restores them does.
+fn from_bytes(
+    bytes: &[u8],
+    digest: &Hash,
+    expected: &ImageBinding,
+) -> Result<RuntimeImage, ImageMiss> {
+    RuntimeImage::decoded_bound(bytes, digest)?;
+    RuntimeImage::decode(bytes, expected)
+}
+
 fn link(base: u64) -> ImageBase {
     ImageBase::Link {
         base: OplogIndex::from_u64(base),
@@ -428,10 +438,7 @@ fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
     let stored = populated();
     let bytes = stored.to_bytes().unwrap();
     let digest = RuntimeImage::digest(&bytes);
-    assert_eq!(
-        RuntimeImage::from_bytes(&bytes, &digest, &binding()).unwrap(),
-        stored
-    );
+    assert_eq!(from_bytes(&bytes, &digest, &binding()).unwrap(), stored);
 
     let others = [
         ImageBinding {
@@ -458,7 +465,7 @@ fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
     for other in others {
         assert!(
             matches!(
-                RuntimeImage::from_bytes(&bytes, &digest, &other),
+                from_bytes(&bytes, &digest, &other),
                 Err(ImageMiss::Binding { .. })
             ),
             "{other:?}"
@@ -468,20 +475,20 @@ fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
     let mut flipped = bytes.clone();
     *flipped.last_mut().unwrap() ^= 1;
     assert_eq!(
-        RuntimeImage::from_bytes(&flipped, &digest, &binding()),
+        from_bytes(&flipped, &digest, &binding()),
         Err(ImageMiss::Digest)
     );
 
     let half = &bytes[..bytes.len() / 2];
     assert!(matches!(
-        RuntimeImage::from_bytes(half, &RuntimeImage::digest(half), &binding()),
+        from_bytes(half, &RuntimeImage::digest(half), &binding()),
         Err(ImageMiss::Decode(_))
     ));
 
     let mut trailing = bytes.clone();
     trailing.push(255);
     assert!(matches!(
-        RuntimeImage::from_bytes(&trailing, &RuntimeImage::digest(&trailing), &binding()),
+        from_bytes(&trailing, &RuntimeImage::digest(&trailing), &binding()),
         Err(ImageMiss::Decode(_))
     ));
 }
@@ -493,8 +500,7 @@ fn a_link_carries_the_whole_host_state_and_keeps_removed_policies() {
         ..image(link(3), vec![])
     };
     let bytes = stored.to_bytes().unwrap();
-    let decoded =
-        RuntimeImage::from_bytes(&bytes, &RuntimeImage::digest(&bytes), &binding()).unwrap();
+    let decoded = from_bytes(&bytes, &RuntimeImage::digest(&bytes), &binding()).unwrap();
     assert_eq!(
         decoded
             .host_state
@@ -563,4 +569,67 @@ fn a_corrupt_delta_is_a_miss_before_anything_is_allocated() {
     );
     assert!(matches!(result, Err(ImageMiss::Shape(_))));
     assert_eq!(fresh_calls.get(), 0);
+}
+
+/// Bytes that zstd cannot compress: a xorshift sequence.
+fn incompressible(len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+fn an_incompressible_delta_stays_within_the_buffer_that_its_capture_reserves() {
+    // 33 pages: just over a power of two, where a growing buffer would double to 64 pages.
+    let pages = 33;
+    let base = vec![0u8; pages * PAGE];
+    let current = incompressible(pages * PAGE);
+    let delta = encode(0, 0, &base, &current);
+    assert_eq!(delta.pages.len(), pages);
+    assert!(delta.xored.len() > pages * PAGE);
+    assert_eq!(delta.xored.capacity(), delta.xored.len());
+    assert!(delta.xored.len() <= zstd::zstd_safe::compress_bound(pages * PAGE) + ENCODE_SLACK);
+    assert_eq!(applied(&delta, &base).unwrap(), current);
+}
+
+#[test]
+fn the_bytes_of_an_image_record_what_its_decoded_image_holds() {
+    // Null entries take one byte each in the bytes and a whole entry in memory.
+    let mut stored = image(ImageBase::Full, vec![]);
+    stored.tables = vec![TableImage {
+        instance: 0,
+        index: 0,
+        entries: vec![None; 16384],
+    }];
+    stored.host_state = changed_host_state();
+    let bytes = stored.to_bytes().unwrap();
+    assert_eq!(bytes.len(), stored.serialized_len().unwrap());
+    assert!(bytes.len() < 16384 * std::mem::size_of::<Option<FuncRef>>() / 4);
+    let digest = RuntimeImage::digest(&bytes);
+    let bound = RuntimeImage::decoded_bound(&bytes, &digest).unwrap();
+    let decoded = RuntimeImage::decode(&bytes, &binding()).unwrap();
+    assert_eq!(decoded, stored);
+    assert!(bound >= decoded.held_bytes().unwrap() as u64);
+    assert!(bound >= (16384 * std::mem::size_of::<Option<FuncRef>>()) as u64);
+}
+
+#[test]
+fn a_retry_policy_node_fits_the_bound_of_the_host_state() {
+    use golem_common::model::retry_policy::PredicateValue;
+    // A named policy sits inline in its map entry, which the bound counts by its size; the
+    // nodes of its predicate and policy trees are the allocations.
+    for node in [
+        std::mem::size_of::<Predicate>(),
+        std::mem::size_of::<RetryPolicy>(),
+        std::mem::size_of::<PredicateValue>(),
+    ] {
+        // An allocation of a node adds at most 16 bytes of allocator overhead.
+        assert!(node + 16 <= POLICY_NODE_BYTES, "a node of {node} bytes");
+    }
 }

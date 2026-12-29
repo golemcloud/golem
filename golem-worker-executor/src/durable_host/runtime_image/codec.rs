@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -50,6 +50,40 @@ pub const MAX_MEMORY_BYTES: u64 = 1 << 32;
 pub const MAX_CHAIN_LEN: usize = 256;
 
 const ZSTD_LEVEL: i32 = 1;
+
+/// The bytes that the encoder of a memory may write beyond `zstd::zstd_safe::compress_bound` of
+/// its input: the frame header and the epilogue of a streamed frame.
+pub const ENCODE_SLACK: usize = 1024;
+
+/// The most bytes that one node of a retry policy tree, with its allocation, holds in memory.
+/// Each node takes at least one byte of its serialized form, so a policy holds at most this many
+/// bytes per serialized byte.
+const POLICY_NODE_BYTES: usize = 128;
+
+/// The bytes that one entry of a `BTreeMap` holds beside its key and value.
+const MAP_ENTRY_BYTES: usize = 64;
+
+/// A bound of the bytes that `mutations`, the retry policy overlay of an agent, holds in memory.
+pub fn retry_policy_mutation_bytes(
+    mutations: &BTreeMap<String, Option<NamedRetryPolicy>>,
+) -> Result<usize, EncodeError> {
+    let mut bytes = 0;
+    for (name, policy) in mutations {
+        let tree = match policy {
+            Some(policy) => {
+                desert_rust::serialized_size(policy)
+                    .map_err(|error| EncodeError(error.to_string()))?
+                    * POLICY_NODE_BYTES
+            }
+            None => 0,
+        };
+        bytes += MAP_ENTRY_BYTES
+            + std::mem::size_of::<(String, Option<NamedRetryPolicy>)>()
+            + name.capacity()
+            + tree;
+    }
+    Ok(bytes)
+}
 
 /// What an image may restore into. The oplog index of the image is not part of it: the image is
 /// written before its `Snapshot` entry gets an index, and a restore takes the index from the
@@ -191,8 +225,11 @@ impl MemoryDelta {
                 .collect(),
         };
         let encode_error = |error: std::io::Error| EncodeError(error.to_string());
-        let mut encoder =
-            zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).map_err(encode_error)?;
+        // The output buffer holds the most that zstd writes, so it never grows past what the
+        // capture reserved for it.
+        let output =
+            Vec::with_capacity(zstd::zstd_safe::compress_bound(pages.len() * PAGE) + ENCODE_SLACK);
+        let mut encoder = zstd::stream::Encoder::new(output, ZSTD_LEVEL).map_err(encode_error)?;
         encoder
             .set_pledged_src_size(Some((pages.len() * PAGE) as u64))
             .map_err(encode_error)?;
@@ -208,7 +245,8 @@ impl MemoryDelta {
             }
             encoder.write_all(&xored).map_err(encode_error)?;
         }
-        let xored = encoder.finish().map_err(encode_error)?;
+        let mut xored = encoder.finish().map_err(encode_error)?;
+        xored.shrink_to_fit();
         Ok(MemoryDelta {
             instance,
             index,
@@ -441,19 +479,23 @@ pub struct RuntimeImage {
 }
 
 impl RuntimeImage {
-    /// The bytes of the image, in a buffer of exactly their length.
+    /// The bytes of the image, in a buffer of exactly their length: [`Self::held_bytes`] as a
+    /// little-endian `u64`, which a reader reserves before it decodes the rest, and the image.
     pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        desert_rust::serialize_to_byte_vec_exact(self)
-            .map_err(|error| EncodeError(error.to_string()))
+        let held = self.held_bytes()? as u64;
+        let mut bytes = Vec::with_capacity(self.serialized_len()?);
+        bytes.extend_from_slice(&held.to_le_bytes());
+        desert_rust::serialize(self, bytes).map_err(|error| EncodeError(error.to_string()))
     }
 
     /// The length of [`Self::to_bytes`], counted without writing the bytes.
     pub fn serialized_len(&self) -> Result<usize, EncodeError> {
-        desert_rust::serialized_size(self).map_err(|error| EncodeError(error.to_string()))
+        Ok(8 + desert_rust::serialized_size(self)
+            .map_err(|error| EncodeError(error.to_string()))?)
     }
 
     /// The bytes that the buffers of the image hold, by their capacity. The host state is counted
-    /// as twice its serialized length, which bounds its maps and strings.
+    /// by [`retry_policy_mutation_bytes`].
     pub fn held_bytes(&self) -> Result<usize, EncodeError> {
         use std::mem::size_of;
         let capacity = |len: usize, element: usize| len * element;
@@ -487,8 +529,7 @@ impl RuntimeImage {
             .iter()
             .map(|record| record.recipe.capacity() + record.payload.capacity())
             .sum();
-        let host_state = 2 * desert_rust::serialized_size(&self.host_state)
-            .map_err(|error| EncodeError(error.to_string()))?;
+        let host_state = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
             + capacity(self.globals.capacity(), size_of::<GlobalImage>())
@@ -515,16 +556,24 @@ impl RuntimeImage {
         Hash::new(blake3::hash(bytes))
     }
 
-    /// Decodes an image whose bytes must have `digest`, as recorded in the oplog entry, and
-    /// checks that it is bound to `expected`.
-    pub fn from_bytes(
-        bytes: &[u8],
-        digest: &Hash,
-        expected: &ImageBinding,
-    ) -> Result<RuntimeImage, ImageMiss> {
+    /// Checks that `bytes` have `digest`, as recorded in the oplog entry, and returns the bytes
+    /// that their image holds once [`Self::decode`] decodes it, as its writer recorded them.
+    pub fn decoded_bound(bytes: &[u8], digest: &Hash) -> Result<u64, ImageMiss> {
         if &Self::digest(bytes) != digest {
             return Err(ImageMiss::Digest);
         }
+        let prefix = bytes
+            .first_chunk::<8>()
+            .ok_or_else(|| ImageMiss::Decode("the image has no length prefix".to_string()))?;
+        Ok(u64::from_le_bytes(*prefix))
+    }
+
+    /// Decodes the image of `bytes`, whose digest [`Self::decoded_bound`] checked, and checks
+    /// that it is bound to `expected`.
+    pub fn decode(bytes: &[u8], expected: &ImageBinding) -> Result<RuntimeImage, ImageMiss> {
+        let bytes = bytes
+            .get(8..)
+            .ok_or_else(|| ImageMiss::Decode("the image has no length prefix".to_string()))?;
         let mut context = DeserializationContext::new(bytes, Options::default());
         let image = RuntimeImage::deserialize(&mut context)
             .map_err(|error| ImageMiss::Decode(error.to_string()))?;

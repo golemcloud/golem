@@ -50,26 +50,69 @@ pub struct StateImage<'a> {
     pub handles: &'a [InstanceHandles],
 }
 
-/// An allowance for the parts of a capture that neither the GC heap nor the tables bound: the
-/// globals, the dropped segments, the handle tables, and the function and type lists of the GC
-/// heap, which hold one entry for each distinct function or type that the heap refers to.
+/// An allowance for the parts of a capture whose length only the copy tells: the dropped
+/// segments, the handle tables, and the function and type lists of the GC heap, which hold one
+/// entry for each distinct function or type that the heap refers to. A capture reserves what the
+/// copy holds beyond the bound before it allocates anything else.
 const STATE_ALLOWANCE: usize = 4 << 20;
 
 /// A bound of the executor memory that [`capture`] copies from `instance`, read before the copy:
-/// the GC heap, which is at most `gc_heap_capacity` bytes, the entries of every table, and
-/// [`STATE_ALLOWANCE`] for the rest.
+/// the GC heap, which is at most `gc_heap_capacity` bytes, the entries of every table, the
+/// globals, and [`STATE_ALLOWANCE`] for the rest.
 pub fn copy_bound<T: Send>(
     store: &mut StoreContextMut<'_, T>,
     instance: &Instance,
     gc_heap_capacity: usize,
 ) -> usize {
     let mut table_entries = 0;
+    let mut globals = 0;
     for core in instance.snapshot_core_instances(&mut *store) {
         for (_, table) in core.snapshot_tables(&mut *store) {
             table_entries += table.size(&*store) as usize;
         }
+        globals += core.snapshot_globals(&mut *store).len();
     }
-    gc_heap_capacity + table_entries * std::mem::size_of::<Option<FuncRef>>() + STATE_ALLOWANCE
+    gc_heap_capacity
+        + table_entries * std::mem::size_of::<Option<FuncRef>>()
+        + globals * std::mem::size_of::<GlobalImage>()
+        + STATE_ALLOWANCE
+}
+
+impl CapturedState {
+    /// The bytes that the copied state holds, by the capacity of its buffers.
+    pub fn held_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let tables: usize = self
+            .tables
+            .iter()
+            .map(|table| table.entries.capacity() * size_of::<Option<FuncRef>>())
+            .sum();
+        let dropped: usize = self
+            .dropped_segments
+            .iter()
+            .map(|dropped| (dropped.data.capacity() + dropped.elements.capacity()) * 4)
+            .sum();
+        let gc_heap = self.gc_heap.as_ref().map_or(0, |heap| {
+            heap.bytes.capacity()
+                + heap.func_refs.capacity() * size_of::<Option<FuncRef>>()
+                + heap.types.capacity() * size_of::<(u32, TypeKey)>()
+        });
+        let handles: usize = self
+            .handles
+            .iter()
+            .map(|handles| handles.slots.capacity() * size_of::<HandleSlot>())
+            .sum();
+        self.memories.capacity() * size_of::<(u32, u32, Memory)>()
+            + self.globals.capacity() * size_of::<GlobalImage>()
+            + tables
+            + self.tables.capacity() * size_of::<TableImage>()
+            + dropped
+            + self.dropped_segments.capacity() * size_of::<DroppedSegments>()
+            + gc_heap
+            + handles
+            + self.handles.capacity() * size_of::<InstanceHandles>()
+            + self.host_handles.capacity() * size_of::<HandleInfo>()
+    }
 }
 
 /// Captures the state of `instance`, which must be idle. The GC heap is imaged as it is, dead

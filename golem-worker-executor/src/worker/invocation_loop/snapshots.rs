@@ -598,14 +598,22 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 &recipes,
                 &pending.host_handles,
             )?;
-            pending.image.host_state = recovery::host_state(store.data().durable_ctx());
+            pending.recorded_host_handles();
             Ok(pending)
         });
         let result = match result {
-            Ok(mut pending) => pending
-                .reserve_write(async |bytes| admission.try_acquire(bytes).await)
-                .await
-                .map(|()| pending),
+            Ok(mut pending) => async {
+                let bytes = recovery::host_state_bytes(store.data().durable_ctx())?;
+                pending
+                    .reserve_more(bytes, async |bytes| admission.try_acquire(bytes).await)
+                    .await?;
+                pending.image.host_state = recovery::host_state(store.data().durable_ctx());
+                pending
+                    .reserve_write(async |bytes| admission.try_acquire(bytes).await)
+                    .await
+            }
+            .await
+            .map(|()| pending),
             Err(decline) => Err(decline),
         };
         match result {

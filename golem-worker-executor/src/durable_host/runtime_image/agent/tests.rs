@@ -498,7 +498,27 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
         .sum();
     assert!(heap.bytes.len() >= 262144);
     assert_eq!(tables, 4096 * std::mem::size_of::<Option<FuncRef>>());
-    assert!(requested[0] >= (heap.bytes.capacity() + tables) as u64);
+    // An agent without a heap or tables, whose memory has as many pages, reserves less by at
+    // least the heap and the table entries.
+    let empty_component = Component::new(&engine, GUEST).unwrap();
+    let mut empty = Agent::start(&engine, &empty_component).await;
+    let empty_images = empty.images();
+    let mut empty_requested = Vec::new();
+    empty_images
+        .capture(
+            &mut empty.store.as_context_mut(),
+            &empty.instance,
+            binding(),
+            2,
+            0,
+            |bytes| {
+                empty_requested.push(bytes);
+                std::future::ready(Some(MemoryGrant::inert(bytes)))
+            },
+        )
+        .await
+        .unwrap();
+    assert!(requested[0] >= empty_requested[0] + (heap.bytes.capacity() + tables) as u64);
     // Admission that cannot hold the heap declines the capture at the first reservation, which
     // comes before the state is copied.
     let heap_len = heap.bytes.len() as u64;

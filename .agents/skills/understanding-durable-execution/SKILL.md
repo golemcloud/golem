@@ -4051,11 +4051,15 @@ it is allocated. Instance creation plans the kept bases with one pagemap read
 state copy (the store's GC heap capacity, the table entries and a fixed allowance,
 `state::copy_bound`) before it copies the state, then a bound of the encoded pages and of the pages
 a full image adds to the bases before it encodes, and shrinks to what the image holds
-(`RuntimeImage::held_bytes`). After the host resources and host state are added,
-`PendingImage::reserve_write` reserves the exact serialized size twice: the bytes and the payload,
+(`RuntimeImage::held_bytes`); the encoder writes into a buffer of `compress_bound` plus
+`ENCODE_SLACK`, so it never grows. After the host resources are recorded the host handles are
+dropped, the copy of the retry policy overlay is reserved before it is cloned
+(`recovery::host_state_bytes`), and `PendingImage::reserve_write` reserves the exact serialized size twice: the bytes and the payload,
 then the payload and the payload store's copy, because `entry` drops the bytes before the upload.
-A restore reserves the payloads before it downloads them, keeps a grant of the decoded chain until
-it drops the chain, and reserves the decoded pages and the copy of the GC heap that it hands to
+The image bytes start with the bytes that the decoded image holds, as a little-endian `u64`
+(`RuntimeImage::decoded_bound`). A restore reserves the payloads before it downloads them and those
+decoded bounds before it decodes them, keeps a grant of the decoded chain until it drops the chain,
+reserves the host resource records while the recipes recreate them, and reserves the decoded pages and the copy of the GC heap that it hands to
 Wasmtime (`restore_bytes`). Grants shrink to what stays kept (`AgentImages::settle_retained`). Without memory, the start keeps no bases and takes no
 images, a capture declines, and a restore makes the image unavailable for this start. A full image becomes the base of the next links
 only after its record commits; the base then copies the image's changed pages. A start that selects an
