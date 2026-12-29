@@ -285,6 +285,7 @@ impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest 
         Ok(Self {
             requester: super::extract_caller(&request.caller)?,
             decided_invocation: request.invocation_key.map(|key| InvocationId(key.into())),
+            decided_writable: request.slot_writable,
             session: request.session,
             route_scope: request.route_scope,
             slot: request.slot,

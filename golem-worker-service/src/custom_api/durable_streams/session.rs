@@ -399,30 +399,25 @@ impl DurableStreamsHandler {
         slot: Option<String>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
         let mut invocation_key = None;
+        let mut slot_writable = None;
         if let Some(slot) = slot.as_deref() {
-            let Some(declared_slot) = declared_slot(behaviour, slot)? else {
-                return Ok(response(StatusCode::NOT_FOUND));
-            };
+            // A queued session has no slots yet, so the direction that decides the needed grant
+            // is unknown.
             let Some(resolved) = self
                 .read_slot(route, agent_id, &session, slot, Vec::new(), 0, 0)
                 .await?
+                .filter(|resolved| !resolved.queued)
             else {
                 return Ok(response(StatusCode::NOT_FOUND));
             };
             if let Some(denied) = self
-                .decide_slot_delete(
-                    request,
-                    route,
-                    behaviour,
-                    agent_id,
-                    &resolved,
-                    declared_slot.direction,
-                )
+                .decide_slot_delete(request, route, behaviour, agent_id, &resolved)
                 .await?
             {
                 return Ok(denied);
             }
             invocation_key = resolved.invocation_key;
+            slot_writable = Some(resolved.writable);
         }
         let result = self
             .worker_service
@@ -439,6 +434,7 @@ impl DurableStreamsHandler {
                         expected_method: route_method(route).to_owned(),
                         caller: Some(caller_from_request(request)?.into()),
                         invocation_key,
+                        slot_writable,
                     }),
                     ..Default::default()
                 },

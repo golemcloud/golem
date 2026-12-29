@@ -66,7 +66,7 @@ impl DurableStreamsHandler {
         let mut metadata = self
             .read_slot(route, agent_id, session, slot, Vec::new(), 0, 0)
             .await?;
-        if metadata.is_none() && !allow_create {
+        if metadata.is_none() && !(allow_create && declared_slot.writable()) {
             return Ok(response(StatusCode::NOT_FOUND));
         }
         if metadata.as_ref().is_some_and(|m| m.tombstoned) {
@@ -145,11 +145,18 @@ impl DurableStreamsHandler {
                         ),
                     ));
                 }
-                if let Err(denied) = self
+                let sets_expiry = expiry_policy.is_some();
+                match self
                     .create(request, route, behaviour, target, session, expiry_policy)
                     .await?
                 {
-                    return Ok(denied);
+                    // Another request created the session after the reads above.
+                    Ok(created) if created.replayed && sets_expiry => {
+                        request.accepted_invocation = None;
+                        return Ok(response(StatusCode::BAD_REQUEST));
+                    }
+                    Ok(_) => {}
+                    Err(denied) => return Ok(denied),
                 }
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,

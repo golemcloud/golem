@@ -2016,12 +2016,10 @@ async fn an_expired_session_looks_unknown_and_its_id_is_not_reused(
         (expired.stream("output"), unknown.stream("output")),
     ] {
         let actual = append_json(agent, &expired_path, serde_json::json!("x"), false).await?;
+        let actual = observable(actual).await?;
         let reference = append_json(agent, &unknown_path, serde_json::json!("x"), false).await?;
-        assert_eq!(
-            observable(actual).await?,
-            observable(reference).await?,
-            "POST {expired_path}"
-        );
+        assert_eq!(actual.0, StatusCode::NOT_FOUND, "POST {expired_path}");
+        assert_eq!(actual, observable(reference).await?, "POST {expired_path}");
     }
 
     assert_creating_requests_find_expired_id(agent, &expired).await?;
@@ -2033,6 +2031,43 @@ async fn an_expired_session_looks_unknown_and_its_id_is_not_reused(
         StatusCode::NOT_FOUND
     );
     Ok(())
+}
+
+/// An exact retry of a creation with an absolute deadline has a past deadline once the session
+/// expired. The past deadline is refused first, so it hides that the ID was used.
+#[test]
+#[timeout("120s")]
+async fn a_past_deadline_is_refused_before_the_expired_session_id(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let stream = StreamSession::new("echo");
+    let manifest = stream.manifest();
+    let deadline = (jiff::Timestamp::now() + EXPIRING_SESSION_TTL).to_string();
+    let put = || {
+        agent
+            .put(&manifest)
+            .header("stream-expires-at", deadline.as_str())
+            .send()
+    };
+    assert_eq!(put().await?.status(), StatusCode::CREATED);
+    let path = manifest.as_str();
+    poll_until(
+        CLOSE_DEADLINE,
+        POLL_INTERVAL,
+        "the session to expire",
+        || async move {
+            let status = agent.head(path).send().await?.status();
+            Ok(if status == StatusCode::NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("HEAD returned {status}"))
+            })
+        },
+    )
+    .await?;
+
+    assert_eq!(put().await?.status(), StatusCode::BAD_REQUEST);
+    assert_creating_requests_find_expired_id(agent, &stream).await
 }
 
 /// Asserts that each request that creates the session `stream` answers
@@ -2068,8 +2103,8 @@ async fn assert_creating_requests_find_expired_id(
     Ok(())
 }
 
-/// Expiry interrupts an open stream: a live read that waits for data ends as cancelled, not as a
-/// clean end.
+/// Expiry interrupts an open stream: a long-poll that waits for data and an SSE response that
+/// already sent its headers both end as cancelled, not as a clean end.
 #[test]
 #[timeout("120s")]
 async fn expiry_ends_an_open_live_read_as_cancelled(
@@ -2097,6 +2132,14 @@ async fn expiry_ends_an_open_live_read_as_cancelled(
     .await??;
     assert_eq!(first.value, serde_json::json!(["cancel-0"]));
 
+    // The recorded first item answers at once, so the headers precede the expiry.
+    let sse = agent
+        .get(&format!("{output}&offset=-1&live=sse"))
+        .send()
+        .await?;
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert!(!sse.headers().contains_key("stream-cancelled"));
+
     let live = agent
         .get(&format!(
             "{output}&offset={}&live=long-poll",
@@ -2107,6 +2150,15 @@ async fn expiry_ends_an_open_live_read_as_cancelled(
     assert_eq!(live.status(), StatusCode::NO_CONTENT);
     assert_eq!(header(live.headers(), "stream-closed"), "true");
     assert_eq!(header(live.headers(), "stream-cancelled"), "true");
+    let events = within(CLOSE_DEADLINE, "the SSE response to end", sse.text()).await??;
+    let last_control = events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: {"))
+        .next_back()
+        .unwrap_or_else(|| panic!("no control event in {events}"));
+    let last_control: Value = serde_json::from_str(&format!("{{{last_control}"))?;
+    assert_eq!(last_control["streamClosed"], true, "{events}");
+    assert_eq!(last_control["streamCancelled"], true, "{events}");
     assert_eq!(
         agent.head(&output).send().await?.status(),
         StatusCode::NOT_FOUND

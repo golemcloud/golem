@@ -98,7 +98,7 @@ Slot `PUT` and input `POST` can create a missing session only when every non-str
 | `live=sse` | Stream data and control events as `text/event-stream`. Byte data events are base64 and report `Stream-SSE-Data-Encoding: base64`. |
 | `cursor` | An opaque long-poll collapsing cursor returned in `Stream-Cursor`; it is independent of the stream offset. |
 
-Offsets are opaque `StreamOffsetV1` values. Their hexadecimal representation is a transport token, not an integer or item count. Store and echo it exactly. A read returns `Stream-Next-Offset`, `Stream-Up-To-Date`, and terminal metadata as applicable. JSON catch-up and long-poll bodies are arrays; byte bodies are exact bytes. SSE control events carry `streamNextOffset`, `upToDate`, and either `streamClosed: true` or a string `streamCursor`.
+Offsets are opaque `StreamOffsetV1` values. Their hexadecimal representation is a transport token, not an integer or item count. Store and echo it exactly. A read returns `Stream-Next-Offset`, `Stream-Up-To-Date`, and terminal metadata as applicable. JSON catch-up and long-poll bodies are arrays; byte bodies are exact bytes. SSE control events carry `streamNextOffset`, `upToDate`, and either `streamClosed: true` or a string `streamCursor`. The last control event of a cancelled stream also carries `streamCancelled: true`.
 
 `HEAD` returns the same committed stream metadata without a body. Closed pages can use `ETag` and conditional `GET`; other responses are normally `Cache-Control: no-store`.
 
@@ -175,11 +175,13 @@ Creation `PUT`, lazy slot `PUT`, lazy input `POST`, and fork creation support on
 - `Stream-TTL: <seconds>` is a sliding idle timeout in whole seconds.
 - `Stream-Expires-At: <RFC3339 timestamp>` is an absolute future deadline.
 
-The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. An input `POST` on an existing session with either header returns `400`, so omit the header when you retry a creating `POST`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and actor output do not refresh it.
+The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. An input `POST` on an existing session with either header returns `400`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and actor output do not refresh it.
 
-Expiry cooperatively cancels open streams and retires the whole URL family: every later request returns `404`, as for an unknown session. A live read that is open at that moment ends with `Stream-Cancelled: true`. The invocation keeps running, and its outcome stays readable by invocation ID.
+When expiry matters, create the session with a Session `PUT` that carries the policy, then append without the expiry header. You can repeat that `PUT` safely after a lost response. If a creating `POST` with an expiry header gets no response, do not repeat it without the header: when the first request never arrived, the retry creates a session that does not expire. Omit the header only once you know that the session exists.
 
-The session ID stays bound to its expired invocation, also after the actor recovers. A creating request with that ID returns `409` with an `application/problem+json` body whose `error` is `idempotency-key-expired`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
+Expiry cooperatively cancels open streams and retires the whole URL family: every later request returns `404`, as for an unknown session. A long-poll that is open at that moment ends with `Stream-Cancelled: true`, and an open SSE response ends with a control event that carries `streamCancelled: true`. An invocation that has started keeps running; one that is still queued is cancelled and never starts. The outcome stays readable by invocation ID.
+
+The session ID stays bound to its expired invocation, also after the actor recovers. A creating request with that ID returns `409` with an `application/problem+json` body whose `error` is `idempotency-key-expired`. A past `Stream-Expires-At` is refused first: when you repeat a creating request after its own deadline, it returns `400`, not `409`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
 
 ## Open sessions and retained history
 
@@ -208,7 +210,7 @@ The deployment-specific OpenAPI document is authoritative for the concrete slots
 | Slot `DELETE` | Tombstone `204` | Unknown `404`; disabled `405`; already deleted `410`; `503` | `Allow`, `Retry-After` when applicable |
 | Fork slot `PUT` | Created `201`; identical retry `200` | Invalid source/cut `400`; read-only initial data `403`; unknown `404`; conflict/deleted source/session limit `409`; copy/body limit `413`; rate `429`; `503` | Fork source/offset/sub-offset, optional initial body/close and expiry; response `Location` and metadata |
 
-Common response metadata is `Stream-Next-Offset`, `Stream-Closed`, `Stream-Cancelled`, `Stream-Up-To-Date`, `Cache-Control`, and `ETag`. `Stream-Cancelled: true` distinguishes cooperative cancellation from normal EOF; buffered history may still be returned first. An already-terminal stream keeps its original terminal state.
+Common response metadata is `Stream-Next-Offset`, `Stream-Closed`, `Stream-Cancelled`, `Stream-Up-To-Date`, `Cache-Control`, and `ETag`. `Stream-Cancelled: true`, or `streamCancelled: true` in the last SSE control event, distinguishes cooperative cancellation from normal EOF; buffered history may still be returned first. An already-terminal stream keeps its original terminal state.
 
 Producer outcomes use `Producer-Epoch` and `Producer-Seq`. A stale epoch is `403` with the current `Producer-Epoch`; a sequence gap is `409` with `Producer-Expected-Seq` and `Producer-Received-Seq`. Body and schema errors may use `application/problem+json`, but callers must accept bodyless errors too. Disabled operations return `405` with an exact `Allow`; overload returns `429` or `503` with `Retry-After`.
 

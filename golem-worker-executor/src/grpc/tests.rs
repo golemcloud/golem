@@ -157,6 +157,7 @@ mod caller_decoding {
             route_scope: "scope".to_string(),
             caller: caller.map(Into::into),
             invocation_key: None,
+            slot_writable: None,
         };
         let Err(error) = ExportStreamControlRequest::try_from(control(None)) else {
             panic!("a route session delete without a caller was accepted");

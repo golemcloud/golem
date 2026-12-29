@@ -23,7 +23,7 @@ use golem_common::model::authority::{
 };
 use golem_common::model::durable_stream::StreamId;
 use golem_common::model::{AgentFingerprint, AgentId, InvocationId};
-use golem_service_base::custom_api::{CallAgentBehaviour, DurableStreamSlotDirection};
+use golem_service_base::custom_api::CallAgentBehaviour;
 use golem_service_base::model::auth::denial::{DenialRenderer, UnknownId};
 use http::{HeaderValue, StatusCode};
 
@@ -123,7 +123,8 @@ impl DurableStreamsHandler {
 
     /// Decides whether the route caller may delete a slot of the session that `resolved`
     /// describes. Deleting an input slot ends the invocation's input, so it needs `send`.
-    /// Deleting an output slot needs `cancel`. Returns the answer of a denial.
+    /// Deleting an output slot needs `cancel`. The direction is the one in the invocation's pinned
+    /// schema, because the delete acts on that slot. Returns the answer of a denial.
     pub(super) async fn decide_slot_delete(
         &self,
         request: &RichRequest,
@@ -131,13 +132,13 @@ impl DurableStreamsHandler {
         behaviour: &CallAgentBehaviour,
         agent_id: &AgentId,
         resolved: &ReadStreamSlotSuccess,
-        direction: DurableStreamSlotDirection,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         let invocation = invocation_target(route, behaviour, agent_id, resolved)?;
         let designated = invocation_designated(agent_id, &invocation);
-        let operation = match direction {
-            DurableStreamSlotDirection::Input => CatalogOperation::SendInvocationInput,
-            DurableStreamSlotDirection::Output => CatalogOperation::CancelInvocation,
+        let operation = if resolved.writable {
+            CatalogOperation::SendInvocationInput
+        } else {
+            CatalogOperation::CancelInvocation
         };
         self.decide(
             request,

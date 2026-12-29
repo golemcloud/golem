@@ -801,7 +801,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -1558,7 +1558,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -1887,32 +1887,6 @@
             "style": "simple"
           },
           {
-            "description": "Header parameter: Stream-TTL",
-            "explode": false,
-            "in": "header",
-            "name": "Stream-TTL",
-            "required": false,
-            "schema": {
-              "description": "Sliding idle timeout in whole seconds. Mutually exclusive with Stream-Expires-At.",
-              "pattern": "^(0|[1-9][0-9]*)$",
-              "type": "string"
-            },
-            "style": "simple"
-          },
-          {
-            "description": "Header parameter: Stream-Expires-At",
-            "explode": false,
-            "in": "header",
-            "name": "Stream-Expires-At",
-            "required": false,
-            "schema": {
-              "description": "Future absolute session expiry. Mutually exclusive with Stream-TTL.",
-              "format": "date-time",
-              "type": "string"
-            },
-            "style": "simple"
-          },
-          {
             "description": "Supply all three Producer-* headers together or omit all. Retry with the same tuple after a lost response.",
             "explode": false,
             "in": "header",
@@ -2087,7 +2061,7 @@
                 }
               }
             },
-            "description": "Invalid body or producer headers, or an expiry header on an existing session. Error responses may be bodyless."
+            "description": "Invalid body or producer headers. Error responses may be bodyless."
           },
           "403": {
             "description": "Producer epoch fenced",
@@ -2113,14 +2087,7 @@
             "description": "Session or slot not found. Error responses may be bodyless."
           },
           "409": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
-                }
-              }
-            },
-            "description": "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body.",
+            "description": "Closed stream, content type mismatch or producer sequence gap",
             "headers": {
               "Producer-Expected-Seq": {
                 "description": "Producer outcome; present when applicable",
@@ -3008,7 +2975,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -3750,7 +3717,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",

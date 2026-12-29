@@ -2414,10 +2414,11 @@ async fn expiry_after_start_cancels_session_streams(
 }
 
 /// A slot delete decided on another invocation, as when the agent was re-created after the
-/// decision, changes nothing. One decided on the session's invocation tombstones the slot once.
+/// decision, or on the other slot direction changes nothing. One decided on the session's
+/// invocation and the slot's direction tombstones the slot once.
 #[test]
 #[timeout("120s")]
-async fn only_a_slot_delete_decided_on_the_session_invocation_applies(
+async fn only_a_slot_delete_decided_on_the_session_invocation_and_direction_applies(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
@@ -2448,7 +2449,8 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_applies(
     let created = create_session(&executor, slot.create(&executor, &component, None)?).await?;
     wait_session_ready(&executor, &slot).await?;
 
-    let delete = async |decided: Option<golem_schema::proto::golem::common::Uuid>| {
+    let delete = async |decided: Option<golem_schema::proto::golem::common::Uuid>,
+                        writable: bool| {
         let response = executor
             .client
             .clone()
@@ -2463,6 +2465,7 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_applies(
                     route_scope: ROUTE_SCOPE.into(),
                     caller: Some(executor.requester().into()),
                     invocation_key: decided,
+                    slot_writable: Some(writable),
                 }),
                 ..Default::default()
             })
@@ -2485,16 +2488,20 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_applies(
     };
 
     assert_eq!(
-        delete(Some(Uuid::new_v4().into())).await?,
+        delete(Some(Uuid::new_v4().into()), true).await?,
+        ExportStreamControlResult::NotFound
+    );
+    assert_eq!(
+        delete(created.invocation_key, false).await?,
         ExportStreamControlResult::NotFound
     );
     assert_eq!(tombstones().await?, 0);
     assert_eq!(
-        delete(created.invocation_key).await?,
+        delete(created.invocation_key, true).await?,
         ExportStreamControlResult::Applied
     );
     assert_eq!(
-        delete(created.invocation_key).await?,
+        delete(created.invocation_key, true).await?,
         ExportStreamControlResult::Gone
     );
     assert_eq!(tombstones().await?, 1);

@@ -160,6 +160,9 @@ pub struct ExportStreamControlRequest {
     /// The invocation that the caller's access decision named. A control changes nothing when
     /// the session names another invocation.
     pub decided_invocation: Option<InvocationId>,
+    /// Whether the caller's access decision took the slot for an input. A control changes nothing
+    /// when the invocation's pinned schema gives the slot the other direction.
+    pub decided_writable: Option<bool>,
 }
 
 /// Stable outcome of an export stream control operation.
@@ -1866,6 +1869,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     else {
                         return Ok::<_, SessionError>(ExportStreamControlResult::NotFound);
                     };
+                    if request
+                        .decided_writable
+                        .is_some_and(|writable| writable != slot.writable)
+                    {
+                        return Ok(ExportStreamControlResult::NotFound);
+                    }
                     let stream = match slot.source {
                         SlotSource::Tombstoned(_) => return Ok(ExportStreamControlResult::Gone),
                         SlotSource::Stream(handle) => Some((

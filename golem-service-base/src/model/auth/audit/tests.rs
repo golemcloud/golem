@@ -22,9 +22,9 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::auth::TokenId;
 use golem_common::model::authority::{
-    AgentTarget, AuthorizationRequest, CardTokenId, CatalogOperation, Decision, Denial,
-    DesignatedKind, EnvironmentTarget, GrantorCard, Grantors, Operation, PresentedAuthority,
-    PresentedToken, Resource, Scope, Target, ToolTarget,
+    AgentTarget, AgentVerb, AuthorizationRequest, CardTokenId, CatalogOperation, Decision, Denial,
+    DesignatedKind, EnvironmentTarget, GrantorCard, Grantors, InvocationVerb, Operation,
+    OperationPart, PresentedAuthority, PresentedToken, Resource, Scope, Target, ToolTarget,
 };
 use golem_common::model::caller::{
     AccountAuthentication, AccountPrincipal, Caller, Claims, Pair, Principal, PrincipalRef,
@@ -520,6 +520,28 @@ fn the_failing_part_of_a_hosted_exec_follows_the_shape_of_its_denial() {
     assert!(failed_part(&operation, &agent_denied) == Some(0));
     assert!(failed_part(&operation, &tool_denied) == Some(1));
     assert!(failed_part(&operation, &sign_in) == None);
+}
+
+#[test]
+fn a_denial_that_fits_two_parts_names_neither() {
+    let agent = Target::Agent(agent_target());
+    let operation = Operation::new(
+        CatalogOperation::CreateExpiringSession,
+        vec![
+            OperationPart::new(
+                AgentVerb::Invoke,
+                Resource::Method("run".to_string()),
+                agent.clone(),
+            ),
+            OperationPart::new(InvocationVerb::Cancel, Resource::None, agent),
+        ],
+    )
+    .unwrap();
+
+    let agent_denied = Denial::LooksUnknown {
+        kind: DesignatedKind::Agent,
+    };
+    assert!(failed_part(&operation, &agent_denied).is_none());
 }
 
 #[test]

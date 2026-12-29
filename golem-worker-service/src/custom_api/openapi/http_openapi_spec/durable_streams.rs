@@ -304,14 +304,16 @@ pub(super) fn emit(
                     "400",
                     "Body must be empty; optional Content-Type must match the slot. Lazy creation requires all method arguments in the URL",
                 ),
-                (
-                    "409",
-                    "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
-                ),
+                ("409", "Content type mismatch or tombstoned slot"),
             ],
             false,
         );
-        r["409"]["content"] = json!({"application/problem+json": {"schema": reference(EXPIRED)}});
+        if url_bound {
+            r["409"] = json!({
+                "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
+                "content": {"application/problem+json": {"schema": reference(EXPIRED)}},
+            });
+        }
         for code in ["201", "200"] {
             r[code]["headers"] = metadata_headers(false, true);
         }
@@ -358,7 +360,7 @@ pub(super) fn emit(
             &[
                 (
                     "200",
-                    "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+                    "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
                 ),
                 ("204", "Long-poll reached EOF or timed out without items"),
                 ("304", "Closed stream matches If-None-Match"),
@@ -453,14 +455,11 @@ pub(super) fn emit(
                         "204",
                         "Ordinary append, duplicate producer append, or close accepted",
                     ),
-                    (
-                        "400",
-                        "Invalid body or producer headers, or an expiry header on an existing session",
-                    ),
+                    ("400", "Invalid body or producer headers"),
                     ("403", "Producer epoch fenced"),
                     (
                         "409",
-                        "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body.",
+                        "Closed stream, content type mismatch or producer sequence gap",
                     ),
                     ("410", "Slot deleted"),
                     ("413", "Append body or message count exceeds limit"),
@@ -468,8 +467,6 @@ pub(super) fn emit(
                 ],
                 true,
             );
-            r["409"]["content"] =
-                json!({"application/problem+json": {"schema": reference(EXPIRED)}});
             for code in ["200", "204", "403", "409"] {
                 let mut headers = json!({});
                 if code != "403" {
@@ -503,7 +500,20 @@ pub(super) fn emit(
                 }
                 let mut responses = r.clone();
                 if path != &fork_path && url_bound {
+                    responses["400"]["description"] = json!(
+                        "Invalid body or producer headers, or an expiry header on an existing session. Error responses may be bodyless."
+                    );
+                    responses["409"]["description"] = json!(
+                        "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body."
+                    );
+                    responses["409"]["content"] =
+                        json!({"application/problem+json": {"schema": reference(EXPIRED)}});
                     add_invocation_response_headers(&mut responses);
+                } else {
+                    // Only a request that creates the session sets its expiry policy.
+                    parameters.retain(|p| {
+                        !matches!(p["name"].as_str(), Some("Stream-TTL" | "Stream-Expires-At"))
+                    });
                 }
                 operation(
                     path,

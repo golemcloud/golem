@@ -798,7 +798,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -1933,7 +1933,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",

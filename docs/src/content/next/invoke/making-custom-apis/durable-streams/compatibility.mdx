@@ -16,7 +16,7 @@ Golem supports the following [Durable Streams protocol](https://github.com/durab
 - exact-prefix forks, fork retries, sub-offsets, and source/fork divergence
 - client-side subscription cancellation, which does not mutate the server stream
 
-Golem also adds invocation-session manifests and cooperative session cancellation. `Stream-Cancelled` is a Golem response extension that identifies cancelled EOF.
+Golem also adds invocation-session manifests and cooperative session cancellation. `Stream-Cancelled`, and `streamCancelled` in the last SSE control event, are Golem response extensions that identify cancelled EOF.
 
 ## Intentional differences
 

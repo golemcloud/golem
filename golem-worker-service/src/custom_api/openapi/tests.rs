@@ -1133,6 +1133,24 @@ fn durable_stream_deployment_spec_snapshots() {
                 );
                 let accepting = !path.contains("/forks/")
                     && (method == "put" || (method == "post" && url_bound));
+                if method == "post" {
+                    // An append sets an expiry policy, and finds an expired session ID, only
+                    // where it can create the session.
+                    let names = operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|parameter| parameter["name"].as_str())
+                        .collect::<Vec<_>>();
+                    for name in ["Stream-TTL", "Stream-Expires-At"] {
+                        assert_eq!(names.contains(&name), accepting, "{name} {path}");
+                    }
+                    assert_eq!(
+                        operation["responses"]["409"]["content"].is_object(),
+                        accepting,
+                        "{path}"
+                    );
+                }
                 for response in operation["responses"].as_object().unwrap().values() {
                     assert_eq!(
                         response["headers"]["Golem-Invocation-Id"].is_object(),
@@ -1349,6 +1367,12 @@ fn durable_stream_operations_have_concrete_typed_slots() {
                 && let Some(responses) = shared_responses.as_object_mut()
             {
                 responses.remove("default");
+                // A fork append never creates its session.
+                responses["400"]["description"] =
+                    json!("Invalid body or producer headers. Error responses may be bodyless.");
+                responses["409"]["description"] =
+                    json!("Closed stream, content type mismatch or producer sequence gap");
+                responses["409"].as_object_mut().unwrap().remove("content");
                 for response in responses.values_mut() {
                     if let Some(headers) = response["headers"].as_object_mut() {
                         headers.remove("Golem-Invocation-Id");
@@ -1366,7 +1390,18 @@ fn durable_stream_operations_have_concrete_typed_slots() {
                     .filter(|p| p["name"] != "fork")
                     .cloned()
                     .collect();
-                assert_eq!(json!(inherited), original[method]["parameters"]);
+                let shared: Vec<_> = original[method]["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| {
+                        method != "post"
+                            || !["Stream-TTL", "Stream-Expires-At"]
+                                .contains(&p["name"].as_str().unwrap())
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(inherited, shared);
             }
         }
         assert!(fork["put"]["responses"]["201"].is_object());

@@ -630,6 +630,8 @@ materialization, then atomically commits its cancellation intent and `Tombstoned
 tombstone records input/output role so a same-named input does not cancel a later output. The
 URL subsequently returns 410 for GET/HEAD/POST/DELETE and 409 for PUT. Oplog history is retained;
 recreating a stream requires a new session. Session inspection still lists deleted slots.
+The control names the invocation and the slot direction of the caller's access decision, both from
+the executor's own read. When either differs, it changes nothing and answers not found.
 
 `ConsumerCancelApplied` acknowledges the exact persisted intent after local producer commit or
 an acknowledged remote cancellation. Each intent also records the consumer's owner-local

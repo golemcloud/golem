@@ -4145,6 +4145,68 @@ async fn an_append_to_an_existing_session_refuses_an_expiry_policy() {
     }
 }
 
+/// Another request creates the session between the reads of an append and its creation, so the
+/// append with an expiry header is refused as one to an existing session.
+#[test]
+async fn an_append_that_loses_the_creation_race_refuses_an_expiry_policy() {
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let append = creating_requests(&session).pop().unwrap();
+    assert_eq!(append.method, http::Method::POST);
+    for (expiry, status, appends) in [
+        (true, StatusCode::BAD_REQUEST, 0),
+        (false, StatusCode::NO_CONTENT, 1),
+    ] {
+        let (handler, harness) = request_handler_and_harness();
+        harness.script_durable_stream_reads(append.reads.clone());
+        harness.durable_stream_creations.lock().unwrap().push_back(
+            golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
+                invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
+                replayed: true,
+                ..Default::default()
+            },
+        );
+        let mut request = durable_stream_request(append.method.clone(), &append.path)
+            .content_type(append.content_type);
+        if expiry {
+            request = request.header("stream-ttl", "60");
+        }
+        let response = handler
+            .handle_request(request.body(append.body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().contains_key("golem-invocation-id"),
+            !expiry
+        );
+        assert_eq!(
+            harness.native_sessions.lock().unwrap().appends.len(),
+            appends
+        );
+    }
+}
+
+/// An output takes no append, so a request on one never creates its session.
+#[test]
+async fn an_append_to_an_output_of_an_unknown_session_is_not_found() {
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let (handler, harness) = request_handler_and_harness();
+    harness.script_durable_stream_reads(vec![None]);
+    let response = handler
+        .handle_request(
+            durable_stream_request(
+                http::Method::POST,
+                &format!("/writable/invocations/{session}/streams/responses"),
+            )
+            .content_type("application/json")
+            .body("7"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
 #[test]
 async fn an_expiry_policy_needs_cancel_on_each_creating_request() {
     use golem_common::model::authority::{
@@ -4245,20 +4307,40 @@ async fn a_slot_delete_needs_send_on_an_input_and_cancel_on_an_output() {
     let read = Verb::Invocation(InvocationVerb::Read);
     let send = Verb::Invocation(InvocationVerb::Send);
     let cancel = Verb::Invocation(InvocationVerb::Cancel);
-    for (slot, needed, not_enough) in [
-        ("requests", send, vec![read, cancel]),
-        ("responses", cancel, vec![read, send]),
+    // The direction in the invocation's pinned schema decides, also where the route declares the
+    // other one.
+    for (slot, writable, needed, not_enough) in [
+        ("requests", true, send, vec![read, cancel]),
+        ("responses", false, cancel, vec![read, send]),
+        ("requests", false, cancel, vec![read, send]),
+        ("responses", true, send, vec![read, cancel]),
     ] {
+        let resolved = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+            writable,
+            ..resolved_session(None)
+        };
         let path = format!("/writable/invocations/{session}/streams/{slot}");
         let delete = || durable_stream_request(http::Method::DELETE, &path).finish();
         let (handler, harness, denier, _) = denying_request_handler();
         harness.script_durable_stream_reads(vec![None]);
         let unknown = answer(handler.handle_request(delete()).await.unwrap()).await;
         assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+
+        // A queued session does not know its slots, so there is nothing to decide on.
+        harness.script_durable_stream_reads(vec![Some(
+            golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+                queued: true,
+                writable: false,
+                ..resolved.clone()
+            },
+        )]);
+        let queued = answer(handler.handle_request(delete()).await.unwrap()).await;
+        assert_eq!(queued, unknown, "{slot}");
+        assert!(harness.recorded_durable_stream_controls().is_empty());
         assert!(denier.requests.lock().unwrap().is_empty());
 
         *denier.granted.lock().unwrap() = not_enough;
-        harness.script_durable_stream_reads(vec![Some(resolved_session(None))]);
+        harness.script_durable_stream_reads(vec![Some(resolved.clone())]);
         let denied = answer(handler.handle_request(delete()).await.unwrap()).await;
         assert_eq!(denied, unknown, "{slot}");
         assert!(harness.recorded_durable_stream_controls().is_empty());
@@ -4271,10 +4353,15 @@ async fn a_slot_delete_needs_send_on_an_input_and_cancel_on_an_output() {
         assert_eq!(invocation.invocation_id.0, uuid::Uuid::from_u128(0x1a));
 
         *denier.granted.lock().unwrap() = vec![needed];
-        harness.script_durable_stream_reads(vec![Some(resolved_session(None))]);
+        harness.script_durable_stream_reads(vec![Some(resolved)]);
         let response = handler.handle_request(delete()).await.unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{slot}");
-        assert_eq!(harness.recorded_durable_stream_controls().len(), 1);
+        let controls = harness.recorded_durable_stream_controls();
+        assert_eq!(controls.len(), 1);
+        assert_eq!(
+            controls[0].export_control.as_ref().unwrap().slot_writable,
+            Some(writable)
+        );
         // Only reads that change nothing run before the decision.
         assert!(
             harness
