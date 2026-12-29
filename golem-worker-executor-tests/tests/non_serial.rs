@@ -11644,13 +11644,13 @@ async fn a_parked_rust_task_allows_a_serial_agent_to_become_idle(
         .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
         .await?;
     assert_eq!(woken, 1, "the next serial method wakes the parked task");
-    executor
-        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
-        .await?;
     let completions: u64 = executor
         .invoke_and_await_typed(&component, &agent, "completions", data_value!())
         .await?;
-    assert_eq!(completions, 1);
+    assert_eq!(
+        completions, 1,
+        "the serial gate runs the woken task to its end before the next method starts"
+    );
 
     drop(executor);
     Ok(())
