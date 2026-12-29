@@ -964,7 +964,7 @@ fn tool_wit_uses_directional_started_stream_contract() {
 }
 
 #[test]
-fn secrets_types_and_reveal_interfaces_are_imported_by_host_and_sdk_worlds() {
+fn secrets_interfaces_are_imported_by_host_and_sdk_worlds() {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("golem-component-host is a workspace member");
@@ -974,6 +974,8 @@ fn secrets_types_and_reveal_interfaces_are_imported_by_host_and_sdk_worlds() {
         "sdks/ts/wit/main.wit",
         "sdks/scala/wit/main.wit",
         "sdks/moonbit/golem_sdk/wit/main.wit",
+        "sdks/effect/wit/main.wit",
+        "sdks/go/golem/wit/main.wit",
     ];
 
     let missing_types = world_files
@@ -991,6 +993,15 @@ fn secrets_types_and_reveal_interfaces_are_imported_by_host_and_sdk_worlds() {
             let contents = std::fs::read_to_string(workspace_root.join(path))
                 .unwrap_or_else(|err| panic!("failed to read {path}: {err}"));
             !contents.contains("import golem:secrets/reveal@0.1.0;")
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    let missing_verify_mac = world_files
+        .iter()
+        .filter(|path| {
+            let contents = std::fs::read_to_string(workspace_root.join(path))
+                .unwrap_or_else(|err| panic!("failed to read {path}: {err}"));
+            !contents.contains("import golem:secrets/verify-mac@0.1.0;")
         })
         .copied()
         .collect::<Vec<_>>();
@@ -1013,6 +1024,10 @@ fn secrets_types_and_reveal_interfaces_are_imported_by_host_and_sdk_worlds() {
     assert!(
         missing_reveal.is_empty(),
         "golem:secrets/reveal@0.1.0 is missing from these host/SDK worlds: {missing_reveal:?}"
+    );
+    assert!(
+        missing_verify_mac.is_empty(),
+        "golem:secrets/verify-mac@0.1.0 is missing from these host/SDK worlds: {missing_verify_mac:?}"
     );
     assert!(
         imported_create.is_empty(),

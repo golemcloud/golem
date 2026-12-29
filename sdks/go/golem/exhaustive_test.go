@@ -82,6 +82,9 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		{"golem_agent_common", "Principal", "caller.go principalFromWit", 5},
 		// agentops.go agentOperationErrorFromWit.
 		{"golem_api_host", "AgentOperationError", "agentops.go agentOperationErrorFromWit", 2},
+		// config.go secretErrorToGo and egressAuthErrorName.
+		{"golem_secrets_types", "SecretError", "config.go secretErrorToGo", 3},
+		{"golem_secrets_types", "EgressAuthError", "config.go egressAuthErrorNames", 9},
 		// promise.go webhookErrorToGo.
 		{"golem_agent_host", "WebhookError", "promise.go webhookErrorToGo", 2},
 		// oplog/oplog_wasm.go readErrorFromWit.
