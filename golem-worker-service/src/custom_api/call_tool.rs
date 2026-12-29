@@ -98,6 +98,7 @@ impl CallToolHandler {
                     idempotency_key: IdempotencyKey::fresh().value,
                     attempt_id: uuid::Uuid::new_v4(),
                     expected_deployment_revision: Some(resolved.route.deployment_revision),
+                    refuse_provisioned_files: false,
                     env_overlay: Default::default(),
                 },
                 Box::pin(ReceiverStream::new(receiver)),

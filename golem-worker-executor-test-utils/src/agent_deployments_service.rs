@@ -38,9 +38,8 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_worker_executor::services::environment_state::{
-    EnvironmentStateService, ToolActivationOutcome, ToolDiscoveryError, ToolDiscoverySnapshot,
+    EnvironmentStateService, ToolDiscoveryError, ToolDiscoverySnapshot,
     get_accessible_tool_from_snapshot, get_accessible_tools_from_snapshot,
-    get_tool_activation_from_deployment,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -155,7 +154,6 @@ pub struct TestEnvironmentStateService {
     accessible_tools_calls: AtomicUsize,
     accessible_tool_calls: AtomicUsize,
     agent_secret_revision_lookups: RwLock<Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)>>,
-    tool_activation_lookups: RwLock<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
     tool_deployment_calls: AtomicUsize,
     tool_deployment_lookups: RwLock<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
     tool_deployment_revisions:
@@ -369,14 +367,6 @@ impl TestEnvironmentStateService {
 
     pub fn accessible_tool_calls(&self) -> usize {
         self.accessible_tool_calls.load(Ordering::SeqCst)
-    }
-
-    pub fn tool_activation_calls(&self) -> usize {
-        self.tool_activation_lookups.read().unwrap().len()
-    }
-
-    pub fn tool_activation_lookups(&self) -> Vec<(EnvironmentId, ComponentId, ComponentRevision)> {
-        self.tool_activation_lookups.read().unwrap().clone()
     }
 
     pub fn tool_deployment_calls(&self) -> usize {
@@ -709,26 +699,6 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .unwrap()
             .get(&(environment, name.clone()))
             .copied())
-    }
-
-    async fn get_tool_activation(
-        &self,
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
-        owner: &ToolBindingOwner,
-        tool_name: &ToolName,
-    ) -> Result<ToolActivationOutcome, ToolDiscoveryError> {
-        self.tool_activation_lookups.write().unwrap().push((
-            environment_id,
-            component_id,
-            component_revision,
-        ));
-        let deployments = self.tool_deployments.read().unwrap();
-        let deployment = deployments
-            .get(&(environment_id, component_id, component_revision))
-            .map(|deployment| &deployment.state);
-        get_tool_activation_from_deployment(deployment, owner, tool_name)
     }
 
     async fn get_accessible_tools(
