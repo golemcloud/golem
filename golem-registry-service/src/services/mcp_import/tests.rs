@@ -1,12 +1,17 @@
 use super::*;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+use crate::repo::deployment::DbDeploymentRepo;
+use crate::repo::environment::DbEnvironmentRepo;
+use crate::repo::mcp_oauth::DbMcpOAuthGrantRepo;
+use crate::repo::security_scheme::DbSecuritySchemeRepo;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::card::owner::{EmptyOwnerPattern, EnvironmentOwnerPattern};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
-    ClassPermissionPattern, EffectiveSurface, EnvironmentResourcePattern, EnvironmentVerb,
+    ClassPermissionPattern, EffectiveSurface, EnvironmentResourcePattern,
+    EnvironmentSecuritySchemeResourcePattern, EnvironmentSecuritySchemeVerb, EnvironmentVerb,
     NetworkResourcePattern, NetworkVerb, PermissionPattern, PortPattern,
 };
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
@@ -23,6 +28,9 @@ use golem_service_base::clients::registry::{
 };
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::{PoolApi, sqlite::SqlitePool};
+use golem_service_base::model::auth::audit::{
+    AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
+};
 use golem_service_base::repo::{Blob, SqlDateTime};
 use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::listener::{Acceptor, Listener, RustlsCertificate, RustlsConfig};
@@ -208,6 +216,20 @@ impl Drop for Upstream {
     }
 }
 
+/// An audit sink that writes each record to `inner` after `delay`.
+struct DelayedAuditSink {
+    inner: Arc<dyn AuditSink>,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl AuditSink for DelayedAuditSink {
+    async fn record(&self, record: AuditRecord) -> Result<(), AuditSinkError> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.record(record).await
+    }
+}
+
 struct Fixture {
     services: Services,
     pool: SqlitePool,
@@ -346,6 +368,14 @@ impl Fixture {
     }
 
     async fn oauth_import_and_grant(&self, upstream: &Upstream) -> uuid::Uuid {
+        let scheme = self.oauth_import(upstream).await;
+        self.consent(upstream, &AuthCtx::System).await;
+        scheme
+    }
+
+    /// Replaces the import of the fixture with an import of `upstream` that uses the security
+    /// scheme `oauth`, and returns the id of that scheme.
+    async fn oauth_import(&self, upstream: &Upstream) -> uuid::Uuid {
         let issuer = format!("https://127.0.0.1:{}", upstream.port);
         let scheme = uuid::Uuid::new_v4();
         let owner: uuid::Uuid = self
@@ -378,11 +408,17 @@ impl Fixture {
         .unwrap();
         self.pool.with_rw("mcp-resolver-test", "oauth-import").execute(sqlx::query("INSERT INTO deployment_mcp_imports (environment_id,deployment_revision_id,import_index,import_hash,import_config,inline_credential) VALUES ($1,1,0,$2,$3,$4)")
             .bind(self.source.environment_id.0).bind(vec![0_u8;32]).bind(Blob::new(import)).bind(credential.map(Blob::new))).await.unwrap();
+        scheme
+    }
 
+    /// The consent of the operator `auth` to the OAuth import of `upstream`: `authorize`, then
+    /// `complete_operator` with the callback of the provider.
+    async fn consent(&self, upstream: &Upstream, auth: &AuthCtx) {
+        let issuer = format!("https://127.0.0.1:{}", upstream.port);
         let consent = self
             .services
             .mcp_oauth_service
-            .authorize(&self.source, &AuthCtx::System)
+            .authorize(&self.source, auth)
             .await
             .unwrap();
         let state = consent
@@ -401,11 +437,10 @@ impl Fixture {
                     code: Some("code".into()),
                     error: None,
                 },
-                &AuthCtx::System,
+                auth,
             )
             .await
             .unwrap();
-        scheme
     }
 
     async fn oauth_generation(&self) -> uuid::Uuid {
@@ -421,8 +456,65 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The operations of the audit records that the registry wrote since the last call, sorted.
+    async fn take_audit_operations(&self) -> Vec<String> {
+        let rows = self
+            .pool
+            .with_ro("mcp-resolver-test", "audit")
+            .fetch_all(sqlx::query("SELECT operation FROM audit_staging"))
+            .await
+            .unwrap();
+        self.pool
+            .with_rw("mcp-resolver-test", "audit")
+            .execute(sqlx::query("DELETE FROM audit_staging"))
+            .await
+            .unwrap();
+        let mut operations: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get("operation").unwrap())
+            .collect();
+        operations.sort();
+        operations
+    }
+
     fn resolver(&self, config: McpImportResolverConfig) -> McpImportResolver {
         McpImportResolver::new(self.services.mcp_oauth_service.clone(), config).unwrap()
+    }
+
+    /// The services of the fixture, with an MCP import resolver of `config` whose decisions
+    /// write each audit record after `delay`.
+    fn services_with_delayed_audit(
+        &self,
+        delay: Duration,
+        config: McpImportResolverConfig,
+    ) -> Services {
+        let decisions = crate::services::decision::Decisions::new(
+            self.services.golem_issuer.clone(),
+            DecisionAudit::new(
+                Arc::new(DelayedAuditSink {
+                    inner: self.services.audit_sink.clone(),
+                    delay,
+                }),
+                RegistryServiceConfig::default().audit.retry_after,
+            ),
+        );
+        let oauth = Arc::new(McpOAuthService::new(
+            Arc::new(DbEnvironmentRepo::logged(self.pool.clone())),
+            Arc::new(DbDeploymentRepo::logged(self.pool.clone())),
+            Arc::new(DbSecuritySchemeRepo::logged(self.pool.clone())),
+            Arc::new(DbMcpOAuthGrantRepo::new(self.pool.clone())),
+            RegistryServiceConfig::default().mcp_oauth,
+            self.services.account_usage_service.clone(),
+            decisions,
+        ));
+        oauth.trust_certificate(
+            reqwest::Certificate::from_pem(include_bytes!("tls/ca.pem")).unwrap(),
+        );
+        let mut services = self.services.clone();
+        services.mcp_import_resolver =
+            Arc::new(McpImportResolver::new(oauth.clone(), config).unwrap());
+        services.mcp_oauth_service = oauth;
+        services
     }
 
     async fn client(&mut self) -> GrpcRegistryService {
@@ -518,6 +610,37 @@ impl Fixture {
 
 fn tool(name: &str) -> Value {
     json!({"name":name, "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false}})
+}
+
+/// A caller of another account that holds `verbs` on the fixture's environment.
+fn environment_operator(verbs: &[EnvironmentVerb]) -> AuthCtx {
+    let email = AccountEmail::new("collaborator@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let owner = RegistryServiceConfig::default().initial_accounts["root"]
+        .email
+        .clone();
+    let grants: Vec<_> = verbs
+        .iter()
+        .map(|verb| {
+            PermissionPattern::Environment(ClassPermissionPattern {
+                verb: Some(*verb),
+                owner: EnvironmentOwnerPattern::Environment {
+                    account: owner.clone(),
+                    application: ApplicationName("imports".into()),
+                    environment: EnvironmentName("test".into()),
+                },
+                recipient: recipient.clone(),
+                resource: EnvironmentResourcePattern::Any,
+            })
+        })
+        .collect();
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&grants, &[], &[], &[], &recipient).unwrap(),
+    )
 }
 
 fn declaration(url: &str) -> McpImportDeployment {
@@ -1320,6 +1443,7 @@ async fn preview_before_deployment_paginates_merges_and_does_not_cache() {
             vec![import.clone(), import.clone()],
             vec!["p-native".into()],
             AuthCtx::System,
+            false,
         )
         .await
         .unwrap();
@@ -1359,6 +1483,7 @@ async fn preview_before_deployment_paginates_merges_and_does_not_cache() {
             vec![import],
             vec![],
             AuthCtx::System,
+            false,
         )
         .await
         .unwrap();
@@ -1379,6 +1504,7 @@ async fn preview_before_deployment_paginates_merges_and_does_not_cache() {
             }],
             vec![],
             AuthCtx::System,
+            false,
         )
         .await
         .unwrap();
@@ -1410,11 +1536,11 @@ async fn preview_authorizes_empty_requests_and_bounds_declarations_before_networ
     let fixture = Fixture::new(&upstream).await;
     let resolver = fixture.resolver(Default::default());
     assert!(
-        matches!(resolver.preview(fixture.source.environment_id, vec![], vec![], fixture.auth.clone()).await,
+        matches!(resolver.preview(fixture.source.environment_id, vec![], vec![], fixture.auth.clone(), false).await,
         Err(McpImportResolverError::OAuth(e)) if matches!(e.as_ref(), McpOAuthError::ImportNotFound))
     );
     assert!(
-        matches!(resolver.preview(fixture.source.environment_id, vec![declaration(&upstream.url);129], vec![], AuthCtx::System).await,
+        matches!(resolver.preview(fixture.source.environment_id, vec![declaration(&upstream.url);129], vec![], AuthCtx::System, false).await,
         Err(McpImportResolverError::OAuth(e)) if matches!(e.as_ref(), McpOAuthError::Transport(TransportError::InvalidInput(_))))
     );
     assert_eq!(upstream.count(), 0);
@@ -1437,7 +1563,8 @@ async fn preview_rejects_whole_result_on_later_failure_or_aggregate_limit() {
                     fixture.source.environment_id,
                     vec![declaration(&upstream.url); 2],
                     vec![],
-                    AuthCtx::System
+                    AuthCtx::System,
+                    false
                 )
                 .await,
             Err(McpImportResolverError::SourceUnavailable {
@@ -1470,7 +1597,8 @@ async fn preview_401_expires_used_grant_and_next_resolution_refreshes_once() {
                 fixture.source.environment_id,
                 vec![import.clone()],
                 vec![],
-                AuthCtx::System
+                AuthCtx::System,
+                false
             )
             .await
             .is_err()
@@ -1485,6 +1613,7 @@ async fn preview_401_expires_used_grant_and_next_resolution_refreshes_once() {
             vec![import],
             vec![],
             AuthCtx::System,
+            false,
         )
         .await
         .unwrap();
@@ -1556,12 +1685,12 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         vec![EnvironmentVerb::View, EnvironmentVerb::ViewTools],
     ] {
         assert!(matches!(
-            resolver.inspect(fixture.source.clone(), auth(&verbs), false).await,
+            resolver.inspect(fixture.source.clone(), auth(&verbs), false, false).await,
             Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::ImportNotFound)
         ));
     }
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), auth(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]), false).await,
+        resolver.inspect(fixture.source.clone(), auth(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]), false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::Unauthorized(_))
     ));
     for verbs in [
@@ -1569,7 +1698,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         vec![EnvironmentVerb::View, EnvironmentVerb::Deploy],
     ] {
         assert!(
-            matches!(resolver.preview(fixture.source.environment_id, vec![], vec![], auth(&verbs)).await,
+            matches!(resolver.preview(fixture.source.environment_id, vec![], vec![], auth(&verbs), false).await,
             Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::Unauthorized(_)))
         );
     }
@@ -1583,6 +1712,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
                 EnvironmentVerb::Deploy,
                 EnvironmentVerb::ViewTools,
             ]),
+            false,
         )
         .await
         .unwrap();
@@ -1596,7 +1726,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), operator.clone(), false)
+                .inspect(fixture.source.clone(), operator.clone(), false, false)
                 .await
                 .unwrap()
         ),
@@ -1605,7 +1735,7 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), operator.clone(), false)
+                .inspect(fixture.source.clone(), operator.clone(), false, false)
                 .await
                 .unwrap()
         ),
@@ -1621,10 +1751,323 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::OwnerMismatch)
     ));
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), operator, true).await,
+        resolver.inspect(fixture.source.clone(), operator, true, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::AccountUsage(AccountUsageError::LimitExceeded(_)))
     ));
     assert_eq!(upstream.count(), 1, "quota is checked before dispatch");
+}
+
+/// An operator's inspection through the REST API is one decision with one audit record. The same
+/// inspection for the worker service, and the periodic refresh of the view that it caches, make
+/// today's checks without a record.
+#[test]
+#[timeout("30s")]
+async fn only_the_rest_inspection_of_an_import_writes_an_audit_record() {
+    use poem::test::TestClient;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let resolver = Arc::new(fixture.resolver(McpImportResolverConfig {
+        refresh_interval: Duration::from_secs(1),
+        cache_ttl: Duration::from_secs(60),
+        ..Default::default()
+    }));
+    let mut tasks = JoinSet::new();
+    McpImportResolver::start_background_tasks(&resolver, &mut tasks);
+    let operator = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::ViewDeployment,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    resolver
+        .inspect(fixture.source.clone(), operator, false, false)
+        .await
+        .unwrap();
+    upstream.reply(200, json!({"tools":[tool("refreshed")]}));
+    wait_for_requests(&upstream, 2).await;
+    tasks.shutdown().await;
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    let api = TestClient::new(crate::api::make_open_api_service(&fixture.services));
+    let bearer = format!(
+        "Bearer {}",
+        RegistryServiceConfig::default().initial_accounts["root"]
+            .token
+            .as_ref()
+            .unwrap()
+            .secret()
+    );
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    api.get(format!(
+        "/v1/envs/{}/deployments/1/mcp-imports/0/tools",
+        fixture.source.environment_id
+    ))
+    .header("Authorization", &bearer)
+    .send()
+    .await
+    .assert_status_is_ok();
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["inspect-mcp-import"]
+    );
+}
+
+/// A preview through the REST API is one decision with one audit record, however many imports it
+/// reads.
+#[test]
+#[timeout("30s")]
+async fn a_preview_of_two_imports_writes_one_audit_record() {
+    use poem::test::TestClient;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let api = TestClient::new(crate::api::make_open_api_service(&fixture.services));
+    let bearer = format!(
+        "Bearer {}",
+        RegistryServiceConfig::default().initial_accounts["root"]
+            .token
+            .as_ref()
+            .unwrap()
+            .secret()
+    );
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    upstream.reply(200, json!({"tools":[tool("second")]}));
+    api.post(format!(
+        "/v1/envs/{}/mcp-imports/resolve",
+        fixture.source.environment_id
+    ))
+    .header("Authorization", &bearer)
+    .body_json(&json!({
+        "imports": [declaration(&upstream.url), declaration(&upstream.url)],
+        "nativeToolNames": []
+    }))
+    .send()
+    .await
+    .assert_status_is_ok();
+    assert_eq!(upstream.count(), 2);
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["preview-mcp-import"]
+    );
+}
+
+/// A refreshed inspection and a preview over REST take one deadline for their decision and their
+/// MCP work. With a budget of two seconds, a decision whose record takes one second fits with a
+/// prompt upstream. The same decision and an upstream that answers 2.5 seconds after the request
+/// fit the budget one by one, but not together, so both routes time out.
+#[test]
+#[timeout("30s")]
+async fn a_rest_inspection_and_preview_share_one_deadline_with_their_decision() {
+    use poem::test::TestClient;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let mut config = McpImportResolverConfig {
+        operation_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    config.transport.timeout = config.operation_timeout;
+    let api = TestClient::new(crate::api::make_open_api_service(
+        &fixture.services_with_delayed_audit(Duration::from_secs(1), config),
+    ));
+    let bearer = format!(
+        "Bearer {}",
+        RegistryServiceConfig::default().initial_accounts["root"]
+            .token
+            .as_ref()
+            .unwrap()
+            .secret()
+    );
+    let refresh = || {
+        api.post(format!(
+            "/v1/envs/{}/deployments/1/mcp-imports/0/refresh",
+            fixture.source.environment_id
+        ))
+        .header("Authorization", &bearer)
+        .send()
+    };
+    let preview = || {
+        api.post(format!(
+            "/v1/envs/{}/mcp-imports/resolve",
+            fixture.source.environment_id
+        ))
+        .header("Authorization", &bearer)
+        .body_json(&json!({
+            "imports": [declaration(&upstream.url)],
+            "nativeToolNames": []
+        }))
+        .send()
+    };
+    let answer_late = |result: Value| {
+        let resume = upstream.blocked(result);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            resume.notify_one();
+        })
+    };
+
+    upstream.reply(200, json!({"tools":[tool("prompt")]}));
+    refresh().await.assert_status_is_ok();
+    upstream.reply(200, json!({"tools":[tool("prompt")]}));
+    preview().await.assert_status_is_ok();
+
+    let late = answer_late(json!({"tools":[tool("late")]}));
+    refresh()
+        .await
+        .assert_status(http::StatusCode::INTERNAL_SERVER_ERROR);
+    late.await.unwrap();
+    let late = answer_late(json!({"tools":[tool("late")]}));
+    preview()
+        .await
+        .assert_status(http::StatusCode::INTERNAL_SERVER_ERROR);
+    late.await.unwrap();
+    assert_eq!(upstream.count(), 4);
+}
+
+/// An inspection over REST makes today's checks before it reads the import, and it reads the
+/// import under the resolver's admission limit. With the table of the deployment's MCP imports
+/// gone, a caller that the checks refuse gets its refusal and its denial record, and an allowed
+/// caller gets the failure of the read. While another resolution holds the only admission, an
+/// allowed caller reads nothing before its deadline.
+#[test]
+#[timeout("30s")]
+async fn an_inspection_checks_the_caller_before_it_reads_the_import_under_the_admission_limit() {
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let mut config = McpImportResolverConfig {
+        operation_timeout: Duration::from_secs(1),
+        fetch_concurrency: 1,
+        ..Default::default()
+    };
+    config.transport.timeout = config.operation_timeout;
+    let resolver = fixture.resolver(config);
+    let refused = environment_operator(&[EnvironmentVerb::View, EnvironmentVerb::ViewDeployment]);
+    let allowed = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::ViewDeployment,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture
+        .pool
+        .with_rw("mcp-resolver-test", "drop")
+        .execute(sqlx::query("DROP TABLE deployment_mcp_imports"))
+        .await
+        .unwrap();
+    fixture.take_audit_operations().await;
+
+    let refusal = resolver
+        .inspect(fixture.source.clone(), refused, false, true)
+        .await;
+    assert!(
+        matches!(&refusal, Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::Unauthorized(_))),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["inspect-mcp-import"]
+    );
+
+    let failure = resolver
+        .inspect(fixture.source.clone(), allowed.clone(), false, true)
+        .await;
+    assert!(
+        matches!(&failure, Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::InternalError(_))),
+        "{failure:?}"
+    );
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    let admission = resolver
+        .inner
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let waiting = resolver
+        .inspect(fixture.source.clone(), allowed, false, true)
+        .await;
+    assert!(
+        matches!(waiting, Err(McpImportResolverError::Timeout)),
+        "{waiting:?}"
+    );
+    drop(admission);
+    assert_eq!(upstream.count(), 0);
+}
+
+/// The discovery of the imports of a deployment is part of the deployment, which writes its own
+/// audit record. The discovery makes today's checks and writes no record.
+#[test]
+#[timeout("30s")]
+async fn deployment_discovery_writes_no_audit_record() {
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let resolver = fixture.resolver(Default::default());
+    let deployer = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::Deploy,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    let discovery = resolver
+        .deployment_discovery(
+            fixture.source.environment_id,
+            vec![declaration(&upstream.url)],
+            vec![],
+            &BTreeSet::new(),
+            deployer,
+        )
+        .await;
+
+    assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+    assert_eq!(upstream.count(), 1);
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+}
+
+/// The consent of an operator to an OAuth import, and its completion, are one decision each with
+/// one audit record. The checks that each makes again around its calls to the provider write no
+/// record.
+#[test]
+#[timeout("30s")]
+async fn an_operator_consent_and_its_completion_write_one_audit_record_each() {
+    let upstream = Upstream::with_oauth(true).await;
+    let fixture = Fixture::new(&upstream).await;
+    fixture.oauth_import(&upstream).await;
+    let email = AccountEmail::new("collaborator@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let grant = PermissionPattern::EnvironmentSecurityScheme(ClassPermissionPattern {
+        verb: Some(EnvironmentSecuritySchemeVerb::Update),
+        owner: EnvironmentOwnerPattern::Environment {
+            account: RegistryServiceConfig::default().initial_accounts["root"]
+                .email
+                .clone(),
+            application: ApplicationName("imports".into()),
+            environment: EnvironmentName("test".into()),
+        },
+        recipient: recipient.clone(),
+        resource: EnvironmentSecuritySchemeResourcePattern::Any,
+    });
+    let operator = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&[grant], &[], &[], &[], &recipient).unwrap(),
+    );
+    fixture.take_audit_operations().await;
+
+    fixture.consent(&upstream, &operator).await;
+
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["manage-mcp-oauth", "manage-mcp-oauth"]
+    );
 }
 
 #[test]
@@ -1670,13 +2113,13 @@ async fn operator_hidden_import_does_not_reveal_missing_security_scheme() {
     assert!(matches!(
         fixture
             .resolver(Default::default())
-            .inspect(fixture.source.clone(), unauthorized, false)
+            .inspect(fixture.source.clone(), unauthorized, false, false)
             .await,
         Err(McpImportResolverError::OAuth(error))
             if matches!(error.as_ref(), McpOAuthError::ImportNotFound)
     ));
     assert!(matches!(
-        fixture.resolver(Default::default()).inspect(fixture.source.clone(), AuthCtx::System, false).await,
+        fixture.resolver(Default::default()).inspect(fixture.source.clone(), AuthCtx::System, false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::SchemeNotFound)
     ));
     assert_eq!(upstream.count(), 0);
@@ -1935,7 +2378,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), AuthCtx::System, false)
+                .inspect(fixture.source.clone(), AuthCtx::System, false, false)
                 .await
                 .unwrap()
         ),
@@ -1953,7 +2396,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
     assert_eq!(
         names(
             &resolver
-                .inspect(fixture.source.clone(), AuthCtx::System, false)
+                .inspect(fixture.source.clone(), AuthCtx::System, false, false)
                 .await
                 .unwrap()
         ),
@@ -1971,7 +2414,7 @@ async fn operator_oauth_inspection_and_runtime_views_are_isolated_and_revocation
         .await
         .unwrap();
     assert!(matches!(
-        resolver.inspect(fixture.source.clone(), AuthCtx::System, false).await,
+        resolver.inspect(fixture.source.clone(), AuthCtx::System, false, false).await,
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::AuthorizationRequired(_))
     ));
     assert_eq!(
@@ -2135,6 +2578,7 @@ async fn stale_periodic_scan_does_not_revive_view_evicted_by_foreground_demand()
             false,
             Some((original_key, inherited_last_used)),
             tokio::time::Instant::now() + resolver.inner.config.operation_timeout,
+            false,
         )
         .await;
     assert!(result.is_err());
@@ -2253,6 +2697,7 @@ async fn background_replacement_preserves_foreground_demand_after_scan() {
             &fixture.source,
             McpImportAuth::Runtime(fixture.auth.clone()),
             config.transport,
+            false,
         )
         .await
         .unwrap();

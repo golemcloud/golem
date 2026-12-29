@@ -306,7 +306,17 @@ impl CardService {
             .account_service
             .get(account_id, &AuthCtx::System)
             .await?;
-        authorize_card_permission(auth, &account.email, CardVerb::Inspect)?;
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::ListAccountCards,
+                    Resource::All,
+                    account_target(account_id),
+                ),
+                card_check(&account.email, CardVerb::Inspect),
+            )
+            .await?;
 
         let mut cards = Vec::new();
         if filter.root {
@@ -622,14 +632,6 @@ fn environment_default_card_from_ref(default_card_ref: EnvironmentDefaultCardRef
         system_card: default_card_ref.system_card,
         managed_by,
     })
-}
-
-fn authorize_card_permission(
-    auth: &AuthCtx,
-    account_email: &AccountEmail,
-    verb: CardVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&card_check(account_email, verb))
 }
 
 /// Today's account-wide card check of `verb`.

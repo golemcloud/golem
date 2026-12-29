@@ -15,14 +15,16 @@
 use super::authorize_environment_permission;
 use crate::repo::deployment::DeploymentRepo;
 use crate::repo::model::deployment::DeployRepoError;
-use crate::services::application::{ApplicationError, ApplicationService};
-use crate::services::environment::{EnvironmentError, EnvironmentService};
+use crate::services::application::ApplicationError;
+use crate::services::decision::{Decisions, environment_target_of, refused_check};
+use crate::services::deployment::environment_check;
+use crate::services::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use crate::services::native_tool_catalog::NativeToolCatalog;
-use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::DeployedRegisteredAgentType;
 use golem_common::model::agent::ResolvedAgentType;
 use golem_common::model::application::ApplicationName;
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::{
     AgentResourcePattern, AgentVerb, ClassPermissionTarget, EnvironmentVerb, PermissionTarget,
@@ -92,24 +94,122 @@ error_forwarding!(
 
 pub struct DeploymentService {
     environment_service: Arc<EnvironmentService>,
-    application_service: Arc<ApplicationService>,
     deployment_repo: Arc<dyn DeploymentRepo>,
     native_tool_catalog: Arc<NativeToolCatalog>,
+    decisions: Decisions,
 }
 
 impl DeploymentService {
     pub fn new(
         environment_service: Arc<EnvironmentService>,
-        application_service: Arc<ApplicationService>,
         deployment_repo: Arc<dyn DeploymentRepo>,
         native_tool_catalog: Arc<NativeToolCatalog>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             environment_service,
-            application_service,
             deployment_repo,
             native_tool_catalog,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a deployment
+    /// read: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, DeploymentError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(environment_id) => {
+                    DeploymentError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
+    }
+
+    /// Decides `operation` with `resource` on the environment `environment_id`: today's view
+    /// check of the environment, whose refusal is "parent environment not found", then today's
+    /// check of `verb`, whose refusal keeps its error. `found` tells whether the target of the
+    /// operation exists (see [`Decisions::for_target`]). Returns the environment.
+    async fn decide_in_environment(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        resource: Resource,
+        verb: EnvironmentVerb,
+        found: bool,
+    ) -> Result<Environment, DeploymentError> {
+        let environment = self.parent_environment(environment_id).await?;
+        self.decisions
+            .for_target(found)
+            .decide_in_environment(
+                auth,
+                operation,
+                resource,
+                &environment,
+                vec![environment_check(&environment, verb)],
+                || DeploymentError::ParentEnvironmentNotFound(environment_id),
+            )
+            .await?;
+        Ok(environment)
+    }
+
+    /// The deployment `deployment_revision` of the environment `environment_id`, and the
+    /// environment, under one decision of the operation that `operation` builds from the
+    /// environment. The decision makes today's checks in today's order: the environment's view,
+    /// whose refusal is "parent environment not found", the deployment's view, whose refusal is
+    /// "deployment not found", then `checks`, whose refusals keep their errors. Today's code
+    /// looks the deployment up before `checks`, so a missing deployment is "deployment not
+    /// found" even when `checks` refuse. `found` tells whether the target that the operation
+    /// reads in the deployment exists; it is `true` for the deployment itself and its listings.
+    /// A missing deployment or target writes no record for an allowed caller (see
+    /// [`Decisions::for_target`]).
+    pub(crate) async fn decide_on_deployment(
+        &self,
+        environment_id: EnvironmentId,
+        deployment_revision: DeploymentRevision,
+        auth: &AuthCtx,
+        found: bool,
+        operation: impl FnOnce(&Environment) -> Result<Operation, OperationShapeError>,
+        checks: impl FnOnce(&Environment) -> Vec<PermissionTarget>,
+    ) -> Result<(Deployment, Environment), DeploymentError> {
+        let environment = self.parent_environment(environment_id).await?;
+        let deployment: Option<Deployment> = self
+            .deployment_repo
+            .get_deployment_revision(environment_id.0, deployment_revision.into())
+            .await?
+            .map(TryInto::try_into)
+            .transpose()?;
+        let view = environment_view_check(&environment);
+        let view_deployment = environment_check(&environment, EnvironmentVerb::ViewDeployment);
+        self.decisions
+            .for_target(found && deployment.is_some())
+            .decide_checks(
+                auth,
+                operation(&environment),
+                [view.clone(), view_deployment.clone()]
+                    .into_iter()
+                    .chain(checks(&environment))
+                    .collect(),
+            )
+            .await
+            .map_err(|error| match refused_check(&error) {
+                Some(check) if *check == view => {
+                    DeploymentError::ParentEnvironmentNotFound(environment_id)
+                }
+                Some(check) if *check == view_deployment || deployment.is_none() => {
+                    DeploymentError::DeploymentNotFound(deployment_revision)
+                }
+                _ => error.into(),
+            })?;
+        let deployment =
+            deployment.ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?;
+        Ok((deployment, environment))
     }
 
     pub async fn list_environment_type_ids(
@@ -225,18 +325,15 @@ impl DeploymentService {
         version: Option<DeploymentVersion>,
         auth: &AuthCtx,
     ) -> Result<Vec<Deployment>, DeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    DeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewDeployment)?;
+        self.decide_in_environment(
+            environment_id,
+            auth,
+            CatalogOperation::ListEnvironmentDeployments,
+            Resource::None,
+            EnvironmentVerb::ViewDeployment,
+            true,
+        )
+        .await?;
 
         let deployments = self
             .deployment_repo
@@ -256,39 +353,22 @@ impl DeploymentService {
         auth: &AuthCtx,
     ) -> Result<Deployment, DeploymentError> {
         let (deployment, _) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                true,
+                |environment| {
+                    Operation::single(
+                        CatalogOperation::ViewEnvironmentDeployment,
+                        Resource::Revision(deployment_revision.get()),
+                        environment_target_of(environment),
+                    )
+                },
+                |_| vec![],
+            )
             .await?;
         Ok(deployment)
-    }
-
-    pub async fn get_deployment_and_environment(
-        &self,
-        environment_id: EnvironmentId,
-        deployment_revision: DeploymentRevision,
-        auth: &AuthCtx,
-    ) -> Result<(Deployment, Environment), DeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    DeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewDeployment)
-            .map_err(|_| DeploymentError::DeploymentNotFound(deployment_revision))?;
-
-        let deployment: Deployment = self
-            .deployment_repo
-            .get_deployment_revision(environment_id.0, deployment_revision.into())
-            .await?
-            .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?
-            .try_into()?;
-
-        Ok((deployment, environment))
     }
 
     pub async fn get_current_deployment_plan(
@@ -297,17 +377,15 @@ impl DeploymentService {
         auth: &AuthCtx,
     ) -> Result<DeploymentPlan, DeploymentError> {
         let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    DeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewDeploymentPlan)?;
+            .decide_in_environment(
+                environment_id,
+                auth,
+                CatalogOperation::ViewEnvironmentDeploymentPlan,
+                Resource::None,
+                EnvironmentVerb::ViewDeploymentPlan,
+                true,
+            )
+            .await?;
 
         let mut staged_identity = self
             .deployment_repo
@@ -328,18 +406,22 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<DeploymentSummary, DeploymentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    DeploymentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewDeploymentPlan)?;
+        // The deployment's own row tells whether it exists; its identity loads only after the
+        // decision allows the read.
+        let found = self
+            .deployment_repo
+            .get_deployment_revision(environment_id.0, deployment_revision.into())
+            .await?
+            .is_some();
+        self.decide_in_environment(
+            environment_id,
+            auth,
+            CatalogOperation::ViewDeploymentSummary,
+            Resource::Revision(deployment_revision.get()),
+            EnvironmentVerb::ViewDeploymentPlan,
+            found,
+        )
+        .await?;
 
         let summary: DeploymentSummary = self
             .deployment_repo
@@ -435,20 +517,37 @@ impl DeploymentService {
         agent_type_name: &AgentTypeName,
         auth: &AuthCtx,
     ) -> Result<DeployedRegisteredAgentType, DeploymentError> {
-        let (_, environment) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
-            .await?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewAgentTypes)?;
-
-        let agent_types = self
+        let agent_type = self
             .deployment_repo
             .get_deployment_agent_type(
                 environment_id.0,
                 deployment_revision.into(),
                 &agent_type_name.0,
             )
-            .await?
+            .await?;
+        let (_, environment) = self
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                agent_type.is_some(),
+                |environment| {
+                    Operation::single(
+                        CatalogOperation::ViewDeployedAgentType,
+                        Resource::Name(agent_type_name.0.clone()),
+                        environment_target_of(environment),
+                    )
+                },
+                |environment| {
+                    vec![environment_check(
+                        environment,
+                        EnvironmentVerb::ViewAgentTypes,
+                    )]
+                },
+            )
+            .await?;
+
+        let agent_types = agent_type
             .ok_or(DeploymentError::AgentTypeNotFound(
                 agent_type_name.0.clone(),
             ))?
@@ -467,10 +566,26 @@ impl DeploymentService {
         auth: &AuthCtx,
     ) -> Result<Vec<DeployedRegisteredAgentType>, DeploymentError> {
         let (_, environment) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                true,
+                |environment| {
+                    Operation::single(
+                        CatalogOperation::ListDeployedAgentTypes,
+                        Resource::None,
+                        environment_target_of(environment),
+                    )
+                },
+                |environment| {
+                    vec![environment_check(
+                        environment,
+                        EnvironmentVerb::ViewAgentTypes,
+                    )]
+                },
+            )
             .await?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewAgentTypes)?;
 
         let agent_types = self
             .deployment_repo
@@ -495,20 +610,33 @@ impl DeploymentService {
         tool_name: &ToolName,
         auth: &AuthCtx,
     ) -> Result<DeployedRegisteredTool, DeploymentError> {
-        let (_, environment) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
-            .await?;
-
-        authorize_get_tool_permission(auth, &environment)?;
-
-        let registered: RegisteredTool = self
+        // A tool is named, not designated by an ID, so a caller without `ViewTools` gets a `403`,
+        // and only an unknown tool is "not found" (4.1 Rule 3; 5.3 Rule 21).
+        let tool = self
             .deployment_repo
             .get_deployment_registered_tool(
                 environment_id.0,
                 deployment_revision.into(),
                 tool_name.as_str(),
             )
-            .await?
+            .await?;
+        self.decide_on_deployment(
+            environment_id,
+            deployment_revision,
+            auth,
+            tool.is_some(),
+            |environment| {
+                Operation::single(
+                    CatalogOperation::ViewDeployedTool,
+                    Resource::Name(tool_name.to_string()),
+                    environment_target_of(environment),
+                )
+            },
+            |environment| vec![environment_check(environment, EnvironmentVerb::ViewTools)],
+        )
+        .await?;
+
+        let registered: RegisteredTool = tool
             .ok_or_else(|| DeploymentError::ToolNotFound(tool_name.clone()))?
             .try_into()?;
 
@@ -521,11 +649,21 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<Vec<DeployedRegisteredTool>, DeploymentError> {
-        let (_, environment) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
-            .await?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewTools)?;
+        self.decide_on_deployment(
+            environment_id,
+            deployment_revision,
+            auth,
+            true,
+            |environment| {
+                Operation::single(
+                    CatalogOperation::ListDeployedTools,
+                    Resource::None,
+                    environment_target_of(environment),
+                )
+            },
+            |environment| vec![environment_check(environment, EnvironmentVerb::ViewTools)],
+        )
+        .await?;
 
         self.deployment_repo
             .list_deployment_registered_tools(environment_id.0, deployment_revision.into())
@@ -542,10 +680,21 @@ impl DeploymentService {
         deployment_revision: DeploymentRevision,
         auth: &AuthCtx,
     ) -> Result<Vec<RegisteredToolMiddleware>, DeploymentError> {
-        let (_, environment) = self
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
-            .await?;
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewTools)?;
+        self.decide_on_deployment(
+            environment_id,
+            deployment_revision,
+            auth,
+            true,
+            |environment| {
+                Operation::single(
+                    CatalogOperation::ListDeployedToolMiddlewares,
+                    Resource::None,
+                    environment_target_of(environment),
+                )
+            },
+            |environment| vec![environment_check(environment, EnvironmentVerb::ViewTools)],
+        )
+        .await?;
         let state: ToolDeploymentState = self
             .deployment_repo
             .get_tool_deployment_state(environment_id.0, deployment_revision.into())
@@ -596,30 +745,6 @@ impl DeploymentService {
             .map(TryInto::try_into)
             .transpose()
             .map_err(Into::into)
-    }
-
-    pub async fn get_latest_deployed_agent_type_by_names(
-        &self,
-        account_id: AccountId,
-        app_name: &ApplicationName,
-        environment_name: &EnvironmentName,
-        agent_type_name: &AgentTypeName,
-        auth: &AuthCtx,
-    ) -> Result<DeployedRegisteredAgentType, DeploymentError> {
-        let application = self
-            .application_service
-            .get_in_account(account_id, app_name, auth)
-            .await?;
-
-        let environment = self
-            .environment_service
-            .get_in_application(application.id, environment_name, auth)
-            .await?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewAgentTypes)?;
-
-        self.get_deployed_agent_type(environment.id, agent_type_name)
-            .await
     }
 
     pub async fn resolve_agent_type_by_names(
@@ -684,52 +809,6 @@ impl DeploymentService {
             current_deployment_revision,
         })
     }
-
-    pub async fn get_agent_type_by_names_at_deployment(
-        &self,
-        account_id: AccountId,
-        app_name: &ApplicationName,
-        environment_name: &EnvironmentName,
-        agent_type_name: &AgentTypeName,
-        deployment_revision: DeploymentRevision,
-        auth: &AuthCtx,
-    ) -> Result<DeployedRegisteredAgentType, DeploymentError> {
-        let application = self
-            .application_service
-            .get_in_account(account_id, app_name, auth)
-            .await?;
-
-        let environment = self
-            .environment_service
-            .get_in_application(application.id, environment_name, auth)
-            .await?;
-
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::ViewAgentTypes)?;
-
-        // Validate that the deployment revision exists in this environment
-        self.deployment_repo
-            .get_deployment_revision(environment.id.0, deployment_revision.into())
-            .await?
-            .ok_or(DeploymentError::DeploymentNotFound(deployment_revision))?;
-
-        let agent_type = self
-            .deployment_repo
-            .get_deployment_agent_type(
-                environment.id.0,
-                deployment_revision.into(),
-                &agent_type_name.0,
-            )
-            .await?
-            .ok_or(DeploymentError::AgentTypeNotFound(
-                agent_type_name.0.clone(),
-            ))?
-            .try_into_deployed(
-                environment.owner_account_id,
-                environment.owner_account_email,
-            )?;
-
-        Ok(agent_type)
-    }
 }
 
 fn user_invokable_agent_types(
@@ -741,19 +820,10 @@ fn user_invokable_agent_types(
         .collect()
 }
 
-/// A tool is named, not designated by an ID, so a caller without `ViewTools` gets a `403`, and only
-/// an unknown tool is "not found" (4.1 Rule 3; 5.3 Rule 21).
-fn authorize_get_tool_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-) -> Result<(), DeploymentError> {
-    authorize_environment_permission(auth, environment, EnvironmentVerb::ViewTools)
-        .map_err(DeploymentError::Unauthorized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::model::account::AccountId;
     use golem_common::model::agent::{
         AgentMode, AgentTypeName, RegisteredAgentTypeImplementer, Snapshotting,
     };
@@ -886,10 +956,17 @@ mod tests {
         );
 
         assert!(
-            authorize_environment_permission(&auth, &environment, EnvironmentVerb::ViewDeployment)
-                .is_ok()
+            auth.authorize_permission(&environment_check(
+                &environment,
+                EnvironmentVerb::ViewDeployment
+            ))
+            .is_ok()
         );
-        let denied = authorize_get_tool_permission(&auth, &environment).unwrap_err();
+        // The refusal of today's tool check, as the decision of a tool read answers it.
+        let denied = DeploymentError::Unauthorized(
+            auth.authorize_permission(&environment_check(&environment, EnvironmentVerb::ViewTools))
+                .unwrap_err(),
+        );
         assert!(
             matches!(denied, DeploymentError::Unauthorized(_)),
             "{denied:?}"

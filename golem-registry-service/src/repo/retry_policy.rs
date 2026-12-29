@@ -351,7 +351,9 @@ impl RetryPolicyRepo for DbRetryPolicyRepo<PostgresPool> {
                 sqlx::query_as(indoc! {r#"
                     SELECT rp.environment_id, rp.name, rp.created_at AS entity_created_at, rev.retry_policy_id, rev.revision_id, rev.priority, rev.predicate_json, rev.policy_json, rev.created_at, rev.created_by, rev.deleted,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM retry_policies rp
                     JOIN environments e ON e.environment_id = rp.environment_id

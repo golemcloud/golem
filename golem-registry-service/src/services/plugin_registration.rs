@@ -349,7 +349,7 @@ impl PluginRegistrationService {
         // processor plugin.
         let component = self
             .component_service
-            .get_source_component_revision(
+            .get_plugin_source_component_revision(
                 definition.component_id,
                 definition.component_revision,
                 auth,

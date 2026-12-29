@@ -23,7 +23,7 @@ use crate::repo::model::account::{
 };
 use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::plan::PlanRecord;
-use crate::services::decision::{Decisions, account_target};
+use crate::services::decision::{Decisions, account_target, hide_refusal};
 use crate::services::registry_change_notifier::{
     RegistryChangeNotifier, RequiresNotificationSignalExt,
 };
@@ -157,19 +157,17 @@ impl AccountService {
         update: AccountUpdate,
         auth: &AuthCtx,
     ) -> Result<Account, AccountError> {
-        let mut account = self.get(account_id, auth).await?;
-
-        self.decisions
-            .decide(
-                auth,
-                Operation::single(
-                    CatalogOperation::UpdateAccount,
-                    Resource::None,
-                    account_target(account.id),
-                ),
-                account_permission_target(&account.email, AccountVerb::Update),
-            )
-            .await?;
+        let mut account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::UpdateAccount,
+            &account,
+            vec![account_permission_target(
+                &account.email,
+                AccountVerb::Update,
+            )],
+        )
+        .await?;
 
         if update.current_revision != account.revision {
             return Err(AccountError::ConcurrentUpdate);
@@ -190,9 +188,17 @@ impl AccountService {
         update: AccountSetPlan,
         auth: &AuthCtx,
     ) -> Result<Account, AccountError> {
-        let mut account = self.get(account_id, auth).await?;
-
-        authorize_account_permission(auth, &account.email, AccountVerb::SetPlan)?;
+        let mut account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::SetAccountPlan,
+            &account,
+            vec![account_permission_target(
+                &account.email,
+                AccountVerb::SetPlan,
+            )],
+        )
+        .await?;
 
         if update.current_revision != account.revision {
             return Err(AccountError::ConcurrentUpdate);
@@ -224,9 +230,17 @@ impl AccountService {
         current_revision: AccountRevision,
         auth: &AuthCtx,
     ) -> Result<Account, AccountError> {
-        let mut account = self.get(account_id, auth).await?;
-
-        authorize_account_permission(auth, &account.email, AccountVerb::Delete)?;
+        let mut account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::DeleteAccount,
+            &account,
+            vec![account_permission_target(
+                &account.email,
+                AccountVerb::Delete,
+            )],
+        )
+        .await?;
 
         if current_revision != account.revision {
             return Err(AccountError::ConcurrentUpdate);
@@ -261,7 +275,14 @@ impl AccountService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Vec<AccountDeletionHold>, AccountError> {
-        self.get(account_id, auth).await?;
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::ListAccountDeletionHolds,
+            &account,
+            vec![],
+        )
+        .await?;
 
         Ok(self
             .account_repo
@@ -342,21 +363,68 @@ impl AccountService {
         Ok(())
     }
 
+    /// The account, behind today's view check, without a decision: a caller that may not see the
+    /// account finds no account. A service reads the parent account of its own operation with
+    /// it; the account's own read is [`Self::view`].
     pub async fn get(
         &self,
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Account, AccountError> {
-        let account: Account = self
-            .account_repo
-            .get_by_id(account_id.0)
-            .await?
-            .ok_or(AccountError::AccountNotFound(account_id))?
-            .try_into()?;
+        let account = self.get_unchecked(account_id).await?;
         authorize_account_permission(auth, &account.email, AccountVerb::View)
             .map_err(|_| AccountError::AccountNotFound(account_id))?;
 
         Ok(account)
+    }
+
+    /// The account's own read: one decision, whose refusal is "account not found".
+    pub async fn view(
+        &self,
+        account_id: AccountId,
+        auth: &AuthCtx,
+    ) -> Result<Account, AccountError> {
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(auth, CatalogOperation::ViewAccount, &account, vec![])
+            .await?;
+        Ok(account)
+    }
+
+    /// The account, without an access check. The caller's own decision checks the account's
+    /// view, as [`Self::view`] does.
+    pub(crate) async fn get_unchecked(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Account, AccountError> {
+        Ok(self
+            .account_repo
+            .get_by_id(account_id.0)
+            .await?
+            .ok_or(AccountError::AccountNotFound(account_id))?
+            .try_into()?)
+    }
+
+    /// Decides `operation` on `account` in one decision: today's view check of the account,
+    /// whose refusal is "account not found", then `checks`, whose refusals keep their errors.
+    pub(crate) async fn decide_on_account(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        account: &Account,
+        checks: Vec<PermissionTarget>,
+    ) -> Result<(), AccountError> {
+        let view = account_permission_target(&account.email, AccountVerb::View);
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(operation, Resource::None, account_target(account.id)),
+                std::iter::once(view.clone()).chain(checks).collect(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                hide_refusal(error, &view, || AccountError::AccountNotFound(account.id))
+            })
     }
 
     pub async fn get_plan(
@@ -364,9 +432,23 @@ impl AccountService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Plan, AccountError> {
-        let account = self.get(account_id, auth).await?;
-        authorize_account_permission(auth, &account.email, AccountVerb::ViewPlan)?;
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::ViewAccountPlan,
+            &account,
+            vec![account_permission_target(
+                &account.email,
+                AccountVerb::ViewPlan,
+            )],
+        )
+        .await?;
+        self.plan_of(&account).await
+    }
 
+    /// The plan of `account`, without an access check. The caller's own decision checks the
+    /// plan's view, as [`Self::get_plan`] does.
+    pub(crate) async fn plan_of(&self, account: &Account) -> Result<Plan, AccountError> {
         self.plan_service
             .get(&account.plan_id, &AuthCtx::System)
             .await
@@ -381,9 +463,26 @@ impl AccountService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<PlanRecord, AccountError> {
-        let account = self.get(account_id, auth).await?;
-        authorize_account_permission(auth, &account.email, AccountVerb::ViewPlan)?;
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(
+            auth,
+            CatalogOperation::ViewAccountPlan,
+            &account,
+            vec![account_permission_target(
+                &account.email,
+                AccountVerb::ViewPlan,
+            )],
+        )
+        .await?;
+        self.plan_record_of(&account).await
+    }
 
+    /// The plan record of `account`, without an access check. The caller's own decision checks
+    /// the plan's view, as [`Self::get_plan_record`] does.
+    pub(crate) async fn plan_record_of(
+        &self,
+        account: &Account,
+    ) -> Result<PlanRecord, AccountError> {
         self.plan_service
             .get_record(&account.plan_id, &AuthCtx::System)
             .await
@@ -407,8 +506,23 @@ impl AccountService {
             ))?
             .try_into()?;
 
-        authorize_account_permission(auth, &account.email, AccountVerb::View)
-            .map_err(|_| AccountError::AccountByEmailNotFound(account_email.to_string()))?;
+        let view = account_permission_target(&account.email, AccountVerb::View);
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewAccount,
+                    Resource::None,
+                    account_target(account.id),
+                ),
+                view.clone(),
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    AccountError::AccountByEmailNotFound(account_email.to_string())
+                })
+            })?;
 
         Ok(account)
     }

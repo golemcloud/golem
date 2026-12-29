@@ -60,6 +60,9 @@ pub enum Resource {
     /// Any one agent method: the part needs `invoke` on at least one method of the agent, as a
     /// methodless upsert does. Only `upsert-agent` takes it, so `invoke-agent` stays exact.
     AnyOneMethod,
+    /// One revision of a component, a deployment, or a deployed resource, as a revision read
+    /// names it.
+    Revision(u64),
 }
 
 /// The kind of a [`Resource`], without its value.
@@ -78,6 +81,7 @@ pub enum ResourceKind {
     Pair,
     ApiToken,
     AnyOneMethod,
+    Revision,
 }
 
 impl Resource {
@@ -96,6 +100,7 @@ impl Resource {
             Resource::Pair(_) => ResourceKind::Pair,
             Resource::ApiToken(_) => ResourceKind::ApiToken,
             Resource::AnyOneMethod => ResourceKind::AnyOneMethod,
+            Resource::Revision(_) => ResourceKind::Revision,
         }
     }
 }

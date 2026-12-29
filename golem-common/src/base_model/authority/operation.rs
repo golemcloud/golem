@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::{
-    AccountDomainRegistrationVerb, AccountUsageVerb, AccountVerb, AgentTarget, AgentVerb,
-    ApplicationVerb, ArtifactVerb, BlobVerb, CardVerb, Class, DomainVerb,
-    EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb, InvocationOwner,
-    InvocationTarget, InvocationVerb, KvVerb, NetworkVerb, OplogVerb, OwnerKind, PackageVerb,
-    PrincipalSecretVerb, PromiseVerb, ProtocolVerb, QuotaVerb, RdbmsVerb, Resource, ResourceKind,
-    SecretVerb, Target, TargetKind, ToolTarget, ToolVerb, Verb, WebhookVerb,
+    AccountDomainRegistrationVerb, AccountPermissionShareVerb, AccountUsageVerb, AccountVerb,
+    AgentTarget, AgentVerb, ApplicationVerb, ArtifactVerb, BlobVerb, CardVerb, Class,
+    ComponentVerb, DomainVerb, EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb,
+    InvocationOwner, InvocationTarget, InvocationVerb, KvVerb, NetworkVerb, OplogVerb, OwnerKind,
+    PackageVerb, PrincipalSecretVerb, PromiseVerb, ProtocolVerb, QuotaVerb, RdbmsVerb, Resource,
+    ResourceKind, SecretVerb, Target, TargetKind, ToolTarget, ToolVerb, Verb, WebhookVerb,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -556,6 +556,290 @@ catalog! {
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
     LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
+
+    // Registry management, appended (the binary encoding is the position).
+
+    ViewAccount("view-account") => [(Verb::Account(AccountVerb::View), None, [Account])],
+    DeleteAccount("delete-account") => [(Verb::Account(AccountVerb::Delete), None, [Account])],
+    SetAccountPlan("set-account-plan") => [(Verb::Account(AccountVerb::SetPlan), None, [Account])],
+    ViewAccountPlan("view-account-plan") => [
+        (Verb::Account(AccountVerb::ViewPlan), None, [Account]),
+    ],
+    ViewAccountUsage("view-account-usage") => [
+        (Verb::AccountUsage(AccountUsageVerb::View), None, [Account]),
+    ],
+    /// Switching an account's monthly usage mode.
+    UpdateAccountUsage("update-account-usage") => [
+        (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
+    ],
+    ViewStorageOverride("view-storage-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::View), None, [Account]),
+    ],
+    SetStorageOverride("set-storage-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
+    ],
+    ClearStorageOverride("clear-storage-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
+    ],
+    ViewMemoryOverride("view-memory-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::View), None, [Account]),
+    ],
+    SetMemoryOverride("set-memory-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
+    ],
+    ClearMemoryOverride("clear-memory-override") => [
+        (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
+    ],
+    ViewApplication("view-application") => [
+        (Verb::Application(ApplicationVerb::View), None, [Application]),
+    ],
+    UpdateApplication("update-application") => [
+        (Verb::Application(ApplicationVerb::Update), None, [Application]),
+    ],
+    DeleteApplication("delete-application") => [
+        (Verb::Application(ApplicationVerb::Delete), None, [Application]),
+    ],
+    /// The applications of an account, each decided as `view-application`.
+    ListApplications("list-applications") => [
+        (Verb::Application(ApplicationVerb::View), None, [Account]),
+    ]
+        rows ViewApplication,
+    ViewEnvironment("view-environment") => [
+        (Verb::Environment(EnvironmentVerb::View), None, [Environment]),
+    ],
+    UpdateEnvironment("update-environment") => [
+        (Verb::Environment(EnvironmentVerb::Update), None, [Environment]),
+    ],
+    DeleteEnvironment("delete-environment") => [
+        (Verb::Environment(EnvironmentVerb::Delete), None, [Environment]),
+    ],
+    /// The environments of an application, each decided as `view-environment`.
+    ListEnvironments("list-environments") => [
+        (Verb::Environment(EnvironmentVerb::View), None, [Application]),
+    ]
+        rows ViewEnvironment,
+    /// The environments that the caller's account may see, in every account, each decided as
+    /// `view-environment`.
+    ListVisibleEnvironments("list-visible-environments") => [
+        (Verb::Environment(EnvironmentVerb::View), None, [Account]),
+    ]
+        rows ViewEnvironment,
+    RollbackEnvironment("rollback-environment") => [
+        (Verb::Environment(EnvironmentVerb::Rollback), None, [Environment]),
+    ],
+    ListEnvironmentDeployments("list-environment-deployments") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), None, [Environment]),
+    ],
+    /// One deployment of an environment; the resource is its revision.
+    ViewEnvironmentDeployment("view-environment-deployment") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [Environment]),
+    ],
+    /// The plan of the staged deployment.
+    ViewEnvironmentDeploymentPlan("view-environment-deployment-plan") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeploymentPlan), None, [Environment]),
+    ],
+    /// The summary of one deployment; the resource is its revision.
+    ViewDeploymentSummary("view-deployment-summary") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeploymentPlan), Revision, [Environment]),
+    ],
+    /// A deployed agent type; the resource is its name.
+    ViewDeployedAgentType("view-deployed-agent-type") => [
+        (Verb::Environment(EnvironmentVerb::ViewAgentTypes), Name, [Environment]),
+    ],
+    ListDeployedAgentTypes("list-deployed-agent-types") => [
+        (Verb::Environment(EnvironmentVerb::ViewAgentTypes), None, [Environment]),
+    ],
+    /// A deployed tool; the resource is its name.
+    ViewDeployedTool("view-deployed-tool") => [
+        (Verb::Environment(EnvironmentVerb::ViewTools), Name, [Environment]),
+    ],
+    ListDeployedTools("list-deployed-tools") => [
+        (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
+    ],
+    ListDeployedToolMiddlewares("list-deployed-tool-middlewares") => [
+        (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
+    ],
+    ViewComponent("view-component") => [(Verb::Component(ComponentVerb::View), None, [Component])],
+    /// One revision of a component; the resource is the revision.
+    ViewComponentRevision("view-component-revision") => [
+        (Verb::Component(ComponentVerb::View), Revision, [Component]),
+    ],
+    CreateComponent("create-component") => [
+        (Verb::Component(ComponentVerb::Create), None, [Component]),
+    ],
+    UpdateComponent("update-component") => [
+        (Verb::Component(ComponentVerb::Update), None, [Component]),
+    ],
+    DeleteComponent("delete-component") => [
+        (Verb::Component(ComponentVerb::Delete), None, [Component]),
+    ],
+    /// The components of an environment, each decided as `view-component`.
+    ListComponents("list-components") => [
+        (Verb::Component(ComponentVerb::View), None, [Environment]),
+    ]
+        rows ViewComponent,
+    /// Staging an initial agent file for a later deployment of the environment.
+    UploadInitialAgentFile("upload-initial-agent-file") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), None, [Environment]),
+    ],
+    /// A host registration; the resource is the host.
+    ViewHostRegistration("view-host-registration") => [
+        (Verb::EnvironmentDomainRegistration(EnvironmentDomainRegistrationVerb::View), Name, [Environment]),
+    ],
+    DeleteHostRegistration("delete-host-registration") => [
+        (Verb::EnvironmentDomainRegistration(EnvironmentDomainRegistrationVerb::Delete), Name, [Environment]),
+    ],
+    /// The host registrations of an environment, each decided as `view-host-registration` on its
+    /// host.
+    ListHostRegistrations("list-host-registrations") => [
+        (Verb::EnvironmentDomainRegistration(EnvironmentDomainRegistrationVerb::View), All, [Environment]),
+    ]
+        rows ViewHostRegistration,
+    /// An HTTP API deployment; the resource is its domain.
+    ViewHttpApiDeployment("view-http-api-deployment") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
+    ],
+    /// One revision of an HTTP API deployment; the resource is the revision.
+    ViewHttpApiDeploymentRevision("view-http-api-deployment-revision") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [HttpApiDeployment]),
+    ],
+    /// Each row decided as `view-http-api-deployment`.
+    ListHttpApiDeployments("list-http-api-deployments") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), All, [Environment]),
+    ]
+        rows ViewHttpApiDeployment,
+    CreateHttpApiDeployment("create-http-api-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    UpdateHttpApiDeployment("update-http-api-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    DeleteHttpApiDeployment("delete-http-api-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    /// An MCP deployment; the resource is its domain.
+    ViewMcpDeployment("view-mcp-deployment") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
+    ],
+    /// One revision of an MCP deployment; the resource is the revision.
+    ViewMcpDeploymentRevision("view-mcp-deployment-revision") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Revision, [McpDeployment]),
+    ],
+    /// Each row decided as `view-mcp-deployment`.
+    ListMcpDeployments("list-mcp-deployments") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), All, [Environment]),
+    ]
+        rows ViewMcpDeployment,
+    CreateMcpDeployment("create-mcp-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    UpdateMcpDeployment("update-mcp-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    DeleteMcpDeployment("delete-mcp-deployment") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    /// A permission share of its owner account; the resource is its name.
+    ViewPermissionShare("view-permission-share") => [
+        (Verb::AccountPermissionShare(AccountPermissionShareVerb::View), Name, [Account]),
+    ],
+    CreatePermissionShare("create-permission-share") => [
+        (Verb::AccountPermissionShare(AccountPermissionShareVerb::Create), Name, [Account]),
+    ],
+    UpdatePermissionShare("update-permission-share") => [
+        (Verb::AccountPermissionShare(AccountPermissionShareVerb::Update), Name, [Account]),
+    ],
+    DeletePermissionShare("delete-permission-share") => [
+        (Verb::AccountPermissionShare(AccountPermissionShareVerb::Delete), Name, [Account]),
+    ],
+    /// The shares that an account owns or receives, each decided as `view-permission-share`.
+    ListPermissionShares("list-permission-shares") => [
+        (Verb::AccountPermissionShare(AccountPermissionShareVerb::View), All, [Account]),
+    ]
+        rows ViewPermissionShare,
+    /// A resource definition; the resource is its name.
+    ViewResourceDefinition("view-resource-definition") => [
+        (Verb::Quota(QuotaVerb::View), Name, [Environment]),
+    ],
+    /// One revision of a resource definition; the resource is the revision.
+    ViewResourceDefinitionRevision("view-resource-definition-revision") => [
+        (Verb::Quota(QuotaVerb::View), Revision, [ResourceDefinition]),
+    ],
+    /// Each row decided as `view-resource-definition`.
+    ListResourceDefinitions("list-resource-definitions") => [
+        (Verb::Quota(QuotaVerb::View), All, [Environment]),
+    ]
+        rows ViewResourceDefinition,
+    CreateResourceDefinition("create-resource-definition") => [
+        (Verb::Quota(QuotaVerb::Create), Name, [Environment]),
+    ],
+    UpdateResourceDefinition("update-resource-definition") => [
+        (Verb::Quota(QuotaVerb::Update), Name, [Environment]),
+    ],
+    DeleteResourceDefinition("delete-resource-definition") => [
+        (Verb::Quota(QuotaVerb::Delete), Name, [Environment]),
+    ],
+    /// A retry policy; the resource is its name.
+    ViewRetryPolicy("view-retry-policy") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
+    ],
+    /// Each row decided as `view-retry-policy`.
+    ListRetryPolicies("list-retry-policies") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), All, [Environment]),
+    ]
+        rows ViewRetryPolicy,
+    CreateRetryPolicy("create-retry-policy") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    UpdateRetryPolicy("update-retry-policy") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    DeleteRetryPolicy("delete-retry-policy") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    /// A security scheme; the resource is its name.
+    ViewSecurityScheme("view-security-scheme") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), Name, [Environment]),
+    ],
+    /// Each row decided as `view-security-scheme`.
+    ListSecuritySchemes("list-security-schemes") => [
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), All, [Environment]),
+    ]
+        rows ViewSecurityScheme,
+    CreateSecurityScheme("create-security-scheme") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    UpdateSecurityScheme("update-security-scheme") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    DeleteSecurityScheme("delete-security-scheme") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    /// Consent and other MCP OAuth administration under a security scheme; the resource is the
+    /// scheme.
+    ManageMcpOauth("manage-mcp-oauth") => [
+        (Verb::Environment(EnvironmentVerb::Deploy), Name, [Environment]),
+    ],
+    /// Inspecting an MCP import of the current deployment.
+    InspectMcpImport("inspect-mcp-import") => [
+        (Verb::Environment(EnvironmentVerb::View), None, [Environment]),
+        (Verb::Environment(EnvironmentVerb::ViewDeployment), None, [Environment]),
+        (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
+    ] linked by [SameTarget(0, 1), SameTarget(1, 2)],
+    /// Previewing an MCP import before a deployment.
+    PreviewMcpImport("preview-mcp-import") => [
+        (Verb::Environment(EnvironmentVerb::View), None, [Environment]),
+        (Verb::Environment(EnvironmentVerb::Deploy), None, [Environment]),
+        (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
+    ] linked by [SameTarget(0, 1), SameTarget(1, 2)],
+    /// Listing the cards of an account takes the account-wide card inspection.
+    ListAccountCards("list-account-cards") => [
+        (Verb::Card(CardVerb::Inspect), All, [Account]),
+    ],
+    /// Listing the deletion holds of an account takes the account's view.
+    ListAccountDeletionHolds("list-account-deletion-holds") => [
+        (Verb::Account(AccountVerb::View), None, [Account]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class
@@ -751,6 +1035,23 @@ impl Operation {
             .parts
             .first()
             .map_or(Resource::None, |part| part.resource.clone());
+        Self::single(row, resource, target)
+    }
+
+    /// The decision of one row of this listing on `target`, with the row's own `resource`: a
+    /// listing of every resource (`All`) decides each row on the one resource that the row is, as
+    /// a listing of hosts decides each host. The row operation's shape checks the resource.
+    pub fn row_with_resource(
+        &self,
+        target: Target,
+        resource: Resource,
+    ) -> Result<Operation, OperationShapeError> {
+        let row = self
+            .name
+            .row_operation()
+            .ok_or(OperationShapeError::NoRows {
+                operation: self.name.name(),
+            })?;
         Self::single(row, resource, target)
     }
 

@@ -258,10 +258,7 @@ impl EnvironmentsApi {
         environment_id: EnvironmentId,
         auth: AuthCtx,
     ) -> ApiResult<Json<Environment>> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, &auth)
-            .await?;
+        let environment = self.environment_service.view(environment_id, &auth).await?;
         Ok(Json(environment))
     }
 

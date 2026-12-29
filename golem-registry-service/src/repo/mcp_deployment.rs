@@ -417,7 +417,9 @@ impl McpDeploymentRepo for DbMcpDeploymentRepo<PostgresPool> {
                         mr.created_at, mr.created_by, mr.deleted,
                         m.created_at as entity_created_at,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM mcp_deployments m
                     JOIN environments e
@@ -480,7 +482,9 @@ impl McpDeploymentRepo for DbMcpDeploymentRepo<PostgresPool> {
                         mr.created_at, mr.created_by, mr.deleted,
                         m.created_at as entity_created_at,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM mcp_deployments m
                     JOIN environments e

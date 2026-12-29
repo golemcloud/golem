@@ -287,7 +287,7 @@ impl RegistryServiceGrpcApi {
             .try_into()?;
         let observation = if matches!(auth, AuthCtx::User(_) | AuthCtx::AdminImpersonation(_)) {
             self.mcp_import_resolver
-                .inspect(source, auth, request.refresh)
+                .inspect(source, auth, request.refresh, false)
                 .await?
         } else if request.refresh {
             self.mcp_import_resolver.refresh(source, auth).await?

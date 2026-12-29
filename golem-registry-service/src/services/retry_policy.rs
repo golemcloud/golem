@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::environment::{EnvironmentError, EnvironmentService};
+use super::domain_registration::environment_owner;
+use super::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificationSignalExt};
 use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::retry_policy::{
@@ -20,8 +21,12 @@ use crate::repo::model::retry_policy::{
     RetryPolicyRevisionRecord,
 };
 use crate::repo::retry_policy::RetryPolicyRepo;
-use golem_common::model::account::AccountEmail;
-use golem_common::model::application::ApplicationName;
+use crate::services::decision::{
+    Decisions, environment_target, environment_target_of, hide_refusal,
+};
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
     ClassPermissionTarget, EnvironmentRetryPolicyName, EnvironmentRetryPolicyResourcePattern,
@@ -83,6 +88,7 @@ pub struct RetryPolicyService {
     retry_policy_repo: Arc<dyn RetryPolicyRepo>,
     environment_service: Arc<EnvironmentService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+    decisions: Decisions,
 }
 
 impl RetryPolicyService {
@@ -90,12 +96,31 @@ impl RetryPolicyService {
         retry_policy_repo: Arc<dyn RetryPolicyRepo>,
         environment_service: Arc<EnvironmentService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             retry_policy_repo,
             environment_service,
             registry_change_notifier,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a retry
+    /// policy: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, RetryPolicyError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(_) => {
+                    RetryPolicyError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
     }
 
     pub async fn create(
@@ -104,23 +129,21 @@ impl RetryPolicyService {
         data: RetryPolicyCreation,
         auth: &AuthCtx,
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
-                    RetryPolicyError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_retry_policy_permission(
-            auth,
-            &environment,
-            Some(&data.name),
-            EnvironmentRetryPolicyVerb::Create,
-        )?;
+        let environment = self.parent_environment(environment_id).await?;
+        self.decisions
+            .decide_in_environment(
+                auth,
+                CatalogOperation::CreateRetryPolicy,
+                Resource::Name(data.name.clone()),
+                &environment,
+                vec![retry_policy_check(
+                    environment_owner(&environment),
+                    Some(&data.name),
+                    EnvironmentRetryPolicyVerb::Create,
+                )],
+                || RetryPolicyError::ParentEnvironmentNotFound(environment_id),
+            )
+            .await?;
 
         let id = RetryPolicyId::new();
         let name = data.name.clone();
@@ -155,14 +178,14 @@ impl RetryPolicyService {
         update: RetryPolicyUpdate,
         auth: &AuthCtx,
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
-        let (mut retry_policy, owner) = self.get_with_environment(retry_policy_id, auth).await?;
-
-        authorize_retry_policy_permission_for_owner(
-            auth,
-            owner,
-            Some(&retry_policy.name),
-            EnvironmentRetryPolicyVerb::Update,
-        )?;
+        let mut retry_policy = self
+            .get_decided(
+                retry_policy_id,
+                auth,
+                CatalogOperation::UpdateRetryPolicy,
+                Some(EnvironmentRetryPolicyVerb::Update),
+            )
+            .await?;
 
         if update.current_revision != retry_policy.revision {
             return Err(RetryPolicyError::ConcurrentModification);
@@ -206,14 +229,14 @@ impl RetryPolicyService {
         current_revision: RetryPolicyRevision,
         auth: &AuthCtx,
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
-        let (mut retry_policy, owner) = self.get_with_environment(retry_policy_id, auth).await?;
-
-        authorize_retry_policy_permission_for_owner(
-            auth,
-            owner,
-            Some(&retry_policy.name),
-            EnvironmentRetryPolicyVerb::Delete,
-        )?;
+        let mut retry_policy = self
+            .get_decided(
+                retry_policy_id,
+                auth,
+                CatalogOperation::DeleteRetryPolicy,
+                Some(EnvironmentRetryPolicyVerb::Delete),
+            )
+            .await?;
 
         if retry_policy.revision != current_revision {
             return Err(RetryPolicyError::ConcurrentModification);
@@ -244,8 +267,13 @@ impl RetryPolicyService {
         retry_policy_id: RetryPolicyId,
         auth: &AuthCtx,
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
-        let (retry_policy, _) = self.get_with_environment(retry_policy_id, auth).await?;
-        Ok(retry_policy)
+        self.get_decided(
+            retry_policy_id,
+            auth,
+            CatalogOperation::ViewRetryPolicy,
+            None,
+        )
+        .await
     }
 
     pub async fn get_in_environment(
@@ -254,29 +282,38 @@ impl RetryPolicyService {
         name: &str,
         auth: &AuthCtx,
     ) -> Result<StoredRetryPolicy, RetryPolicyError> {
-        let owner = self
-            .environment_service
-            .get_owner_unchecked(environment_id)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
-                    RetryPolicyError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-        authorize_retry_policy_permission_for_owner(
-            auth,
-            owner,
+        // Today's code checks only the retry policy here, not the environment's view.
+        let environment = self.parent_environment(environment_id).await?;
+        let record = self
+            .retry_policy_repo
+            .get_for_environment_and_name(environment_id.0, name)
+            .await?;
+        let view = retry_policy_check(
+            environment_owner(&environment),
             Some(name),
             EnvironmentRetryPolicyVerb::View,
-        )
-        .map_err(|_| RetryPolicyError::RetryPolicyByNameNotFound {
-            environment_id,
-            name: name.to_string(),
-        })?;
-        self.retry_policy_repo
-            .get_for_environment_and_name(environment_id.0, name)
-            .await?
+        );
+        self.decisions
+            .for_target(record.is_some())
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewRetryPolicy,
+                    Resource::Name(name.to_string()),
+                    environment_target_of(&environment),
+                ),
+                view.clone(),
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    RetryPolicyError::RetryPolicyByNameNotFound {
+                        environment_id,
+                        name: name.to_string(),
+                    }
+                })
+            })?;
+        record
             .ok_or_else(|| RetryPolicyError::RetryPolicyByNameNotFound {
                 environment_id,
                 name: name.to_string(),
@@ -290,15 +327,15 @@ impl RetryPolicyService {
         environment_id: EnvironmentId,
         auth: &AuthCtx,
     ) -> Result<Vec<StoredRetryPolicy>, RetryPolicyError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, list_retry_policies(&environment), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     RetryPolicyError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         self.list_in_fetched_environment(&environment, auth).await
@@ -311,18 +348,27 @@ impl RetryPolicyService {
     ) -> Result<Vec<StoredRetryPolicy>, RetryPolicyError> {
         let result = self.list_in_environment_unchecked(environment.id).await?;
 
-        Ok(result
-            .into_iter()
-            .filter(|retry_policy| {
-                authorize_retry_policy_permission(
-                    auth,
-                    environment,
-                    Some(&retry_policy.name),
-                    EnvironmentRetryPolicyVerb::View,
+        // Each retry policy that the listing hands out gets its own view decision on its name;
+        // one that the caller may not view is left out without a record or a metric.
+        let listing = list_retry_policies(environment);
+        let mut visible = Vec::with_capacity(result.len());
+        for retry_policy in result {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    environment_target_of(environment),
+                    Resource::Name(retry_policy.name.clone()),
                 )
-                .is_ok()
-            })
-            .collect())
+            });
+            let view = retry_policy_check(
+                environment_owner(environment),
+                Some(&retry_policy.name),
+                EnvironmentRetryPolicyVerb::View,
+            );
+            if self.decisions.decide_row(auth, row, view).await? {
+                visible.push(retry_policy);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn list_in_environment_unchecked(
@@ -340,11 +386,16 @@ impl RetryPolicyService {
         Ok(result)
     }
 
-    async fn get_with_environment(
+    /// The retry policy `retry_policy_id`, under one decision of `operation` on its name:
+    /// today's view check, whose refusal is "retry policy not found", then today's check of
+    /// `verb`, whose refusal keeps its error.
+    async fn get_decided(
         &self,
         retry_policy_id: RetryPolicyId,
         auth: &AuthCtx,
-    ) -> Result<(StoredRetryPolicy, EnvironmentOwnerPattern), RetryPolicyError> {
+        operation: CatalogOperation,
+        verb: Option<EnvironmentRetryPolicyVerb>,
+    ) -> Result<StoredRetryPolicy, RetryPolicyError> {
         let record = self
             .retry_policy_repo
             .get_by_id(retry_policy_id.0)
@@ -352,18 +403,42 @@ impl RetryPolicyService {
             .ok_or(RetryPolicyError::RetryPolicyNotFound(retry_policy_id))?;
 
         let owner = environment_owner_from_retry_policy(&record);
+        let target = environment_target(
+            AccountId(record.owner_account_id),
+            ApplicationId(record.application_id),
+            EnvironmentId(record.retry_policy.environment_id),
+        );
         let retry_policy: StoredRetryPolicy = record.retry_policy.try_into()?;
 
-        authorize_retry_policy_permission_for_owner(
-            auth,
-            owner.clone(),
-            Some(&retry_policy.name),
-            EnvironmentRetryPolicyVerb::View,
-        )
-        .map_err(|_| RetryPolicyError::RetryPolicyNotFound(retry_policy_id))?;
+        let name = Some(retry_policy.name.as_str());
+        let view = retry_policy_check(owner.clone(), name, EnvironmentRetryPolicyVerb::View);
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| retry_policy_check(owner, name, verb)))
+            .collect();
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(operation, Resource::Name(retry_policy.name.clone()), target),
+                checks,
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    RetryPolicyError::RetryPolicyNotFound(retry_policy_id)
+                })
+            })?;
 
-        Ok((retry_policy, owner))
+        Ok(retry_policy)
     }
+}
+
+/// The decision's operation for listing the retry policies of `environment`.
+fn list_retry_policies(environment: &Environment) -> Result<Operation, OperationShapeError> {
+    Operation::single(
+        CatalogOperation::ListRetryPolicies,
+        Resource::All,
+        environment_target_of(environment),
+    )
 }
 
 fn environment_owner_from_retry_policy(
@@ -376,43 +451,23 @@ fn environment_owner_from_retry_policy(
     }
 }
 
-fn authorize_retry_policy_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    name: Option<&str>,
-    verb: EnvironmentRetryPolicyVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_retry_policy_permission_for_owner(
-        auth,
-        EnvironmentOwnerPattern::Environment {
-            account: environment.owner_account_email.clone(),
-            application: environment.application_name.clone(),
-            environment: environment.name.clone(),
-        },
-        name,
-        verb,
-    )
-}
-
-fn authorize_retry_policy_permission_for_owner(
-    auth: &AuthCtx,
+/// Today's check of `verb` on the retry policy `name` in the environment of `owner`.
+pub(super) fn retry_policy_check(
     owner: EnvironmentOwnerPattern,
     name: Option<&str>,
     verb: EnvironmentRetryPolicyVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::EnvironmentRetryPolicy(
-        ClassPermissionTarget {
-            verb: Some(verb),
-            owner,
-            resource: name
-                .map(|name| {
-                    EnvironmentRetryPolicyResourcePattern::Name(EnvironmentRetryPolicyName(
-                        name.to_string(),
-                    ))
-                })
-                .unwrap_or(EnvironmentRetryPolicyResourcePattern::Any),
-        },
-    ))
+) -> PermissionTarget {
+    PermissionTarget::EnvironmentRetryPolicy(ClassPermissionTarget {
+        verb: Some(verb),
+        owner,
+        resource: name
+            .map(|name| {
+                EnvironmentRetryPolicyResourcePattern::Name(EnvironmentRetryPolicyName(
+                    name.to_string(),
+                ))
+            })
+            .unwrap_or(EnvironmentRetryPolicyResourcePattern::Any),
+    })
 }
 
 fn predicate_json(value: serde_json::Value) -> Result<String, RetryPolicyError> {

@@ -428,7 +428,9 @@ impl HttpApiDeploymentRepo for DbHttpApiDeploymentRepo<PostgresPool> {
                         dr.created_at, dr.created_by, dr.deleted,
                         d.created_at as entity_created_at,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM http_api_deployments d
                     JOIN environments e
@@ -489,7 +491,9 @@ impl HttpApiDeploymentRepo for DbHttpApiDeploymentRepo<PostgresPool> {
                         dr.created_at, dr.created_by, dr.deleted,
                         d.created_at as entity_created_at,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM http_api_deployments d
                     JOIN environments e

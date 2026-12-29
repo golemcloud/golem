@@ -277,6 +277,7 @@ pub async fn creation_signals_only_after_success(deps: &Deps, db: &SqliteDb) {
         Arc::new(DbPermissionShareRepo::logged(db.pool.clone())),
         deps.account_service(),
         notifier.clone(),
+        crate::repo::test_decisions(db.pool.clone()),
     );
     let creation = PermissionShareCreation {
         target_account_email: AccountEmail::new(target.revision.email),

@@ -169,7 +169,9 @@ pub struct ResourceDefinitionAuthExtRevisionRecord {
     pub resource_definition: ResourceDefinitionExtRevisionRecord,
 
     pub environment_name: String,
+    pub application_id: Uuid,
     pub application_name: String,
+    pub owner_account_id: Uuid,
     pub owner_account_email: String,
 }
 

@@ -24,7 +24,7 @@ use crate::repo::model::account_usage::{
     MonthlyUsageAttribution, UsageType,
 };
 use crate::services::account_usage::error::AccountUsageError;
-use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::account::{Account, AccountEmail, AccountId};
 use golem_common::model::account_usage::{
     AccountResourcePolicy, AccountUsage, AccountUsageMetering, AccountUsageMetrics,
     AccountUsagePeriod, AdminResourceGrant, AdminResourceGrantDimension,
@@ -34,13 +34,13 @@ use golem_common::model::account_usage::{
     MonthlyUsageModeTransition, MonthlyUsageModeTransitionSource, byte_seconds_to_gb_month,
     fuel_to_gcu,
 };
+use golem_common::model::authority::CatalogOperation;
 use golem_common::model::card::owner::AccountOwnerPattern;
 use golem_common::model::card::{
     AccountUsageResourcePattern, AccountUsageVerb, ClassPermissionTarget, PermissionTarget,
 };
 use golem_service_base::clients::registry::ResourceUsageMetering;
 use golem_service_base::model::auth::AuthCtx;
-use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::model::{AccountResourceLimits, MonthlyResourcePolicy, ResourceLimits};
 use golem_service_base::repo::SqlDateTime;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
@@ -565,13 +565,7 @@ impl AccountUsageService {
         metering: ResourceUsageMetering,
         auth: &AuthCtx,
     ) -> Result<ResourceLimits, AccountUsageError> {
-        let account = self
-            .account_service
-            .get(account_id, auth)
-            .await
-            .map_err(map_account_error(account_id))?;
-
-        authorize_account_usage_permission(auth, &account.email, AccountUsageVerb::View)?;
+        self.authorize_usage(account_id, auth).await?;
 
         self.trigger_blob_storage_reconciliation(account_id);
         let account_usage = self
@@ -625,12 +619,14 @@ impl AccountUsageService {
         target: MonthlyUsageMode,
         auth: &AuthCtx,
     ) -> Result<MonthlyUsageModeTransition, AccountUsageError> {
-        let account = self
-            .account_service
-            .get(account_id, auth)
-            .await
-            .map_err(map_account_error(account_id))?;
-        authorize_account_usage_permission(auth, &account.email, AccountUsageVerb::Update)?;
+        decide_on_account_usage(
+            &self.account_service,
+            account_id,
+            auth,
+            CatalogOperation::UpdateAccountUsage,
+            AccountUsageVerb::Update,
+        )
+        .await?;
 
         let source = match auth {
             AuthCtx::User(user) if user.account_id == account_id => {
@@ -711,13 +707,15 @@ impl AccountUsageService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<(), AccountUsageError> {
-        let account = self
-            .account_service
-            .get(account_id, auth)
-            .await
-            .map_err(map_account_error(account_id))?;
-        authorize_account_usage_permission(auth, &account.email, AccountUsageVerb::View)?;
-        Ok(())
+        decide_on_account_usage(
+            &self.account_service,
+            account_id,
+            auth,
+            CatalogOperation::ViewAccountUsage,
+            AccountUsageVerb::View,
+        )
+        .await
+        .map(|_| ())
     }
 
     fn usage(account_id: AccountId, report: AccountUsageRecord) -> AccountUsage {
@@ -1178,26 +1176,45 @@ fn metering_status(enabled: bool) -> MeteringStatus {
     }
 }
 
+/// An account error of a usage operation. A refused account view is already "account not
+/// found"; a refused usage check and an audit failure keep their errors.
 pub(crate) fn map_account_error(
     account_id: AccountId,
 ) -> impl FnOnce(AccountError) -> AccountUsageError {
     move |err| match err {
-        AccountError::AccountNotFound(_) | AccountError::Unauthorized(_) => {
-            AccountUsageError::AccountNotfound(account_id)
-        }
+        AccountError::AccountNotFound(_) => AccountUsageError::AccountNotfound(account_id),
+        AccountError::Unauthorized(error) => AccountUsageError::Unauthorized(error),
         other => AccountUsageError::InternalError(other.into()),
     }
 }
 
-pub(crate) fn authorize_account_usage_permission(
+/// Decides `operation` on the usage of the account `account_id`, as
+/// [`AccountService::decide_on_account`] does, with today's usage check of `verb`. Returns the
+/// account.
+pub(crate) async fn decide_on_account_usage(
+    account_service: &AccountService,
+    account_id: AccountId,
     auth: &AuthCtx,
-    account_email: &AccountEmail,
+    operation: CatalogOperation,
     verb: AccountUsageVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&account_usage_permission_target(account_email, verb))
+) -> Result<Account, AccountUsageError> {
+    let account = account_service
+        .get_unchecked(account_id)
+        .await
+        .map_err(map_account_error(account_id))?;
+    account_service
+        .decide_on_account(
+            auth,
+            operation,
+            &account,
+            vec![account_usage_permission_target(&account.email, verb)],
+        )
+        .await
+        .map_err(map_account_error(account_id))?;
+    Ok(account)
 }
 
-fn account_usage_permission_target(
+pub(crate) fn account_usage_permission_target(
     account_email: &AccountEmail,
     verb: AccountUsageVerb,
 ) -> PermissionTarget {

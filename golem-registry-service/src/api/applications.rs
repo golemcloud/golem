@@ -209,7 +209,7 @@ impl ApplicationsApi {
         application_id: ApplicationId,
         auth: AuthCtx,
     ) -> ApiResult<Json<Application>> {
-        let application = self.application_service.get(application_id, &auth).await?;
+        let application = self.application_service.view(application_id, &auth).await?;
         Ok(Json(application))
     }
 

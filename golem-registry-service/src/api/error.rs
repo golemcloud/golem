@@ -144,6 +144,21 @@ impl ApiError {
             cause,
         }))
     }
+
+    /// The retryable `503` of an operation whose audit record cannot be written.
+    fn audit_unavailable(
+        unavailable: &golem_service_base::model::auth::audit::AuditUnavailable,
+        message: String,
+    ) -> Self {
+        Self::ServiceUnavailable(
+            Json(ErrorBody {
+                error: message,
+                code: api::error_code::AUDIT_UNAVAILABLE.to_string(),
+                cause: None,
+            }),
+            unavailable.retry_after.as_secs().to_string(),
+        )
+    }
 }
 
 fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str {
@@ -364,15 +379,7 @@ impl From<AuthorizationError> for ApiError {
     /// cannot be written is no denial: it answers a retryable `503`.
     fn from(value: AuthorizationError) -> Self {
         if let AuthorizationError::AuditUnavailable(unavailable) = &value {
-            let retry_after = unavailable.retry_after.as_secs().to_string();
-            return Self::ServiceUnavailable(
-                Json(ErrorBody {
-                    error: value.to_string(),
-                    code: api::error_code::AUDIT_UNAVAILABLE.to_string(),
-                    cause: None,
-                }),
-                retry_after,
-            );
+            return Self::audit_unavailable(unavailable, value.to_string());
         }
         match value {
             AuthorizationError::PermissionNotAllowed(_)
@@ -1489,6 +1496,9 @@ impl From<Arc<McpOAuthError>> for ApiError {
             McpOAuthError::AuthorizationRequired(_) => {
                 Self::conflict(api::error_code::INVALID_OAUTH_SESSION, error)
             }
+            McpOAuthError::Unauthorized(AuthorizationError::AuditUnavailable(unavailable)) => {
+                Self::audit_unavailable(unavailable, error)
+            }
             McpOAuthError::OwnerMismatch | McpOAuthError::Unauthorized(_) => {
                 Self::forbidden(api::error_code::AUTH_FORBIDDEN, error)
             }
@@ -1836,6 +1846,39 @@ mod tests {
         .into();
 
         assert!(matches!(api_error, ApiError::Forbidden(_)), "{api_error:?}");
+    }
+
+    #[test]
+    fn an_mcp_oauth_operation_whose_audit_record_cannot_be_written_is_a_retryable_503() {
+        use golem_service_base::model::auth::audit::AuditUnavailable;
+
+        let api_error: ApiError =
+            McpOAuthError::Unauthorized(AuthorizationError::AuditUnavailable(AuditUnavailable {
+                retry_after: std::time::Duration::from_secs(5),
+            }))
+            .into();
+        match api_error {
+            ApiError::ServiceUnavailable(Json(body), retry_after) => {
+                assert_eq!(body.code, api::error_code::AUDIT_UNAVAILABLE);
+                assert_eq!(retry_after, "5");
+            }
+            other => panic!("expected ServiceUnavailable, got: {other:?}"),
+        }
+
+        let refusal: ApiError = McpOAuthError::Unauthorized(
+            AuthorizationError::SystemOnlyActionNotAllowed("authorize".to_string()),
+        )
+        .into();
+        match refusal {
+            ApiError::Forbidden(Json(body)) => {
+                assert_eq!(body.code, api::error_code::AUTH_FORBIDDEN);
+                assert_eq!(
+                    body.error,
+                    "The system-only action authorize is not allowed"
+                );
+            }
+            other => panic!("expected Forbidden, got: {other:?}"),
+        }
     }
 
     #[test]

@@ -10032,7 +10032,11 @@ fn assert_checks_belong_to_parts(
         assert!(!part_checks.is_empty(), "{site}: a part without a check");
         for check in part_checks {
             assert!(
-                golem_common::model::card::check_belongs_to_part(part.verb, check),
+                golem_common::model::card::check_belongs_to_part(
+                    operation.name(),
+                    part.verb,
+                    check
+                ),
                 "{site}: {check:?} is not a check of {:?}",
                 part.verb
             );
@@ -10326,7 +10330,7 @@ fn access_view_checks(checks: &[PartChecks]) -> usize {
         .iter()
         .filter_map(|checks| match checks {
             PartChecks::Checks(checks) => Some(checks),
-            PartChecks::NotCheckedToday => None,
+            PartChecks::NotCheckedToday | PartChecks::AnyChecks(_) => None,
         })
         .flatten()
         .filter(|check| {

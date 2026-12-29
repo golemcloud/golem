@@ -470,7 +470,9 @@ impl ResourceDefinitionRepo for DbResourceDefinitionRepo<PostgresPool> {
                         rr.unit,
                         rr.units,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM resource_definitions r
                     JOIN environments e
@@ -557,7 +559,9 @@ impl ResourceDefinitionRepo for DbResourceDefinitionRepo<PostgresPool> {
                         rr.unit,
                         rr.units,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM resource_definitions r
                     JOIN environments e

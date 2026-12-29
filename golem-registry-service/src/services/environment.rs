@@ -25,10 +25,14 @@ use crate::repo::model::card::CardRecord;
 use crate::repo::model::environment::EnvironmentRepoError;
 use crate::repo::model::environment_plugin_grant::EnvironmentPluginGrantRecord;
 use crate::repo::plugin::PluginRepo;
-use crate::services::application::ApplicationError;
-use crate::services::decision::{Decisions, application_target};
+use crate::services::application::{ApplicationError, application_view_check};
+use crate::services::decision::{
+    Decisions, account_target, application_target, environment_target, environment_target_of,
+    hide_refusal, refused_check,
+};
+use crate::services::deployment::environment_check;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::application::{Application, ApplicationId, ApplicationName};
 use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::owner::{ComponentOwnerPattern, EnvironmentOwnerPattern};
 use golem_common::model::card::recipient::RecipientPattern;
@@ -47,7 +51,6 @@ use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::RepoError;
 use std::fmt::Debug;
 use std::sync::Arc;
-use tap::Pipe;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvironmentError {
@@ -140,33 +143,32 @@ impl EnvironmentService {
         data: EnvironmentCreation,
         auth: &AuthCtx,
     ) -> Result<Environment, EnvironmentError> {
-        let application = self
-            .application_service
-            .get(application_id, auth)
-            .await
-            .map_err(|err| match err {
-                ApplicationError::ApplicationNotFound(application_id) => {
-                    EnvironmentError::ParentApplicationNotFound(application_id)
-                }
-                other => other.into(),
-            })?;
-
+        let application = self.parent_application(application_id).await?;
+        let application_view = application_view_check(&application);
         self.decisions
-            .decide(
+            .decide_checks(
                 auth,
                 Operation::single(
                     CatalogOperation::CreateEnvironment,
                     Resource::None,
                     application_target(application.account_id, application.id),
                 ),
-                environment_permission_target(
-                    &application.account_email,
-                    &application.name,
-                    &data.name,
-                    EnvironmentVerb::Create,
-                ),
+                vec![
+                    application_view.clone(),
+                    environment_permission_target(
+                        &application.account_email,
+                        &application.name,
+                        &data.name,
+                        EnvironmentVerb::Create,
+                    ),
+                ],
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &application_view, || {
+                    EnvironmentError::ParentApplicationNotFound(application_id)
+                })
+            })?;
 
         self.account_usage_service
             .ensure_environment_within_limits(application.account_id)
@@ -242,9 +244,14 @@ impl EnvironmentService {
         update: EnvironmentUpdate,
         auth: &AuthCtx,
     ) -> Result<Environment, EnvironmentError> {
-        let mut environment = self.get(environment_id, false, auth).await?;
-
-        authorize_environment_model(auth, &environment, EnvironmentVerb::Update)?;
+        let mut environment = self.get_unchecked(environment_id).await?;
+        self.decide_on_environment(
+            auth,
+            CatalogOperation::UpdateEnvironment,
+            &environment,
+            vec![environment_check(&environment, EnvironmentVerb::Update)],
+        )
+        .await?;
 
         if update.current_revision != environment.revision {
             return Err(EnvironmentError::ConcurrentModification);
@@ -300,9 +307,14 @@ impl EnvironmentService {
         current_revision: EnvironmentRevision,
         auth: &AuthCtx,
     ) -> Result<(), EnvironmentError> {
-        let mut environment = self.get(environment_id, false, auth).await?;
-
-        authorize_environment_model(auth, &environment, EnvironmentVerb::Delete)?;
+        let mut environment = self.get_unchecked(environment_id).await?;
+        self.decide_on_environment(
+            auth,
+            CatalogOperation::DeleteEnvironment,
+            &environment,
+            vec![environment_check(&environment, EnvironmentVerb::Delete)],
+        )
+        .await?;
 
         if current_revision != environment.revision {
             return Err(EnvironmentError::ConcurrentModification);
@@ -327,6 +339,9 @@ impl EnvironmentService {
         Ok(())
     }
 
+    /// The environment, behind today's view check, without a decision: a caller that may not see
+    /// the environment finds no environment. A service reads the parent environment of its own
+    /// operation with it; the environment's own read is [`Self::view`].
     pub async fn get(
         &self,
         environment_id: EnvironmentId,
@@ -339,21 +354,59 @@ impl EnvironmentService {
             .await?
             .ok_or(EnvironmentError::EnvironmentNotFound(environment_id))?
             .try_into()?;
-
-        authorize_environment_model(auth, &environment, EnvironmentVerb::View)
+        auth.authorize_permission(&environment_view_check(&environment))
             .map_err(|_| EnvironmentError::EnvironmentNotFound(environment_id))?;
-
         Ok(environment)
     }
 
-    /// Loads only the environment's ownership triple, **without** enforcing
-    /// `EnvironmentVerb::View`.
-    ///
-    /// This is for building the permission target of a *narrower*, resource-scoped grant
-    /// (by-path / by-name lookups), so that a caller holding only the resource permission is
-    /// authorized against the resource directly — matching the behaviour of the ID-based
-    /// lookups. The returned owner is always passed to a subsequent resource authorization
-    /// check; never return the `Environment` itself (or any non-ownership data) from here.
+    /// The environment's own read: one decision, whose refusal is "environment not found".
+    pub async fn view(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<Environment, EnvironmentError> {
+        let environment = self.get_unchecked(environment_id).await?;
+        self.decide_on_environment(
+            auth,
+            CatalogOperation::ViewEnvironment,
+            &environment,
+            vec![],
+        )
+        .await?;
+        Ok(environment)
+    }
+
+    /// Decides `operation` on `environment` in one decision: today's view check of the
+    /// environment, whose refusal is "environment not found", then `checks`, whose refusals keep
+    /// their errors.
+    async fn decide_on_environment(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        environment: &Environment,
+        checks: Vec<PermissionTarget>,
+    ) -> Result<(), EnvironmentError> {
+        self.decisions
+            .decide_in_environment(auth, operation, Resource::None, environment, checks, || {
+                EnvironmentError::EnvironmentNotFound(environment.id)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The application that owns a new or named environment, without an access check. The
+    /// caller's own decision checks the application's view first, whose refusal is "parent
+    /// application not found".
+    async fn parent_application(
+        &self,
+        application_id: ApplicationId,
+    ) -> Result<Application, EnvironmentError> {
+        self.application_service
+            .get_unchecked(application_id)
+            .await
+            .map_err(|err| parent_application_error(err, application_id))
+    }
+
     /// The environment, without an access check.
     pub async fn get_unchecked(
         &self,
@@ -367,6 +420,14 @@ impl EnvironmentService {
             .try_into()?)
     }
 
+    /// Loads only the environment's ownership triple, **without** enforcing
+    /// `EnvironmentVerb::View`.
+    ///
+    /// This is for building the permission target of a *narrower*, resource-scoped grant
+    /// (by-path / by-name lookups), so that a caller holding only the resource permission is
+    /// authorized against the resource directly — matching the behaviour of the ID-based
+    /// lookups. The returned owner is always passed to a subsequent resource authorization
+    /// check; never return the `Environment` itself (or any non-ownership data) from here.
     pub async fn get_owner_unchecked(
         &self,
         environment_id: EnvironmentId,
@@ -386,38 +447,51 @@ impl EnvironmentService {
         name: &EnvironmentName,
         auth: &AuthCtx,
     ) -> Result<Environment, EnvironmentError> {
-        let application = self
-            .application_service
-            .get(application_id, auth)
-            .await
-            .map_err(|err| match err {
-                ApplicationError::ApplicationNotFound(application_id) => {
-                    EnvironmentError::ParentApplicationNotFound(application_id)
-                }
-                other => other.into(),
-            })?;
+        let application = self.parent_application(application_id).await?;
+        let application_view = application_view_check(&application);
+        let not_found = || EnvironmentError::EnvironmentByNameNotFound(name.clone());
 
-        authorize_environment_permission(
-            auth,
-            &application.account_email,
-            &application.name,
-            name,
-            EnvironmentVerb::View,
-        )
-        .map_err(|_| EnvironmentError::EnvironmentByNameNotFound(name.clone()))?;
-
-        let result = self
+        let Some(record) = self
             .environment_repo
             .get_by_name(application_id.0, &name.0)
             .await?
-            .ok_or(EnvironmentError::EnvironmentByNameNotFound(name.clone()))?
-            .try_into_model(
-                application.name,
-                application.account_id,
-                application.account_email,
-            )?;
+        else {
+            // No environment has the name, so the application's view decides the answer, as the
+            // application's own read: a caller that may not see the application does not learn
+            // that the name is free.
+            self.application_service
+                .get(application_id, auth)
+                .await
+                .map_err(|err| parent_application_error(err, application_id))?;
+            return Err(not_found());
+        };
+        let environment = record.try_into_model(
+            application.name.clone(),
+            application.account_id,
+            application.account_email.clone(),
+        )?;
 
-        Ok(result)
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewEnvironment,
+                    Resource::None,
+                    environment_target_of(&environment),
+                ),
+                vec![application_view.clone(), view.clone()],
+            )
+            .await
+            .map_err(|error| {
+                if refused_check(&error) == Some(&application_view) {
+                    EnvironmentError::ParentApplicationNotFound(application_id)
+                } else {
+                    hide_refusal(error, &view, not_found)
+                }
+            })?;
+
+        Ok(environment)
     }
 
     pub async fn list_in_application(
@@ -425,15 +499,20 @@ impl EnvironmentService {
         application_id: ApplicationId,
         auth: &AuthCtx,
     ) -> Result<Vec<Environment>, EnvironmentError> {
-        let application = self
-            .application_service
-            .get(application_id, auth)
+        let application = self.parent_application(application_id).await?;
+        let application_view = application_view_check(&application);
+        let listing = Operation::single(
+            CatalogOperation::ListEnvironments,
+            Resource::None,
+            application_target(application.account_id, application.id),
+        );
+        self.decisions
+            .decide(auth, listing.clone(), application_view.clone())
             .await
-            .map_err(|err| match err {
-                ApplicationError::ApplicationNotFound(application_id) => {
+            .map_err(|error| {
+                hide_refusal(error, &application_view, || {
                     EnvironmentError::ParentApplicationNotFound(application_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         let environments = self
@@ -450,12 +529,21 @@ impl EnvironmentService {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(environments
-            .into_iter()
-            .filter(|environment| {
-                authorize_environment_model(auth, environment, EnvironmentVerb::View).is_ok()
-            })
-            .collect())
+        let mut visible = Vec::with_capacity(environments.len());
+        for environment in environments {
+            let row = listing
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|listing| listing.row(environment_target_of(&environment)));
+            if self
+                .decisions
+                .decide_row(auth, row, environment_view_check(&environment))
+                .await?
+            {
+                visible.push(environment);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn list_visible_environments(
@@ -468,7 +556,19 @@ impl EnvironmentService {
         // When we go for an admin ui / view, this should be extended with an optional, admin-only parameter that allows listing for a different account.
         let visibility_filter = visible_environment_filter(auth);
 
-        self.environment_repo
+        // The listing has no check of its own today: each environment that it hands out is
+        // decided as its own view.
+        let listing = Operation::single(
+            CatalogOperation::ListVisibleEnvironments,
+            Resource::None,
+            account_target(auth.access_account_id()),
+        );
+        self.decisions
+            .decide_not_checked_today(auth, listing.clone())
+            .await?;
+
+        let candidates = self
+            .environment_repo
             .list_visible_to_account(
                 auth.access_account_id().0,
                 &visibility_filter,
@@ -479,12 +579,44 @@ impl EnvironmentService {
             .await?
             .into_iter()
             .map(EnvironmentWithDetails::try_from)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            // The repo fetches candidates; card authorization decides visibility.
-            .filter(|e| authorize_environment_details(auth, e, EnvironmentVerb::View).is_ok())
-            .collect::<Vec<_>>()
-            .pipe(Ok)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // The repo fetches candidates; card authorization decides visibility.
+        let mut visible = Vec::with_capacity(candidates.len());
+        for environment in candidates {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row(environment_target(
+                    environment.account.id,
+                    environment.application.id,
+                    environment.environment.id,
+                ))
+            });
+            let view = environment_permission_target(
+                &environment.account.email,
+                &environment.application.name,
+                &environment.environment.name,
+                EnvironmentVerb::View,
+            );
+            if self.decisions.decide_row(auth, row, view).await? {
+                visible.push(environment);
+            }
+        }
+        Ok(visible)
+    }
+}
+
+/// The parent application's error as the environment's: an application that is missing or
+/// that the caller may not see is "parent application not found".
+fn parent_application_error(
+    error: ApplicationError,
+    application_id: ApplicationId,
+) -> EnvironmentError {
+    match error {
+        ApplicationError::ApplicationNotFound(_) => {
+            EnvironmentError::ParentApplicationNotFound(application_id)
+        }
+        ApplicationError::Unauthorized(error) => error.into(),
+        other => other.into(),
     }
 }
 
@@ -605,21 +737,6 @@ fn visible_environment_scope_from_target(
     }
 }
 
-fn authorize_environment_permission(
-    auth: &AuthCtx,
-    account_email: &AccountEmail,
-    application_name: &ApplicationName,
-    environment_name: &EnvironmentName,
-    verb: EnvironmentVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&environment_permission_target(
-        account_email,
-        application_name,
-        environment_name,
-        verb,
-    ))
-}
-
 pub(crate) fn environment_permission_target(
     account_email: &AccountEmail,
     application_name: &ApplicationName,
@@ -637,32 +754,9 @@ pub(crate) fn environment_permission_target(
     })
 }
 
-fn authorize_environment_model(
-    auth: &AuthCtx,
-    environment: &Environment,
-    verb: EnvironmentVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_environment_permission(
-        auth,
-        &environment.owner_account_email,
-        &environment.application_name,
-        &environment.name,
-        verb,
-    )
-}
-
-fn authorize_environment_details(
-    auth: &AuthCtx,
-    environment: &EnvironmentWithDetails,
-    verb: EnvironmentVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_environment_permission(
-        auth,
-        &environment.account.email,
-        &environment.application.name,
-        &environment.environment.name,
-        verb,
-    )
+/// Today's view check of `environment`.
+pub(crate) fn environment_view_check(environment: &Environment) -> PermissionTarget {
+    environment_check(environment, EnvironmentVerb::View)
 }
 
 #[cfg(test)]

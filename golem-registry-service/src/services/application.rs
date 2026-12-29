@@ -19,8 +19,11 @@ use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificati
 use crate::repo::application::ApplicationRepo;
 use crate::repo::model::application::{ApplicationRepoError, ApplicationRevisionRecord};
 use crate::repo::model::audit::DeletableRevisionAuditFields;
-use crate::services::decision::{Decisions, account_target};
-use golem_common::model::account::{AccountEmail, AccountId};
+use crate::services::account::account_permission_target;
+use crate::services::decision::{
+    Decisions, account_target, application_target, hide_refusal, refused_check,
+};
+use golem_common::model::account::{Account, AccountEmail, AccountId};
 use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName, ApplicationRevision,
     ApplicationUpdate,
@@ -28,7 +31,8 @@ use golem_common::model::application::{
 use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::owner::ApplicationOwnerPattern;
 use golem_common::model::card::{
-    ApplicationResourcePattern, ApplicationVerb, ClassPermissionTarget, PermissionTarget,
+    AccountVerb, ApplicationResourcePattern, ApplicationVerb, ClassPermissionTarget,
+    PermissionTarget,
 };
 use golem_common::{IntoAnyhow, SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
@@ -112,28 +116,31 @@ impl ApplicationService {
         data: ApplicationCreation,
         auth: &AuthCtx,
     ) -> Result<Application, ApplicationError> {
-        let account =
-            self.account_service
-                .get(account_id, auth)
-                .await
-                .map_err(|err| match err {
-                    AccountError::AccountNotFound(_) | AccountError::Unauthorized(_) => {
-                        ApplicationError::ParentAccountNotFound(account_id)
-                    }
-                    other => other.into(),
-                })?;
-
+        let account = self.parent_account(account_id).await?;
+        let account_view = account_permission_target(&account.email, AccountVerb::View);
         self.decisions
-            .decide(
+            .decide_checks(
                 auth,
                 Operation::single(
                     CatalogOperation::CreateApplication,
                     Resource::None,
                     account_target(account.id),
                 ),
-                application_permission_target(&account.email, &data.name, ApplicationVerb::Create),
+                vec![
+                    account_view.clone(),
+                    application_permission_target(
+                        &account.email,
+                        &data.name,
+                        ApplicationVerb::Create,
+                    ),
+                ],
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &account_view, || {
+                    ApplicationError::ParentAccountNotFound(account_id)
+                })
+            })?;
 
         self.account_usage_service
             .ensure_application_within_limits(account_id)
@@ -171,14 +178,14 @@ impl ApplicationService {
         update: ApplicationUpdate,
         auth: &AuthCtx,
     ) -> Result<Application, ApplicationError> {
-        let mut application = self.get(application_id, auth).await?;
-
-        authorize_application_permission(
+        let mut application = self.get_unchecked(application_id).await?;
+        self.decide_on_application(
             auth,
-            &application.account_email,
-            &application.name,
-            ApplicationVerb::Update,
-        )?;
+            CatalogOperation::UpdateApplication,
+            &application,
+            Some(ApplicationVerb::Update),
+        )
+        .await?;
 
         if update.current_revision != application.revision {
             return Err(ApplicationError::ConcurrentModification);
@@ -217,14 +224,14 @@ impl ApplicationService {
         current_revision: ApplicationRevision,
         auth: &AuthCtx,
     ) -> Result<(), ApplicationError> {
-        let mut application = self.get(application_id, auth).await?;
-
-        authorize_application_permission(
+        let mut application = self.get_unchecked(application_id).await?;
+        self.decide_on_application(
             auth,
-            &application.account_email,
-            &application.name,
-            ApplicationVerb::Delete,
-        )?;
+            CatalogOperation::DeleteApplication,
+            &application,
+            Some(ApplicationVerb::Delete),
+        )
+        .await?;
 
         if current_revision != application.revision {
             return Err(ApplicationError::ConcurrentModification);
@@ -249,27 +256,93 @@ impl ApplicationService {
         Ok(())
     }
 
+    /// The application, behind today's view check, without a decision: a caller that may not see
+    /// the application finds no application. A service reads the parent application of its own
+    /// operation with it; the application's own read is [`Self::view`].
     pub async fn get(
         &self,
         application_id: ApplicationId,
         auth: &AuthCtx,
     ) -> Result<Application, ApplicationError> {
-        let application: Application = self
+        let application = self.get_unchecked(application_id).await?;
+        auth.authorize_permission(&application_view_check(&application))
+            .map_err(|_| ApplicationError::ApplicationNotFound(application_id))?;
+        Ok(application)
+    }
+
+    /// The application's own read: one decision, whose refusal is "application not found".
+    pub async fn view(
+        &self,
+        application_id: ApplicationId,
+        auth: &AuthCtx,
+    ) -> Result<Application, ApplicationError> {
+        let application = self.get_unchecked(application_id).await?;
+        self.decide_on_application(auth, CatalogOperation::ViewApplication, &application, None)
+            .await?;
+        Ok(application)
+    }
+
+    /// The application, without an access check. The caller's own decision checks the
+    /// application's view, as [`Self::view`] does.
+    pub(crate) async fn get_unchecked(
+        &self,
+        application_id: ApplicationId,
+    ) -> Result<Application, ApplicationError> {
+        Ok(self
             .application_repo
             .get_by_id(application_id.0)
             .await?
             .ok_or(ApplicationError::ApplicationNotFound(application_id))?
-            .try_into()?;
+            .try_into()?)
+    }
 
-        authorize_application_permission(
-            auth,
-            &application.account_email,
-            &application.name,
-            ApplicationVerb::View,
-        )
-        .map_err(|_| ApplicationError::ApplicationNotFound(application_id))?;
+    /// Decides `operation` on `application` in one decision: today's view check of the
+    /// application, whose refusal is "application not found", then today's check of `verb`.
+    async fn decide_on_application(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        application: &Application,
+        verb: Option<ApplicationVerb>,
+    ) -> Result<(), ApplicationError> {
+        let view = application_view_check(application);
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| {
+                application_permission_target(&application.account_email, &application.name, verb)
+            }))
+            .collect();
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    operation,
+                    Resource::None,
+                    application_target(application.account_id, application.id),
+                ),
+                checks,
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    ApplicationError::ApplicationNotFound(application.id)
+                })
+            })?;
+        Ok(())
+    }
 
-        Ok(application)
+    /// The account that owns a new or named application, without an access check. The caller's
+    /// own decision checks the account's view first, whose refusal is "parent account not
+    /// found".
+    async fn parent_account(&self, account_id: AccountId) -> Result<Account, ApplicationError> {
+        self.account_service
+            .get_unchecked(account_id)
+            .await
+            .map_err(|err| match err {
+                AccountError::AccountNotFound(_) => {
+                    ApplicationError::ParentAccountNotFound(account_id)
+                }
+                other => other.into(),
+            })
     }
 
     pub async fn get_in_account(
@@ -278,7 +351,18 @@ impl ApplicationService {
         name: &ApplicationName,
         auth: &AuthCtx,
     ) -> Result<Application, ApplicationError> {
-        let account =
+        let account = self.parent_account(account_id).await?;
+        let account_view = account_permission_target(&account.email, AccountVerb::View);
+        let not_found = || ApplicationError::ApplicationByNameNotFound(name.clone());
+
+        let Some(record) = self
+            .application_repo
+            .get_by_name(account_id.0, &name.0)
+            .await?
+        else {
+            // No application has the name, so the account's view decides the answer, as the
+            // account's own read: a caller that may not see the account does not learn that the
+            // name is free.
             self.account_service
                 .get(account_id, auth)
                 .await
@@ -288,18 +372,31 @@ impl ApplicationService {
                     }
                     other => other.into(),
                 })?;
+            return Err(not_found());
+        };
+        let application: Application = record.try_into_model(account.email.clone())?;
 
-        authorize_application_permission(auth, &account.email, name, ApplicationVerb::View)
-            .map_err(|_err| ApplicationError::ApplicationByNameNotFound(name.clone()))?;
+        let view = application_view_check(&application);
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewApplication,
+                    Resource::None,
+                    application_target(application.account_id, application.id),
+                ),
+                vec![account_view.clone(), view.clone()],
+            )
+            .await
+            .map_err(|error| {
+                if refused_check(&error) == Some(&account_view) {
+                    ApplicationError::ParentAccountNotFound(account_id)
+                } else {
+                    hide_refusal(error, &view, not_found)
+                }
+            })?;
 
-        let result: Application = self
-            .application_repo
-            .get_by_name(account_id.0, &name.0)
-            .await?
-            .ok_or(ApplicationError::ApplicationByNameNotFound(name.clone()))?
-            .try_into_model(account.email)?;
-
-        Ok(result)
+        Ok(application)
     }
 
     pub async fn list_in_account(
@@ -307,16 +404,21 @@ impl ApplicationService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Vec<Application>, ApplicationError> {
-        let account =
-            self.account_service
-                .get(account_id, auth)
-                .await
-                .map_err(|err| match err {
-                    AccountError::AccountNotFound(_) | AccountError::Unauthorized(_) => {
-                        ApplicationError::ParentAccountNotFound(account_id)
-                    }
-                    other => other.into(),
-                })?;
+        let account = self.parent_account(account_id).await?;
+        let account_view = account_permission_target(&account.email, AccountVerb::View);
+        let listing = Operation::single(
+            CatalogOperation::ListApplications,
+            Resource::None,
+            account_target(account_id),
+        );
+        self.decisions
+            .decide(auth, listing.clone(), account_view.clone())
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &account_view, || {
+                    ApplicationError::ParentAccountNotFound(account_id)
+                })
+            })?;
 
         let result = self
             .application_repo
@@ -326,32 +428,32 @@ impl ApplicationService {
             .map(|r| r.try_into_model(account.email.clone()))
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(result
-            .into_iter()
-            .filter(|application| {
-                authorize_application_permission(
-                    auth,
-                    &account.email,
-                    &application.name,
-                    ApplicationVerb::View,
-                )
-                .is_ok()
-            })
-            .collect())
+        // Each application that the listing hands out gets its own view decision. An application
+        // that the caller may not view is left out without a record or a metric.
+        let mut visible = Vec::with_capacity(result.len());
+        for application in result {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row(application_target(application.account_id, application.id))
+            });
+            if self
+                .decisions
+                .decide_row(auth, row, application_view_check(&application))
+                .await?
+            {
+                visible.push(application);
+            }
+        }
+        Ok(visible)
     }
 }
 
-fn authorize_application_permission(
-    auth: &AuthCtx,
-    account_email: &AccountEmail,
-    application_name: &ApplicationName,
-    verb: ApplicationVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&application_permission_target(
-        account_email,
-        application_name,
-        verb,
-    ))
+/// Today's view check of `application`.
+pub(crate) fn application_view_check(application: &Application) -> PermissionTarget {
+    application_permission_target(
+        &application.account_email,
+        &application.name,
+        ApplicationVerb::View,
+    )
 }
 
 pub(crate) fn application_permission_target(

@@ -491,7 +491,9 @@ impl SecuritySchemeRepo for DbSecuritySchemeRepo<PostgresPool> {
                 sqlx::query_as(indoc! {r#"
                     SELECT ss.environment_id, ss.name, ss.created_at AS entity_created_at, ssr.security_scheme_id, ssr.revision_id, ssr.provider_type, ssr.client_id, ssr.client_secret, ssr.redirect_url, ssr.scopes, ssr.custom_provider_name, ssr.custom_issuer_url, ssr.login_config, ssr.created_at, ssr.created_by, ssr.deleted,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM security_schemes ss
                     JOIN environments e ON e.environment_id = ss.environment_id

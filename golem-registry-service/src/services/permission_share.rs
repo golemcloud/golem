@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::account::{AccountError, AccountService};
+use super::account::{AccountError, AccountService, account_permission_target};
 use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificationSignalExt};
 use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::card::CardRecord;
@@ -20,13 +20,16 @@ use crate::repo::model::permission_share::{
     PermissionShareAuthExtRevisionRecord, PermissionShareRepoError, PermissionShareRevisionRecord,
 };
 use crate::repo::permission_share::PermissionShareRepo;
+use crate::services::decision::{Decisions, account_target, hide_refusal, refused_check};
 use golem_common::model::account::{Account, AccountEmail, AccountId};
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::AccountOwnerPattern;
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
-    AccountPermissionShareResourcePattern, AccountPermissionShareVerb, Card, CardAlgebraError,
-    CardId, CardManagedBy, CardManagedByPermissionShare, CardParseError, ClassPermissionTarget,
-    DelegationSurface, PermissionPattern, PermissionTarget, parse_permission_grant,
+    AccountPermissionShareResourcePattern, AccountPermissionShareVerb, AccountVerb, Card,
+    CardAlgebraError, CardId, CardManagedBy, CardManagedByPermissionShare, CardParseError,
+    ClassPermissionTarget, DelegationSurface, PartChecks, PermissionPattern, PermissionTarget,
+    parse_permission_grant,
 };
 use golem_common::model::permission_share::{
     PermissionShare, PermissionShareCreation, PermissionShareData, PermissionShareId,
@@ -85,6 +88,7 @@ pub struct PermissionShareService {
     permission_share_repo: Arc<dyn PermissionShareRepo>,
     account_service: Arc<AccountService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+    decisions: Decisions,
 }
 
 impl PermissionShareService {
@@ -92,11 +96,13 @@ impl PermissionShareService {
         permission_share_repo: Arc<dyn PermissionShareRepo>,
         account_service: Arc<AccountService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             permission_share_repo,
             account_service,
             registry_change_notifier,
+            decisions,
         }
     }
 
@@ -106,13 +112,20 @@ impl PermissionShareService {
         data: PermissionShareCreation,
         auth: &AuthCtx,
     ) -> Result<PermissionShare, PermissionShareError> {
-        let owner_account = self.get_account(owner_account_id, auth).await?;
-        authorize_permission_share_permission(
+        let owner_account = self.get_account(owner_account_id).await?;
+        self.decide_in_account(
             auth,
-            &owner_account.email,
-            AccountPermissionShareVerb::Create,
-            AccountPermissionShareResourcePattern::Any,
-        )?;
+            true,
+            CatalogOperation::CreatePermissionShare,
+            Resource::Name(data.name.0.clone()),
+            &owner_account,
+            share_check(
+                &owner_account.email,
+                AccountPermissionShareVerb::Create,
+                AccountPermissionShareResourcePattern::Any,
+            ),
+        )
+        .await?;
 
         let target_account = self
             .get_account_by_email(&data.target_account_email)
@@ -170,20 +183,16 @@ impl PermissionShareService {
         let target_account_email = record.target_account_email();
         let mut share: PermissionShare = record.share.try_into()?;
 
-        self.authorize_view(&share, &owner_account_email, &target_account_email, auth)
-            .map_err(|err| match err {
-                PermissionShareError::Unauthorized(_) => {
-                    PermissionShareError::PermissionShareNotFound(permission_share_id)
-                }
-                other => other,
-            })?;
-
-        authorize_permission_share_permission(
+        decide_on_share(
+            &self.decisions,
             auth,
+            CatalogOperation::UpdatePermissionShare,
+            &share,
             &owner_account_email,
-            AccountPermissionShareVerb::Update,
-            AccountPermissionShareResourcePattern::Name(share.name.clone()),
-        )?;
+            &target_account_email,
+            Some(AccountPermissionShareVerb::Update),
+        )
+        .await?;
 
         if share.revision != update.current_revision {
             return Err(PermissionShareError::ConcurrentModification);
@@ -246,20 +255,16 @@ impl PermissionShareService {
         let target_account_email = record.target_account_email();
         let mut share: PermissionShare = record.share.try_into()?;
 
-        self.authorize_view(&share, &owner_account_email, &target_account_email, auth)
-            .map_err(|err| match err {
-                PermissionShareError::Unauthorized(_) => {
-                    PermissionShareError::PermissionShareNotFound(permission_share_id)
-                }
-                other => other,
-            })?;
-
-        authorize_permission_share_permission(
+        decide_on_share(
+            &self.decisions,
             auth,
+            CatalogOperation::DeletePermissionShare,
+            &share,
             &owner_account_email,
-            AccountPermissionShareVerb::Delete,
-            AccountPermissionShareResourcePattern::Name(share.name.clone()),
-        )?;
+            &target_account_email,
+            Some(AccountPermissionShareVerb::Delete),
+        )
+        .await?;
 
         if share.revision != current_revision {
             return Err(PermissionShareError::ConcurrentModification);
@@ -305,13 +310,16 @@ impl PermissionShareService {
         let target_account_email = record.target_account_email();
         let share: PermissionShare = record.share.try_into()?;
 
-        self.authorize_view(&share, &owner_account_email, &target_account_email, auth)
-            .map_err(|err| match err {
-                PermissionShareError::Unauthorized(_) => {
-                    PermissionShareError::PermissionShareNotFound(permission_share_id)
-                }
-                other => other,
-            })?;
+        decide_on_share(
+            &self.decisions,
+            auth,
+            CatalogOperation::ViewPermissionShare,
+            &share,
+            &owner_account_email,
+            &target_account_email,
+            None,
+        )
+        .await?;
 
         Ok(share)
     }
@@ -334,20 +342,31 @@ impl PermissionShareService {
         name: &str,
         auth: &AuthCtx,
     ) -> Result<PermissionShare, PermissionShareError> {
-        let owner_account = self.get_account(owner_account_id, auth).await?;
-        authorize_permission_share_permission(
-            auth,
-            &owner_account.email,
-            AccountPermissionShareVerb::View,
-            AccountPermissionShareResourcePattern::Name(PermissionShareName(name.to_string())),
-        )?;
-
-        self.permission_share_repo
+        let owner_account = self.get_account(owner_account_id).await?;
+        let record = self
+            .permission_share_repo
             .get_by_owner_and_name(owner_account_id.0, name)
-            .await?
-            .ok_or(PermissionShareError::PermissionShareNotFound(
-                PermissionShareId::new(),
-            ))?
+            .await?;
+        self.decide_in_account(
+            auth,
+            record.is_some(),
+            CatalogOperation::ViewPermissionShare,
+            Resource::Name(name.to_string()),
+            &owner_account,
+            share_check(
+                &owner_account.email,
+                AccountPermissionShareVerb::View,
+                AccountPermissionShareResourcePattern::Name(PermissionShareName(name.to_string())),
+            ),
+        )
+        .await?;
+
+        record
+            .ok_or_else(|| {
+                PermissionShareError::PermissionShareByNameNotFound(PermissionShareName(
+                    name.to_string(),
+                ))
+            })?
             .try_into()
             .map_err(Into::into)
     }
@@ -357,7 +376,8 @@ impl PermissionShareService {
         owner_account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Vec<PermissionShare>, PermissionShareError> {
-        let owner_account = self.get_account(owner_account_id, auth).await?;
+        let owner_account = self.get_account(owner_account_id).await?;
+        let listing = self.decide_listing(auth, &owner_account).await?;
 
         let shares = self
             .permission_share_repo
@@ -367,18 +387,8 @@ impl PermissionShareService {
             .map(|record| record.try_into().map_err(Into::into))
             .collect::<Result<Vec<_>, PermissionShareError>>()?;
 
-        Ok(shares
-            .into_iter()
-            .filter(|share: &PermissionShare| {
-                authorize_permission_share_permission(
-                    auth,
-                    &owner_account.email,
-                    AccountPermissionShareVerb::View,
-                    AccountPermissionShareResourcePattern::Name(share.name.clone()),
-                )
-                .is_ok()
-            })
-            .collect())
+        self.visible_rows(auth, listing, &owner_account, shares)
+            .await
     }
 
     pub async fn get_for_target(
@@ -386,7 +396,8 @@ impl PermissionShareService {
         target_account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Vec<PermissionShare>, PermissionShareError> {
-        let target_account = self.get_account(target_account_id, auth).await?;
+        let target_account = self.get_account(target_account_id).await?;
+        let listing = self.decide_listing(auth, &target_account).await?;
 
         let shares = self
             .permission_share_repo
@@ -396,18 +407,8 @@ impl PermissionShareService {
             .map(|record| record.try_into().map_err(Into::into))
             .collect::<Result<Vec<_>, PermissionShareError>>()?;
 
-        Ok(shares
-            .into_iter()
-            .filter(|share: &PermissionShare| {
-                authorize_permission_share_permission(
-                    auth,
-                    &target_account.email,
-                    AccountPermissionShareVerb::View,
-                    AccountPermissionShareResourcePattern::Name(share.name.clone()),
-                )
-                .is_ok()
-            })
-            .collect())
+        self.visible_rows(auth, listing, &target_account, shares)
+            .await
     }
 
     pub async fn active_share_cards_for_target(
@@ -439,20 +440,103 @@ impl PermissionShareService {
         ))
     }
 
-    async fn get_account(
-        &self,
-        account_id: AccountId,
-        auth: &AuthCtx,
-    ) -> Result<Account, PermissionShareError> {
+    /// The account `account_id`, without an access check, as the owner or the recipient of
+    /// permission shares: a missing account is "target account not found".
+    async fn get_account(&self, account_id: AccountId) -> Result<Account, PermissionShareError> {
         self.account_service
-            .get(account_id, auth)
+            .get_unchecked(account_id)
             .await
             .map_err(|err| match err {
-                AccountError::AccountNotFound(_) | AccountError::Unauthorized(_) => {
+                AccountError::AccountNotFound(_) => {
                     PermissionShareError::TargetAccountNotFound(account_id.to_string())
                 }
                 other => other.into(),
             })
+    }
+
+    /// Decides `operation` with `resource` on the permission shares of `account`, in one
+    /// decision: today's view check of the account, whose refusal is "target account not found",
+    /// then `check`, whose refusal keeps its error. `found` tells whether the target of the
+    /// operation exists (see [`Decisions::for_target`]).
+    async fn decide_in_account(
+        &self,
+        auth: &AuthCtx,
+        found: bool,
+        operation: CatalogOperation,
+        resource: Resource,
+        account: &Account,
+        check: PermissionTarget,
+    ) -> Result<(), PermissionShareError> {
+        let view = account_permission_target(&account.email, AccountVerb::View);
+        self.decisions
+            .for_target(found)
+            .decide_checks(
+                auth,
+                Operation::single(operation, resource, account_target(account.id)),
+                vec![view.clone(), check],
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    PermissionShareError::TargetAccountNotFound(account.id.to_string())
+                })
+            })?;
+        Ok(())
+    }
+
+    /// Decides listing the permission shares that `account` owns or receives, from today's view
+    /// check of the account, whose refusal is "target account not found". Returns the listing,
+    /// for the decisions of its rows.
+    async fn decide_listing(
+        &self,
+        auth: &AuthCtx,
+        account: &Account,
+    ) -> Result<Result<Operation, OperationShapeError>, PermissionShareError> {
+        let listing = Operation::single(
+            CatalogOperation::ListPermissionShares,
+            Resource::All,
+            account_target(account.id),
+        );
+        let view = account_permission_target(&account.email, AccountVerb::View);
+        self.decisions
+            .decide(auth, listing.clone(), view.clone())
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    PermissionShareError::TargetAccountNotFound(account.id.to_string())
+                })
+            })?;
+        Ok(listing)
+    }
+
+    /// The `shares` of `listing` that the caller may view as `account`, each under its own view
+    /// decision on the share of its owner. A share that the caller may not view is left out
+    /// without a record or a metric; a record that cannot be written fails the listing.
+    async fn visible_rows(
+        &self,
+        auth: &AuthCtx,
+        listing: Result<Operation, OperationShapeError>,
+        account: &Account,
+        shares: Vec<PermissionShare>,
+    ) -> Result<Vec<PermissionShare>, PermissionShareError> {
+        let mut visible = Vec::with_capacity(shares.len());
+        for share in shares {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    account_target(share.owner_account_id),
+                    Resource::Name(share.name.0.clone()),
+                )
+            });
+            let view = share_check(
+                &account.email,
+                AccountPermissionShareVerb::View,
+                AccountPermissionShareResourcePattern::Name(share.name.clone()),
+            );
+            if self.decisions.decide_row(auth, row, view).await? {
+                visible.push(share);
+            }
+        }
+        Ok(visible)
     }
 
     async fn get_account_by_email(
@@ -509,48 +593,70 @@ impl PermissionShareService {
             upper_negative: parse_and_validate_grants(&data.upper_negative, target_account)?,
         })
     }
-
-    fn authorize_view(
-        &self,
-        share: &PermissionShare,
-        owner_account_email: &AccountEmail,
-        target_account_email: &AccountEmail,
-        auth: &AuthCtx,
-    ) -> Result<(), PermissionShareError> {
-        authorize_permission_share_permission(
-            auth,
-            owner_account_email,
-            AccountPermissionShareVerb::View,
-            AccountPermissionShareResourcePattern::Name(share.name.clone()),
-        )
-        .or_else(|_| {
-            authorize_permission_share_permission(
-                auth,
-                target_account_email,
-                AccountPermissionShareVerb::View,
-                AccountPermissionShareResourcePattern::Name(share.name.clone()),
-            )
-        })?;
-
-        Ok(())
-    }
 }
 
-fn authorize_permission_share_permission(
+/// Decides `operation` on `share` in one decision. Today's code checks the share's view by
+/// its owner, or else by its recipient, then the share's `verb` by its owner. A refusal of
+/// both views is "permission share not found", as today; every other error, an audit
+/// failure included, keeps its own.
+pub(crate) async fn decide_on_share(
+    decisions: &Decisions,
     auth: &AuthCtx,
+    operation: CatalogOperation,
+    share: &PermissionShare,
+    owner_account_email: &AccountEmail,
+    target_account_email: &AccountEmail,
+    verb: Option<AccountPermissionShareVerb>,
+) -> Result<(), PermissionShareError> {
+    let name = || AccountPermissionShareResourcePattern::Name(share.name.clone());
+    let owner_view = share_check(
+        owner_account_email,
+        AccountPermissionShareVerb::View,
+        name(),
+    );
+    let target_view = share_check(
+        target_account_email,
+        AccountPermissionShareVerb::View,
+        name(),
+    );
+    let change = verb.map(|verb| share_check(owner_account_email, verb, name()));
+    let alternatives = [owner_view.clone(), target_view.clone()]
+        .into_iter()
+        .map(|view| std::iter::once(view).chain(change.clone()).collect())
+        .collect();
+    decisions
+        .decide_parts(
+            auth,
+            Operation::single(
+                operation,
+                Resource::Name(share.name.0.clone()),
+                account_target(share.owner_account_id),
+            ),
+            vec![PartChecks::AnyChecks(alternatives)],
+        )
+        .await
+        .map_err(|error| match refused_check(&error) {
+            Some(check) if *check == owner_view || *check == target_view => {
+                PermissionShareError::PermissionShareNotFound(share.id)
+            }
+            _ => error.into(),
+        })?;
+    Ok(())
+}
+
+/// Today's check of `verb` on `resource` among the permission shares of `account_email`.
+pub(super) fn share_check(
     account_email: &AccountEmail,
     verb: AccountPermissionShareVerb,
     resource: AccountPermissionShareResourcePattern,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::AccountPermissionShare(
-        ClassPermissionTarget {
-            verb: Some(verb),
-            owner: AccountOwnerPattern::Account {
-                account: account_email.clone(),
-            },
-            resource,
+) -> PermissionTarget {
+    PermissionTarget::AccountPermissionShare(ClassPermissionTarget {
+        verb: Some(verb),
+        owner: AccountOwnerPattern::Account {
+            account: account_email.clone(),
         },
-    ))
+        resource,
+    })
 }
 
 struct ParsedPermissionShareData {
@@ -639,6 +745,121 @@ fn invalid_grant(grant: &str, err: CardParseError) -> PermissionShareError {
 mod tests {
     use super::*;
     use test_r::test;
+
+    /// A share read or change is one decision with today's checks. A caller that may see the
+    /// share as neither its owner nor its recipient gets "not found"; one that may see it but
+    /// not change it gets the change's 403, whichever view it passes; one that may see it and
+    /// change it is allowed. These are today's answers.
+    #[test]
+    async fn a_share_decision_keeps_todays_answers() {
+        use crate::services::decision::test_decisions;
+        use golem_common::model::card::recipient::RecipientPattern;
+        use golem_common::model::card::{EffectiveSurface, parse_permission};
+
+        let owner = AccountEmail::new("owner");
+        let recipient = AccountEmail::new("recipient");
+        let share = PermissionShare {
+            id: PermissionShareId::new(),
+            revision: PermissionShareRevision::INITIAL,
+            owner_account_id: AccountId::new(),
+            target_account_id: AccountId::new(),
+            name: PermissionShareName("team".to_string()),
+            current_card_id: None,
+            data: PermissionShareData {
+                lower_positive: Vec::new(),
+                lower_negative: Vec::new(),
+                upper_positive: Vec::new(),
+                upper_negative: Vec::new(),
+            },
+        };
+        let update = share_check(
+            &owner,
+            AccountPermissionShareVerb::Update,
+            AccountPermissionShareResourcePattern::Name(share.name.clone()),
+        );
+        let decisions = test_decisions();
+        let owner_view = "account.permission-share(owner) @ acme : view : team";
+        let recipient_view = "account.permission-share(recipient) @ acme : view : team";
+        let update_grant = "account.permission-share(owner) @ acme : update : team";
+        for (verb, grants, expected) in [
+            (None, vec![], "not found"),
+            (None, vec![update_grant], "not found"),
+            (None, vec![owner_view], "allowed"),
+            (None, vec![recipient_view], "allowed"),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![],
+                "not found",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![update_grant],
+                "not found",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![owner_view],
+                "forbidden",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![recipient_view],
+                "forbidden",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![owner_view, recipient_view],
+                "forbidden",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![owner_view, update_grant],
+                "allowed",
+            ),
+            (
+                Some(AccountPermissionShareVerb::Update),
+                vec![recipient_view, update_grant],
+                "allowed",
+            ),
+        ] {
+            let parsed = grants
+                .iter()
+                .map(|grant| parse_permission(grant).unwrap())
+                .collect::<Vec<_>>();
+            let surface = EffectiveSurface::from_grants(
+                &parsed,
+                &[],
+                &[],
+                &[],
+                &RecipientPattern::parse("acme").unwrap(),
+            )
+            .unwrap();
+            let auth = AuthCtx::agent_with_effective_surface(
+                AccountId::new(),
+                AccountEmail::new("acme"),
+                surface,
+            );
+            let operation = match verb {
+                None => CatalogOperation::ViewPermissionShare,
+                Some(_) => CatalogOperation::UpdatePermissionShare,
+            };
+            let answer = match decide_on_share(
+                &decisions, &auth, operation, &share, &owner, &recipient, verb,
+            )
+            .await
+            {
+                Ok(()) => "allowed",
+                Err(PermissionShareError::PermissionShareNotFound(id)) if id == share.id => {
+                    "not found"
+                }
+                Err(PermissionShareError::Unauthorized(
+                    AuthorizationError::PermissionNotAllowed(check),
+                )) if *check == update => "forbidden",
+                Err(other) => panic!("{verb:?} {grants:?}: {other:?}"),
+            };
+            assert_eq!(answer, expected, "{verb:?} {grants:?}");
+        }
+    }
 
     #[test]
     fn tool_share_grants_use_primary_names_before_attenuation() {

@@ -310,7 +310,9 @@ impl DomainRegistrationRepo for DbDomainRegistrationRepo<PostgresPool> {
                         dr.domain_registration_id, dr.environment_id, dr.domain,
                         dr.created_at, dr.created_by, dr.deleted_at, dr.deleted_by,
                         er.name AS environment_name,
+                        ap.application_id,
                         ap.name AS application_name,
+                        ap.account_id AS owner_account_id,
                         a.email AS owner_account_email
                     FROM domain_registrations dr
                     JOIN environments e ON e.environment_id = dr.environment_id

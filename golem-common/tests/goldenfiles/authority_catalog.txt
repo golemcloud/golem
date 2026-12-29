@@ -150,3 +150,82 @@ view-tool: tool : view [none] @ tool
 view-hosted-tool: agent : view [none] @ agent ; tool : view [none] @ tool ; linked by same-environment(0, 1)
 read-agent-output: invocation : read [none] @ agent
 limit-agent-type: agent : limit [none] @ agent-type
+view-account: account : view [none] @ account
+delete-account: account : delete [none] @ account
+set-account-plan: account : set-plan [none] @ account
+view-account-plan: account : view-plan [none] @ account
+view-account-usage: account-usage : view [none] @ account
+update-account-usage: account-usage : update [none] @ account
+view-storage-override: account-usage : view [none] @ account
+set-storage-override: account-usage : update [none] @ account
+clear-storage-override: account-usage : update [none] @ account
+view-memory-override: account-usage : view [none] @ account
+set-memory-override: account-usage : update [none] @ account
+clear-memory-override: account-usage : update [none] @ account
+view-application: application : view [none] @ application
+update-application: application : update [none] @ application
+delete-application: application : delete [none] @ application
+list-applications: application : view [none] @ account ; rows view-application
+view-environment: environment : view [none] @ environment
+update-environment: environment : update [none] @ environment
+delete-environment: environment : delete [none] @ environment
+list-environments: environment : view [none] @ application ; rows view-environment
+list-visible-environments: environment : view [none] @ account ; rows view-environment
+rollback-environment: environment : rollback [none] @ environment
+list-environment-deployments: environment : view-deployment [none] @ environment
+view-environment-deployment: environment : view-deployment [revision] @ environment
+view-environment-deployment-plan: environment : view-deployment-plan [none] @ environment
+view-deployment-summary: environment : view-deployment-plan [revision] @ environment
+view-deployed-agent-type: environment : view-agent-types [name] @ environment
+list-deployed-agent-types: environment : view-agent-types [none] @ environment
+view-deployed-tool: environment : view-tools [name] @ environment
+list-deployed-tools: environment : view-tools [none] @ environment
+list-deployed-tool-middlewares: environment : view-tools [none] @ environment
+view-component: component : view [none] @ component
+view-component-revision: component : view [revision] @ component
+create-component: component : create [none] @ component
+update-component: component : update [none] @ component
+delete-component: component : delete [none] @ component
+list-components: component : view [none] @ environment ; rows view-component
+upload-initial-agent-file: environment : deploy [none] @ environment
+view-host-registration: environment.domain-registration : view [name] @ environment
+delete-host-registration: environment.domain-registration : delete [name] @ environment
+list-host-registrations: environment.domain-registration : view [all] @ environment ; rows view-host-registration
+view-http-api-deployment: environment : view-deployment [name] @ environment
+view-http-api-deployment-revision: environment : view-deployment [revision] @ http-api-deployment
+list-http-api-deployments: environment : view-deployment [all] @ environment ; rows view-http-api-deployment
+create-http-api-deployment: environment : deploy [name] @ environment
+update-http-api-deployment: environment : deploy [name] @ environment
+delete-http-api-deployment: environment : deploy [name] @ environment
+view-mcp-deployment: environment : view-deployment [name] @ environment
+view-mcp-deployment-revision: environment : view-deployment [revision] @ mcp-deployment
+list-mcp-deployments: environment : view-deployment [all] @ environment ; rows view-mcp-deployment
+create-mcp-deployment: environment : deploy [name] @ environment
+update-mcp-deployment: environment : deploy [name] @ environment
+delete-mcp-deployment: environment : deploy [name] @ environment
+view-permission-share: account.permission-share : view [name] @ account
+create-permission-share: account.permission-share : create [name] @ account
+update-permission-share: account.permission-share : update [name] @ account
+delete-permission-share: account.permission-share : delete [name] @ account
+list-permission-shares: account.permission-share : view [all] @ account ; rows view-permission-share
+view-resource-definition: quota : view [name] @ environment
+view-resource-definition-revision: quota : view [revision] @ resource-definition
+list-resource-definitions: quota : view [all] @ environment ; rows view-resource-definition
+create-resource-definition: quota : create [name] @ environment
+update-resource-definition: quota : update [name] @ environment
+delete-resource-definition: quota : delete [name] @ environment
+view-retry-policy: environment : view-deployment [name] @ environment
+list-retry-policies: environment : view-deployment [all] @ environment ; rows view-retry-policy
+create-retry-policy: environment : deploy [name] @ environment
+update-retry-policy: environment : deploy [name] @ environment
+delete-retry-policy: environment : deploy [name] @ environment
+view-security-scheme: environment : view-deployment [name] @ environment
+list-security-schemes: environment : view-deployment [all] @ environment ; rows view-security-scheme
+create-security-scheme: environment : deploy [name] @ environment
+update-security-scheme: environment : deploy [name] @ environment
+delete-security-scheme: environment : deploy [name] @ environment
+manage-mcp-oauth: environment : deploy [name] @ environment
+inspect-mcp-import: environment : view [none] @ environment ; environment : view-deployment [none] @ environment ; environment : view-tools [none] @ environment ; linked by same-target(0, 1), same-target(1, 2)
+preview-mcp-import: environment : view [none] @ environment ; environment : deploy [none] @ environment ; environment : view-tools [none] @ environment ; linked by same-target(0, 1), same-target(1, 2)
+list-account-cards: card : inspect [all] @ account
+list-account-deletion-holds: account : view [none] @ account

@@ -27,6 +27,7 @@ use golem_common::model::card::{
     decide_with_checks,
 };
 use std::collections::HashMap;
+use tracing::error;
 
 /// Answers `decide` from the card checks that the call site makes today, for one authenticated
 /// request, until the switch to the new card model replaces it. Build one for each request: the
@@ -72,24 +73,50 @@ impl<'a> CompatibilityAuthorizer<'a> {
 
     /// The error that today's code gives for a request that `decide` denies: the error of the
     /// first check that the caller's card surface refuses, or a check that does not belong to its
-    /// part. Call sites return it, so that a denial keeps today's response.
+    /// part. For a part with alternative check lists that no list allows, it is the error of the
+    /// list that passes the most checks before its refusal, and a tie goes to the later list: a
+    /// caller that passes a share's view by its owner but not its change gets the change's
+    /// refusal, as today. Call sites return it, so that a denial keeps today's response.
     pub fn todays_error(&self, request: &AuthorizationRequest) -> AuthorizationError {
+        let operation = request.operation.name();
+        let refusal = |verb, check: &PermissionTarget| {
+            if !check_belongs_to_part(operation, verb, check) {
+                Err(AuthorizationError::PermissionNotAllowed(Box::new(
+                    check.clone(),
+                )))
+            } else {
+                self.auth.authorize_permission(check)
+            }
+        };
         for (part, checks) in request.operation.parts().iter().zip(&self.checks) {
-            let PartChecks::Checks(checks) = checks else {
-                continue;
-            };
-            for check in checks {
-                if !check_belongs_to_part(part.verb, check) {
-                    return AuthorizationError::PermissionNotAllowed(Box::new(check.clone()));
+            match checks {
+                PartChecks::Checks(checks) => {
+                    for check in checks {
+                        if let Err(error) = refusal(part.verb, check) {
+                            return error;
+                        }
+                    }
                 }
-                if let Err(error) = self.auth.authorize_permission(check) {
-                    return error;
+                PartChecks::NotCheckedToday => {}
+                PartChecks::AnyChecks(alternatives) => {
+                    if let Err(Some(error)) =
+                        any_alternative(alternatives, |check| refusal(part.verb, check))
+                    {
+                        return error;
+                    }
                 }
             }
         }
-        // Reached only when a part's check list is empty or the checks do not match the parts,
-        // which no call site does.
-        AuthorizationError::SystemOnlyActionNotAllowed(request.operation.name().to_string())
+        // Reached only when a part's check list is empty, a management part has only view checks
+        // that cannot show it, a part on a deployed resource has no check of its class, or the
+        // checks do not match the parts. Each is a defect of the call site, not a grant that the
+        // caller lacks: a debug build stops on it, so that a test of the call site fails, and a
+        // release build logs it and refuses.
+        if cfg!(debug_assertions) {
+            panic!("The checks of the call site cannot decide {operation}");
+        }
+        error!("The checks of the call site cannot decide {operation}");
+        AuthorizationError::SystemOnlyActionNotAllowed(operation.to_string())
     }
 
     /// The caller's card surface, or `None` for the system context, which today's checks allow.
@@ -130,7 +157,7 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
                 };
                 self.row_checks
                     .get(target)
-                    .is_some_and(|checks| checks_allow(surface, part.verb, checks))
+                    .is_some_and(|checks| checks_allow(surface, row.name(), part.verb, checks))
             })
             .collect()
     }
@@ -149,12 +176,50 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
             agent_types: self
                 .type_checks
                 .iter()
-                .filter(|(_, checks)| checks_allow(surface, part.verb, checks))
+                .filter(|(_, checks)| {
+                    checks_allow(surface, request.operation.name(), part.verb, checks)
+                })
                 .map(|(agent_type, _)| agent_type.clone())
                 .collect(),
             ..Scope::default()
         }
     }
+}
+
+/// Today's answer for a part with alternative check lists, each list checked in order with
+/// `check`: allowed by the first list whose checks all pass. When no list passes, the error is
+/// the error of the list that passes the most checks before its refusal, and a tie goes to the
+/// later list. `Err(None)` means that no list has a check.
+pub fn any_alternative(
+    alternatives: &[Vec<PermissionTarget>],
+    check: impl Fn(&PermissionTarget) -> Result<(), AuthorizationError>,
+) -> Result<(), Option<AuthorizationError>> {
+    let mut refused: Option<(usize, AuthorizationError)> = None;
+    for alternative in alternatives
+        .iter()
+        .filter(|alternative| !alternative.is_empty())
+    {
+        let mut passed = 0;
+        let mut error = None;
+        for target in alternative {
+            match check(target) {
+                Ok(()) => passed += 1,
+                Err(refusal) => {
+                    error = Some(refusal);
+                    break;
+                }
+            }
+        }
+        match error {
+            None => return Ok(()),
+            Some(error) => {
+                if refused.as_ref().is_none_or(|(most, _)| passed >= *most) {
+                    refused = Some((passed, error));
+                }
+            }
+        }
+    }
+    Err(refused.map(|(_, error)| error))
 }
 
 /// Decides `request` from the card checks that the call site makes today, one list for each part.
