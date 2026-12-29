@@ -5,7 +5,8 @@ use crate::schema::metadata::MetadataEnvelope;
 use crate::schema::schema_type::NamedFieldType;
 use crate::schema::tool::{
     BoolFlagShape, CommandAnnotations, CommandIndex, CommandNode, CommandTree, Doc, ErrorKind,
-    FlagShape, FlagSpec, Globals, OptionShape, OptionSpec, Positional, Positionals, StreamSpec,
+    FlagShape, FlagSpec, Globals, OptionShape, OptionSpec, Positional, Positionals,
+    ResourcePayload, ResourceReadSpec, StreamSpec,
 };
 
 test_r::enable!();
@@ -350,6 +351,53 @@ fn http_publication_does_not_change_invocation_compatibility_or_plans() {
             compile_tool_compatibility(&expected, &published, mode).is_err(),
             "HTTP exclusion must not hide invocation input changes"
         );
+    }
+}
+
+#[test]
+fn resource_publication_does_not_change_invocation_compatibility_or_plans() {
+    let mut expected = tool(SchemaType::string());
+    body(&mut expected, 0).stdout = Some(StreamSpec {
+        doc: Doc::default(),
+        mime: vec!["text/plain".into()],
+        required: true,
+    });
+    body(&mut expected, 0).errors.push(ErrorCase {
+        name: "missing-report".into(),
+        doc: Doc::default(),
+        kind: ErrorKind::RuntimeError,
+        exit_code: 1,
+        payload: None,
+    });
+    let mode = ToolCompatibilityMode::StrictEquality;
+    let baseline = compile_tool_compatibility(&expected, &expected, mode).unwrap();
+    for payload in [
+        ResourcePayload::Result,
+        ResourcePayload::Stream("stdout".into()),
+    ] {
+        for not_found in [None, Some("missing-report".into())] {
+            let mut published = expected.clone();
+            body(&mut published, 0).resource_read = Some(ResourceReadSpec {
+                payload: payload.clone(),
+                not_found,
+            });
+            assert_eq!(
+                compile_tool_compatibility(&expected, &published, mode).unwrap(),
+                baseline
+            );
+            assert_eq!(
+                compile_tool_compatibility(&published, &expected, mode).unwrap(),
+                baseline
+            );
+            body(&mut published, 0)
+                .positionals
+                .fixed
+                .push(positional("required", SchemaType::bool()));
+            assert!(
+                compile_tool_compatibility(&expected, &published, mode).is_err(),
+                "resource metadata exclusion must not hide invocation input changes"
+            );
+        }
     }
 }
 
