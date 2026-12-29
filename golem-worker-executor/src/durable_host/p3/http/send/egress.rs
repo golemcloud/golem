@@ -110,13 +110,13 @@ impl PhysicalSecrets {
     pub async fn values<Ctx: WorkerCtx, U: Send + 'static>(
         self,
         store: &impl HttpResendAccess<Ctx, U>,
-    ) -> Result<Result<Option<Arc<SubstitutionValues>>, ErrorCode>, WorkerExecutorError> {
+    ) -> Result<Result<Option<SubstitutionValues>, ErrorCode>, WorkerExecutorError> {
         match self {
             Self::None => Ok(Ok(None)),
-            Self::Resolved(values) => Ok(Ok(Some(Arc::new(values)))),
+            Self::Resolved(values) => Ok(Ok(Some(values))),
             Self::Recorded(head) => recheck_recorded_values::<Ctx, U>(store, &head)
                 .await
-                .map(|values| values.map(|values| Some(Arc::new(values)))),
+                .map(|values| values.map(Some)),
         }
     }
 }

@@ -130,7 +130,7 @@ where
 
     // Decided after the request is converted, so a refused resend consumes its request like a
     // conversion error does, and records its refusal on the same path.
-    let secrets = match secrets.values::<Ctx, U>(store).await {
+    let mut secrets = match secrets.values::<Ctx, U>(store).await {
         Ok(Ok(secrets)) => secrets,
         Ok(Err(error_code)) => {
             return Err(PhysicalSendConversionError::HttpError(
@@ -144,7 +144,7 @@ where
     };
     // Every attempt sends the same values, so an invalid value fails the send here, as a
     // recorded error that no retry policy sees.
-    if let Some(secrets) = &secrets
+    if let Some(secrets) = &mut secrets
         && let Err(invalid) = secrets.substitute_head(&mut http_request)
     {
         return Err(PhysicalSendConversionError::HttpError(
@@ -179,7 +179,7 @@ where
             )
         }),
         options,
-        secrets,
+        secrets: secrets.map(Arc::new),
         final_transmission_tx,
         _phantom: PhantomData,
     }))

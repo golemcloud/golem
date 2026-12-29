@@ -44,7 +44,6 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use http::{HeaderMap, HeaderValue, Method, Request, Uri};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex};
 use wasmtime::component::HasData;
 use wasmtime_wasi_http::p3::bindings::http::types::{
     DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
@@ -102,9 +101,9 @@ pub fn scan_request_head(head: &SerializableP3HttpClientSend) -> Vec<StandInOccu
             }
         }
     }
-    if let Some((username, password, _)) = head.authority.as_deref().and_then(user_info) {
-        for field in [username, password] {
-            for stand_in in find_stand_ins(&decode_user_info(field)) {
+    if let Some(info) = head.authority.as_deref().and_then(user_info) {
+        for field in [&info.username, &info.password] {
+            for stand_in in find_stand_ins(field) {
                 found.insert(StandInOccurrence {
                     location: OccurrenceLocation::UserInfo,
                     stand_in: stand_in.to_owned(),
@@ -144,10 +143,29 @@ fn basic_credentials(value: &[u8]) -> Option<Vec<u8>> {
     (STANDARD.encode(&decoded) == encoded).then_some(decoded)
 }
 
-fn user_info(authority: &str) -> Option<(&str, &str, &str)> {
+struct UserInfo<'a> {
+    username: Vec<u8>,
+    password: Vec<u8>,
+    host: &'a str,
+    valid_escapes: bool,
+    has_stand_in: bool,
+}
+
+fn user_info(authority: &str) -> Option<UserInfo<'_>> {
     let (credentials, host) = authority.split_once('@')?;
     let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
-    Some((username, password, host))
+    let (username, valid_username) = decode_user_info(username);
+    let (password, valid_password) = decode_user_info(password);
+    let has_stand_in = [&username, &password]
+        .iter()
+        .any(|field| find_stand_ins(field).next().is_some());
+    Some(UserInfo {
+        username,
+        password,
+        host,
+        valid_escapes: valid_username && valid_password,
+        has_stand_in,
+    })
 }
 
 /// HTTP alone may authorize a credential-free target when its user info carries a stand-in.
@@ -155,16 +173,14 @@ fn user_info(authority: &str) -> Option<(&str, &str, &str)> {
 pub fn http_target(uri: &str) -> Result<NormalizedHttpTarget, NetworkTargetError> {
     let invalid = || NetworkTargetError::InvalidUrl("outgoing HTTP target".into());
     let parsed: Uri = uri.parse().map_err(|_| invalid())?;
-    if let Some((username, password, host)) = parsed.authority().and_then(|a| user_info(a.as_str()))
-        && [username, password]
-            .iter()
-            .any(|field| find_stand_ins(&decode_user_info(field)).next().is_some())
+    if let Some(info) = parsed.authority().and_then(|a| user_info(a.as_str()))
+        && info.has_stand_in
     {
         // A second '@' is ambiguous, not part of the destination. No secret value is needed.
-        if host.contains('@') {
+        if info.host.contains('@') {
             return Err(invalid());
         }
-        let authority = host.parse().map_err(|_| invalid())?;
+        let authority = info.host.parse().map_err(|_| invalid())?;
         let mut parts = parsed.into_parts();
         parts.authority = Some(authority);
         let projected = Uri::from_parts(parts).map_err(|_| invalid())?;
@@ -175,8 +191,9 @@ pub fn http_target(uri: &str) -> Result<NormalizedHttpTarget, NetworkTargetError
 
 /// Preserve malformed escapes during discovery so an adjacent stand-in still receives the
 /// normal checked resolution and a location-only preflight refusal, rather than disappearing.
-fn decode_user_info(field: &str) -> Vec<u8> {
+fn decode_user_info(field: &str) -> (Vec<u8>, bool) {
     let mut decoded = Vec::with_capacity(field.len());
+    let mut valid_escapes = true;
     let mut bytes = field.as_bytes().iter().copied().peekable();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
@@ -189,10 +206,11 @@ fn decode_user_info(field: &str) -> Vec<u8> {
                 bytes = escape;
                 continue;
             }
+            valid_escapes = false;
         }
         decoded.push(byte);
     }
-    decoded
+    (decoded, valid_escapes)
 }
 
 /// A stand-in is the prefix followed by exactly 64 lowercase hex digits, with no identifier
@@ -273,10 +291,10 @@ impl InvalidSubstitution {
 
 /// The values of one request's stand-ins, keyed by stand-in. Values exist only in host memory
 /// while the request is sent; `Debug` never prints them.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct SubstitutionValues {
     values: HashMap<String, String>,
-    encoded_credentials: Arc<Mutex<BTreeSet<String>>>,
+    encoded_credential: Option<String>,
 }
 
 impl fmt::Debug for SubstitutionValues {
@@ -298,7 +316,10 @@ impl SubstitutionValues {
 
     /// Substitutes the stand-ins of a request head. A CONNECT request sends only its authority,
     /// and the transport logs the path that it strips, so a path or query stand-in fails it.
-    pub fn substitute_head<B>(&self, request: &mut Request<B>) -> Result<(), InvalidSubstitution> {
+    pub fn substitute_head<B>(
+        &mut self,
+        request: &mut Request<B>,
+    ) -> Result<(), InvalidSubstitution> {
         if request.method() == Method::CONNECT
             && let Some(path_and_query) = request.uri().path_and_query()
         {
@@ -313,48 +334,31 @@ impl SubstitutionValues {
         let mut uri = self.substitute_uri(request.uri())?;
         let mut headers = request.headers().clone();
         self.substitute_headers(&mut headers)?;
-        if let Some((username, password, host)) =
-            uri.authority().and_then(|a| user_info(a.as_str()))
+        if let Some(info) = uri.authority().and_then(|a| user_info(a.as_str()))
+            && info.has_stand_in
         {
-            let decoded_user = decode_user_info(username);
-            let decoded_password = decode_user_info(password);
-            if [&decoded_user, &decoded_password]
-                .iter()
-                .any(|field| find_stand_ins(field).next().is_some())
-            {
-                let invalid = || InvalidSubstitution::InvalidValue(OccurrenceLocation::UserInfo);
-                if request.method() == Method::CONNECT {
-                    return Err(invalid());
-                }
-                if headers.contains_key(http::header::AUTHORIZATION) {
-                    return Err(InvalidSubstitution::ConflictingAuthorization);
-                }
-                if host.contains('@')
-                    || [username, password].iter().any(|field| {
-                        field.as_bytes().iter().enumerate().any(|(index, byte)| {
-                            *byte == b'%'
-                                && !field
-                                    .as_bytes()
-                                    .get(index + 1..index + 3)
-                                    .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
-                        })
-                    })
-                {
-                    return Err(invalid());
-                }
-                let authorization = self.basic_header(
-                    &decoded_user,
-                    &decoded_password,
-                    &OccurrenceLocation::UserInfo,
-                )?;
-                let host_header = HeaderValue::from_str(host).map_err(|_| invalid())?;
-                let authority = host.parse().map_err(|_| invalid())?;
-                let mut parts = uri.into_parts();
-                parts.authority = Some(authority);
-                uri = Uri::from_parts(parts).map_err(|_| invalid())?;
-                headers.insert(http::header::HOST, host_header);
-                headers.insert(http::header::AUTHORIZATION, authorization);
+            let invalid = || InvalidSubstitution::InvalidValue(OccurrenceLocation::UserInfo);
+            if request.method() == Method::CONNECT {
+                return Err(invalid());
             }
+            if headers.contains_key(http::header::AUTHORIZATION) {
+                return Err(InvalidSubstitution::ConflictingAuthorization);
+            }
+            if info.host.contains('@') || !info.valid_escapes {
+                return Err(invalid());
+            }
+            let authorization = self.basic_header(
+                &info.username,
+                &info.password,
+                &OccurrenceLocation::UserInfo,
+            )?;
+            let host_header = HeaderValue::from_str(info.host).map_err(|_| invalid())?;
+            let authority = info.host.parse().map_err(|_| invalid())?;
+            let mut parts = uri.into_parts();
+            parts.authority = Some(authority);
+            uri = Uri::from_parts(parts).map_err(|_| invalid())?;
+            headers.insert(http::header::HOST, host_header);
+            headers.insert(http::header::AUTHORIZATION, authorization);
         }
         // Nothing partially rewritten escapes if any later field fails validation.
         *request.uri_mut() = uri;
@@ -412,7 +416,7 @@ impl SubstitutionValues {
 
     /// Substitutes stand-ins in header values, whole or inside a value, and marks each rewritten
     /// header sensitive. A value that is not a valid header value fails the request.
-    fn substitute_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidSubstitution> {
+    fn substitute_headers(&mut self, headers: &mut HeaderMap) -> Result<(), InvalidSubstitution> {
         let authorization_count = headers.get_all(http::header::AUTHORIZATION).iter().count();
         for (name, value) in headers.iter_mut() {
             // Host is generated from the authority, not a guest header eligible for substitution.
@@ -473,7 +477,7 @@ impl SubstitutionValues {
     }
 
     fn basic_header(
-        &self,
+        &mut self,
         username: &[u8],
         password: &[u8],
         location: &OccurrenceLocation,
@@ -490,7 +494,7 @@ impl SubstitutionValues {
         let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))
             .map_err(|_| InvalidSubstitution::InvalidValue(location.clone()))?;
         header.set_sensitive(true);
-        self.encoded_credentials.lock().unwrap().insert(encoded);
+        self.encoded_credential = Some(encoded);
         Ok(header)
     }
 
@@ -500,12 +504,11 @@ impl SubstitutionValues {
         if self.values.is_empty() {
             return error;
         }
-        let encoded_credentials = self.encoded_credentials.lock().unwrap();
         let leaks = |text: &Option<String>| {
             text.as_deref().is_some_and(|text| {
                 self.values
                     .values()
-                    .chain(encoded_credentials.iter())
+                    .chain(self.encoded_credential.iter())
                     .any(|value| {
                         let mut encoded = String::new();
                         percent_encode_component(value, &mut encoded);
@@ -859,7 +862,6 @@ mod tests {
         ] {
             let mut values = SubstitutionValues::default();
             values.insert(a.clone(), secret.into());
-            let earlier_clone = values.clone();
             let mut request = Request::builder()
                 .uri(format!("https://{authority}/"))
                 .body(())
@@ -871,9 +873,10 @@ mod tests {
             }
             values.substitute_head(&mut request).unwrap();
             assert!(!format!("{values:?} {request:?}").contains(encoded));
+            let values = std::sync::Arc::new(values);
+            let shared = values.clone();
             assert!(matches!(
-                earlier_clone
-                    .redact_error(ErrorCode::InternalError(Some(format!("header {encoded}")))),
+                shared.redact_error(ErrorCode::InternalError(Some(format!("header {encoded}")))),
                 ErrorCode::InternalError(None)
             ));
             let escaped = encoded.replace('=', "%3D");
@@ -976,7 +979,7 @@ mod tests {
 
     #[test]
     fn basic_auth_leaves_unrelated_header_bytes_unchanged() {
-        let values = SubstitutionValues::default();
+        let mut values = SubstitutionValues::default();
         for original in [
             "Basic dXNlcjpwdw==",
             "basic   dXNlcjpwdw==",
@@ -1205,6 +1208,43 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn basic_auth_malformed_user_info_is_discovered_and_authorized_but_refused_preflight() {
+        let a = stand_in('a');
+        for credentials in [
+            format!("user:{a}%"),
+            format!("user:{a}%2"),
+            format!("u%zz:{a}"),
+            format!("user:{a}%z2"),
+        ] {
+            let mut recorded = head(&[], "/p?q=1");
+            recorded.authority = Some(format!("{credentials}@api.example.com:8443"));
+            assert_eq!(
+                scan_request_head(&recorded),
+                vec![StandInOccurrence {
+                    location: OccurrenceLocation::UserInfo,
+                    stand_in: a.clone(),
+                }]
+            );
+            let uri = format!("https://{credentials}@api.example.com:8443/p?q=1");
+            let target = http_target(&uri).unwrap();
+            assert_eq!(target.host, "api.example.com");
+            assert_eq!(target.port, 8443);
+            let mut values = SubstitutionValues::default();
+            values.insert(a.clone(), "valid-password".into());
+            let mut request = Request::builder().uri(uri).body(()).unwrap();
+            let original = request.uri().clone();
+            assert_eq!(
+                values.substitute_head(&mut request),
+                Err(InvalidSubstitution::InvalidValue(
+                    OccurrenceLocation::UserInfo
+                ))
+            );
+            assert_eq!(request.uri(), &original);
+            assert!(request.headers().is_empty());
+        }
     }
 
     #[test]

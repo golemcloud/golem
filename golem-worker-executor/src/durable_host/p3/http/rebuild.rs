@@ -31,6 +31,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::BodyExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
+use std::sync::Arc;
 use tracing::debug;
 use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
 use wasmtime_wasi_http::{FieldMap, WasiHttpCtxView};
@@ -423,7 +424,7 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     // Re-decided only now that the resend is about to send: the sender's current authority, the
     // recorded revisions' destinations and their values (5.3 Rule 24, 5.4 Rule 6). The guest
     // already holds the response head, so a refusal ends the body and sends nothing.
-    let secrets = match recheck_recorded_values::<Ctx, U>(accessor, &head).await {
+    let mut secrets = match recheck_recorded_values::<Ctx, U>(accessor, &head).await {
         Ok(Ok(values)) => values,
         Ok(Err(refusal)) => {
             return ResendOutcome::Refused(format!(
@@ -456,6 +457,7 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     {
         return ResendOutcome::Failed(error.error_code());
     }
+    let secrets = Arc::new(secrets);
     let http_request =
         http_request.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());
 

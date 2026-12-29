@@ -465,7 +465,7 @@ where
                             OpenP3HttpResponseState {
                                 span: span.clone(),
                                 method: serialized_request.method.to_string(),
-                                uri: outgoing_http_request_uri(&serialized_request),
+                                uri: outgoing_http_observation_uri(&serialized_request),
                                 resend: Some(P3HttpSendRebuild {
                                     request: serialized_request,
                                     injected_headers,
@@ -725,7 +725,7 @@ where
             .map_err(HttpError::trap)?;
         (
             request_head.method.to_string(),
-            outgoing_http_request_uri(&request_head),
+            outgoing_http_observation_uri(&request_head),
         )
     };
 

@@ -29,11 +29,12 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use golem_common::model::agent_secret::SecretDestination;
 use golem_common::model::card::parse_permission;
+use golem_common::model::invocation_context::AttributeValue;
 use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
 use golem_common::model::oplog::payload::types::{
     SecretSubstitutionLocation, SerializableP3HttpClientSend,
 };
-use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy};
+use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
 use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
@@ -259,6 +260,8 @@ enum Reply {
     Redirect(String),
     /// Holds the first request before its response head; answers later ones with `ok`.
     HoldFirst,
+    /// Returns a retryable status on the first request, then succeeds.
+    UnavailableOnce,
     /// Streams [`STREAMED_PREFIX`] to the first request and holds. A later request carrying a
     /// `Range` header gets the rest as a `206` when `range` is set, otherwise the full body.
     PrefixThenHold {
@@ -363,6 +366,8 @@ impl RecordingServer {
             }
             Reply::HoldFirst if index == 0 => std::future::pending().await,
             Reply::HoldFirst => "ok".into_response(),
+            Reply::UnavailableOnce if index == 0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Reply::UnavailableOnce => "ok".into_response(),
             Reply::PrefixThenHold { .. } if index == 0 => {
                 let prefix = stream::once(async {
                     Ok::<_, std::convert::Infallible>(Bytes::from_static(
@@ -677,6 +682,32 @@ impl EgressFixture {
             }
         }
         Ok(heads)
+    }
+
+    async fn recorded_span_uris(&self) -> Vec<String> {
+        self.executor
+            .stored_oplog(&self.worker.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| {
+                if let OplogEntry::Start {
+                    function_name,
+                    span_started,
+                    ..
+                } = entry
+                    && function_name.to_string() == HTTP_SEND
+                {
+                    let span = span_started.expect("an HTTP send must record its span");
+                    let Some(AttributeValue::String(uri)) = span.attributes.0.get("request.uri")
+                    else {
+                        panic!("an HTTP span must record its request URI");
+                    };
+                    Some(uri.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Checks that the agent's history is settled: every send that a crash interrupted was
@@ -1008,6 +1039,10 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         assert_eq!(substitution.location, expected_location);
     }
 
+    let expected_uris = ["/basic", "/username", "/raw", "/basic", "/rotated"]
+        .map(|path| server.url(path))
+        .to_vec();
+    assert_eq!(fixture.recorded_span_uris().await, expected_uris);
     let fixture = fixture.restart().await?;
     let lookups = fixture.environments.agent_secret_revision_calls();
     let saved: Option<String> = fixture
@@ -1021,6 +1056,7 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         .await?;
     assert_eq!(saved, Some(stand_in));
     assert_eq!(fixture.environments.agent_secret_revision_calls(), lookups);
+    assert_eq!(fixture.recorded_span_uris().await, expected_uris);
     assert_eq!(
         server.count(),
         5,
@@ -1038,6 +1074,98 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
             .assert_marker_absent(needle.strip_prefix("Basic ").unwrap_or(needle))
             .await?;
     }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn raw_user_info_retries_with_a_credential_free_noun_uri(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::UnavailableOnce).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    let clean_uri = server.url("/retry?p=1@query");
+    fixture.environments.set_retry_policies(vec![
+        NamedRetryPolicy {
+            name: "clean-http-uri".into(),
+            priority: 100,
+            predicate: Predicate::And(
+                Box::new(Predicate::PropEq {
+                    property: "noun-uri".into(),
+                    value: PredicateValue::Text(clean_uri.clone()),
+                }),
+                Box::new(Predicate::PropEq {
+                    property: "status-code".into(),
+                    value: PredicateValue::Integer(503),
+                }),
+            ),
+            policy: RetryPolicy::CountBox {
+                max_retries: 1,
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        },
+        NamedRetryPolicy {
+            name: "no-other-retries".into(),
+            priority: 0,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::Never,
+        },
+    ]);
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let authority = format!("literal-user:{stand_in}@{}", server.authority());
+    let authorization = basic_authorization("literal-user", &value);
+    assert_eq!(
+        fixture
+            .send_url(format!("http://{authority}/retry?p=1@query"))
+            .await?,
+        ok("ok")
+    );
+    let received = server.received();
+    assert_eq!(
+        received.len(),
+        2,
+        "only the clean noun-uri policy permits the retry"
+    );
+    for request in received {
+        assert_eq!(request.path_with_query, "/retry?p=1@query");
+        assert_eq!(request.header("host"), Some(server.authority().as_str()));
+        assert_eq!(
+            request.header("authorization"),
+            Some(authorization.as_str())
+        );
+    }
+    assert_eq!(fixture.recorded_span_uris().await, vec![clean_uri]);
+    let heads = fixture.recorded_heads().await?;
+    assert_eq!(heads.len(), 1, "attempts retain the same logical send");
+    assert_eq!(heads[0].authority.as_deref(), Some(authority.as_str()));
+    assert_eq!(
+        heads[0].substitutions[0].revision,
+        AgentSecretRevision::INITIAL
+    );
+    assert_eq!(
+        heads[0].substitutions[0].location,
+        SecretSubstitutionLocation::UserInfo
+    );
+    fixture.assert_marker_absent(&id).await?;
+    fixture
+        .assert_marker_absent(authorization.strip_prefix("Basic ").unwrap())
+        .await?;
+    fixture.assert_settled_history().await?;
     Ok(())
 }
 
