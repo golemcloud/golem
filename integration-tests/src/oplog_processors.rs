@@ -295,6 +295,62 @@ impl StandaloneToolProcessors {
         value: &str,
         mode: &str,
     ) -> anyhow::Result<ToolInvocationResponse> {
+        let mut response = self.start_no_stream(deps, user, value, mode).await?;
+        let status = response.status;
+        let body = &response.body;
+        if status.is_success() && mode == "await" {
+            let id = response
+                .invocation_id
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing standalone invocation receipt: {body}"))?
+                .to_string();
+            let client = deps
+                .worker_service()
+                .invocation_http_client(&user.token)
+                .await;
+            let completed = poll_until(
+                Duration::from_secs(60),
+                Duration::from_millis(100),
+                "the standalone tool result",
+                || async {
+                    let invocation = client.get_invocation(&self.env.0, &id, None).await?;
+                    Ok(if invocation.summary.state == InvocationState::Completed {
+                        Ok(invocation)
+                    } else {
+                        Err(format!("{:?}", invocation.summary.state))
+                    })
+                },
+            )
+            .await?;
+            let receipt: serde_json::Value = serde_json::from_str(body)?;
+            assert_eq!(receipt["invocationId"], id);
+            assert_eq!(
+                status.as_u16(),
+                if receipt["result"].is_null() {
+                    202
+                } else {
+                    200
+                }
+            );
+            if !receipt["result"].is_null() {
+                assert_eq!(
+                    serde_json::to_value(&completed.result)?["result"],
+                    receipt["result"]
+                );
+            }
+            response.final_result = completed.result;
+        }
+        Ok(response)
+    }
+
+    /// Starts the invocation and returns its HTTP receipt without waiting for a final result.
+    pub async fn start_no_stream(
+        &self,
+        deps: &EnvBasedTestDependencies,
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        value: &str,
+        mode: &str,
+    ) -> anyhow::Result<ToolInvocationResponse> {
         let input: ExternalTypedSchemaValue = StandaloneProcessorInput {
             value: value.to_string(),
         }
@@ -325,51 +381,11 @@ impl StandaloneToolProcessors {
             .get("Golem-Invocation-Id")
             .and_then(|header| header.to_str().ok()?.parse::<OwnedInvocationId>().ok());
         let body = response.text().await?;
-        let final_result = if status.is_success() && mode == "await" {
-            let id = invocation_id
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing standalone invocation receipt: {body}"))?
-                .to_string();
-            let client = service.invocation_http_client(&user.token).await;
-            let completed = poll_until(
-                Duration::from_secs(60),
-                Duration::from_millis(100),
-                "the standalone tool result",
-                || async {
-                    let invocation = client.get_invocation(&self.env.0, &id, None).await?;
-                    Ok(if invocation.summary.state == InvocationState::Completed {
-                        Ok(invocation)
-                    } else {
-                        Err(format!("{:?}", invocation.summary.state))
-                    })
-                },
-            )
-            .await?;
-            let receipt: serde_json::Value = serde_json::from_str(&body)?;
-            assert_eq!(receipt["invocationId"], id);
-            assert_eq!(
-                status.as_u16(),
-                if receipt["result"].is_null() {
-                    202
-                } else {
-                    200
-                }
-            );
-            if !receipt["result"].is_null() {
-                assert_eq!(
-                    serde_json::to_value(&completed.result)?["result"],
-                    receipt["result"]
-                );
-            }
-            completed.result
-        } else {
-            None
-        };
         Ok(ToolInvocationResponse {
             status,
             invocation_id,
             body,
-            final_result,
+            final_result: None,
         })
     }
 
