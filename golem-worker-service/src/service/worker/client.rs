@@ -463,6 +463,7 @@ async fn run_one_shot_invocation_session(
     start: InvocationStart,
     accepted: &OnceLock<AcceptedInvocation>,
     result_wait: Option<std::time::Duration>,
+    accepted_at: &tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 ) -> Result<OneShotInvocationSessionResult, Status> {
     let (requests, receiver) = mpsc::channel(1);
     let environment_id = start.environment_id;
@@ -481,8 +482,15 @@ async fn run_one_shot_invocation_session(
         .invoke_agent_session(ReceiverStream::new(receiver))
         .await?
         .into_inner();
-    collect_one_shot_invocation_session(responses, state, accepted, environment_id, result_wait)
-        .await
+    collect_one_shot_invocation_session(
+        responses,
+        state,
+        accepted,
+        environment_id,
+        result_wait,
+        accepted_at,
+    )
+    .await
 }
 
 fn remember_acceptance(
@@ -531,6 +539,7 @@ async fn collect_one_shot_invocation_session<S>(
     accepted: &OnceLock<AcceptedInvocation>,
     environment_id: Option<golem_api_grpc::proto::golem::common::EnvironmentId>,
     result_wait: Option<std::time::Duration>,
+    accepted_at: &tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 ) -> Result<OneShotInvocationSessionResult, Status>
 where
     S: Stream<Item = Result<InvocationResponse, Status>> + Unpin,
@@ -567,7 +576,15 @@ where
                 if let Err(details) = remember_acceptance(accepted, identity, environment_id) {
                     return Ok(protocol_failure(details));
                 }
-                deadline = result_wait.map(|wait| tokio::time::Instant::now() + wait);
+                accepted_at.send_if_modified(|first| {
+                    if first.is_none() {
+                        *first = Some(tokio::time::Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                });
+                deadline = result_wait.map(|wait| accepted_at.borrow().unwrap() + wait);
             }
             Some(invocation_response::Response::Ready(_)) => {}
             Some(invocation_response::Response::Rejected(rejected)) => {
@@ -619,6 +636,32 @@ where
             "invocation session response ended before completion",
         ))
     })
+}
+
+async fn await_one_shot_invocation(
+    invocation: impl std::future::Future<Output = WorkerResult<OneShotInvocationOutput>>,
+    accepted: &OnceLock<AcceptedInvocation>,
+    result_wait: Option<std::time::Duration>,
+    mut acceptance_time: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+) -> WorkerResult<OneShotInvocationOutput> {
+    let deadline = async {
+        if let Some(wait) = result_wait {
+            let first = *acceptance_time
+                .wait_for(Option::is_some)
+                .await
+                .expect("the invocation retains its acceptance sender");
+            tokio::time::sleep_until(first.unwrap() + wait).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = invocation => result.map_err(|error| accepted_invocation_error(error, accepted)),
+        _ = deadline => Ok(OneShotInvocationOutput::Accepted(
+            accepted.get().expect("a deadline requires validated acceptance").clone(),
+        )),
+    }
 }
 
 /// The metadata of an existing agent, with the component of its Create entry, which
@@ -3386,7 +3429,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     target.apply(&mut start);
                     let accepted = attempt_acceptance.clone();
                     Box::pin(async move {
-                        run_one_shot_invocation_session(worker_executor_client, start, &accepted, None).await
+                        let (accepted_at, _) = tokio::sync::watch::channel(None);
+                        run_one_shot_invocation_session(worker_executor_client, start, &accepted, None, &accepted_at).await
                     })
                 },
                 |outcome| match outcome {
@@ -3511,7 +3555,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         let first_dispatch = Arc::new(AtomicBool::new(true));
         let accepted = Arc::new(OnceLock::new());
         let attempt_acceptance = accepted.clone();
-        self.call_worker_executor(
+        let (accepted_at, acceptance_time) = tokio::sync::watch::channel(None);
+        let invocation = self.call_worker_executor(
             agent_id,
             "invoke_agent_session",
             move |worker_executor_client| {
@@ -3532,8 +3577,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
                 };
                 let accepted = attempt_acceptance.clone();
+                let accepted_at = accepted_at.clone();
                 Box::pin(async move {
-                    run_one_shot_invocation_session(worker_executor_client, start, &accepted, result_wait).await
+                    run_one_shot_invocation_session(worker_executor_client, start, &accepted, result_wait, &accepted_at).await
                 })
             },
             |outcome| match outcome {
@@ -3552,9 +3598,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 }
             },
             WorkerServiceError::InternalCallError,
-        )
-        .await
-        .map_err(|error| accepted_invocation_error(error, &accepted))
+        );
+        await_one_shot_invocation(invocation, &accepted, result_wait, acceptance_time).await
     }
 
     async fn control_export_stream(
@@ -4133,6 +4178,7 @@ mod one_shot_session_tests {
             &Default::default(),
             Some(golem_common::model::environment::EnvironmentId::new().into()),
             None,
+            &tokio::sync::watch::channel(None).0,
         )
         .await
     }
@@ -4203,12 +4249,14 @@ mod one_shot_session_tests {
                 let environment = golem_common::model::environment::EnvironmentId::new();
                 let receipt = std::sync::OnceLock::new();
                 let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                let (accepted_at, _) = tokio::sync::watch::channel(None);
                 let pending = super::collect_one_shot_invocation_session(
                     tokio_stream::wrappers::ReceiverStream::new(receiver),
                     state_after_start(),
                     &receipt,
                     Some(environment.into()),
                     Some(Duration::from_secs(1)),
+                    &accepted_at,
                 );
                 tokio::pin!(pending);
                 assert!(futures::poll!(&mut pending).is_pending());
@@ -4234,6 +4282,63 @@ mod one_shot_session_tests {
     }
 
     #[test]
+    fn bounded_wait_keeps_first_acceptance_deadline_during_a_stalled_retry() {
+        use std::time::Duration;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let environment = golem_common::model::environment::EnvironmentId::new();
+                let receipt = std::sync::OnceLock::new();
+                let (accepted_at, acceptance_time) = tokio::sync::watch::channel(None);
+                let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                let retry_started = std::cell::Cell::new(false);
+                let invocation = async {
+                    let error = super::collect_one_shot_invocation_session(
+                        tokio_stream::wrappers::ReceiverStream::new(receiver),
+                        state_after_start(),
+                        &receipt,
+                        Some(environment.into()),
+                        Some(Duration::from_secs(1)),
+                        &accepted_at,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(error.code(), tonic::Code::Unavailable);
+                    retry_started.set(true);
+                    std::future::pending().await
+                };
+                let pending = super::await_one_shot_invocation(
+                    invocation,
+                    &receipt,
+                    Some(Duration::from_secs(1)),
+                    acceptance_time,
+                );
+                tokio::pin!(pending);
+                sender.send(frame(accepted())).await.unwrap();
+                assert!(futures::poll!(&mut pending).is_pending());
+                tokio::time::advance(Duration::from_millis(900)).await;
+                sender
+                    .send(Err(Status::unavailable("lost accepted session")))
+                    .await
+                    .unwrap();
+                assert!(futures::poll!(&mut pending).is_pending());
+                assert!(retry_started.get());
+                tokio::time::advance(Duration::from_millis(99)).await;
+                assert!(futures::poll!(&mut pending).is_pending());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let super::OneShotInvocationOutput::Accepted(identity) = pending.await.unwrap()
+                else {
+                    panic!("the original acceptance must bound the stalled routing retry");
+                };
+                assert_eq!(identity.environment_id, environment);
+                assert_eq!(identity, *receipt.get().unwrap());
+            });
+    }
+
+    #[test]
     fn bounded_wait_does_not_complete_until_transport_eof() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4244,6 +4349,7 @@ mod one_shot_session_tests {
                 for illegal_tail in [false, true] {
                     let receipt = std::sync::OnceLock::new();
                     let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                    let (accepted_at, _) = tokio::sync::watch::channel(None);
                     sender.send(frame(accepted())).await.unwrap();
                     sender
                         .send(frame(string_result("fast".into())))
@@ -4261,6 +4367,7 @@ mod one_shot_session_tests {
                         &receipt,
                         Some(golem_common::model::environment::EnvironmentId::new().into()),
                         Some(std::time::Duration::from_secs(1)),
+                        &accepted_at,
                     );
                     tokio::pin!(pending);
                     assert!(futures::poll!(&mut pending).is_pending());
@@ -4299,6 +4406,7 @@ mod one_shot_session_tests {
             &receipt,
             Some(golem_common::model::environment::EnvironmentId::new().into()),
             Some(std::time::Duration::from_secs(1)),
+            &tokio::sync::watch::channel(None).0,
         )
         .await
         .unwrap();
@@ -4350,6 +4458,7 @@ mod one_shot_session_tests {
                     &receipt,
                     Some(environment.into()),
                     None,
+                    &tokio::sync::watch::channel(None).0,
                 )
                 .await
                 .unwrap();
@@ -4420,6 +4529,7 @@ mod one_shot_session_tests {
             &receipt,
             Some(environment.into()),
             None,
+            &tokio::sync::watch::channel(None).0,
         )
         .await
         .unwrap();
