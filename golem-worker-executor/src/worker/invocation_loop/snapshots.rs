@@ -592,20 +592,27 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         };
         store.data_mut().durable_ctx_mut().runtime_images = images;
         let result = match result {
-            Ok(mut pending) => {
+            Ok(mut pending) => async {
                 let recipes = recipes::recipes::<Ctx>();
-                recipes::record(
+                let bound = recipes::record_bound(
+                    store.data().durable_ctx(),
+                    &recipes,
+                    &pending.host_handles,
+                )?;
+                pending
+                    .reserve_more(bound, async |bytes| admission.try_acquire(bytes).await)
+                    .await?;
+                pending.image.host_resources = recipes::record(
                     store.data_mut().durable_ctx_mut(),
                     &recipes,
                     &pending.host_handles,
                 )
-                .await
-                .map(|records| {
-                    pending.image.host_resources = records;
-                    pending.recorded_host_handles();
-                    pending
-                })
+                .await?;
+                pending.recorded_host_handles();
+                Ok(())
             }
+            .await
+            .map(|()| pending),
             Err(decline) => Err(decline),
         };
         let result = match result {

@@ -28,7 +28,7 @@ use super::{EphemeralRpcTarget, InvocationEntry, WasmRpcEntry, WasmRpcEntryPaylo
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
@@ -152,11 +152,13 @@ fn recreated_client<Ctx: WorkerCtx>(
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, WasmRpcEntry, ClientRecord> {
         name: "golem:agent/wasm-rpc",
+        copies: fixed,
         record: client_record,
         recreate: recreated_client,
     }));
     recipes.push(Box::new(Plain::<Ctx, InvocationEntry, OwnedInvocationId> {
         name: "golem:agent/invocation",
+        copies: fixed,
         record: |_, entry| Ok(entry.id.clone()),
         recreate: |_, id| Ok(InvocationEntry { id }),
     }));

@@ -85,6 +85,12 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
     /// type whose resources share table entries with each other, such as a value that names child
     /// values, uses the scope to depend on a shared entry that a handle holds, instead of
     /// recording a copy of it, and to claim each entry that it records inside its own record.
+    /// The executor memory that [`Recipe::record`] takes for the resource at `rep`, before it
+    /// records it: its copy of the resource's data and the record's payload.
+    fn record_bound(&self, _ctx: &DurableWorkerCtx<Ctx>, _rep: u32) -> Result<u64, Decline> {
+        Ok(RECORD_ALLOWANCE)
+    }
+
     fn record_among<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
@@ -171,6 +177,29 @@ pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     crate::durable_host::secrets::recipe::add(&mut recipes);
     crate::wasi_filesystem::recipe::add(&mut recipes);
     recipes
+}
+
+/// The executor memory for the fixed fields, names and references of one record, and for the
+/// record of a resource whose recipe copies no other data.
+pub const RECORD_ALLOWANCE: u64 = 4 << 10;
+
+/// The executor memory that [`record`] takes for the records of `handles`, before it records
+/// them. A handle without a recipe declines in [`record`], so it takes nothing here.
+pub fn record_bound<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    recipes: &[Box<dyn Recipe<Ctx>>],
+    handles: &[HandleInfo],
+) -> Result<u64, Decline> {
+    let mut bound = (handles.len() * std::mem::size_of::<HostResourceRecord>()) as u64;
+    for info in handles {
+        if let Some(recipe) = recipes
+            .iter()
+            .find(|recipe| recipe.resource_type() == info.ty)
+        {
+            bound += recipe.record_bound(ctx, info.rep)?;
+        }
+    }
+    Ok(bound)
 }
 
 /// Records each host resource in `handles`, in the order of `handles`.
@@ -578,6 +607,9 @@ pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
 /// the record is the data that replay rebuilds the resource from.
 pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
     pub name: &'static str,
+    /// The bytes of the resource's data, such as a value body, that the record copies beyond
+    /// [`RECORD_ALLOWANCE`].
+    pub copies: fn(&T) -> usize,
     pub record: fn(&DurableWorkerCtx<Ctx>, &T) -> Result<R, Decline>,
     pub recreate: fn(&mut DurableWorkerCtx<Ctx>, R) -> Result<T, String>,
 }
@@ -594,6 +626,15 @@ where
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<T>()
+    }
+
+    fn record_bound(&self, ctx: &DurableWorkerCtx<Ctx>, rep: u32) -> Result<u64, Decline> {
+        let table = ctx.table.lock().map_err(declined)?;
+        let resource = table
+            .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
+            .map_err(declined)?;
+        // The record holds one copy of the data, and its payload a second.
+        Ok(RECORD_ALLOWANCE + 2 * (self.copies)(resource) as u64)
     }
 
     fn record<'a>(
@@ -631,6 +672,12 @@ where
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
         delete::<Ctx, T>(ctx, rep).map(drop)
     }
+}
+
+/// The [`Plain::copies`] of a resource whose record copies no data beyond
+/// [`RECORD_ALLOWANCE`].
+pub(crate) fn fixed<T>(_: &T) -> usize {
+    0
 }
 
 pub(crate) fn encode<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, Decline> {

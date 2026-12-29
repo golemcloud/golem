@@ -34,7 +34,7 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Plain, Recipe, Recorded, declined, decode, delete,
+    Plain, Recipe, Recorded, declined, decode, delete, fixed,
 };
 use crate::services::rdbms::RdbmsType;
 use crate::workerctx::WorkerCtx;
@@ -260,6 +260,7 @@ where
 {
     recipes.push(Box::new(Plain::<Ctx, RdbmsConnection<T>, RdbmsPoolKey> {
         name: T::durability_connection_interface(),
+        copies: fixed,
         record: |_, connection| Ok(connection.pool_key.clone()),
         recreate: |_, pool_key| Ok(RdbmsConnection::new(pool_key)),
     }));
