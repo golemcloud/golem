@@ -40,7 +40,7 @@ use crate::durable_host::golem::v1x::{
     SearchOplogReader,
 };
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::AgentTypeName;
@@ -309,6 +309,7 @@ fn page_size(value: u64) -> Result<usize, String> {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, GetOplogReader, OplogReadRecord> {
         name: "golem:api/get-oplog",
+        copies: fixed,
         record: |_, reader| {
             let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
             Ok(OplogReadRecord {
@@ -336,6 +337,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(
         Plain::<Ctx, SearchOplogReader, OplogSearchRecord> {
             name: "golem:api/search-oplog",
+            copies: fixed,
             record: |_, reader| {
                 let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
                 Ok(OplogSearchRecord {
@@ -369,6 +371,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     ));
     recipes.push(Box::new(Plain::<Ctx, GetAgentsEntry, AgentListingRecord> {
         name: "golem:api/get-agents",
+        copies: fixed,
         record: |_, entry| {
             Ok(AgentListingRecord {
                 agent_type_name: entry.agent_type_name.clone(),
@@ -400,6 +403,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         PromiseResultRecord,
     > {
         name: "golem:api/get-promise-result",
+        copies: fixed,
         record: |_, entry| {
             Ok(PromiseResultRecord {
                 environment_id: entry.environment_id,
@@ -422,6 +426,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, RetryPolicyScopeEntry, u64> {
         name: "golem:api/retry-policy-scope",
+        copies: fixed,
         record: |_, entry| Ok(entry.scope_id),
         // Replay opens the scopes again in their order, so the next scope gets a later ID.
         recreate: |ctx, scope_id| {
@@ -435,6 +440,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, SpanEntry, SpanRecord> {
         name: "golem:api/span",
+        copies: fixed,
         record: |ctx, entry| {
             Ok(SpanRecord {
                 span_id: entry.span_id.clone(),
@@ -464,6 +470,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         InvocationContextRecord,
     > {
         name: "golem:api/invocation-context",
+        copies: fixed,
         record: |ctx, entry| {
             Ok(InvocationContextRecord {
                 trace_id: entry.trace_id.clone(),

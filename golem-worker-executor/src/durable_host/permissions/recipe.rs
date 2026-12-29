@@ -25,7 +25,7 @@
 
 use super::{PermissionCardEntry, handles::persistent_entry_from_snapshot};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::card::{CardId, ScopeCard};
@@ -49,6 +49,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         PermissionCardRecord,
     > {
         name: "golem:permissions/permission-card",
+        copies: fixed,
         record: |_, handle| match handle
             .downcast_ref::<PermissionCardEntry>()
             .ok_or_else(|| Decline("the permission card holds another payload".to_string()))?

@@ -21,7 +21,7 @@
 
 use super::types::SecretEntry;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use golem_schema::schema::schema_value::SecretValuePayload;
 use golem_schema::schema::wit::SecretHandleRep;
@@ -30,6 +30,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(
         Plain::<Ctx, SecretHandleRep, SecretValuePayload> {
             name: "golem:core/secret",
+            copies: fixed,
             record: |_, handle| {
                 handle
                     .downcast_ref::<SecretEntry>()

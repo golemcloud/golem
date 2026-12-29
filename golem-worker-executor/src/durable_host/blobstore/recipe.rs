@@ -20,7 +20,7 @@
 
 use super::types::{ContainerEntry, IncomingValueEntry, OutgoingValueEntry};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use std::sync::{Arc, RwLock};
@@ -32,6 +32,11 @@ fn read<T: Clone>(value: &Arc<RwLock<T>>) -> Result<T, Decline> {
         .map_err(|_| Decline("a blob storage lock is poisoned".to_string()))
 }
 
+/// The length of `body`. A poisoned lock counts nothing, because the record then declines.
+fn body_len(body: &Arc<RwLock<Vec<u8>>>) -> usize {
+    body.read().map(|body| body.len()).unwrap_or(0)
+}
+
 #[derive(BinaryCodec)]
 struct ContainerRecord {
     name: String,
@@ -41,6 +46,7 @@ struct ContainerRecord {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, ContainerEntry, ContainerRecord> {
         name: "wasi:blobstore/container",
+        copies: fixed,
         record: |_, entry| {
             Ok(ContainerRecord {
                 name: entry.name.clone(),
@@ -51,11 +57,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, IncomingValueEntry, Vec<u8>> {
         name: "wasi:blobstore/incoming-value",
+        copies: |entry| body_len(&entry.body),
         record: |_, entry| read(&entry.body),
         recreate: |_, body| Ok(IncomingValueEntry::new(body, None)),
     }));
     recipes.push(Box::new(Plain::<Ctx, OutgoingValueEntry, Vec<u8>> {
         name: "wasi:blobstore/outgoing-value",
+        copies: |entry| body_len(&entry.body),
         record: |_, entry| read(&entry.body),
         recreate: |_, body| {
             let entry = OutgoingValueEntry::new();

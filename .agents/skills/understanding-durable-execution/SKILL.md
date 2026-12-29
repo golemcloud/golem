@@ -4054,8 +4054,10 @@ state copy (the store's GC heap capacity, the table entries, the handle table sl
 allowance for the lists that the component bounds, `state::copy_bound`) before it copies the state, then a bound of the encoded pages and of the pages
 a full image adds to the bases before it encodes, and shrinks to what the image holds
 (`RuntimeImage::held_bytes`); the encoder writes into a buffer of `compress_bound` plus
-`ENCODE_SLACK`, which refuses writes past its capacity (`CappedBuffer`). After the host resources are recorded the host handles are
-dropped, the copy of the retry policy overlay is reserved before it is cloned
+`ENCODE_SLACK`, which refuses writes past its capacity (`CappedBuffer`). It reserves a bound of the host resource records before the
+recipes record them (`recipes::record_bound`: `RECORD_ALLOWANCE` for each record, plus two copies
+of the data that the `copies` of a `Plain` recipe counts, such as a value body). After the host
+resources are recorded the host handles are dropped, the copy of the retry policy overlay is reserved before it is cloned
 (`recovery::host_state_bytes`), and `PendingImage::reserve_write` reserves the exact serialized size twice: the bytes and the payload,
 then the payload and the payload store's copy, because `entry` drops the bytes before the upload.
 The image bytes start with the bytes that the decoded image holds, as a little-endian `u64`
