@@ -15,7 +15,8 @@
 //! The stored form of a runtime image: the state of an idle agent's component instance.
 //!
 //! Each linear memory is stored as the 4 KiB pages that differ from a base, each page XORed with
-//! the base's page and the whole run compressed with zstd. The base of a full image is the
+//! the base's page and the whole run compressed with zstd. The encoder and the decoder stream the
+//! run one page at a time, so neither holds the uncompressed run. The base of a full image is the
 //! memory a fresh instance starts with; the base of a link is the memory of the last full image,
 //! and each link records its ordinal on that full image.
 //! Globals, tables, dropped segments, the GC heap, the handle tables and the agent-wide host
@@ -30,6 +31,7 @@ use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentFingerprint, AgentId};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
@@ -188,18 +190,25 @@ impl MemoryDelta {
                 .map(|page| page as u32)
                 .collect(),
         };
-        let mut raw = Vec::with_capacity(pages.len() * PAGE);
+        let encode_error = |error: std::io::Error| EncodeError(error.to_string());
+        let mut encoder =
+            zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).map_err(encode_error)?;
+        encoder
+            .set_pledged_src_size(Some((pages.len() * PAGE) as u64))
+            .map_err(encode_error)?;
+        let mut xored = [0u8; PAGE];
         for page in &pages {
             let start = *page as usize * PAGE;
-            raw.extend(
-                current[start..start + PAGE]
-                    .iter()
-                    .zip(base.page(*page as usize))
-                    .map(|(current, base)| current ^ base),
-            );
+            for ((xored, current), base) in xored
+                .iter_mut()
+                .zip(&current[start..start + PAGE])
+                .zip(base.page(*page as usize))
+            {
+                *xored = current ^ base;
+            }
+            encoder.write_all(&xored).map_err(encode_error)?;
         }
-        let xored = zstd::bulk::compress(&raw, ZSTD_LEVEL)
-            .map_err(|error| EncodeError(error.to_string()))?;
+        let xored = encoder.finish().map_err(encode_error)?;
         Ok(MemoryDelta {
             instance,
             index,
@@ -248,20 +257,20 @@ impl MemoryDelta {
                 self.index, self.instance, memory.byte_len
             )));
         }
-        let raw_len = self.pages.len() * PAGE;
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(raw_len)
-            .map_err(|error| ImageMiss::Decode(error.to_string()))?;
-        raw.resize(raw_len, 0);
-        let written = zstd::bulk::decompress_to_buffer(&self.xored, &mut raw)
-            .map_err(|error| ImageMiss::Decode(error.to_string()))?;
-        if written != raw_len {
-            return Err(ImageMiss::Decode(format!(
-                "{written} bytes of pages for {} pages",
+        let short = |error: std::io::Error| {
+            ImageMiss::Decode(format!(
+                "the pages of memory {} of instance {} do not decode into its {} pages: {error}",
+                self.index,
+                self.instance,
                 self.pages.len()
-            )));
-        }
-        for (page, xored) in self.pages.iter().zip(raw.as_chunks::<PAGE>().0) {
+            ))
+        };
+        let mut decoder =
+            zstd::stream::read::Decoder::with_buffer(&self.xored[..]).map_err(short)?;
+        // A failure leaves `memory` partly written; the caller discards it with the chain.
+        let mut xored = [0u8; PAGE];
+        for page in &self.pages {
+            decoder.read_exact(&mut xored).map_err(short)?;
             // A page that an earlier image of the chain wrote takes this delta in place.
             let bytes = match memory.pages.entry(*page) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -274,6 +283,14 @@ impl MemoryDelta {
             for (byte, x) in Arc::make_mut(bytes).iter_mut().zip(xored) {
                 *byte ^= x;
             }
+        }
+        if decoder.read(&mut [0u8; 1]).map_err(short)? != 0 {
+            return Err(ImageMiss::Decode(format!(
+                "the pages of memory {} of instance {} decode into more than its {} pages",
+                self.index,
+                self.instance,
+                self.pages.len()
+            )));
         }
         memory.byte_len = byte_len;
         Ok(())
