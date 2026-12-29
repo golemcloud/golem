@@ -31,7 +31,7 @@
 use golem_common::model::InvocationId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::durable_host::attribution::ExportReturned;
 use crate::services::oplog::{CallTracker, CallTracking};
@@ -52,6 +52,11 @@ struct CallEvidence {
     identity_anchors: BTreeSet<OplogIndex>,
     open: BTreeMap<OplogIndex, BTreeSet<OplogIndex>>,
     unknown_owner: bool,
+    /// The invocations that settled: at their `AgentInvocationSettled`, or at a terminal that
+    /// awaits no settlement.
+    settled: HashSet<InvocationId>,
+    /// The invocations whose cancel request precedes their settlement.
+    cancel_requested: HashSet<InvocationId>,
     // A push can arrive before the metadata walk has reached the registration horizon.
     pending: BTreeMap<OplogIndex, Option<CallEvent>>,
 }
@@ -65,6 +70,8 @@ enum CallEvent {
         identity_anchor: bool,
     },
     Terminal(OplogIndex),
+    CancelRequested(InvocationId),
+    Settled(InvocationId),
 }
 
 impl CallEvidence {
@@ -88,10 +95,16 @@ impl CallEvidence {
 
     fn apply(&mut self, index: OplogIndex, event: Option<CallEvent>) {
         self.through = index;
-        if self.unknown_owner {
-            return;
-        }
         match event {
+            Some(CallEvent::CancelRequested(id)) => {
+                if !self.settled.contains(&id) {
+                    self.cancel_requested.insert(id);
+                }
+            }
+            Some(CallEvent::Settled(id)) => {
+                self.settled.insert(id);
+            }
+            _ if self.unknown_owner => {}
             Some(CallEvent::Invocation(id)) => {
                 self.invocations.insert(index, id);
             }
@@ -196,6 +209,23 @@ impl CallTracker for OpenCalls {
                 OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. } => {
                     Some(CallEvent::Terminal(*start_index))
                 }
+                OplogEntry::InvocationCancelRequested {
+                    invocation_id,
+                    entity_parent_start_index: None,
+                    ..
+                } => Some(CallEvent::CancelRequested(*invocation_id)),
+                OplogEntry::AgentInvocationSettled { invocation_id, .. }
+                | OplogEntry::AgentInvocationFinished {
+                    invocation_id,
+                    awaits_settlement: false,
+                    ..
+                }
+                | OplogEntry::AgentInvocationFailed {
+                    invocation_id,
+                    entity_parent_start_index: None,
+                    awaits_settlement: false,
+                    ..
+                } => Some(CallEvent::Settled(*invocation_id)),
                 _ => None,
             }
         };
@@ -244,6 +274,19 @@ impl super::ReplayState {
             ))
             .await
             .1)
+    }
+
+    /// Whether the visible history, including buffered appends, holds a cancel request of
+    /// `invocation` before its settlement. Work that a settled invocation left reads its request
+    /// here: the worker's registry holds only the requests of invocations that did not settle.
+    pub fn cancel_requested_before_settlement(&self, invocation: InvocationId) -> bool {
+        self.cursor
+            .open_calls
+            .evidence
+            .lock()
+            .unwrap()
+            .cancel_requested
+            .contains(&invocation)
     }
 }
 

@@ -1358,9 +1358,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Call sites should invoke this at the very top of any host function that introduces a
     /// remote side effect (outgoing HTTP, RPC) before any durability machinery runs.
     pub fn check_read_only_allows(&self, host_function: &str) -> Result<(), GolemSpecificWasmTrap> {
-        let state = self.state.invocation_state();
-        if state.strictness == InvocationStrictness::ReadOnly {
-            let method = state.read_only_method_name.clone().unwrap_or_default();
+        let (strictness, method) = self.invocation_strictness_and_method();
+        if strictness == InvocationStrictness::ReadOnly {
+            let method = method.cloned().unwrap_or_default();
             Err(GolemSpecificWasmTrap::WorkerReadOnlyViolation {
                 method,
                 host_function: host_function.to_string(),
@@ -1370,9 +1370,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// Returns the current invocation strictness mode.
+    /// Returns the strictness mode of the invocation the calling code is attributed to.
     pub fn invocation_strictness(&self) -> InvocationStrictness {
-        self.state.invocation_state().strictness
+        self.invocation_strictness_and_method().0
+    }
+
+    /// The strictness of the invocation the calling code is attributed to, with the method that a
+    /// read-only one runs.
+    fn invocation_strictness_and_method(&self) -> (InvocationStrictness, Option<&String>) {
+        let state = self.state.invocation_state();
+        (
+            state.call.strictness,
+            state.call.read_only_method_name.as_ref(),
+        )
     }
 
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
@@ -1393,7 +1403,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is
-    /// attributed to.
+    /// attributed to. The operator authorizes a batch only while it runs, so never the work of a
+    /// closed invocation.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
         self.state.invocation_state().operator_authorized()
     }
@@ -1923,22 +1934,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 
     fn enter_read_only_mode(&mut self, method_name: String) {
         let state = self.state.loop_invocation_state_mut();
-        if state.strictness == InvocationStrictness::ReadOnly {
+        if state.call.strictness == InvocationStrictness::ReadOnly {
             warn!(
                 "enter_read_only_mode called while already in read-only mode (current method: {:?}, new method: {})",
-                state.read_only_method_name, method_name
+                state.call.read_only_method_name, method_name
             );
         }
-        state.strictness = InvocationStrictness::ReadOnly;
-        state.read_only_method_name = Some(method_name);
+        state.call.strictness = InvocationStrictness::ReadOnly;
+        state.call.read_only_method_name = Some(method_name);
     }
 
     fn exit_read_only_mode(&mut self) {
         let state = self.state.loop_invocation_state_mut();
-        match state.strictness {
+        match state.call.strictness {
             InvocationStrictness::ReadOnly => {
-                state.strictness = InvocationStrictness::Normal;
-                state.read_only_method_name = None;
+                state.call.strictness = InvocationStrictness::Normal;
+                state.call.read_only_method_name = None;
             }
             InvocationStrictness::Normal => {
                 warn!(
@@ -2186,49 +2197,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
+    /// Ends the span for the calling invocation only: an invocation ends its inherited spans with
+    /// it, and another invocation of the agent can own them.
     fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
-        if &self.state.invocation_state().current_span_id == span_id {
-            // Walk up to the parent if it still exists in the invocation context;
-            // otherwise fall back to the root.
-            let parent_id = self
-                .state
-                .invocation_state()
-                .invocation_context
-                .get(span_id)
-                .ok()
-                .and_then(|span| span.parent().map(|p| p.span_id().clone()));
-
-            self.state.invocation_state_mut().current_span_id = parent_id
-                .filter(|id| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .get(id)
-                        .is_ok()
-                })
-                .unwrap_or_else(|| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .root
-                        .span_id()
-                        .clone()
-                });
-        }
-        let _ = self
-            .state
-            .invocation_state_mut()
-            .invocation_context
-            .finish_span(span_id)
-            .map_err(WorkerExecutorError::runtime);
+        self.state.invocation_state_mut().end_span(span_id);
         Ok(())
     }
 
     fn clone_as_inherited_stack(&self, current_span_id: &SpanId) -> InvocationContextStack {
+        let current = self
+            .state
+            .span(current_span_id)
+            .expect("the span is open in the calling invocation or belongs to an open resource");
         self.state
             .invocation_state()
             .invocation_context
-            .clone_as_inherited_stack(current_span_id)
+            .clone_as_inherited_stack(current)
             .limit_depth(self.state.config.limits.max_invocation_context_stack_depth)
     }
 }

@@ -859,7 +859,7 @@ struct InvocationCall {
     primary_body: Option<crate::durable_host::PrimaryInvocationBody>,
     deadline: Option<crate::durable_host::InvocationDeadline>,
     /// Held while a snapshot load or save runs, with its hooks.
-    _agent_work: Option<super::AgentWorkWindow>,
+    _agent_work: Option<super::invocation_loop::AgentWorkWindow>,
 }
 
 impl InvocationCall {
@@ -882,8 +882,10 @@ impl InvocationCall {
         let reads_only = read_only_method.is_some() && matches!(&call, LoweredCall::Invoke { .. });
         // Set before the guest can make a call, so admission sees the window for every call the
         // load, save or hooks make.
-        let agent_work_window =
-            agent_work.then(|| store.data().get_public_state().worker().begin_agent_work());
+        let agent_work_window = agent_work.then(|| {
+            let public_state = store.data().get_public_state();
+            public_state.worker().resident_work().begin_agent_work()
+        });
 
         // The invocation start records the authority that admits any secret handles
         // carried by the input. Materialize those handles only after that admission.
@@ -997,8 +999,8 @@ impl InvocationCall {
         // When the call's invocation settled earlier and a newer invocation began, the loop's
         // entry is the newer invocation's: the end of this call leaves that entry untouched.
         let owns_loop_entry = durable_ctx.focus_invocation(self.key);
-        // A call that settled earlier clears only its own caller, never a newer invocation's.
-        durable_ctx.clear_invocation_caller(self.key);
+        // A call that settled earlier ends only itself, never a newer invocation's call.
+        durable_ctx.end_invocation_call(self.key);
         let cleared_identity = if owns_loop_entry {
             durable_ctx.set_invocation_id(false)
         } else {
@@ -2215,6 +2217,9 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             Some((index, invocation.0.call.key, own.clone()))
         })
         .collect::<Vec<_>>();
+    let oldest_cancel_delivery = draining
+        .first()
+        .and_then(|(_, key, _)| store.data().durable_ctx().cancel_delivery_of(*key));
     // The last invocation of the busy period waits for the agent's idle; with another
     // invocation running, it ends at once, without a run.
     let awaiting_idle = invocations
@@ -2252,6 +2257,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     let waits = BusyWaits {
         waits,
         draining,
+        oldest_cancel_delivery,
         walks,
         awaiting_idle,
     };
@@ -2298,6 +2304,9 @@ pub(crate) struct BusyWaits<'a> {
         crate::durable_host::InvocationKey,
         crate::durable_host::tail_work::TailWorkTracker,
     )>,
+    /// The cancel delivery of the oldest of `draining`, the one that settles at the agent's idle.
+    pub(crate) oldest_cancel_delivery:
+        Option<Arc<crate::durable_host::cancel_delivery::CancelDelivery>>,
     /// The settlement walks among `waits`.
     pub(crate) walks: Vec<(usize, SettlementWalk)>,
     /// The last invocation of the busy period, when it waits for the agent's idle.
@@ -2317,6 +2326,7 @@ impl BusyWaits<'_> {
         let Self {
             mut waits,
             draining,
+            oldest_cancel_delivery,
             walks,
             awaiting_idle,
         } = self;
@@ -2330,7 +2340,12 @@ impl BusyWaits<'_> {
             (
                 oldest,
                 Box::pin(runtime.idle_or(
-                    move || tracker.counts().total() == 0,
+                    move || {
+                        tracker.counts().total() == 0
+                            && !oldest_cancel_delivery
+                                .as_ref()
+                                .is_some_and(|delivery| delivery.must_deliver_before_settlement())
+                    },
                     move || {
                         draining.iter().any(|(_, key, own)| {
                             !attribution.has_task_group(*key) && own.counts().invocation() == 0
@@ -3401,8 +3416,8 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
 /// subtask of one, is left and none of its tail work is active. Agent-level work, and the work
 /// of an earlier invocation that resumes now, do not hold it: they hold only idle
 /// ([`run_until_idle`]). A guest task that waits only on in-guest state, such as a waiter that
-/// nothing wakes, keeps its task group, so its invocation settles at idle. A Store without a
-/// runtime observer drains every guest task instead.
+/// nothing wakes, keeps its task group, so its invocation settles at idle, unless a cancel request
+/// must still reach the task. A Store without a runtime observer drains every guest task instead.
 async fn run_until_settled<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
 ) -> Result<(), GuestCallSettlementError> {
@@ -3418,6 +3433,10 @@ async fn run_until_settled<Ctx: WorkerCtx>(
     let own = tracker.clone();
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
+    let cancel_delivery = store
+        .data()
+        .durable_ctx()
+        .cancel_delivery_of(invocation_key);
     let finalization = store.data().durable_ctx().entity_body_finalization.clone();
     run_event_loop_until(
         store,
@@ -3425,7 +3444,12 @@ async fn run_until_settled<Ctx: WorkerCtx>(
             finalization.begin();
             runtime
                 .idle_or(
-                    move || tracker.counts().total() == 0,
+                    move || {
+                        tracker.counts().total() == 0
+                            && !cancel_delivery
+                                .as_ref()
+                                .is_some_and(|delivery| delivery.must_deliver_before_settlement())
+                    },
                     move || {
                         !attribution.has_task_group(invocation_key)
                             && own.counts().invocation() == 0
@@ -4476,12 +4500,49 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
     }
     crate::durable_host::quota::schedule_quota_retry_for_trap(store.data().durable_ctx(), &err)
         .await;
-    Ok(InvokeResult::from_error::<Ctx>(
-        consumed_fuel,
-        &err,
-        retry_from,
-        agent_mode,
-    ))
+    let mut result = InvokeResult::from_error::<Ctx>(consumed_fuel, &err, retry_from, agent_mode);
+    if let InvokeResult::Failed {
+        error: OplogAgentError::DeterministicTrap(trap),
+        ..
+    } = &mut result
+    {
+        let frames = unnamed_frames(&err);
+        if !frames.is_empty() {
+            trap.push_str(&format!(
+                "\nCore Wasm frames without names, as module:function: {frames}\n\
+                 For a JavaScript component built with a `preinitializeJs` step, resolve them with the \
+                 `wasm-rquickjs` CLI 0.5.8 or later: \
+                 `wasm-rquickjs decode-names --input <component.wasm> --table <guest.names.json> \
+                 --table-digest <BLAKE3 of the table> {frames}`, using the name table published next \
+                 to the guest template of the component's SDK version, such as \
+                 `agent_guest.names.json` or `oplog_processor_guest.names.json`. A frame of an \
+                 adapter that Wasmtime generated between components has no entry in any table and \
+                 stays unresolved."
+            ));
+        }
+    }
+    Ok(result)
+}
+
+/// The frames of a guest trap whose function has no name, as `module:function` pairs separated by
+/// spaces: Wasmtime's static module index and the function index in that module. For a core
+/// module of the component binary, the static module index is its ordinal in binary order. An
+/// adapter that Wasmtime generates to connect two components also has no name, but it is not in
+/// the binary, so its index is no ordinal of the binary. Empty when every frame has a name.
+fn unnamed_frames(error: &anyhow::Error) -> String {
+    let Some(backtrace) = error.downcast_ref::<wasmtime::WasmBacktrace>() else {
+        return String::new();
+    };
+    backtrace
+        .frames()
+        .iter()
+        .filter(|frame| frame.func_name().is_none())
+        .filter_map(|frame| {
+            let module = frame.module().functions().next()?.module.as_u32();
+            Some(format!("{module}:{}", frame.func_index()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn replay_divergence_from_trap(
@@ -7812,5 +7873,37 @@ mod tests {
             panic!("tail-work timeout must be an infrastructure failure");
         };
         assert!(error.to_string().contains("did not settle within 2s"));
+    }
+
+    #[test]
+    async fn unnamed_frames_identify_the_core_module_of_the_trap() -> anyhow::Result<()> {
+        let engine = wasmtime::Engine::new(
+            &golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache(),
+        )?;
+        let component = wasmtime::component::Component::new(
+            &engine,
+            r#"(component
+                (core module (func (export "ok")))
+                (core module (func) (func (export "boom") unreachable))
+                (core instance $first (instantiate 0))
+                (core instance $second (instantiate 1))
+                (func (export "boom") (canon lift (core func $second "boom"))))"#,
+        )?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(u64::MAX)?;
+        store.set_epoch_deadline(u64::MAX);
+        let instance = wasmtime::component::Linker::new(&engine)
+            .instantiate_async(&mut store, &component)
+            .await?;
+        let boom = instance.get_typed_func::<(), ()>(&mut store, "boom")?;
+
+        let trap: anyhow::Error = boom
+            .call_async(&mut store, ())
+            .await
+            .expect_err("the second module traps")
+            .into();
+
+        assert_eq!(unnamed_frames(&trap), "1:1");
+        Ok(())
     }
 }

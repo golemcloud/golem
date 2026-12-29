@@ -30,7 +30,7 @@ pub struct BackendStats {
     pub recorded_decisions: u64,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RateLimitBackend {
     fn new(policy: String, limit: u64, window_milliseconds: u64) -> Self;
 

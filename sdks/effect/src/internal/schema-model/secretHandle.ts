@@ -123,7 +123,7 @@ export function peekGuestSecretHandleForTransfer(
 ): RawSecret | undefined {
   requireSecretInternal(key)
   const state = stateOf(handle)
-  if (state.borrows !== 0) throw new Error("secret handle has a pending reveal")
+  if (state.borrows !== 0) throw new Error("secret handle is in use by a pending host call")
   return state.raw
 }
 

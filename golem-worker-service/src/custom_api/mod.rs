@@ -15,6 +15,7 @@
 pub mod api_definition_lookup;
 pub mod cache_headers;
 pub mod call_agent;
+mod call_tool;
 mod cors;
 pub(crate) mod durable_streams;
 pub mod error;

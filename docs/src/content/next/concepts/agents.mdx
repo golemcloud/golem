@@ -26,9 +26,9 @@ An actor can also run a [shell](/next/cli/ssh) when the appropriate command is b
 
 ## One invocation at a time
 
-By default, an actor runs one method at a time. Its methods can update private state without locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
+A serial actor runs one method at a time. Its methods can update private state without locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
 
-TypeScript and Rust can opt into [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations). In this mode, methods share the same state and can interleave across waits. Recheck assumptions about shared state after a wait.
+Actors are serial by default in every SDK except Rust. Rust actors run [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations) by default and become serial with `serial = true`; TypeScript actors can opt into overlap with `serial: false`. When invocations overlap, methods share the same state and can interleave across waits. Recheck assumptions about shared state after a wait.
 
 To keep an interactive actor responsive, [trigger a separate actor](/next/concepts/communication#run-a-background-job) for a long job. The caller can continue before the job finishes.
 
@@ -103,7 +103,7 @@ export const CounterAgent = defineAgent({
 ```rust
 use golem_rust::{agent_definition, agent_implementation, read_only};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 

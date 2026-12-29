@@ -44,7 +44,7 @@ final class GuestSecretHandle private (private var cell: Option[Any]) {
 
   /** Move the raw handle out, leaving this holder empty. */
   private[golem] def take(): Option[Any] = synchronized {
-    if (borrows != 0) throw new IllegalStateException("secret has a pending reveal")
+    if (borrows != 0) throw new IllegalStateException("secret is borrowed by a pending host call")
     val current = cell
     cell = None
     current

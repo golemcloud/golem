@@ -133,6 +133,8 @@ type Secret[T any] struct {
 	read   func() (T, error)
 	take   func() (*types.Secret, func(), error)
 	borrow func() (*types.Secret, func(), error)
+	// path names a config secret in errors; a received secret has none.
+	path []string
 }
 
 // ErrSecretMoved reports a received secret used after it was handed on.

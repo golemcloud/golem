@@ -15,6 +15,8 @@ declare module 'golem:api/context@1.5.0' {
   export function currentContext(): InvocationContext;
   /**
    * Allows or disallows forwarding of trace context headers in outgoing HTTP requests
+   * The setting belongs to the current invocation and its tasks, also after the invocation returned its result.
+   * Every invocation starts with forwarding allowed: a change made in the constructor does not reach later invocations.
    * Returns the previous value of the setting
    */
   export function allowForwardingTraceContextHeaders(allow: boolean): boolean;

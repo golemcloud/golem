@@ -49,6 +49,10 @@ pub fn current_context() -> Context {
 ///|
 /// Allows or disallows forwarding of trace context headers in outgoing HTTP requests.
 /// Returns the previous value of the setting.
+///
+/// The setting belongs to the current invocation and its tasks, also after the invocation
+/// returned its result. Every invocation starts with forwarding allowed: a change made in the
+/// constructor does not reach later invocations.
 pub fn allow_forwarding_trace_context_headers(allow : Bool) -> Bool {
   @raw.allow_forwarding_trace_context_headers(allow)
 }

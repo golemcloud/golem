@@ -36,7 +36,7 @@ impl QuantityUnit for Bytes {
 
 pub type ByteQuantity = Quantity<Bytes>;
 
-#[agent_definition(mount = "/rich-types/{name}")]
+#[agent_definition(serial = true, mount = "/rich-types/{name}")]
 pub trait RichTypesAgent {
     fn new(name: String) -> Self;
 

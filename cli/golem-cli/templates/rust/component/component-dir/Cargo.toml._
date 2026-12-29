@@ -3,6 +3,9 @@ name = "component_name"
 version = "0.0.1"
 edition = "2024"
 
+[lints.clippy]
+await_holding_refcell_ref = "deny"
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -23,7 +23,7 @@ use golem_rust::{
     Invocation, OwnedInvocationId, agent_definition, agent_implementation, read_only,
 };
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ReadonlyCaller {
     fn new(id: String) -> Self;
 
