@@ -71,6 +71,10 @@ inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 const AGENT_TYPE: &str = "SocketSession";
@@ -80,36 +84,78 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// One accepted connection of a [`TcpPeer`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Connection {
-    received: Vec<u8>,
-    closed: bool,
+pub(crate) struct Connection {
+    pub(crate) received: Vec<u8>,
+    /// The lines that a [`Reply::Lines`] peer answered on this connection, in order.
+    pub(crate) answered: Vec<String>,
+    pub(crate) closed: bool,
+}
+
+impl Connection {
+    /// The complete lines received on this connection.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let text = String::from_utf8_lossy(&self.received);
+        let complete = text.rsplit_once('\n').map_or("", |(lines, _)| lines);
+        complete
+            .split_terminator('\n')
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[derive(Default)]
 struct PeerLog {
     connections: Vec<Connection>,
+    /// Whether a [`Reply::Lines`] peer held back its `held` line already.
+    held_back: bool,
 }
 
-/// How a [`TcpPeer`] answers the first line it reads on a connection.
+impl PeerLog {
+    /// The answers of a [`Reply::Lines`] peer to the lines of connection `index` after the first
+    /// `seen` ones. Updates `seen`.
+    fn answer_lines(&mut self, index: usize, held: &str, seen: &mut usize) -> String {
+        let lines = self.connections[index].lines();
+        let mut answer = String::new();
+        for line in &lines[*seen..] {
+            if line == held && !self.held_back {
+                self.held_back = true;
+            } else {
+                answer.push_str(&format!("ok {line}\n"));
+                self.connections[index].answered.push(line.clone());
+            }
+        }
+        *seen = lines.len();
+        answer
+    }
+}
+
+/// How a [`TcpPeer`] answers the lines it reads on a connection.
 #[derive(Clone, Copy, Debug)]
-enum Reply {
+pub(crate) enum Reply {
     Silent,
-    /// `"{text}\n"`, the same on every connection.
+    /// `"{text}\n"` to the first line, the same on every connection. Then the peer closes its
+    /// write side.
     Fixed(&'static str),
+    /// `"ok {line}\n"` to each line, on every connection, except the first copy of `held`,
+    /// which the peer never answers. A client that sends `held` waits for its reply until the
+    /// test crashes it.
+    Lines {
+        held: &'static str,
+    },
 }
 
-/// A TCP peer on `127.0.0.1`. On each connection it first writes `greeting`, answers the first
-/// line it reads as `reply` says and then closes its write side. It keeps every byte it reads
-/// per connection, and notes when the agent closes a connection.
-struct TcpPeer {
-    port: u16,
+/// A TCP peer on `127.0.0.1`. On each connection it first writes `greeting`, then answers the
+/// lines it reads as `reply` says. It keeps every byte it reads per connection, and notes when
+/// the agent closes a connection.
+pub(crate) struct TcpPeer {
+    pub(crate) port: u16,
     log: Arc<Mutex<PeerLog>>,
     changed: Arc<Notify>,
     _task: AbortOnDropHandle<()>,
 }
 
 impl TcpPeer {
-    async fn start(greeting: &'static [u8], reply: Reply) -> anyhow::Result<Self> {
+    pub(crate) async fn start(greeting: &'static [u8], reply: Reply) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let log = Arc::new(Mutex::new(PeerLog::default()));
@@ -130,28 +176,36 @@ impl TcpPeer {
                     tokio::spawn(async move {
                         let _ = stream.write_all(greeting).await;
                         let mut replied = false;
+                        let mut seen_lines = 0;
                         let mut buffer = [0u8; 1024];
                         loop {
                             match stream.read(&mut buffer).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
-                                    let has_line = {
+                                    let (has_line, lines_answer) = {
                                         let mut log = log.lock().unwrap();
                                         let received = &mut log.connections[index].received;
                                         received.extend_from_slice(&buffer[..n]);
-                                        received.contains(&b'\n')
+                                        let has_line = received.contains(&b'\n');
+                                        let lines_answer = match reply {
+                                            Reply::Lines { held } => {
+                                                log.answer_lines(index, held, &mut seen_lines)
+                                            }
+                                            Reply::Silent | Reply::Fixed(_) => String::new(),
+                                        };
+                                        (has_line, lines_answer)
                                     };
                                     changed.notify_waiters();
-                                    let answer = match reply {
-                                        Reply::Silent => None,
-                                        Reply::Fixed(text) => Some(format!("{text}\n")),
-                                    };
-                                    if let Some(answer) = answer
+                                    if !lines_answer.is_empty() {
+                                        let _ = stream.write_all(lines_answer.as_bytes()).await;
+                                    }
+                                    if let Reply::Fixed(text) = reply
                                         && has_line
                                         && !replied
                                     {
                                         replied = true;
-                                        let _ = stream.write_all(answer.as_bytes()).await;
+                                        let _ =
+                                            stream.write_all(format!("{text}\n").as_bytes()).await;
                                         let _ = stream.shutdown().await;
                                     }
                                 }
@@ -171,12 +225,12 @@ impl TcpPeer {
         })
     }
 
-    fn connections(&self) -> Vec<Connection> {
+    pub(crate) fn connections(&self) -> Vec<Connection> {
         self.log.lock().unwrap().connections.clone()
     }
 
     /// Waits until `condition` holds for the connections of the peer.
-    async fn wait_until(
+    pub(crate) async fn wait_until(
         &self,
         what: &str,
         condition: impl Fn(&[Connection]) -> bool,
@@ -444,6 +498,7 @@ async fn send_to(
         .map_err(anyhow::Error::msg)
 }
 
+pub(crate) mod driver_reconnect;
 mod p2_tcp;
 mod p2_udp;
 mod p3_tcp;
