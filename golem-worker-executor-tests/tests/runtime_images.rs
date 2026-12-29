@@ -313,8 +313,8 @@ where
     Ok(())
 }
 
-/// Waits for the full runtime image and the link on it that four invocations write under
-/// [`EVERY_SECOND_INVOCATION`], and returns the index of the link.
+/// Waits for the full runtime image and the link on it that the initialization and three more
+/// invocations write under [`EVERY_SECOND_INVOCATION`], and returns the index of the link.
 async fn wait_for_full_image_and_link(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
@@ -371,10 +371,11 @@ where
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
 
-    call_expecting(&fixture, &agent_id, "increment", (1..=4).map(T::from)).await?;
+    call_expecting(&fixture, &agent_id, "increment", (1..=3).map(T::from)).await?;
     let last_image = wait_for_full_image_and_link(&fixture.executor, &worker_id).await?;
-    // The tail: an increment after the last image, which the restart replays.
-    call_expecting(&fixture, &agent_id, "increment", [T::from(5)]).await?;
+    // The tail: an increment after the last image, which the restart replays. No image is due
+    // after it.
+    call_expecting(&fixture, &agent_id, "increment", [T::from(4)]).await?;
 
     let Restarted {
         executor,
@@ -387,8 +388,8 @@ where
         "the start restores the last image and keeps it through the replayed tail"
     );
     assert_eq!(
-        status.value, 5,
-        "the image holds 4 and the replayed tail adds 1"
+        status.value, 4,
+        "the image holds 3 and the replayed tail adds 1"
     );
     assert_eq!(
         status.load_calls_now, 0,
@@ -419,10 +420,11 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
 
-    increment(&fixture, &agent_id, 1, 4).await?;
+    increment(&fixture, &agent_id, 1, 3).await?;
     let last_image = wait_for_full_image_and_link(&fixture.executor, &worker_id).await?;
-    // The tail: an increment after the last image, which the restart replays.
-    increment(&fixture, &agent_id, 5, 5).await?;
+    // The tail: an increment after the last image, which the restart replays. No image is due
+    // after it.
+    increment(&fixture, &agent_id, 4, 4).await?;
 
     let Restarted {
         executor,
@@ -702,12 +704,12 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
             .await
     };
 
-    for (s, approx) in [("a", 1.0), ("bb", 3.0), ("ccc", 6.0), ("dddd", 10.0)] {
+    for (s, approx) in [("a", 1.0), ("bb", 3.0), ("ccc", 6.0)] {
         assert_eq!(add(&fixture.executor, s).await?, approx);
     }
     let last_image = wait_for_full_image_and_link(&fixture.executor, &worker_id).await?;
-    // The tail: an add after the last image, which the restart replays.
-    assert_eq!(add(&fixture.executor, "eeeee").await?, 15.0);
+    // The tail: an add after the last image, which the restart replays. No image is due after it.
+    assert_eq!(add(&fixture.executor, "dddd").await?, 10.0);
 
     let Restarted {
         executor,
@@ -720,9 +722,9 @@ async fn a_typescript_agent_restarts_from_its_last_runtime_image_and_replays_onl
         "the start restores the last image and keeps it through the replayed tail"
     );
     assert_eq!(
-        approx, 15.0,
-        "the image holds the running sum 10 and the replayed tail adds 5; the custom load of \
-         the image's state would give 23 + 5, and a second init would give 5"
+        approx, 10.0,
+        "the image holds the running sum 6 and the replayed tail adds 4; the custom load of \
+         the image's state would give 16 + 4, and a second init would give 4"
     );
     assert_settled(&executor, &worker_id).await
 }
@@ -746,10 +748,10 @@ async fn a_go_agent_restarts_from_its_last_runtime_image_and_replays_only_the_ta
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
 
-    call_expecting(&fixture, &agent_id, "bump", 1..=4i64).await?;
+    call_expecting(&fixture, &agent_id, "bump", 1..=3i64).await?;
     let last_image = wait_for_full_image_and_link(&fixture.executor, &worker_id).await?;
-    // The tail: a bump after the last image, which the restart replays.
-    call_expecting(&fixture, &agent_id, "bump", [5i64]).await?;
+    // The tail: a bump after the last image, which the restart replays. No image is due after it.
+    call_expecting(&fixture, &agent_id, "bump", [4i64]).await?;
 
     let Restarted {
         executor,
@@ -764,8 +766,8 @@ async fn a_go_agent_restarts_from_its_last_runtime_image_and_replays_only_the_ta
         "the start restores the last image and keeps it through the replayed tail"
     );
     assert_eq!(
-        value, 5,
-        "the image holds 4 and the replayed tail adds 1, so the constructor did not run again"
+        value, 4,
+        "the image holds 3 and the replayed tail adds 1, so the constructor did not run again"
     );
     assert_eq!(
         executor
