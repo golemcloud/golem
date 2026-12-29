@@ -26,6 +26,8 @@ The build is a multi-step pipeline:
 
 `golem build` tracks file hashes of sources and targets. If nothing changed since the last build, steps are skipped automatically. Use `--force-build` to bypass this.
 
+With the `optimized` preset, the `preinitializeJs` step of a TypeScript, Effect, or Scala component runs module-level code, and an up-to-date build keeps whatever that code fetched at the last build that ran the step. Load [`golem-js-runtime`](/next/how-to-guides/common/golem-js-runtime) for module-level `await`.
+
 ## Build Output
 
 `componentWasm` is the sole final artifact used for metadata extraction and upload. Golem uses its bytes unchanged, without an output-copy stage. Paths are relative to the effective component directory.
