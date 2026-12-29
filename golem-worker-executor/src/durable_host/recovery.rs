@@ -19,7 +19,7 @@ use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
     Stepped, Waited, invoke_primary_observed, record_invocation_outcome, record_result_at_return,
-    run_busy_period,
+    run_busy_period, unconsumed_head,
 };
 use golem_common::model::agent::AgentInvocationKind;
 use std::future::Future;
@@ -336,15 +336,32 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             .runtime_suspension
                             .clone();
                         let gate = runtime.clone().filter(|_| !busy.is_empty());
+                        // With no invocation in flight, only work that settled invocations left
+                        // can consume the entries before the next start. An application snapshot
+                        // can miss that work.
+                        let unconsumed = if busy.is_empty() {
+                            Some(unconsumed_head(
+                                store.as_context_mut().exclusive_ref()?.durable_ctx(),
+                            ))
+                        } else {
+                            None
+                        };
                         Box::pin(async move {
                             let at_head = {
                                 let outside =
                                     runtime.as_ref().map(|runtime| runtime.root_waits_outside());
-                                replay_state
+                                let started_at_head = replay_state
                                     .wait_for_agent_invocation_started_at_head(|| {
                                         outside.as_ref().map(|outside| outside.parked())
-                                    })
-                                    .await?
+                                    });
+                                match unconsumed {
+                                    Some(unconsumed) => tokio::select! {
+                                        biased;
+                                        at_head = started_at_head => at_head?,
+                                        divergence = unconsumed => return Err(divergence),
+                                    },
+                                    None => started_at_head.await?,
+                                }
                             };
                             if at_head && let Some(runtime) = gate {
                                 runtime.next_guest_block().await;

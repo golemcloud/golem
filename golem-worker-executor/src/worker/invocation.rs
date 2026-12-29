@@ -1459,7 +1459,7 @@ impl InFlightInvocation {
                 // A replayed call that the guest dropped resolves through its claim or a
                 // `ReplayCancelWaiter`, never through the dropped-call queue, so no drain has to
                 // record an entry before the recorded terminal is read.
-                let unconsumed = unconsumed_head(store);
+                let unconsumed = unconsumed_head(store.data().durable_ctx());
                 run_event_loop_until(
                     store,
                     async |_accessor| {
@@ -2477,10 +2477,9 @@ async fn stop_at_idle(
 /// consumes: the agent is idle, so no code is left that could consume it. Every reader of the
 /// cursor in the run marks its own work ([`crate::worker::suspension::RuntimeStore::root_waits_outside`]),
 /// so an idle agent has no read in progress either. Without a runtime observer it never completes.
-fn unconsumed_head<Ctx: WorkerCtx>(
-    store: &StoreContextMut<'_, Ctx>,
+pub(crate) fn unconsumed_head<Ctx: WorkerCtx>(
+    ctx: &crate::durable_host::DurableWorkerCtx<Ctx>,
 ) -> impl Future<Output = WorkerExecutorError> + Send + 'static {
-    let ctx = store.data().durable_ctx();
     let runtime = ctx.runtime_suspension.clone();
     let tracker = ctx.tail_work_tracker();
     let replay_state = ctx.replay_state();

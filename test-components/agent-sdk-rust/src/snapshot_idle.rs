@@ -37,7 +37,7 @@ pub trait SnapshotTally {
     async fn start_interval(&self, millis: u64);
 
     /// Returns at once. Its background work waits on in-guest state for `wake_waiters`, then
-    /// creates a promise.
+    /// creates a promise and commits the oplog.
     async fn leave_waiter(&self);
 
     /// Wakes the work that `leave_waiter` left.
@@ -144,6 +144,8 @@ impl SnapshotTally for SnapshotTallyImpl {
         spawn_local(async move {
             if woken.await.is_ok() {
                 create_promise().await;
+                // Nothing else commits the entries of the promise while the agent stays idle.
+                golem_rust::oplog_commit(1).await;
             }
         });
     }

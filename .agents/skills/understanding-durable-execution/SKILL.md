@@ -3682,7 +3682,9 @@ loop calls `close_anchor_at_idle`, which reports the entry as a divergence if it
 head. An entry of the closing invocation itself is a divergence at once. A terminal read has the same
 end: when the agent is idle while an invocation still waits for its recorded terminal, no guest code
 is left to consume the entry at the head, and `ReplayState::unconsumed_head` reports it as a
-divergence, on serial and non-serial agents. After `Settled` replay
+divergence, on serial and non-serial agents. The wait for the next `AgentInvocationStarted` of a
+non-serial agent has it too while no invocation is in flight, for entries that work of a settled
+invocation recorded and an application snapshot missed. After `Settled` replay
 runs the Store until the agent is idle, as the live serial gate does, before it reads the next
 `AgentInvocationStarted`. The
 abandoned-`Start` check (`replay_state/abandoned.rs`) runs at the anchor's close, not at the
