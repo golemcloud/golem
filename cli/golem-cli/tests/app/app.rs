@@ -553,7 +553,7 @@ async fn static_config_catalog_changes_apply_on_deploy_and_agent_update(_tracing
             pub optional: Option<String>,
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StaticConfigAgent {
             fn new(name: String, #[agent_config] config: Config<StaticConfig>) -> Self;
             fn read(&self) -> String;

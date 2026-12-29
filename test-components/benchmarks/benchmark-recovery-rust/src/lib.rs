@@ -77,7 +77,7 @@ impl RecoveryState {
 
 macro_rules! recovery_agent {
     ($agent:ident, $implementation:ident, $policy:tt, $file_backed:literal) => {
-        #[agent_definition(snapshotting = $policy)]
+        #[agent_definition(serial = true, snapshotting = $policy)]
         trait $agent {
             fn new(name: String) -> Self;
             fn seed(&mut self, size: u32) -> Result<(), String>;

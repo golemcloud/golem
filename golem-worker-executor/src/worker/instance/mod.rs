@@ -569,6 +569,8 @@ pub struct OwnerExecution {
     replay_scratch: crate::services::agent_filesystem::ReplayScratch,
     owner_id: OwnedAgentId,
     suspension: Mutex<Arc<super::suspension::OwnerSuspension>>,
+    /// It outlives a replay generation, so a wait on it sees the host calls of the next one.
+    resident_work: super::ResidentWork,
     oplog: Arc<dyn Oplog>,
     generation: tokio::sync::RwLock<Option<OwnerReplayGeneration>>,
     card_interest_index: Arc<crate::services::card_interest::CardInterestIndex>,
@@ -642,6 +644,7 @@ impl OwnerExecution {
             replay_scratch,
             owner_id,
             suspension: Mutex::new(super::suspension::OwnerSuspension::new()),
+            resident_work: Default::default(),
             oplog,
             generation: tokio::sync::RwLock::new(None),
             card_interest_index,
@@ -663,6 +666,11 @@ impl OwnerExecution {
 
     pub(crate) fn suspension(&self) -> Arc<super::suspension::OwnerSuspension> {
         self.suspension.lock().unwrap().clone()
+    }
+
+    /// What the running Store of this owner does that the folded status does not show.
+    pub fn resident_work(&self) -> &super::ResidentWork {
+        &self.resident_work
     }
 
     pub fn oplog(&self) -> Arc<dyn Oplog> {
@@ -777,6 +785,7 @@ impl OwnerExecution {
             .install_entity_replay_progress(&status, horizon)
             .await
             .inspect_err(|_| wallet.retire())?;
+        replay.show_host_calls_when_live(self.resident_work.clone());
         *generation = Some(OwnerReplayGeneration { replay, wallet });
         *self.append_tasks.lock().unwrap() = append_tasks;
         // The reconstructed Store runs no invocation until its loop begins one.
@@ -1279,6 +1288,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             self.owner_execution.suspension(),
             guest_imports.clone(),
             attribution.clone(),
+            self.owner_execution.resident_work.clone(),
         );
         store.data_mut().durable_ctx_mut().runtime_suspension = Some(runtime.clone());
         store

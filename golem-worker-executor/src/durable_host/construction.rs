@@ -606,13 +606,11 @@ impl PrivateDurableWorkerState {
             attribution: Default::default(),
             invocations: {
                 let mut invocations = execution_state::Invocations::default();
-                invocations
-                    .loop_entry_mut()
-                    .authority
-                    .replace_surface(agent_effective_surface);
+                for authority in invocations.authorities_mut() {
+                    authority.replace_surface(agent_effective_surface.clone());
+                }
                 invocations
             },
-            invocation_callers: Default::default(),
             entity_logical_key_position: None,
             rpc,
             worker_proxy,
@@ -652,7 +650,6 @@ impl PrivateDurableWorkerState {
             wallet_generation,
             published_authority_generation,
             replay_state,
-            forward_trace_context_headers: true,
             set_outgoing_http_idempotency_key: true,
             worker_fork,
             file_loader,

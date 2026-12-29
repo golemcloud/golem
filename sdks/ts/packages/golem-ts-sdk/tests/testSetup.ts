@@ -161,6 +161,12 @@ vi.mock('golem:secrets/reveal@0.1.0', () => ({
   }),
 }));
 
+vi.mock('golem:secrets/verify-mac@0.1.0', () => ({
+  verifyMac: vi.fn(() => {
+    throw new Error('verifyMac is not mocked in this test setup');
+  }),
+}));
+
 (globalThis as any).currentAgentId = '00000007-0000-8000-8000-000000000001';
 (globalThis as any).currentAgentType = 'FooAgent';
 

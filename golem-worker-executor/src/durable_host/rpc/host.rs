@@ -552,7 +552,10 @@ pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
                                     // refused with `reentrant-call` instead of being queued
                                     // behind the invocation that waits for it.
                                     ctx.current_invocation_id().map(|invocation| {
-                                        ctx.public_state.worker().hold_invocation(invocation.id())
+                                        ctx.public_state
+                                            .worker()
+                                            .resident_work()
+                                            .hold(invocation.id())
                                     }),
                                     ctx.clone_as_inherited_stack(span.span_id()),
                                     handle

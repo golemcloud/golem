@@ -580,7 +580,7 @@ async fn account_usage_reports_sparse_allocated_memory(_tracing: &Tracing) {
         indoc! {r#"
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait SparseMemoryAgent {
                 fn new(name: String) -> Self;
                 fn allocate_and_work(&self) -> u32;

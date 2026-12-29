@@ -204,7 +204,8 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::HttpApiDeploymentAgentConstructorInvalid { .. } => {
             api::error_code::deployment_validation::HTTP_API_AGENT_CONSTRUCTOR_INVALID
         }
-        DeployValidationError::HttpApiDeploymentInvalidRoute { .. } => {
+        DeployValidationError::HttpApiDeploymentInvalidRoute { .. }
+        | DeployValidationError::HttpApiDeploymentInvalidTool { .. } => {
             api::error_code::deployment_validation::HTTP_API_INVALID_ROUTE
         }
         DeployValidationError::RouteIsAmbiguous { .. } => {

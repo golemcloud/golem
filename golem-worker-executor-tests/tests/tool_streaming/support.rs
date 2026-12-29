@@ -1366,6 +1366,8 @@ pub(super) async fn wait_for_completed_entity_terminal(
         SETTLE_TIMEOUT,
         what,
         spin_until(SETTLE_TIMEOUT, what, || async {
+            // An entity `End` does not commit, and a sibling that waits commits nothing after it.
+            executor.commit_oplog(worker_id).await?;
             let oplog = executor
                 .get_oplog(
                     &OwnedAgentId::new(executor.context.default_environment_id, worker_id),

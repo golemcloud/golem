@@ -87,8 +87,10 @@ impl<'a> CompatibilityAuthorizer<'a> {
                 }
             }
         }
-        // Reached only when a part's check list is empty or the checks do not match the parts,
-        // which no call site does.
+        // Reached when a part's check list is empty or the checks do not match the parts. A read
+        // or cancel of a standalone tool invocation passes an empty list for a caller other than
+        // its starter, and a read of its claims always does. Those call sites hide this error as
+        // an unknown invocation.
         AuthorizationError::SystemOnlyActionNotAllowed(request.operation.name().to_string())
     }
 

@@ -736,10 +736,17 @@ fn deployments_for_the_same_domain_are_merged() {
               - subdomain: app
                 agents:
                   First: {}
+                tools:
+                  ledger:
+                    include: [ledger.post]
               - domain: app.localhost:9006
                 agents:
                   Second: {}
                   First: {}
+                tools:
+                  ledger:
+                    include: [ledger.post]
+                  archive: {}
 
         mcp:
           deployments:
@@ -757,6 +764,17 @@ fn deployments_for_the_same_domain_are_merged() {
 
     let http_api = app.http_api_deployments(&local).unwrap();
     assert_eq!(http_api.len(), 1);
+    let tools = &http_api[&Domain("app.localhost:9006".to_string())]
+        .value
+        .tools;
+    assert_eq!(
+        tools.keys().map(|tool| tool.as_str()).collect::<Vec<_>>(),
+        vec!["archive", "ledger"]
+    );
+    assert_eq!(
+        tools[&golem_common::model::tool::ToolName::try_from("ledger").unwrap()].include,
+        Some(vec!["ledger.post".into()])
+    );
     let agents = &http_api[&Domain("app.localhost:9006".to_string())]
         .value
         .agents;
@@ -798,9 +816,15 @@ fn deployments_for_the_same_domain_must_not_conflict() {
                 agents:
                   First:
                     testSessionHeaderName: X-Test-Auth
+                tools:
+                  ledger:
+                    include: [ledger.post]
               - domain: app.example.com
                 agents:
                   First: {}
+                tools:
+                  ledger:
+                    exclude: [ledger.close]
               - domain: other.example.com
               - domain: other.example.com
                 webhookUrl: /hooks
@@ -808,7 +832,14 @@ fn deployments_for_the_same_domain_must_not_conflict() {
 
     let errors = load_app_errors(source);
 
-    assert_eq!(errors.len(), 2, "\n{}", errors.join("\n\n"));
+    assert_eq!(errors.len(), 3, "\n{}", errors.join("\n\n"));
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ledger") && error.contains("different options")),
+        "{}",
+        errors.join("\n\n")
+    );
     assert!(
         errors.iter().any(|error| error.contains("First")
             && error.contains("app.example.com")

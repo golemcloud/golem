@@ -52,17 +52,23 @@ private[golem] object ConfigLoader extends ConfigFieldLoader {
         } catch {
           case error: Throwable => reader.abort(); throw error
         }
-        revealAndDrop(handle, SchemaWireInterop.graphToJs(graph))
+        borrowAndDrop(handle)(SecretApi.reveal(_, SchemaWireInterop.graphToJs(graph)))
           .map(revealed => codec.decode(SchemaWireInterop.valueTreeFromJs(revealed)))
       },
-      () => loadSecretHandleWire(path, handleGraph)
+      () => loadSecretHandleWire(path, handleGraph),
+      macVerifier(() => loadSecretHandleWire(path, handleGraph))
     )
 
   override def loadLocal[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): A =
     loadValue[A](path)
 
   override def loadSecret[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): Secret[A] =
-    new Secret[A](path, () => loadSecretValue[A](path), () => loadSecretHandle[A](path))
+    new Secret[A](
+      path,
+      () => loadSecretValue[A](path),
+      () => loadSecretHandle[A](path),
+      macVerifier(() => loadSecretHandle[A](path))
+    )
 
   def loadConfig[T](builder: ConfigBuilder[T]): Config[T] =
     Config.eager(builder.build(Nil, this))
@@ -115,7 +121,7 @@ private[golem] object ConfigLoader extends ConfigFieldLoader {
   private def loadSecretValue[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): Future[A] = {
     val handle     = loadSecretHandle[A](path)
     val innerGraph = SchemaPayload.graphFromModel(ConfigSchema.canonicalGraph(into.graph))
-    revealAndDrop(handle, innerGraph).map { revealed =>
+    borrowAndDrop(handle)(SecretApi.reveal(_, innerGraph)).map { revealed =>
       SchemaPayload.decode[A](revealed) match {
         case Right(a)  => a
         case Left(err) =>
@@ -124,16 +130,21 @@ private[golem] object ConfigLoader extends ConfigFieldLoader {
     }
   }
 
-  private def revealAndDrop(
-    handle: golem.schema.GuestSecretHandle,
-    expected: golem.host.js.schema.JsSchemaGraph
-  ): Future[golem.host.js.schema.JsSchemaValueTree] = {
-    val revealed =
-      try SecretApi.reveal(handle, expected)
+  private def macVerifier(
+    loadHandle: () => golem.schema.GuestSecretHandle
+  ): (MacAlgorithm, Array[Byte], MacSignature) => Future[Boolean] =
+    (algorithm, message, signature) =>
+      borrowAndDrop(loadHandle())(SecretApi.verifyMac(_, algorithm, message, signature))
+
+  private def borrowAndDrop[A](
+    handle: golem.schema.GuestSecretHandle
+  )(call: golem.schema.GuestSecretHandle => Future[A]): Future[A] = {
+    val result =
+      try call(handle)
       catch {
         case NonFatal(error) => dropSecretHandle(handle); throw error
       }
-    revealed.andThen { case _ => dropSecretHandle(handle) }
+    result.andThen { case _ => dropSecretHandle(handle) }
   }
 
   private def dropSecretHandle(handle: golem.schema.GuestSecretHandle): Unit =

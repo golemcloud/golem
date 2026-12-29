@@ -183,7 +183,10 @@ func CurrentContext() *Context { return hostCurrentContext() }
 func StartSpan(name string) *Span { return hostStartSpan(name) }
 
 // AllowForwardingTraceContextHeaders turns forwarding of trace context headers
-// on outgoing HTTP requests on or off, returning the previous setting.
+// on outgoing HTTP requests on or off, returning the previous setting. The
+// setting belongs to the current invocation and its tasks, also after the
+// invocation returned its result. Every invocation starts with forwarding on: a
+// change made in the constructor does not reach later invocations.
 func AllowForwardingTraceContextHeaders(allow bool) bool {
 	return hostAllowForwardingTraceContextHeaders(allow)
 }

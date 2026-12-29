@@ -197,6 +197,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         };
         handle.close_span_on_cancellation(span.span_id().clone());
         let creation_index = accessor.with(|mut access| {
+            access.get().state.keep_resource_span(span.span_id());
             (!access.get().state.snapshotting_mode).then(|| handle.start_index())
         });
         let start_index = handle.start_index();
