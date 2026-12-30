@@ -151,16 +151,16 @@ impl SandboxResolvedPathTarget {
     }
 
     /// Tells whether the entry is or lies in a part of the view of a tool that the tool cannot
-    /// change.
+    /// change. Its own mode decides for a private directory, because scratch is writable also when
+    /// its parent is read-only.
     pub(crate) fn lies_in_read_only_view(&self) -> bool {
-        self.parent.view().is_some_and(ViewDirectory::is_read_only)
-            || matches!(
-                &self.entry,
-                ResolvedPathEntry::Directory(SandboxDirectoryId(NativeFileIdentity::View {
-                    place: Place::Private(private),
-                    ..
-                })) if private.is_read_only()
-            )
+        match &self.entry {
+            ResolvedPathEntry::Directory(SandboxDirectoryId(NativeFileIdentity::View {
+                place: Place::Private(private),
+                ..
+            })) => private.is_read_only(),
+            _ => self.parent.view().is_some_and(ViewDirectory::is_read_only),
+        }
     }
 
     /// Rebuilds a path relative to the parent capability pinned during resolution.

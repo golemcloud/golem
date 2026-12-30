@@ -1,13 +1,16 @@
 //! File steps that a test gives as text, for the agent and for the tool `file-probe`.
 
+use golem_rust::wasip3::filesystem::preopens::get_directories;
+use golem_rust::wasip3::filesystem::types::{DescriptorFlags, ErrorCode, OpenFlags, PathFlags};
 use std::fmt::Display;
 use std::fs;
 
 /// Runs the steps of `script`, which `;` separates, and gives their outcomes, separated by `;`.
 ///
-/// A failed file step gives `error:<kind>`. `hold <name>` waits at the promise checkpoint `name`,
-/// `nest <script>` runs `script` in a nested call of the tool, with `|` in place of `;`, and
-/// `trap` traps.
+/// A failed file step gives `error:<kind>`. `create-in <directory> <name>` opens the directory for
+/// changes, and creates the file relative to its descriptor. `hold <name>` waits at the promise
+/// checkpoint `name`, `nest <script>` runs `script` in a nested call of the tool, with `|` in place
+/// of `;`, and `trap` traps.
 pub(crate) async fn run(
     script: &str,
     checkpoint: impl AsyncFn(&str),
@@ -48,6 +51,10 @@ pub(crate) async fn run(
             "link" => done(fs::hard_link(first, second)),
             #[allow(deprecated)]
             "symlink" => done(fs::soft_link(first, second)),
+            "create-in" => match create_in(first, second).await {
+                Ok(()) => "ok".to_string(),
+                Err(error) => format!("error:{error:?}"),
+            },
             "env" => std::env::var(first).unwrap_or_else(|_| "unset".to_string()),
             "hold" => {
                 checkpoint(first).await;
@@ -59,6 +66,26 @@ pub(crate) async fn run(
         });
     }
     outcomes.join(";")
+}
+
+/// The standard library opens no directory for changes, so this uses WASI itself.
+async fn create_in(directory: &str, name: &str) -> Result<(), ErrorCode> {
+    let (root, _) = get_directories().remove(0);
+    root.open_at(
+        PathFlags::empty(),
+        directory.trim_start_matches('/').to_string(),
+        OpenFlags::DIRECTORY,
+        DescriptorFlags::READ | DescriptorFlags::MUTATE_DIRECTORY,
+    )
+    .await?
+    .open_at(
+        PathFlags::empty(),
+        name.to_string(),
+        OpenFlags::CREATE,
+        DescriptorFlags::WRITE,
+    )
+    .await?;
+    Ok(())
 }
 
 fn done(result: std::io::Result<()>) -> String {

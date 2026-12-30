@@ -453,6 +453,15 @@ async fn a_tool_without_access_to_the_files_of_the_agent_has_its_private_directo
         "etc,mnt,tmp;error:NotFound;error:ReadOnlyFilesystem;error:ReadOnlyFilesystem;file-probe;\
          ok;own"
     );
+    assert_eq!(
+        probe
+            .in_tool(
+                "create-in /tmp/file-probe new; list /tmp/file-probe; create-in /tmp new; \
+                 create-in /etc/file-probe new; create-in /mnt/file-probe new"
+            )
+            .await?,
+        "ok;new;error:ErrorCode::ReadOnly;error:ErrorCode::ReadOnly;error:ErrorCode::ReadOnly"
+    );
     assert_eq!(probe.in_agent("list /").await?, "secret");
     Ok(())
 }

@@ -251,3 +251,60 @@ async fn a_refused_change_leaves_the_filesystem_usable() {
     close(preopen).await.unwrap();
     delete(seal(resident)).await.unwrap();
 }
+
+#[test]
+#[timeout("30s")]
+async fn a_tool_without_the_files_of_the_agent_can_open_only_scratch_for_changes() {
+    let parent = tempfile::tempdir().unwrap();
+    let (resident, _) = native_resident(parent.path()).await;
+    let (handle, preopen) = open_tool_view(
+        resident_generation_handle(&resident),
+        invocation(2),
+        "shell".to_string(),
+        false,
+    )
+    .unwrap()
+    .await
+    .unwrap();
+    let OpenNode::Directory(directory) = &preopen else {
+        panic!("the root of a view is a directory")
+    };
+    let for_changes = OpenOptions::Existing {
+        expected: ObjectKind::Directory,
+        access: AccessMode::ReadWrite,
+        follow: Follow::Yes,
+    };
+
+    let scratch = open(&handle, PathTarget::at(directory, "tmp/shell"), for_changes)
+        .unwrap()
+        .await
+        .unwrap()
+        .node;
+    let OpenNode::Directory(opened) = &scratch else {
+        panic!("a directory open gave a file")
+    };
+    change_file(&handle, PathTarget::at(opened, "file")).await;
+    close(scratch).await.unwrap();
+
+    for path in [
+        ".",
+        "tmp",
+        "tmp/shell/..",
+        "etc",
+        "etc/shell",
+        "mnt",
+        "mnt/shell",
+    ] {
+        let refused = open(&handle, PathTarget::at(directory, path), for_changes)
+            .unwrap()
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(refused, Err(Error::Access(AccessError::ReadOnly))),
+            "{path}: {refused:?}"
+        );
+    }
+
+    close(preopen).await.unwrap();
+    delete(seal(resident)).await.unwrap();
+}
