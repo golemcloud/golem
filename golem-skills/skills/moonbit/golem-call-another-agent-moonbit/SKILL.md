@@ -155,4 +155,4 @@ This client is generated from the built provider's discovered schema before the 
 
 ## Avoiding Call Cycles
 
-**Never create RPC cycles** where A awaits B and B awaits A — Golem refuses the call back with the `reentrant-call` RPC error. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, for the call back. See the `golem-fire-and-forget-moonbit` skill.
+An awaited callback from B to a serial A, while A awaits B, fails with `reentrant-call`. Concurrent actors permit awaited callbacks, but a callback can still deadlock if it needs a mutex held by the waiting invocation. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, when no callback result is needed. See the `golem-fire-and-forget-moonbit` skill.

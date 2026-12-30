@@ -1,6 +1,6 @@
 ---
 name: golem-js-runtime
-description: "JavaScript runtime environment for TypeScript and Scala Golem actors (agents). Use when asking about available APIs, Node.js modules, browser APIs, or runtime capabilities in the QuickJS-based WASM environment."
+description: "JavaScript runtime environment for TypeScript and Scala Golem actors (agents). Use when asking about available APIs, Node.js modules, browser APIs, module-level await, or runtime capabilities in the QuickJS-based WASM environment."
 ---
 
 # Golem JavaScript Runtime (QuickJS)
@@ -117,6 +117,21 @@ facade: `run` and `start` take `Options(Code.Source(source, Language.TypeScript)
 Each job receives an explicit environment allowlist and fresh globals, process state, timers, and
 module caches. Jobs still share the component filesystem and host capabilities, so this is not a
 security sandbox. Always provide a positive timeout for untrusted or potentially CPU-bound code.
+
+## Module-Level `await`
+
+Module code, the top-level statements of a module, can `await` host work, such as `const config = await (await fetch(url)).json()`. The component preset decides when that code runs:
+
+- **`optimized` preset (the default):** the `preinitializeJs` build step runs the module code during `golem build`, and the component keeps the result in its snapshot. Only outgoing HTTP (`fetch`) works at this point; any other host import fails the build with "this import is not available during pre-initialization". The whole module initialization must finish within 30 seconds. A failed request fails the build, and the deployed component stays as it was.
+- **`quick` preset:** the module code runs when an actor starts, in the actor's first async export, and the actor's other invocations wait until it finishes. The oplog records the requests, so an actor that recovers after a crash replays the recorded responses and does not send the requests again.
+
+### Refreshing data fetched at build time
+
+An up-to-date build skips `preinitializeJs`, so the snapshot keeps the responses of the last build that ran the step. Deploying or starting an actor does not run the module code again. To fetch the data again, change a source file of the component or run `golem build --force-build --yes`.
+
+### Deploying a `quick` build
+
+`golem deploy` discovers the actor types through a synchronous export, which cannot wait for host work. When module code awaits host work every time the module is evaluated, discovery of a `quick` build fails with "Module initialization is pending in a synchronous export", and it sends no request. Deploy with the `optimized` preset instead, or move the host work into the actor's `init` or into a method.
 
 ## File I/O
 

@@ -13,12 +13,10 @@ pub async fn initialize(
       "initialize", "Agent instance is already initialized",
     )
   } else {
-    (
-      @agents.construct_and_set_instance(agent_type, input, context) catch {
-        @caller.Cancelled => Err(@types.AgentError::Cancelled)
-        error => raise error
-      }
-    ).map_err(@model.sanitize_agent_error)
+    (@agents.construct_and_set_instance(agent_type, input, context) catch {
+      @caller.Cancelled => Err(@types.AgentError::Cancelled)
+      error => raise error
+    }).map_err(@model.sanitize_agent_error)
   }
 }
 

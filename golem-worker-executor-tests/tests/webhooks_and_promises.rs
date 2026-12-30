@@ -806,7 +806,7 @@ async fn a_delivery_sent_again_is_stored_once_and_a_changed_request_is_a_conflic
 /// The external oplog payloads in blob storage, by agent. It can pause the next upload of one
 /// agent's payload after the upload stored it.
 #[derive(Debug, Default)]
-struct PayloadBlobs {
+pub(crate) struct PayloadBlobs {
     uploads: Mutex<Vec<(AgentId, PathBuf)>>,
     stored: Mutex<HashSet<(AgentId, PathBuf)>>,
     pause_next_upload: Mutex<Option<AgentId>>,
@@ -815,7 +815,7 @@ struct PayloadBlobs {
 }
 
 impl PayloadBlobs {
-    fn uploads(&self, agent_id: &AgentId) -> Vec<PathBuf> {
+    pub(crate) fn uploads(&self, agent_id: &AgentId) -> Vec<PathBuf> {
         self.uploads
             .lock()
             .unwrap()
@@ -825,7 +825,7 @@ impl PayloadBlobs {
             .collect()
     }
 
-    fn stored(&self, agent_id: &AgentId) -> HashSet<PathBuf> {
+    pub(crate) fn stored(&self, agent_id: &AgentId) -> HashSet<PathBuf> {
         self.stored
             .lock()
             .unwrap()
@@ -899,7 +899,7 @@ impl BlobStorageDecorator for PayloadBlobs {
 }
 
 /// Keeps every oplog payload of more than one byte in blob storage, and tracks it in `blobs`.
-fn external_payloads(blobs: &Arc<PayloadBlobs>) -> TestExecutorOverrides {
+pub(crate) fn external_payloads(blobs: &Arc<PayloadBlobs>) -> TestExecutorOverrides {
     TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.oplog.max_payload_size = 1;
@@ -1775,6 +1775,7 @@ async fn a_used_webhook_whose_delivery_start_was_reverted_keeps_its_refusal_afte
         Vec::new(),
         Box::default(),
         false,
+        None,
     ))
     .await?;
     let started_at = commit(OplogEntry::AgentInvocationStarted {

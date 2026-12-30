@@ -237,6 +237,7 @@ pub async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         });
         let begin_index = worker
             .oplog()

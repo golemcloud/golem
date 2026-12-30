@@ -34,6 +34,29 @@ pub(super) fn stream_session_failure(
     }
 }
 
+/// The invocations whose final outcome is a failure after which the executor gives up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GivenUp {
+    /// None: a resume continues them.
+    Nothing,
+    /// Only the invocation that the failure rejects.
+    Rejected,
+    /// Every invocation that the failure of the agent stops.
+    Stopped,
+}
+
+/// The invocations that the failure `trap_type`, after which the executor gives up, ends on an
+/// agent of `mode`. A `rejection` fails only its own invocation. An interrupt only stops the Store
+/// of a durable agent, but an ephemeral agent is never resumed, so there it ends the invocations.
+pub(super) fn given_up(mode: AgentMode, trap_type: &TrapType, rejection: bool) -> GivenUp {
+    match (mode, trap_type) {
+        (AgentMode::Durable, TrapType::Interrupt(_)) => GivenUp::Nothing,
+        _ if rejection => GivenUp::Rejected,
+        (AgentMode::Ephemeral, TrapType::Interrupt(_))
+        | (_, TrapType::Exit | TrapType::Error { .. }) => GivenUp::Stopped,
+    }
+}
+
 struct TrapRetryPolicies {
     default: NamedRetryPolicy,
     agent_config: Vec<NamedRetryPolicy>,
@@ -114,7 +137,7 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 streaming_session
                     .as_ref()
                     .map(|(key, details)| (key, details.clone())),
-                || async {},
+                |_| async {},
             )
             .await;
         let (decision, rejected) = match outcome {
@@ -190,7 +213,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         if let TrapType::Interrupt(kind) = trap_type {
@@ -292,7 +315,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         let retry_policy_state = drain_give_up_retry_state(
@@ -418,7 +441,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             )
             || decision == RetryDecision::None;
         if giving_up {
-            on_give_up().await;
+            on_give_up(given_up(self.worker.agent_mode(), trap_type, rejection)).await;
         }
         // Persist the session failure after trap conversion and before notifying observers.
         if let Some((key, details)) = streaming_session
@@ -615,12 +638,37 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return false;
         }
         if let Some(entry) = self.state.invocations.own_mut(Some(invocation))
-            && !entry.authority.final_outcome_reached()
+            && entry.authority.reach_final_outcome()
         {
-            entry.authority.reach_final_outcome();
             self.rederive_agent_effective_surface_from_wallet();
         }
         true
+    }
+
+    /// Records that the loop's invocation reached its final outcome.
+    fn reach_loop_final_outcome(&mut self) {
+        if self
+            .state
+            .loop_invocation_state_mut()
+            .authority
+            .reach_final_outcome()
+        {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
+    }
+
+    /// Ends the invocations that a failure ended for good, and the guest call of the loop's
+    /// invocation. An invocation that waits while another one fails the agent never gets a turn
+    /// again, so its final outcome is recorded here.
+    async fn on_failure_given_up(&mut self, given_up: GivenUp) {
+        if given_up == GivenUp::Stopped && self.state.invocations.end_stopped_by_failure() {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
+        self.on_agent_invocation_finished(match given_up {
+            GivenUp::Nothing => GuestCallEnd::Undecided,
+            GivenUp::Rejected | GivenUp::Stopped => GuestCallEnd::FinalOutcome,
+        })
+        .await;
     }
 
     /// Called from the Store's call hook before every host call: applies the cut-off of
@@ -1664,32 +1712,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         if !self.state.durability_is_suppressed() {
             let stack = self.get_current_invocation_context().await;
 
-            let scope_card = match &invocation {
-                AgentInvocation::AgentMethod { scope_card, .. }
-                | AgentInvocation::ExternalTool { scope_card, .. } => scope_card.clone(),
-                _ => None,
-            };
-            let scope_interest = scope_card.as_ref().map(|scope| {
-                self.state
-                    .owner_wallet
-                    .interest
-                    .contribute(None, &scope.root_card_ids)
-            });
-            let scope_root_cards = if let Some(scope_card) = &scope_card {
-                crate::services::card::validate_scope_card(
-                    self.state.card_service.as_ref(),
-                    scope_card,
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            self.install_invocation_scope_card(
-                scope_card.clone(),
-                scope_root_cards,
-                scope_interest,
-            )
-            .await;
+            let scope_card_id = invocation.scope_card().map(|card| card.scope_card_id);
+            self.start_invocation_authority(&invocation).await?;
 
             if let Some(input) = input
                 && !self.secret_holds_allowed_for_value(input).await?
@@ -1720,7 +1744,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             generation: wallet.generation,
                         },
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
-                        scope_card_id: scope_card.map(|card| card.scope_card_id),
+                        scope_card_id,
                     },
                     ancestors,
                     selected_preparation,
@@ -1734,11 +1758,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         Ok(true)
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.state
-            .loop_invocation_state_mut()
-            .authority
-            .reach_final_outcome();
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        if end == GuestCallEnd::FinalOutcome {
+            self.reach_loop_final_outcome();
+        }
         self.clear_invocation_scope_card().await;
     }
 
@@ -1820,14 +1843,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 retry_from,
                 &policies,
                 streaming_session,
-                || async {
-                    self.state
-                        .loop_invocation_state_mut()
-                        .authority
-                        .reach_final_outcome();
-                    self.rederive_agent_effective_surface_from_wallet();
-                    self.clear_invocation_scope_card().await;
-                },
+                |given_up| self.on_failure_given_up(given_up),
             )
             .await
     }

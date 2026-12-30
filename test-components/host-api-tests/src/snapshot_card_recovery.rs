@@ -628,7 +628,8 @@ pub trait ScopeCardAgent {
     /// Returns a promise that background work, which becomes ready only when
     /// the method returns, awaits: the invocation's lent scope card stays
     /// installed, hidden by the return, until the drain ends. After the
-    /// promise, the background work waits in an awaited call of the
+    /// promise, the background work records whether the wallet lists the lent
+    /// scope card, waits in an awaited call of the
     /// `ScopeCardAgent` `witness`'s `await_release` of `witness_release`, then
     /// inspects the initial card that the method listed.
     async fn hold_lent_scope_through_drain(
@@ -1902,9 +1903,13 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let background_release = release.clone();
         let returned = ReturnGate::default();
         let background_returned = returned.clone();
+        let after_return = self.lent_scope_after_return.clone();
         spawn_local(async move {
             background_returned.opened().await;
             await_promise(&background_release).await;
+            let root_card_id = raw::id(&template).await;
+            let listed = lent_scope_card_observation(&root_card_id).await.2;
+            after_return.borrow_mut().push(listed);
             scope_card_rpc(witness)
                 .await
                 .invoke_and_await(
@@ -2196,13 +2201,7 @@ pub trait SharedScopeAgent {
     /// The checks of `hold_lent_scope` and of its background work before the return, in the
     /// order they ran, the checks of each `use_held_scope`, and the checks of the background
     /// work that ran after the return.
-    fn scope_checks(
-        &self,
-    ) -> (
-        Vec<(String, bool)>,
-        Vec<Vec<(String, bool)>>,
-        Vec<(String, bool)>,
-    );
+    fn scope_checks(&self) -> (HandleChecks, Vec<HandleChecks>, HandleChecks);
 
     /// Spawns a task and returns at once. The task waits on a local channel that only
     /// `wake_scope_user` completes, so this invocation settles. Once woken, the task tries to

@@ -460,6 +460,8 @@ pub enum StreamStoreError {
     Unreadable(UnreadableOplog),
     RecoveryRequired,
     LiveBus(DurableLiveStreamBusError),
+    /// The acceptance hook refused the invocation of a new session, so nothing was stored.
+    InvocationRefused(Box<WorkerExecutorError>),
 }
 
 /// A refused write keeps its type as `Fenced` instead of joining `Oplog` as text, so the
@@ -634,9 +636,9 @@ impl std::fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 impl StreamStoreError {
-    /// Converts at a boundary that reports `WorkerExecutorError`: a fence and an unreadable oplog
-    /// keep their types, and every other error is rendered through `otherwise`, which says how that
-    /// boundary classifies it.
+    /// Converts at a boundary that reports `WorkerExecutorError`: a fence, an unreadable oplog and
+    /// the refusal of an invocation keep their types, and every other error is rendered through
+    /// `otherwise`, which says how that boundary classifies it.
     pub(crate) fn into_worker_executor_error(
         self,
         otherwise: impl FnOnce(String) -> WorkerExecutorError,
@@ -644,6 +646,7 @@ impl StreamStoreError {
         match self {
             Self::Fenced(fence) => WorkerExecutorError::from(OplogError::Fenced(fence)),
             Self::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
+            Self::InvocationRefused(refused) => *refused,
             error => otherwise(error.to_string()),
         }
     }

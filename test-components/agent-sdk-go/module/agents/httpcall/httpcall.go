@@ -8,6 +8,11 @@ type Id struct{ Name string }
 
 type CallbackIn struct{ Payload string }
 
+type ScopedCallbackIn struct {
+	Payload string
+	Retries uint32
+}
+
 type RunParallelIn struct{ N uint16 }
 
 var Agent = golem.DefineAgent[Id](golem.Spec{
@@ -18,6 +23,7 @@ var Callback = Agent.Method[CallbackIn, string]("callback", golem.Description("G
 
 // RetryCallback calls a flaky endpoint under a status-code retry policy.
 var RetryCallback = Agent.Method[CallbackIn, string]("retry-callback", golem.Description("GET the flaky endpoint under a retry policy that retries on 500"))
+var ScopedCallback = Agent.Method[ScopedCallbackIn, string]("scoped-callback")
 
 // ScheduleCallback calls the flaky endpoint and retries it in the agent, with a
 // retry.Schedule that sleeps between the attempts, while it answers 500.
