@@ -65,6 +65,8 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
     RuntimeImage {
         binding: binding(),
         links: u32::from(base != ImageBase::Full),
+        open_entries_through: OplogIndex::NONE,
+        open_entries: RuntimeImageOpenEntries::default(),
         base,
         stores: vec![StoreImage {
             memories,
@@ -74,6 +76,8 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
             gc_heap: None,
             handles: vec![],
             host_resources: vec![],
+            guest_tasks: Default::default(),
+            invocations: vec![],
         }],
         host_state: HostState::default(),
     }
@@ -122,6 +126,19 @@ fn changed_host_state() -> HostState {
             ("removed-by-guest".to_string(), None),
         ]),
         forward_trace_context_headers: false,
+        next_retry_policy_scope_id: 11,
+    }
+}
+
+fn retry_scope(scope_id: u64) -> RetryScopeImage {
+    RetryScopeImage {
+        scope_id,
+        policy: NamedRetryPolicy {
+            name: format!("scope-{scope_id}"),
+            priority: 1,
+            predicate: Predicate::True,
+            policy: RetryPolicy::Never,
+        },
     }
 }
 
@@ -193,10 +210,67 @@ fn populated() -> RuntimeImage {
             payload: vec![1, 2, 3],
             depends: vec![4],
         }],
+        guest_tasks: GuestTasks {
+            tasks: vec![GuestTaskImage {
+                instance: 1,
+                export: 6,
+                context_slots: vec![11, 12],
+                thread: 2,
+                set: 4,
+                retry_scopes: vec![retry_scope(8)],
+            }],
+            sets: vec![WaitableSet {
+                instance: 1,
+                handle: 4,
+            }],
+            calls: vec![HostCallImage {
+                start: OplogIndex::from_u64(21),
+                task: 0,
+                handle: 5,
+                set: Some(4),
+                ty: 17,
+                options: 3,
+                retptr: 1024,
+            }],
+            streams: vec![GuestStream {
+                instance: 1,
+                ty: 2,
+                write: StreamEnd {
+                    handle: 7,
+                    set: None,
+                },
+                read: StreamEnd {
+                    handle: 9,
+                    set: Some(4),
+                },
+                pending_read: Some(StreamRead {
+                    task: 0,
+                    options: 1,
+                    address: 2048,
+                    count: 64,
+                }),
+            }],
+        },
+        invocations: vec![InvocationImage {
+            start: OplogIndex::from_u64(20),
+            import_ordinals: vec![(OplogIndex::from_u64(20), 3)],
+            retry_point: OplogIndex::from_u64(19),
+            scope_card_mint_ordinal: 6,
+            tool_attempt_ordinals: vec![(OplogIndex::from_u64(20), 2)],
+            trap_retry_scopes: vec![retry_scope(10)],
+            spans: vec![],
+            current_span_id: SpanId::from_string("00f067aa0ba902b7").unwrap(),
+            cancel_delivered: true,
+        }],
     };
     RuntimeImage {
         stores: vec![store],
         host_state: changed_host_state(),
+        open_entries_through: OplogIndex::from_u64(22),
+        open_entries: RuntimeImageOpenEntries {
+            invocations: vec![OplogIndex::from_u64(20)],
+            calls: vec![OplogIndex::from_u64(21)],
+        },
         ..image(ImageBase::Full, vec![])
     }
 }

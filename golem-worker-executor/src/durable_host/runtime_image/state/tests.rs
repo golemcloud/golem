@@ -110,7 +110,7 @@ async fn the_state_outside_memory_restores_into_a_fresh_instance() {
     call(&mut live, &instance, "mutate").await.unwrap();
     assert_eq!(call(&mut live, &instance, "read").await.unwrap(), MUTATED);
 
-    let captured = capture(&mut live.as_context_mut(), &instance)
+    let captured = capture(&mut live.as_context_mut(), &instance, 0, |_| 0)
         .await
         .unwrap();
     assert!(captured.host_handles.is_empty());

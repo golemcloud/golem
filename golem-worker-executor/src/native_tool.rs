@@ -189,6 +189,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
                         anchor,
                         ordinals,
                     } => Ok(Some(ordinals.next_id(root, anchor))),
+                    ImportNumbering::Recorded(id) => Ok(Some(id)),
                     ImportNumbering::Unidentified(_) => {
                         anyhow::bail!("custom durability requires an active invocation")
                     }

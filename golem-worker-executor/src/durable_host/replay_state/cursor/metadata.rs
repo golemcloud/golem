@@ -1,30 +1,47 @@
 use super::*;
 
-/// The first oplog index whose recovery metadata a new replay generation can need.
+/// The ranges of the oplog up to `to` whose recovery metadata a new replay generation can need,
+/// in ascending order.
 ///
 /// A start from an execution snapshot replaces the history `INITIAL.next()..=snapshot_end` with
-/// the loaded state and skips it. A snapshot is taken only at a clean boundary: no durable call
-/// or scope is open, and no tool attachment endpoint or unread accepted output
-/// remains (`PrivateDurableWorkerState::snapshot_boundary_blocker`). Therefore no `Start`,
-/// terminal, delivery marker, attachment write, attachment control or attachment re-observation
-/// after the snapshot refers to metadata before it, and the scan starts after the snapshot. A
-/// consumer stream re-observation reads its original record directly, wherever it is.
+/// the loaded state and skips it, except the open entries of a runtime image: the entries of the
+/// invocations and durable calls that were in flight. No other durable call, scope or tool
+/// attachment crosses the snapshot. Therefore no `Start`, terminal, delivery marker, attachment
+/// write, attachment control or attachment re-observation after the snapshot refers to metadata
+/// of a skipped entry before it, and the scan reads only the entries before the snapshot that
+/// replay does not skip. A consumer stream re-observation reads its original record directly,
+/// wherever it is.
 ///
 /// Revert regions after the snapshot stay in the scanned range, because a later
-/// re-observation can refer to an observation that such a region removed. When the skipped
-/// regions do not cover the whole replaced prefix, the history before the snapshot is still
-/// replayed, and the scan starts at `INITIAL`.
-pub fn recovery_metadata_floor(
+/// re-observation can refer to an observation that such a region removed.
+pub fn recovery_metadata_ranges(
     skipped_regions: &DeletedRegions,
     snapshot_end: Option<OplogIndex>,
-) -> OplogIndex {
-    snapshot_end
-        .filter(|end| {
-            skipped_regions
-                .regions()
-                .any(|region| region.start <= OplogIndex::INITIAL.next() && region.end >= *end)
-        })
-        .map_or(OplogIndex::INITIAL, |end| end.next())
+    to: OplogIndex,
+) -> Vec<OplogRegion> {
+    let mut ranges = Vec::new();
+    let mut push = |start: OplogIndex, end: OplogIndex| {
+        if start <= end {
+            ranges.push(OplogRegion { start, end });
+        }
+    };
+    let Some(snapshot_end) = snapshot_end else {
+        push(OplogIndex::INITIAL, to);
+        return ranges;
+    };
+    let mut next = OplogIndex::INITIAL.next();
+    for region in skipped_regions.regions() {
+        if region.start > snapshot_end {
+            break;
+        }
+        if region.start > next {
+            push(next, region.start.previous().min(to));
+        }
+        next = next.max(region.end.next());
+    }
+    push(next, snapshot_end.min(to));
+    push(snapshot_end.next(), to);
+    ranges
 }
 
 /// The error of a stored payload of the entry at `index` in the oplog of `agent_id` that did not
@@ -135,7 +152,11 @@ impl ReplayState {
     ) -> Result<Self, WorkerExecutorError> {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
-        let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
+        let metadata_ranges = recovery_metadata_ranges(
+            &skipped_regions,
+            initial_snapshot_skip_end,
+            last_oplog_index,
+        );
         let ScannedRecoveryMetadata {
             completion_markers,
             ordering_points,
@@ -147,19 +168,21 @@ impl ReplayState {
         } = Self::scan_completion_markers(
             &oplog,
             &owned_agent_id.agent_id,
-            metadata_floor,
-            last_oplog_index,
+            &metadata_ranges,
             &skipped_regions,
             &mut tool_attachment_reconstruction,
         )
         .await?;
         crate::metrics::workers::record_replay_metadata_scan(
-            if metadata_floor == OplogIndex::INITIAL {
-                "initial"
-            } else {
+            if initial_snapshot_skip_end.is_some() {
                 "snapshot"
+            } else {
+                "initial"
             },
-            (last_oplog_index.as_u64() + 1).saturating_sub(metadata_floor.as_u64()),
+            metadata_ranges
+                .iter()
+                .map(|range| range.end.as_u64() - range.start.as_u64() + 1)
+                .sum(),
         );
         let starts = ReplayStarts::default();
         let reconstruction_claims = starts.reconstruction_claims();
@@ -241,16 +264,15 @@ impl ReplayState {
         })
     }
 
-    /// Scans retained history for delivery, transaction, stream, invocation-boundary and
-    /// attachment recovery metadata.
+    /// Scans the `ranges` of the retained history for delivery, transaction, stream,
+    /// invocation-boundary and attachment recovery metadata.
     /// Exactly one visible `CompletionDelivered` or `CompletionDiscarded` may reference a
     /// `Start`; duplicates or a conflicting pair are oplog corruption. A stored payload of
     /// `agent_id` that does not read gives an unreadable oplog error at the index of its entry.
     pub(in crate::durable_host::replay_state) async fn scan_completion_markers(
         oplog: &Arc<dyn Oplog>,
         agent_id: &golem_common::model::AgentId,
-        from: OplogIndex,
-        to: OplogIndex,
+        ranges: &[OplogRegion],
         skipped_regions: &DeletedRegions,
         attachments: &mut ToolAttachmentReconstruction,
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
@@ -262,163 +284,168 @@ impl ReplayState {
         let mut transaction_markers = TransactionMarkers::new();
         let mut start_invocation_ids = StartsByInvocationId::new();
         let mut invocation_boundaries = InvocationBoundaries::new();
-        let mut next = from;
-        while next <= to {
-            let available = u64::from(to) - u64::from(next) + 1;
-            let entries = oplog.read_exact(next, CHUNK_SIZE.min(available)).await?;
-            let last_read = *entries.last_key_value().unwrap().0;
-            for (marker_idx, entry) in entries {
-                if marker_idx > to {
-                    break;
-                }
-                if let OplogEntry::ToolAttachmentRead {
-                    observation,
-                    payload,
-                    ..
-                } = &entry
-                {
-                    observation
-                        .validate_payload_presence(payload.is_some())
-                        .map_err(|error| {
-                            WorkerExecutorError::runtime(format!(
-                                "invalid attachment payload at {marker_idx}: {error:?}"
-                            ))
-                        })?;
-                    attachments
-                        .history
-                        .observations
-                        .insert(marker_idx, *observation.clone());
-                }
-                if skipped_regions.is_in_deleted_region(marker_idx)
-                    && !matches!(
-                        entry,
-                        OplogEntry::Start { .. }
-                            | OplogEntry::End { .. }
-                            | OplogEntry::ToolAttachmentControl { .. }
-                    )
-                {
-                    continue;
-                }
-                let marker = match entry {
-                    entry @ (OplogEntry::BeginRemoteTransaction { .. }
-                    | OplogEntry::PreCommitRemoteTransaction { .. }
-                    | OplogEntry::PreRollbackRemoteTransaction { .. }
-                    | OplogEntry::CommittedRemoteTransaction { .. }
-                    | OplogEntry::RolledBackRemoteTransaction { .. }) => {
-                        let owner = scope_entry_owner(marker_idx, &entry).unwrap();
-                        if !skipped_regions.is_in_deleted_region(owner) {
-                            transaction_markers
-                                .entry(owner)
-                                .or_default()
-                                .insert(marker_idx, entry);
-                        }
-                        None
+        for range in ranges {
+            let to = range.end;
+            let mut next = range.start;
+            while next <= to {
+                let available = u64::from(to) - u64::from(next) + 1;
+                let entries = oplog.read_exact(next, CHUNK_SIZE.min(available)).await?;
+                let last_read = *entries.last_key_value().unwrap().0;
+                for (marker_idx, entry) in entries {
+                    if marker_idx > to {
+                        break;
                     }
-                    entry @ OplogEntry::Start { .. } => {
-                        let recorded = RecordedStart::of(&entry)
-                            .expect("a Start entry has a recorded identity");
-                        let OplogEntry::Start {
-                            function_name,
-                            parent_start_index,
-                            observational_owner,
-                            invocation_id,
-                            request,
-                            ..
-                        } = entry
-                        else {
-                            unreachable!("matched a Start entry");
-                        };
-                        if let Some(invocation_id) = invocation_id {
-                            start_invocation_ids
-                                .entry(invocation_id)
-                                .or_default()
-                                .insert(marker_idx, recorded);
+                    if let OplogEntry::ToolAttachmentRead {
+                        observation,
+                        payload,
+                        ..
+                    } = &entry
+                    {
+                        observation
+                            .validate_payload_presence(payload.is_some())
+                            .map_err(|error| {
+                                WorkerExecutorError::runtime(format!(
+                                    "invalid attachment payload at {marker_idx}: {error:?}"
+                                ))
+                            })?;
+                        attachments
+                            .history
+                            .observations
+                            .insert(marker_idx, *observation.clone());
+                    }
+                    if skipped_regions.is_in_deleted_region(marker_idx)
+                        && !matches!(
+                            entry,
+                            OplogEntry::Start { .. }
+                                | OplogEntry::End { .. }
+                                | OplogEntry::ToolAttachmentControl { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    let marker = match entry {
+                        entry @ (OplogEntry::BeginRemoteTransaction { .. }
+                        | OplogEntry::PreCommitRemoteTransaction { .. }
+                        | OplogEntry::PreRollbackRemoteTransaction { .. }
+                        | OplogEntry::CommittedRemoteTransaction { .. }
+                        | OplogEntry::RolledBackRemoteTransaction { .. }) => {
+                            let owner = scope_entry_owner(marker_idx, &entry).unwrap();
+                            if !skipped_regions.is_in_deleted_region(owner) {
+                                transaction_markers
+                                    .entry(owner)
+                                    .or_default()
+                                    .insert(marker_idx, entry);
+                            }
+                            None
                         }
-                        let attachment_write = matches!(
-                            function_name,
-                            HostFunctionName::GolemToolOutputWrite
-                                | HostFunctionName::GolemToolStdinWrite
-                        );
-                        if attachment_write {
-                            let request = request.ok_or_else(|| {
-                                WorkerExecutorError::runtime("output write Start has no request")
-                            })?;
-                            let request = oplog
-                                .download_payload_classified(request)
-                                .await
-                                .map_err(|error| {
-                                    unreadable_history_payload(
-                                        agent_id,
-                                        "replay recovery metadata payload",
-                                        marker_idx,
-                                        error,
-                                    )
-                                })?;
-                            let request = golem_common::model::oplog::HostRequestToolAttachmentWrite::try_from(request)
-                                .map_err(WorkerExecutorError::runtime)?;
-                            attachments.requests.insert(marker_idx, request.request);
-                        } else if matches!(
-                            function_name,
-                            HostFunctionName::GolemToolOutputFinish
-                                | HostFunctionName::GolemToolStdinFinish
-                                | HostFunctionName::GolemToolOutputFail
-                                | HostFunctionName::GolemToolStdinFail
-                        ) {
-                            let request = request.ok_or_else(|| {
-                                WorkerExecutorError::runtime(
-                                    "attachment terminal Start has no request",
-                                )
-                            })?;
-                            let request = oplog
-                                .download_payload_classified(request)
-                                .await
-                                .map_err(|error| {
-                                    unreadable_history_payload(
-                                        agent_id,
-                                        "replay recovery metadata payload",
-                                        marker_idx,
-                                        error,
-                                    )
-                                })?;
-                            let attachment = if matches!(
+                        entry @ OplogEntry::Start { .. } => {
+                            let recorded = RecordedStart::of(&entry)
+                                .expect("a Start entry has a recorded identity");
+                            let OplogEntry::Start {
                                 function_name,
-                                HostFunctionName::GolemToolOutputFail
+                                parent_start_index,
+                                observational_owner,
+                                invocation_id,
+                                request,
+                                ..
+                            } = entry
+                            else {
+                                unreachable!("matched a Start entry");
+                            };
+                            if let Some(invocation_id) = invocation_id {
+                                start_invocation_ids
+                                    .entry(invocation_id)
+                                    .or_default()
+                                    .insert(marker_idx, recorded);
+                            }
+                            let attachment_write = matches!(
+                                function_name,
+                                HostFunctionName::GolemToolOutputWrite
+                                    | HostFunctionName::GolemToolStdinWrite
+                            );
+                            if attachment_write {
+                                let request = request.ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "output write Start has no request",
+                                    )
+                                })?;
+                                let request = oplog
+                                    .download_payload_classified(request)
+                                    .await
+                                    .map_err(|error| {
+                                        unreadable_history_payload(
+                                            agent_id,
+                                            "replay recovery metadata payload",
+                                            marker_idx,
+                                            error,
+                                        )
+                                    })?;
+                                let request = golem_common::model::oplog::HostRequestToolAttachmentWrite::try_from(request)
+                                .map_err(WorkerExecutorError::runtime)?;
+                                attachments.requests.insert(marker_idx, request.request);
+                            } else if matches!(
+                                function_name,
+                                HostFunctionName::GolemToolOutputFinish
+                                    | HostFunctionName::GolemToolStdinFinish
+                                    | HostFunctionName::GolemToolOutputFail
                                     | HostFunctionName::GolemToolStdinFail
                             ) {
-                                golem_common::model::oplog::HostRequestToolAttachmentFail::try_from(
+                                let request = request.ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "attachment terminal Start has no request",
+                                    )
+                                })?;
+                                let request = oplog
+                                    .download_payload_classified(request)
+                                    .await
+                                    .map_err(|error| {
+                                        unreadable_history_payload(
+                                            agent_id,
+                                            "replay recovery metadata payload",
+                                            marker_idx,
+                                            error,
+                                        )
+                                    })?;
+                                let attachment = if matches!(
+                                    function_name,
+                                    HostFunctionName::GolemToolOutputFail
+                                        | HostFunctionName::GolemToolStdinFail
+                                ) {
+                                    golem_common::model::oplog::HostRequestToolAttachmentFail::try_from(
                                     request,
                                 )
                                 .map_err(WorkerExecutorError::runtime)?
                                 .attachment
-                            } else {
-                                golem_common::model::oplog::HostRequestToolAttachmentFinish::try_from(request)
+                                } else {
+                                    golem_common::model::oplog::HostRequestToolAttachmentFinish::try_from(request)
                                     .map_err(WorkerExecutorError::runtime)?.attachment
-                            };
-                            attachments.terminal_requests.insert(marker_idx, attachment);
+                                };
+                                attachments.terminal_requests.insert(marker_idx, attachment);
+                            }
+                            attachments.starts.insert(
+                                marker_idx,
+                                super::super::AttachmentStartOwnership {
+                                    parent: parent_start_index,
+                                    observational_owner,
+                                    custom_root: matches!(
+                                        function_name,
+                                        HostFunctionName::Custom(_)
+                                    ) && invocation_id.is_some(),
+                                },
+                            );
+                            None
                         }
-                        attachments.starts.insert(
-                            marker_idx,
-                            super::super::AttachmentStartOwnership {
-                                parent: parent_start_index,
-                                observational_owner,
-                                custom_root: matches!(function_name, HostFunctionName::Custom(_))
-                                    && invocation_id.is_some(),
-                            },
-                        );
-                        None
-                    }
-                    OplogEntry::End {
-                        start_index,
-                        response,
-                        ..
-                    } if attachments.requests.contains_key(&start_index) => {
-                        let response = response.ok_or_else(|| {
-                            WorkerExecutorError::runtime(format!(
-                                "output write End at {marker_idx} has no response"
-                            ))
-                        })?;
-                        let response =
-                            oplog
+                        OplogEntry::End {
+                            start_index,
+                            response,
+                            ..
+                        } if attachments.requests.contains_key(&start_index) => {
+                            let response = response.ok_or_else(|| {
+                                WorkerExecutorError::runtime(format!(
+                                    "output write End at {marker_idx} has no response"
+                                ))
+                            })?;
+                            let response = oplog
                                 .download_payload_classified(response)
                                 .await
                                 .map_err(|error| {
@@ -429,30 +456,33 @@ impl ReplayState {
                                         error,
                                     )
                                 })?;
-                        let response =
+                            let response =
                             golem_common::model::oplog::HostResponseToolAttachmentWrite::try_from(
                                 response,
                             )
                             .map_err(WorkerExecutorError::runtime)?;
-                        let request = attachments.requests.get(&start_index).ok_or_else(|| {
-                            WorkerExecutorError::runtime("output write End has no indexed request")
-                        })?;
-                        let metadata = response
-                            .outcome
-                            .metadata(request, start_index, true)
-                            .ok_or_else(|| {
-                                WorkerExecutorError::runtime("invalid output write outcome")
-                            })?;
-                        if request.attachment.creation_start >= start_index
-                            || start_index >= marker_idx
-                            || !request.attachment.creation_start.is_defined()
-                        {
-                            return Err(WorkerExecutorError::runtime(
-                                "invalid output write chronology",
-                            ));
-                        }
-                        attachments.history.writes.insert(marker_idx, metadata);
-                        if response.outcome == golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::HostResourceExhausted {
+                            let request =
+                                attachments.requests.get(&start_index).ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "output write End has no indexed request",
+                                    )
+                                })?;
+                            let metadata = response
+                                .outcome
+                                .metadata(request, start_index, true)
+                                .ok_or_else(|| {
+                                    WorkerExecutorError::runtime("invalid output write outcome")
+                                })?;
+                            if request.attachment.creation_start >= start_index
+                                || start_index >= marker_idx
+                                || !request.attachment.creation_start.is_defined()
+                            {
+                                return Err(WorkerExecutorError::runtime(
+                                    "invalid output write chronology",
+                                ));
+                            }
+                            attachments.history.writes.insert(marker_idx, metadata);
+                            if response.outcome == golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::HostResourceExhausted {
                             use golem_common::model::oplog::attachment::{ToolAttachmentControlMetadata, ToolAttachmentControl, ToolAttachmentTerminal};
                             attachments.history.controls.insert(marker_idx, ToolAttachmentControlMetadata {
                                 attachment: request.attachment,
@@ -462,7 +492,7 @@ impl ReplayState {
                                 retained: true,
                             });
                         }
-                        if matches!(response.outcome, golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::Accepted) {
+                            if matches!(response.outcome, golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome::Accepted) {
                             let mut ancestor = start_index;
                             while let Some(parent) = attachments.starts.get(&ancestor).and_then(|ownership| ownership.parent) {
                                 if parent >= ancestor {
@@ -474,22 +504,23 @@ impl ReplayState {
                             }
                             attachments.accepted.insert(start_index, marker_idx);
                         }
-                        None
-                    }
-                    OplogEntry::End {
-                        start_index,
-                        response,
-                        ..
-                    } if attachments.terminal_requests.contains_key(&start_index) => {
-                        use golem_common::model::oplog::attachment::{
-                            ToolAttachmentControl, ToolAttachmentControlMetadata,
-                        };
-                        use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentTerminalOutcome;
-                        let response = response.ok_or_else(|| {
-                            WorkerExecutorError::runtime("attachment terminal End has no response")
-                        })?;
-                        let response =
-                            oplog
+                            None
+                        }
+                        OplogEntry::End {
+                            start_index,
+                            response,
+                            ..
+                        } if attachments.terminal_requests.contains_key(&start_index) => {
+                            use golem_common::model::oplog::attachment::{
+                                ToolAttachmentControl, ToolAttachmentControlMetadata,
+                            };
+                            use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentTerminalOutcome;
+                            let response = response.ok_or_else(|| {
+                                WorkerExecutorError::runtime(
+                                    "attachment terminal End has no response",
+                                )
+                            })?;
+                            let response = oplog
                                 .download_payload_classified(response)
                                 .await
                                 .map_err(|error| {
@@ -500,106 +531,109 @@ impl ReplayState {
                                         error,
                                     )
                                 })?;
-                        let response = golem_common::model::oplog::HostResponseToolAttachmentTerminalResult::try_from(response)
+                            let response = golem_common::model::oplog::HostResponseToolAttachmentTerminalResult::try_from(response)
                             .map_err(WorkerExecutorError::runtime)?;
-                        if let ToolAttachmentTerminalOutcome::Selected(terminal) = response.outcome
-                        {
-                            attachments.history.controls.insert(
+                            if let ToolAttachmentTerminalOutcome::Selected(terminal) =
+                                response.outcome
+                            {
+                                attachments.history.controls.insert(
+                                    marker_idx,
+                                    ToolAttachmentControlMetadata {
+                                        attachment: attachments.terminal_requests[&start_index],
+                                        producer_start: Some(start_index),
+                                        entity_parent_start: None,
+                                        transition: ToolAttachmentControl::TerminalSelected(
+                                            terminal,
+                                        ),
+                                        retained: true,
+                                    },
+                                );
+                            }
+                            None
+                        }
+                        OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                            invocation_boundaries.insert(
                                 marker_idx,
-                                ToolAttachmentControlMetadata {
-                                    attachment: attachments.terminal_requests[&start_index],
-                                    producer_start: Some(start_index),
-                                    entity_parent_start: None,
-                                    transition: ToolAttachmentControl::TerminalSelected(terminal),
-                                    retained: true,
+                                RecordedBoundary {
+                                    kind: BoundaryKind::Started,
+                                    invocation_id,
                                 },
                             );
+                            None
                         }
-                        None
-                    }
-                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
-                        invocation_boundaries.insert(
-                            marker_idx,
-                            RecordedBoundary {
-                                kind: BoundaryKind::Started,
-                                invocation_id,
-                            },
-                        );
-                        None
-                    }
-                    OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
-                        invocation_boundaries.insert(
-                            marker_idx,
-                            RecordedBoundary {
-                                kind: BoundaryKind::Finished,
-                                invocation_id,
-                            },
-                        );
-                        None
-                    }
-                    OplogEntry::AgentInvocationFailed {
-                        entity_parent_start_index: None,
-                        invocation_id,
-                        ..
-                    } => {
-                        invocation_boundaries.insert(
-                            marker_idx,
-                            RecordedBoundary {
-                                kind: BoundaryKind::LocalFailure,
-                                invocation_id,
-                            },
-                        );
-                        None
-                    }
-                    OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
-                        invocation_boundaries.insert(
-                            marker_idx,
-                            RecordedBoundary {
-                                kind: BoundaryKind::Settled,
-                                invocation_id,
-                            },
-                        );
-                        None
-                    }
-                    OplogEntry::CompletionDelivered { start_index, .. } => {
-                        Some((start_index, CompletionMarker::Delivered(marker_idx)))
-                    }
-                    OplogEntry::CompletionDiscarded { start_index, .. } => {
-                        Some((start_index, CompletionMarker::Discarded(marker_idx)))
-                    }
-                    OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
-                        if !skipped_regions.is_in_deleted_region(marker_idx)
-                            && let Some(previous) =
-                                ordering_points.insert((anchor, point), marker_idx)
-                        {
-                            return Err(WorkerExecutorError::runtime(format!(
-                                "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {marker_idx}"
-                            )));
+                        OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
+                            invocation_boundaries.insert(
+                                marker_idx,
+                                RecordedBoundary {
+                                    kind: BoundaryKind::Finished,
+                                    invocation_id,
+                                },
+                            );
+                            None
                         }
-                        None
-                    }
-                    OplogEntry::InvocationCancelDelivered {
-                        invocation_id,
-                        entity_parent_start_index,
-                        ..
-                    } => {
-                        if !skipped_regions.is_in_deleted_region(marker_idx)
-                            && let Some(previous) = cancel_deliveries
-                                .insert((invocation_id, entity_parent_start_index), marker_idx)
-                        {
-                            return Err(WorkerExecutorError::runtime(format!(
-                                "corrupt oplog: the cancel request of invocation {invocation_id} is delivered at {previous} and at {marker_idx}"
-                            )));
+                        OplogEntry::AgentInvocationFailed {
+                            entity_parent_start_index: None,
+                            invocation_id,
+                            ..
+                        } => {
+                            invocation_boundaries.insert(
+                                marker_idx,
+                                RecordedBoundary {
+                                    kind: BoundaryKind::LocalFailure,
+                                    invocation_id,
+                                },
+                            );
+                            None
                         }
-                        None
-                    }
-                    OplogEntry::ToolAttachmentControl {
-                        attachment,
-                        transition,
-                        entity_parent_start_index,
-                        ..
-                    } => {
-                        attachments.history.controls.insert(
+                        OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
+                            invocation_boundaries.insert(
+                                marker_idx,
+                                RecordedBoundary {
+                                    kind: BoundaryKind::Settled,
+                                    invocation_id,
+                                },
+                            );
+                            None
+                        }
+                        OplogEntry::CompletionDelivered { start_index, .. } => {
+                            Some((start_index, CompletionMarker::Delivered(marker_idx)))
+                        }
+                        OplogEntry::CompletionDiscarded { start_index, .. } => {
+                            Some((start_index, CompletionMarker::Discarded(marker_idx)))
+                        }
+                        OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
+                            if !skipped_regions.is_in_deleted_region(marker_idx)
+                                && let Some(previous) =
+                                    ordering_points.insert((anchor, point), marker_idx)
+                            {
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {marker_idx}"
+                                )));
+                            }
+                            None
+                        }
+                        OplogEntry::InvocationCancelDelivered {
+                            invocation_id,
+                            entity_parent_start_index,
+                            ..
+                        } => {
+                            if !skipped_regions.is_in_deleted_region(marker_idx)
+                                && let Some(previous) = cancel_deliveries
+                                    .insert((invocation_id, entity_parent_start_index), marker_idx)
+                            {
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt oplog: the cancel request of invocation {invocation_id} is delivered at {previous} and at {marker_idx}"
+                                )));
+                            }
+                            None
+                        }
+                        OplogEntry::ToolAttachmentControl {
+                            attachment,
+                            transition,
+                            entity_parent_start_index,
+                            ..
+                        } => {
+                            attachments.history.controls.insert(
                             marker_idx,
                             golem_common::model::oplog::attachment::ToolAttachmentControlMetadata {
                                 attachment,
@@ -609,15 +643,15 @@ impl ReplayState {
                                 retained: true,
                             },
                         );
-                        None
-                    }
-                    OplogEntry::ToolAttachmentRead {
-                        observation,
-                        entity_parent_start_index,
-                        ..
-                    } => {
-                        attachments.boundaries.insert(marker_idx);
-                        let owner = match observation.observation {
+                            None
+                        }
+                        OplogEntry::ToolAttachmentRead {
+                            observation,
+                            entity_parent_start_index,
+                            ..
+                        } => {
+                            attachments.boundaries.insert(marker_idx);
+                            let owner = match observation.observation {
                             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                                 parent_start_index,
                                 invocation,
@@ -632,36 +666,36 @@ impl ReplayState {
                                 }
                             }
                         };
-                        stream_observations.insert(marker_idx, owner);
-                        None
-                    }
-                    OplogEntry::StreamSession { record, .. } => {
-                        use golem_common::model::durable_stream::{
-                            StreamConsumerObservation, StreamSessionRecord,
-                        };
-                        let record: StreamSessionRecord = oplog
-                            .download_payload_classified(record)
-                            .await
-                            .map_err(|error| {
-                                unreadable_history_payload(
-                                    agent_id,
-                                    "replay recovery metadata payload",
-                                    marker_idx,
-                                    error,
-                                )
-                            })?;
-                        if matches!(
-                            &record,
-                            StreamSessionRecord::ConsumerItemValue(_)
-                                | StreamSessionRecord::ConsumerTerminal(_)
-                                | StreamSessionRecord::ConsumerOutcome(_)
-                        ) && !record.has_supported_format()
-                        {
-                            return Err(WorkerExecutorError::runtime(format!(
-                                "corrupt consumer observation at {marker_idx}"
-                            )));
+                            stream_observations.insert(marker_idx, owner);
+                            None
                         }
-                        crate::durable_host::durable_stream::DurableStreamStore::validate_consumer_reobservation(
+                        OplogEntry::StreamSession { record, .. } => {
+                            use golem_common::model::durable_stream::{
+                                StreamConsumerObservation, StreamSessionRecord,
+                            };
+                            let record: StreamSessionRecord = oplog
+                                .download_payload_classified(record)
+                                .await
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "replay recovery metadata payload",
+                                        marker_idx,
+                                        error,
+                                    )
+                                })?;
+                            if matches!(
+                                &record,
+                                StreamSessionRecord::ConsumerItemValue(_)
+                                    | StreamSessionRecord::ConsumerTerminal(_)
+                                    | StreamSessionRecord::ConsumerOutcome(_)
+                            ) && !record.has_supported_format()
+                            {
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt consumer observation at {marker_idx}"
+                                )));
+                            }
+                            crate::durable_host::durable_stream::DurableStreamStore::validate_consumer_reobservation(
                             agent_id, oplog.as_ref(), marker_idx, &record,
                         ).await.map_err(|error| match error {
                             crate::durable_host::durable_stream::StreamStoreError::Unreadable(
@@ -673,46 +707,47 @@ impl ReplayState {
                                 error.to_string(),
                             ),
                         })?;
-                        let observation = match record {
-                            StreamSessionRecord::ConsumerItemValue(record) => {
-                                Some(record.observation)
+                            let observation = match record {
+                                StreamSessionRecord::ConsumerItemValue(record) => {
+                                    Some(record.observation)
+                                }
+                                StreamSessionRecord::ConsumerTerminal(record)
+                                | StreamSessionRecord::ConsumerOutcome(record) => {
+                                    Some(record.observation)
+                                }
+                                _ => None,
+                            };
+                            if let Some(StreamConsumerObservation::Guest {
+                                parent_start_index,
+                                invocation,
+                            }) = observation
+                            {
+                                stream_observations.insert(
+                                    marker_idx,
+                                    StreamObservationOwner {
+                                        parent: parent_start_index,
+                                        invocation,
+                                    },
+                                );
                             }
-                            StreamSessionRecord::ConsumerTerminal(record)
-                            | StreamSessionRecord::ConsumerOutcome(record) => {
-                                Some(record.observation)
-                            }
-                            _ => None,
-                        };
-                        if let Some(StreamConsumerObservation::Guest {
-                            parent_start_index,
-                            invocation,
-                        }) = observation
-                        {
-                            stream_observations.insert(
-                                marker_idx,
-                                StreamObservationOwner {
-                                    parent: parent_start_index,
-                                    invocation,
-                                },
-                            );
+                            None
                         }
-                        None
+                        _ => None,
+                    };
+                    if let Some((start_index, marker)) = marker
+                        && let Some(previous) = markers.insert(start_index, marker)
+                    {
+                        return Err(WorkerExecutorError::runtime(format!(
+                            "corrupt oplog: multiple completion-delivery markers reference the durable call Start at {start_index} ({} at {}, {} at {})",
+                            previous.entry_name(),
+                            previous.index(),
+                            marker.entry_name(),
+                            marker.index(),
+                        )));
                     }
-                    _ => None,
-                };
-                if let Some((start_index, marker)) = marker
-                    && let Some(previous) = markers.insert(start_index, marker)
-                {
-                    return Err(WorkerExecutorError::runtime(format!(
-                        "corrupt oplog: multiple completion-delivery markers reference the durable call Start at {start_index} ({} at {}, {} at {})",
-                        previous.entry_name(),
-                        previous.index(),
-                        marker.entry_name(),
-                        marker.index(),
-                    )));
                 }
+                next = last_read.next();
             }
-            next = last_read.next();
         }
         attachments.history.retain_history(skipped_regions);
         attachments.retain(|index| !skipped_regions.is_in_deleted_region(index));
@@ -925,8 +960,7 @@ impl ReplayState {
                     } = Self::scan_completion_markers(
                         &cursor.oplog,
                         &cursor.owned_agent_id.agent_id,
-                        old_target.next(),
-                        new_target,
+                        &[OplogRegion::from_index_range(old_target.next()..=new_target)],
                         &tx.st.skipped_regions,
                         &mut attachments,
                     )
@@ -1209,8 +1243,7 @@ pub(super) mod read_error_tests {
         let error = ReplayState::scan_completion_markers(
             &oplog,
             &owned_agent_id.agent_id,
-            OplogIndex::INITIAL,
-            OplogIndex::from_u64(7),
+            &[OplogRegion::from_range(1..=7)],
             &DeletedRegions::new(),
             &mut ToolAttachmentReconstruction::default(),
         )

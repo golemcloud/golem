@@ -487,6 +487,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             format!("golem:tool/guest.invoke({tool_name})")
         }
     };
+    store.data_mut().reset_invocation_call_counts();
     prepare_guest_call(&mut store, &display_name).await;
     let stdin = stdin
         .map(|stdin| -> anyhow::Result<_> {

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The stored form of a runtime image: the state of an idle agent's component instance.
+//! The stored form of a runtime image: the state of an agent's component instance, and of the
+//! invocations that were in flight in it.
 //!
 //! Each linear memory is stored as the 4 KiB pages that differ from a base, each page XORed with
 //! the base's page and the whole run compressed with zstd. The encoder and the decoder stream the
@@ -25,9 +26,14 @@
 //!
 //! An image holds a list of Stores ([`StoreImage`]). It has exactly one, the agent's own.
 
-use desert_rust::{BinaryCodec, BinaryDeserializer, BinaryInput, DeserializationContext, Options};
+use crate::durable_host::golem::recipe::SpanChainRecord;
+use desert_rust::{
+    BinaryCodec, BinaryDeserializer, BinaryInput, BinarySerializer, DeserializationContext, Options,
+};
 use golem_common::base_model::diff::Hash;
+use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentFingerprint, AgentId};
@@ -38,7 +44,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -456,6 +462,99 @@ pub struct HostResourceRecord {
     pub depends: Vec<u32>,
 }
 
+/// The guest tasks that wait in their async callback, and what they wait for, as
+/// `wasmtime::snapshot::SuspendedImage`. It is empty for an idle instance.
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
+pub struct GuestTasks {
+    pub tasks: Vec<GuestTaskImage>,
+    pub sets: Vec<WaitableSet>,
+    pub calls: Vec<HostCallImage>,
+    pub streams: Vec<GuestStream>,
+}
+
+/// A waiting guest task, as `wasmtime::snapshot::TaskImage`, with its context slot.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct GuestTaskImage {
+    pub instance: u32,
+    pub export: u32,
+    pub context_slots: Vec<u32>,
+    pub thread: u32,
+    pub set: u32,
+    /// The retry policy scopes that the task has open, innermost last.
+    pub retry_scopes: Vec<RetryScopeImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct RetryScopeImage {
+    pub scope_id: u64,
+    pub policy: NamedRetryPolicy,
+}
+
+/// As `wasmtime::snapshot::WaitableSetImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct WaitableSet {
+    pub instance: u32,
+    pub handle: u32,
+}
+
+/// A host call that a guest task waits for, as `wasmtime::snapshot::CallImage`, with its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct HostCallImage {
+    /// The `Start` of the call.
+    pub start: OplogIndex,
+    pub task: u32,
+    pub handle: u32,
+    pub set: Option<u32>,
+    pub ty: u32,
+    pub options: u32,
+    pub retptr: u32,
+}
+
+/// A stream with both ends in the guest, as `wasmtime::snapshot::StreamImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct GuestStream {
+    pub instance: u32,
+    pub ty: u32,
+    pub write: StreamEnd,
+    pub read: StreamEnd,
+    pub pending_read: Option<StreamRead>,
+}
+
+/// As `wasmtime::snapshot::StreamEndImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StreamEnd {
+    pub handle: u32,
+    pub set: Option<u32>,
+}
+
+/// As `wasmtime::snapshot::StreamReadImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StreamRead {
+    pub task: u32,
+    pub options: u32,
+    pub address: u32,
+    pub count: u32,
+}
+
+/// The host state of an invocation in flight that its `AgentInvocationStarted` does not give.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct InvocationImage {
+    /// The `AgentInvocationStarted` of the invocation.
+    pub start: OplogIndex,
+    /// The next ordinal of a guest import call under each anchor of the invocation.
+    pub import_ordinals: Vec<(OplogIndex, u64)>,
+    pub retry_point: OplogIndex,
+    pub scope_card_mint_ordinal: u64,
+    /// The next tool invocation attempt ordinal under each agent invocation.
+    pub tool_attempt_ordinals: Vec<(OplogIndex, u64)>,
+    pub trap_retry_scopes: Vec<RetryScopeImage>,
+    /// The chain of each span that the invocation context holds.
+    pub(crate) spans: Vec<SpanChainRecord>,
+    pub current_span_id: SpanId,
+    /// Whether the cancel request of the invocation reached the guest code.
+    pub cancel_delivered: bool,
+}
+
 /// Whether an image stands alone or applies on top of an earlier image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
 pub enum ImageBase {
@@ -474,6 +573,8 @@ pub struct HostState {
     pub retry_policy_mutations: BTreeMap<String, Option<NamedRetryPolicy>>,
     /// The setting of `allow-forwarding-trace-context-headers`.
     pub forward_trace_context_headers: bool,
+    /// The ID of the next retry policy scope. An open scope can have a lower ID without a handle.
+    pub next_retry_policy_scope_id: u64,
 }
 
 impl Default for HostState {
@@ -482,6 +583,7 @@ impl Default for HostState {
         HostState {
             retry_policy_mutations: BTreeMap::new(),
             forward_trace_context_headers: true,
+            next_retry_policy_scope_id: 1,
         }
     }
 }
@@ -494,6 +596,12 @@ pub struct RuntimeImage {
     /// The ordinal of a link among the links on its full image, counting from 1, or 0 for a
     /// full image. A restore takes the count of links on the full image from it.
     pub links: u32,
+    /// The last entry that the open entries of the record take into account. An entry of a call
+    /// between it and the record makes the record unusable. `NONE` for an idle agent.
+    pub open_entries_through: OplogIndex,
+    /// The open entries that the record names. The digest covers this copy, so a record that names
+    /// others is unusable.
+    pub open_entries: RuntimeImageOpenEntries,
     /// The Stores of the agent: exactly one, which [`RuntimeImage::decode`] checks.
     pub stores: Vec<StoreImage>,
     pub host_state: HostState,
@@ -509,10 +617,23 @@ pub struct StoreImage {
     pub gc_heap: Option<GcHeapImage>,
     pub handles: Vec<InstanceHandles>,
     pub host_resources: Vec<HostResourceRecord>,
+    /// The guest tasks that were in flight.
+    pub guest_tasks: GuestTasks,
+    /// The invocations of those tasks, in the order they started, which is the order of the
+    /// tasks.
+    pub invocations: Vec<InvocationImage>,
+}
+
+/// Twice the serialized length of `value`, which bounds the memory of its maps, lists and strings.
+fn twice_serialized<T: BinarySerializer>(value: &T) -> Result<usize, EncodeError> {
+    desert_rust::serialized_size(value)
+        .map(|size| 2 * size)
+        .map_err(|error| EncodeError(error.to_string()))
 }
 
 impl StoreImage {
-    /// The bytes that the buffers of the Store hold, by their capacity.
+    /// The bytes that the buffers of the Store hold, by their capacity. The guest tasks and the
+    /// invocations are counted as twice their serialized length.
     fn held_bytes(&self) -> Result<usize, EncodeError> {
         use std::mem::size_of;
         let capacity = |len: usize, element: usize| len * element;
@@ -550,6 +671,7 @@ impl StoreImage {
                     + capacity(record.depends.capacity(), size_of::<u32>())
             })
             .sum();
+        let in_flight = twice_serialized(&self.guest_tasks)? + twice_serialized(&self.invocations)?;
         Ok(memories
             + capacity(self.memories.capacity(), size_of::<MemoryDelta>())
             + capacity(self.globals.capacity(), size_of::<GlobalImage>())
@@ -567,7 +689,8 @@ impl StoreImage {
             + capacity(
                 self.host_resources.capacity(),
                 size_of::<HostResourceRecord>(),
-            ))
+            )
+            + in_flight)
     }
 }
 

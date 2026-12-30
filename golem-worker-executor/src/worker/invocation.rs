@@ -20,6 +20,7 @@ use crate::durable_host::durability::{
     DurableRecoveryFailureKind, SemanticTrapRetryOverrideMarker,
 };
 use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
+use crate::durable_host::runtime_image::suspended;
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::tail_work::TailWorkCounts;
 use crate::durable_host::tool::operation::OwnerFailureWinner;
@@ -962,6 +963,11 @@ impl InvocationCall {
         durable_ctx
             .report_start_to_read_only_misses(reads_only)
             .await;
+        // Before the state of a runtime image, which sets the counts of an invocation it continues.
+        durable_ctx.reset_invocation_call_counts();
+        let invocation_identity = invocation_identity.and_then(|()| {
+            suspended::continue_invocation(durable_ctx).map_err(WorkerExecutorError::runtime)
+        });
         let key = durable_ctx.invocation_key();
         Ok((
             Self {
@@ -4253,8 +4259,8 @@ async fn dispatch_call<Ctx: WorkerCtx>(
     }
 }
 
-/// Resets call counters and emits the invocation-start event before a guest
-/// call. Mirrors the bookkeeping the legacy dynamic dispatch performed.
+/// Rearms the fuel check, clears an earlier memory growth failure and emits the invocation-start
+/// event before a guest call.
 pub(crate) async fn prepare_guest_call<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     display_name: &str,
@@ -4265,7 +4271,6 @@ pub(crate) async fn prepare_guest_call<Ctx: WorkerCtx>(
         .durable_ctx()
         .linear_memory_tracker()
         .clear_memory_growth_failure();
-    store.data_mut().reset_invocation_call_counts();
 
     let idempotency_key = store.data().get_current_idempotency_key().await;
     if let Some(idempotency_key) = &idempotency_key {

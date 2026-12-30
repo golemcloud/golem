@@ -34,13 +34,16 @@ use super::codec::{
     FORMAT_VERSION, HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
     RuntimeImage,
 };
-use super::recipes;
+use super::suspended::{self, ReadCallsError};
+use super::{open_entries, recipes};
 use crate::durable_host::DurableWorkerCtx;
 use crate::services::active_agents::{ActiveAgents, MemoryGrant};
-use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
+use crate::services::oplog::{OplogOps, OplogPayloadDownloadError, UnreadableOplog};
 use crate::services::{HasActiveAgents, HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
-use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
+use golem_common::base_model::oplog::{
+    RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink, RuntimeImageOpenEntries,
+};
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
 use std::sync::Arc;
@@ -244,11 +247,12 @@ async fn restore_with<Ctx: WorkerCtx>(
     };
     let started = Instant::now();
     let admission = admission(store.as_context().data().durable_ctx());
-    // The grant of the chain is declared first, so it is released only after the chain is dropped.
-    let (_chain_grant, chain, read_parts) = {
-        let (chain, read_parts, grant) =
+    // The chain is in use until the guest tasks are restored, so its grant is kept to the end. The
+    // grant is declared first, so it is released only after the chain is dropped.
+    let (_chain_grant, chain, open, read_parts) = {
+        let (chain, open, read_parts, grant) =
             read_chain(store, index, &binding, &recorded, &admission).await?;
-        (grant, chain, read_parts)
+        (grant, chain, open, read_parts)
     };
     let pages = restore_bytes(&chain);
     let grant = admission.try_acquire(pages).await.ok_or_else(|| {
@@ -258,6 +262,7 @@ async fn restore_with<Ctx: WorkerCtx>(
     })?;
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
+    let recorded_calls = read_open_calls(store, index, &open, last).await?;
 
     let started = Instant::now();
     let recipes = recipes::recipes::<Ctx>();
@@ -332,6 +337,14 @@ async fn restore_with<Ctx: WorkerCtx>(
         .map_err(|broken| RestoreFailure::Broken(broken.0))?;
 
     let mut context = store.as_context_mut();
+    suspended::restore(
+        &mut context,
+        instance,
+        &last.store().guest_tasks,
+        &last.store().invocations,
+        recorded_calls,
+    )
+    .map_err(RestoreFailure::Broken)?;
     let ctx = context.data_mut().durable_ctx_mut();
     recipes::discard_displaced(ctx, &recipes, restored.dropped).map_err(RestoreFailure::Broken)?;
     restore_host_state(ctx, &last.host_state);
@@ -346,11 +359,81 @@ async fn restore_with<Ctx: WorkerCtx>(
     })
 }
 
+/// Reads the calls that were in flight at `image`, the image of the record at `index` with the open
+/// entries `open`. A record whose open entries replay cannot start from is a miss.
+async fn read_open_calls<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    index: OplogIndex,
+    open: &RuntimeImageOpenEntries,
+    image: &RuntimeImage,
+) -> Result<Vec<suspended::RecordedCall>, RestoreFailure> {
+    if *open != image.open_entries {
+        return Err(RestoreFailure::Miss(ImageMiss::Shape(
+            "the record names other open entries than the image".to_string(),
+        )));
+    }
+    let (oplog, replay) = {
+        let context = store.as_context();
+        let ctx = context.data();
+        (
+            ctx.get_public_state().oplog(),
+            ctx.durable_ctx().state.replay_state.clone(),
+        )
+    };
+    let entries = open_entries::read(oplog.as_ref(), index, open)
+        .await
+        .map_err(|error| read_failure(&error, format!("the open entries cannot be read: {error}")))?
+        .map_err(|reason| RestoreFailure::Miss(ImageMiss::Shape(reason)))?;
+    // The start read the entries before it made the cursor. That read can fail although this one
+    // did not, and replay then skips them.
+    if let Some(skipped) = replay.first_skipped(entries.keys().copied()).await {
+        return Err(RestoreFailure::Unavailable(format!(
+            "this start skips the open entry {skipped}"
+        )));
+    }
+    if !open.invocations.is_empty()
+        && let Some(late) =
+            open_entries::late_call(oplog.as_ref(), image.open_entries_through, index)
+                .await
+                .map_err(|error| {
+                    read_failure(
+                        &error,
+                        format!("the entries before the image cannot be read: {error}"),
+                    )
+                })?
+    {
+        return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
+            "the call entry at {late} came between the capture and the record of the image"
+        ))));
+    }
+    let store_image = image.store();
+    suspended::recorded_calls(
+        &oplog,
+        &store_image.guest_tasks,
+        &store_image.invocations,
+        &entries,
+    )
+    .await
+    .map_err(|error| match error {
+        ReadCallsError::Miss(miss) => RestoreFailure::Miss(miss),
+        ReadCallsError::Unavailable(reason) => RestoreFailure::Unavailable(reason),
+    })
+}
+
+fn read_failure(error: &UnreadableOplog, reason: String) -> RestoreFailure {
+    if error.is_transient() {
+        RestoreFailure::Unavailable(reason)
+    } else {
+        RestoreFailure::Miss(ImageMiss::Shape(reason))
+    }
+}
+
 /// The agent-wide host state of `ctx` that an image carries.
 pub(crate) fn host_state<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> HostState {
     HostState {
         retry_policy_mutations: ctx.state.runtime_retry_policy_mutations.clone(),
         forward_trace_context_headers: ctx.state.forward_trace_context_headers,
+        next_retry_policy_scope_id: ctx.state.next_retry_policy_scope_id,
     }
 }
 
@@ -370,6 +453,7 @@ fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: &H
         .runtime_retry_policy_mutations
         .clone_from(&state.retry_policy_mutations);
     ctx.state.forward_trace_context_headers = state.forward_trace_context_headers;
+    ctx.state.next_retry_policy_scope_id = state.next_retry_policy_scope_id;
 }
 
 /// The copies of a payload that exist at once while it is downloaded: the downloaded bytes and
@@ -377,16 +461,25 @@ fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: &H
 const READ_COPIES: u64 = 2;
 
 /// Reads the image record at `index` and the records it is based on, back to a full image, and
-/// decodes each image against the digest and the index of its own entry. It reserves executor
-/// memory for the payloads that its entries record before it downloads them, and returns a grant
-/// of what the decoded chain holds, which the caller keeps as long as the chain.
+/// decodes each image against the digest and the index of its own entry. Gives the open entries of
+/// the record at `index` too. It reserves executor memory for the payloads that its entries record
+/// before it downloads them, and returns a grant of what the decoded chain holds, which the caller
+/// keeps as long as the chain.
 async fn read_chain<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     index: OplogIndex,
     binding: &ImageBinding,
     recorded: &RuntimeImageBinding,
     admission: &ActiveAgents<Ctx>,
-) -> Result<(Vec<(OplogIndex, RuntimeImage)>, ReadTimes, MemoryGrant), RestoreFailure> {
+) -> Result<
+    (
+        Vec<(OplogIndex, RuntimeImage)>,
+        RuntimeImageOpenEntries,
+        ReadTimes,
+        MemoryGrant,
+    ),
+    RestoreFailure,
+> {
     let oplog = store.as_context().data().get_public_state().oplog();
     let mut times = ReadTimes::default();
 
@@ -394,6 +487,7 @@ async fn read_chain<Ctx: WorkerCtx>(
     let started = Instant::now();
     let mut entries = Vec::new();
     let mut payloads = Vec::new();
+    let mut open = RuntimeImageOpenEntries::default();
     let mut next = Some(index);
     while let Some(at) = next {
         if entries.len() == MAX_CHAIN_LEN {
@@ -402,12 +496,7 @@ async fn read_chain<Ctx: WorkerCtx>(
             ))));
         }
         let entry = oplog.read(at).await.map_err(|error| {
-            let reason = format!("the entry at {at} cannot be read: {error}");
-            if error.is_transient() {
-                RestoreFailure::Unavailable(reason)
-            } else {
-                RestoreFailure::Miss(ImageMiss::Shape(reason))
-            }
+            read_failure(&error, format!("the entry at {at} cannot be read: {error}"))
         })?;
         let OplogEntry::Snapshot {
             state:
@@ -417,7 +506,7 @@ async fn read_chain<Ctx: WorkerCtx>(
                     base,
                     binding: entry_binding,
                     digest,
-                    open_entries: _,
+                    open_entries,
                 },
             ..
         } = entry
@@ -430,6 +519,9 @@ async fn read_chain<Ctx: WorkerCtx>(
             return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the entry at {at} records the binding {entry_binding:?}, not {recorded:?}"
             ))));
+        }
+        if at == index {
+            open = *open_entries;
         }
         let link_base = base.link_base();
         if link_base.is_some_and(|base| base >= at) {
@@ -522,7 +614,7 @@ async fn read_chain<Ctx: WorkerCtx>(
         grant.merge(more);
     }
     grant.shrink_to(held);
-    Ok((chain, times, grant))
+    Ok((chain, open, times, grant))
 }
 
 /// The base of an image as its oplog entry records it.

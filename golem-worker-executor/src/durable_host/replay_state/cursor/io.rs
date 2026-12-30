@@ -195,7 +195,14 @@ impl CursorTx<'_> {
             self.st.replay_buffer.clear();
         }
         if self.st.replay_buffer.is_empty() {
-            let remaining = u64::from(self.cursor.replay_target())
+            // A read stops before the next skipped region, whose entries replay does not consume.
+            let end = match &self.st.next_skipped_region {
+                Some(region) if region.start > read_idx => {
+                    region.start.previous().min(self.cursor.replay_target())
+                }
+                _ => self.cursor.replay_target(),
+            };
+            let remaining = u64::from(end)
                 .saturating_sub(u64::from(read_idx))
                 .saturating_add(1);
             self.st.replay_buffer = self

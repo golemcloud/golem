@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Capture and restore of the Wasm state of an idle component instance, except the bytes of its
-//! linear memories: globals, tables, dropped segments, the GC heap and the handle tables.
+//! Capture and restore of the Wasm state of a component instance, except the bytes of its linear
+//! memories: globals, tables, dropped segments, the GC heap, the handle tables and the guest tasks
+//! that wait in their async callback.
 //!
 //! A capture reads the state through the Wasmtime fork's `snapshot` API, without calling the
 //! guest. A restore writes it into a fresh instance of the same component. A restore that fails
@@ -24,8 +25,10 @@ use super::codec::{
     InstanceHandles, TableImage, TypeKey,
 };
 use std::collections::HashMap;
-use wasmtime::component::Instance;
-use wasmtime::snapshot::{self, FuncRefId, FuncRefIds, HandleInfo, HandleTablesImage};
+use wasmtime::component::{Instance, TaskGroupId};
+use wasmtime::snapshot::{
+    self, FuncRefId, FuncRefIds, HandleInfo, HandleTablesImage, SuspendedImage, SuspendedLocals,
+};
 use wasmtime::{HeapTopType, Memory, Mutability, Ref, RefType, StoreContextMut, Val, ValType};
 
 /// The captured state of an instance, and its memories, which the caller encodes.
@@ -39,6 +42,9 @@ pub struct CapturedState {
     pub handles: Vec<InstanceHandles>,
     /// Each held `own` handle of a host-defined resource. The caller records how to recreate it.
     pub host_handles: Vec<HandleInfo>,
+    /// The waiting guest tasks, and what only this Store knows of them.
+    pub guest_tasks: SuspendedImage,
+    pub guest_locals: SuspendedLocals,
 }
 
 /// The state a restore writes, without memories.
@@ -115,20 +121,20 @@ impl CapturedState {
     }
 }
 
-/// Captures the state of `instance`, which must be idle. The GC heap is imaged as it is, dead
+/// Captures the state of `instance`, whose guest tasks must all wait in their async callback.
+/// `host_futures` counts the futures that the executor itself has in the Store, and `rank` orders
+/// the guest tasks by their task group. The GC heap is imaged as it is, dead
 /// objects included: a collection here is not in the oplog, and it would change how the live
 /// heap grows after it compared with a restore or a replay.
-pub async fn capture<T: Send>(
+pub async fn capture<T: Send, K: Ord>(
     store: &mut StoreContextMut<'_, T>,
     instance: &Instance,
+    host_futures: usize,
+    rank: impl FnMut(TaskGroupId) -> K,
 ) -> Result<CapturedState, Decline> {
-    let violations = instance.runtime_image_violations(&mut *store);
-    if !violations.is_empty() {
-        return Err(Decline(format!(
-            "the instance is not idle: {}",
-            violations.join("; ")
-        )));
-    }
+    let (handle_tables, guest_tasks, guest_locals) = instance
+        .capture_suspended(&mut *store, host_futures, rank)
+        .map_err(decline)?;
     let ids = instance.snapshot_func_ref_ids(&mut *store);
     let gc_heap = instance
         .snapshot_gc_heap(&mut *store, &ids)
@@ -176,9 +182,6 @@ pub async fn capture<T: Send>(
         }
     }
 
-    let handle_tables = instance
-        .capture_handle_tables(&mut *store)
-        .map_err(decline)?;
     let host_handles = instance
         .handle_infos(&mut *store, &handle_tables)
         .map_err(decline)?
@@ -208,6 +211,8 @@ pub async fn capture<T: Send>(
             })
             .collect(),
         host_handles,
+        guest_tasks,
+        guest_locals,
     })
 }
 

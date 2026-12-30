@@ -972,6 +972,12 @@ impl InvocationContext {
         Ok(parent_id)
     }
 
+    /// Drops the spans that `keep` does not keep.
+    pub fn retain_spans(&mut self, keep: impl Fn(&SpanId) -> bool) {
+        self.spans.retain(|span_id, _| keep(span_id));
+        self.span_traces.retain(|span_id, _| keep(span_id));
+    }
+
     pub fn add_link(&self, span_id: &SpanId, target_span_id: &SpanId) -> Result<(), String> {
         let span = self.span(span_id)?;
         let target_span = self.span(target_span_id)?;

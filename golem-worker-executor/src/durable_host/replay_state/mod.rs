@@ -821,7 +821,7 @@ struct ReplayCursor {
     /// `CompletionDiscarded` prevents replay from delivering the response; `CompletionDelivered`
     /// delays delivery until the cursor reaches the marker's physical position. The marker always
     /// lies after its `End`, so replay scans the visible replayed range (from the execution
-    /// snapshot, if any; see [`cursor::recovery_metadata_floor`]) before resolving any `End`.
+    /// snapshot, if any; see [`cursor::recovery_metadata_ranges`]) before resolving any `End`.
     /// Target growth rescans exactly the newly visible range, and live marker recording extends
     /// the same map.
     ///
@@ -1032,6 +1032,8 @@ struct CursorState {
     invocation_overlap: InvocationOverlap,
     skipped_regions: DeletedRegions,
     next_skipped_region: Option<OplogRegion>,
+    /// The end of the history that the loaded snapshot replaces. The entries up to it that
+    /// `skipped_regions` leaves visible are the open entries of a runtime image.
     initial_snapshot_skip_end: Option<OplogIndex>,
     entity_replay_progress: golem_common::model::EntityReplayProgress,
     entity_replay_horizon: OplogIndex,
