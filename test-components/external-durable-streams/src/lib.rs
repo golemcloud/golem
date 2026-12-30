@@ -178,6 +178,8 @@ pub trait AuthenticatedDurableStreams {
     async fn append(&self, url: String) -> Result<Option<String>, String>;
     async fn open_reader(&mut self, url: String);
     async fn read_open_reader(&mut self) -> Result<Vec<String>, String>;
+    async fn open_writer(&mut self, url: String);
+    async fn append_open_writer(&mut self) -> Result<Option<String>, String>;
     fn open_reader_url(&self) -> Option<String>;
     fn snapshot_load_observations(&self) -> Vec<String>;
     async fn create_gate(&self) -> PromiseId;
@@ -189,6 +191,7 @@ struct AuthenticatedDurableStreamsImpl {
     auth: Arc<golem_rust::schema::wit::wire::Secret>,
     reader_url: Option<String>,
     reader: Option<wire::DurableStreamReader>,
+    writer: Option<wire::DurableStreamWriter>,
     load_observations: Vec<String>,
 }
 
@@ -209,6 +212,7 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
             ),
             reader_url: None,
             reader: None,
+            writer: None,
             load_observations: Vec::new(),
         }
     }
@@ -262,6 +266,36 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
     async fn read_open_reader(&mut self) -> Result<Vec<String>, String> {
         let stream = self.reader.as_mut().ok_or("reader is not open")?;
         read_json_reader(stream).await
+    }
+
+    async fn open_writer(&mut self, url: String) {
+        self.writer = Some(
+            wire::DurableStreamWriter::open(
+                wire::DurableStreamWriterOptions {
+                    url,
+                    content_type: "application/json".into(),
+                    producer_id: "retained-writer".into(),
+                    producer_epoch: 0,
+                    timeout_ms: 30_000,
+                },
+                Some(self.auth.as_ref()),
+            )
+            .await,
+        );
+    }
+
+    async fn append_open_writer(&mut self) -> Result<Option<String>, String> {
+        self.writer
+            .as_ref()
+            .ok_or("writer is not open")?
+            .append(wire::DurableStreamAppendRequest {
+                payload: wire::DurableStreamAppendPayload::Json(vec!["17".into()]),
+                sequence: 0,
+                close: true,
+            })
+            .await
+            .map(|receipt| receipt.next_offset)
+            .map_err(|error| format!("{:?}: {}", error.kind, error.message))
     }
 
     fn open_reader_url(&self) -> Option<String> {

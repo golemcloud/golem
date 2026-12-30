@@ -21,6 +21,7 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentStatus, OwnedAgentId};
 use golem_common::schema::FromSchema;
@@ -29,14 +30,16 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::{TestDsl, within};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
 use golem_worker_executor::services::environment_state::EnvironmentStateService;
 use golem_worker_executor::services::resource_limits::AtomicResourceEntry;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, SharedResourceLimits, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, SharedResourceLimits, Teardown, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -56,7 +59,7 @@ inherit_test_dep!(
 /// timeout of `ReadOptions::default()`.
 const SLOW_OWNER_LOOKUP: Duration = Duration::from_secs(32);
 
-/// An [`EnvironmentStateService`] whose owner lookups take [`SLOW_OWNER_LOOKUP`] after the
+/// An [`EnvironmentStateService`] whose owner lookups are delayed after the
 /// test arms it. Started/completed counts distinguish cancelling a lookup at the deadline
 /// from waiting for it and only then noticing that the deadline passed.
 struct SlowOwner {
@@ -64,6 +67,7 @@ struct SlowOwner {
     armed: AtomicBool,
     started: AtomicUsize,
     completed: AtomicUsize,
+    delay: Duration,
 }
 
 #[async_trait::async_trait]
@@ -74,7 +78,7 @@ impl EnvironmentStateService for SlowOwner {
     ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
         if self.armed.load(Ordering::SeqCst) {
             self.started.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(SLOW_OWNER_LOOKUP).await;
+            tokio::time::sleep(self.delay).await;
             self.completed.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.get_environment_owner(id).await
@@ -132,6 +136,7 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         armed: AtomicBool::new(false),
         started: AtomicUsize::new(0),
         completed: AtomicUsize::new(0),
+        delay: SLOW_OWNER_LOOKUP,
     });
     secrets.inner.set_agent_secret(bearer_secret(
         context.default_environment_id,
@@ -152,6 +157,7 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         executor,
         component,
         agent,
+        id,
         ..
     } = StreamFixture::with_executor(
         server,
@@ -171,22 +177,121 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         )
         .await?;
     secrets.armed.store(true, Ordering::SeqCst);
-    // The raw reader makes one attempt without SDK retries. A fresh operation may first
-    // finish its Current selection before Start; its send-time owner lookup must be cancelled.
+    // The raw reader makes one attempt without SDK retries. Current selection must use
+    // the same deadline as the physical send, so even the first lookup cannot finish.
     let result = executor
         .invoke_and_await_agent(&component, &agent, "read_open_reader", data_value!())
         .await?
         .into_typed::<Result<Vec<String>, String>>()?;
     assert!(result.unwrap_err().contains("Timeout"));
     assert!(
-        secrets.started.load(Ordering::SeqCst) > secrets.completed.load(Ordering::SeqCst),
-        "the attempt deadline must cancel an owner lookup, not wait for it to finish"
+        secrets.started.load(Ordering::SeqCst) > 0,
+        "the read must reach the armed owner lookup"
+    );
+    assert_eq!(
+        secrets.completed.load(Ordering::SeqCst),
+        0,
+        "the whole-attempt deadline must cancel Current selection"
     );
     assert_eq!(
         server.peer.reads.load(Ordering::SeqCst),
         0,
         "no attempt reaches the server after its deadline"
     );
+    // A fresh non-egress invocation forces reconstruction of the completed timeout.
+    let started = secrets.started.load(Ordering::SeqCst);
+    let revision_reads = secrets.inner.agent_secret_revision_calls();
+    let executor = executor.restart(Teardown::Drop).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+        .await?;
+    assert_eq!(secrets.started.load(Ordering::SeqCst), started);
+    assert_eq!(secrets.inner.agent_secret_revision_calls(), revision_reads);
+    assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
+    OplogShape::of(&executor.get_oplog(&id, OplogIndex::INITIAL).await?).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn append_deadline_includes_current_owner_lookup_and_replays_offline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(SlowOwner {
+        inner: TestEnvironmentStateService::default(),
+        armed: AtomicBool::new(false),
+        started: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
+        // Each lookup fits the 30-second budget; selection and send together do not.
+        delay: Duration::from_secs(20),
+    });
+    secrets.inner.set_agent_secret(bearer_secret(
+        context.default_environment_id,
+        "test-ds-secret",
+        &server.url,
+    )?);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            environment_state_service: Some(secrets.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        fixture,
+        agent_key!("AuthenticatedDurableStreams", "slow-append-owner"),
+    )
+    .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "open_writer",
+            data_value!(server.url.clone()),
+        )
+        .await?;
+    secrets.armed.store(true, Ordering::SeqCst);
+
+    let result = executor
+        .invoke_and_await_agent(&component, &agent, "append_open_writer", data_value!())
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+
+    assert!(result.unwrap_err().contains("Timeout"));
+    assert_eq!(secrets.started.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        secrets.completed.load(Ordering::SeqCst),
+        1,
+        "send admission must use only the budget left after Current selection"
+    );
+    assert!(server.peer.attempts.lock().unwrap().is_empty());
+    let started = secrets.started.load(Ordering::SeqCst);
+    let revision_reads = secrets.inner.agent_secret_revision_calls();
+    let executor = executor.restart(Teardown::Drop).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+        .await?;
+    assert_eq!(secrets.started.load(Ordering::SeqCst), started);
+    assert_eq!(secrets.inner.agent_secret_revision_calls(), revision_reads);
+    assert!(server.peer.attempts.lock().unwrap().is_empty());
+    OplogShape::of(&executor.get_oplog(&id, OplogIndex::INITIAL).await?).assert_settled();
     Ok(())
 }
 

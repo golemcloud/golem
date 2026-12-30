@@ -90,10 +90,20 @@ impl StreamAuth {
         &self,
         access: &mut impl InitiationAccess<Ctx>,
         url: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<DurableStreamAuth, WorkerExecutorError> {
-        Ok(select_stream_auth(access, url, Some(self.secret.clone()))
-            .await?
-            .expect("authenticated resource selects authentication"))
+        match tokio::time::timeout_at(
+            deadline,
+            select_stream_auth(access, url, Some(self.secret.clone())),
+        )
+        .await
+        {
+            Ok(result) => Ok(result?.expect("authenticated resource selects authentication")),
+            Err(_) => Ok(DurableStreamAuth {
+                secret: self.secret.clone(),
+                revision: Err(timed_out()),
+            }),
+        }
     }
 }
 
@@ -567,6 +577,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
         let built = Arc::new(Mutex::new(recorded));
         let built_for_start = built.clone();
         let auth = reader.auth.clone();
+        let mut deadline =
+            tokio::time::Instant::now() + Duration::from_millis(reader.options.timeout_ms);
         let mut call = DurableCallSession::<GolemAgentDurableStreamReaderRead, Cancellable>::start_access_with(
             accessor,
             accessor.getter(),
@@ -574,7 +586,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             move |start, mut access| Box::pin(async move {
                 let mut request = built_for_start.lock().unwrap().clone();
                 if start.is_live && let Some(auth) = auth {
-                    request.auth = Some(auth.select(&mut access, &request.options.url).await?);
+                    request.auth = Some(auth.select(&mut access, &request.options.url, deadline).await?);
                 }
                 request.substitutions = auth_substitutions(request.auth.as_ref())
                     .ok_or_else(|| WorkerExecutorError::runtime("Stream auth has no substitution path"))?;
@@ -622,7 +634,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
                 CallReplayOutcome::Replayed(response) => {
                     return Ok(response.result.map(Into::into).map_err(Into::into));
                 }
-                CallReplayOutcome::Incomplete(live) => call = live,
+                CallReplayOutcome::Incomplete(live) => {
+                    call = live;
+                    deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(reader.options.timeout_ms);
+                }
             }
         }
         let request = reader.read_request(&recorded);
@@ -637,7 +653,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             accessor,
             validate_read(&request, limit),
             recorded.auth,
-            request.timeout_ms,
+            deadline,
             read_memory_reservation(request.transport, limit),
             async |token| service.read_batch(&request, token, limit).await,
         )
@@ -707,6 +723,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
         let built = Arc::new(Mutex::new(recorded));
         let built_for_start = built.clone();
         let auth = writer.auth.clone();
+        let mut deadline =
+            tokio::time::Instant::now() + Duration::from_millis(writer.options.timeout_ms);
         let mut call = DurableCallSession::<GolemAgentDurableStreamWriterAppend, Cancellable>::start_access_with(
             accessor,
             accessor.getter(),
@@ -714,7 +732,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             move |start, mut access| Box::pin(async move {
                 let mut request = built_for_start.lock().unwrap().clone();
                 if start.is_live && let Some(auth) = auth {
-                    request.auth = Some(auth.select(&mut access, &request.options.url).await?);
+                    request.auth = Some(auth.select(&mut access, &request.options.url, deadline).await?);
                 }
                 request.substitutions = auth_substitutions(request.auth.as_ref())
                     .ok_or_else(|| WorkerExecutorError::runtime("Stream auth has no substitution path"))?;
@@ -762,7 +780,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
                 CallReplayOutcome::Replayed(response) => {
                     return Ok(response.result.map(Into::into).map_err(Into::into));
                 }
-                CallReplayOutcome::Incomplete(live) => call = live,
+                CallReplayOutcome::Incomplete(live) => {
+                    call = live;
+                    deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(writer.options.timeout_ms);
+                }
             }
         }
         let request = writer.append_request(&recorded);
@@ -777,7 +799,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             accessor,
             preflight_append(&request, limit),
             recorded.auth,
-            request.timeout_ms,
+            deadline,
             append_memory_reservation(limit),
             async |token| service.append_batch(&request, token, limit).await,
         )
@@ -801,11 +823,10 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     url: Result<reqwest::Url, DurableStreamError>,
     auth: Option<DurableStreamAuth>,
-    timeout_ms: u64,
+    deadline: tokio::time::Instant,
     reservation: Option<u64>,
     operation: impl AsyncFnOnce(Option<&str>) -> Result<T, DurableStreamError>,
 ) -> anyhow::Result<(Result<T, DurableStreamError>, Option<MemoryGrant>)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let (active_agents, interrupt) = accessor.with(|mut access| {
         let ctx = access.get();
         (
@@ -818,6 +839,9 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         Ok(url) => url,
         Err(error) => return Ok((Err(error), None)),
     };
+    if tokio::time::Instant::now() >= deadline {
+        return Ok((Err(timed_out()), None));
+    }
     let entry = auth
         .as_ref()
         .map(|auth| SecretEntry::from_snapshot(&auth.secret))
@@ -904,10 +928,7 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
             .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
         let memory = active_agents.try_acquire(reservation).await;
         if tokio::time::Instant::now() >= deadline {
-            return Ok(Err(DurableStreamError::new(
-                DurableStreamErrorKind::Timeout,
-                "Durable stream attempt timed out",
-            )));
+            return Ok(Err(timed_out()));
         }
         let memory = match memory {
             Some(memory) => memory,
@@ -931,25 +952,19 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
                 Ok(admitted) => admitted,
                 Err(error) => return Ok((Err(error), None)),
             },
-            Err(_) => return Ok((Err(DurableStreamError::new(
-                DurableStreamErrorKind::Timeout,
-                "Durable stream attempt timed out",
-            )), None)),
+            Err(_) => return Ok((Err(timed_out()), None)),
         },
         kind = &mut interrupt => return Err(kind.into()),
     };
     let action = async {
         if tokio::time::Instant::now() >= deadline {
-            return Err(DurableStreamError::new(
-                DurableStreamErrorKind::Timeout,
-                "Durable stream attempt timed out",
-            ));
+            return Err(timed_out());
         }
         operation(token.as_deref()).await
     };
     let result = tokio::select! {
         result = tokio::time::timeout_at(deadline, action) => {
-            result.unwrap_or_else(|_| Err(DurableStreamError::new(DurableStreamErrorKind::Timeout, "Durable stream attempt timed out")))
+            result.unwrap_or_else(|_| Err(timed_out()))
         }
         kind = &mut interrupt => return Err(kind.into()),
     };
@@ -966,6 +981,13 @@ fn egress_denied(
         unreachable!("egress refusals have a canonical internal-error message")
     };
     DurableStreamError::new(DurableStreamErrorKind::PermissionDenied, message)
+}
+
+fn timed_out() -> DurableStreamError {
+    DurableStreamError::new(
+        DurableStreamErrorKind::Timeout,
+        "Durable stream attempt timed out",
+    )
 }
 
 fn denied() -> DurableStreamError {
