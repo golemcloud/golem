@@ -1022,6 +1022,8 @@ message ReadStreamSlotRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
+  // The public Durable Streams session. Every admission requires it except an invocation read,
+  // which must leave it empty.
   string session = 4;
   string slot = 5;
   bytes from_offset = 6;
@@ -1033,8 +1035,10 @@ message ReadStreamSlotRequest {
   StreamSlotReadAdmission admission = 11;
   // The session's invocation. A touching read and a continuation require it, and a touching
   // read of a session whose invocation is another one finds nothing and touches nothing, so it
-  // reads only the invocation that the route decided on. A HEAD and a wait-ready read must omit it.
+  // reads only the invocation that the route decided on. An invocation read requires it and reads
+  // that invocation's stream session. A HEAD and a wait-ready read must omit it.
   optional golem.common.UUID invocation_key = 12;
+  // The route scope of the session. An invocation read must leave it empty.
   string route_scope = 13;
 }
 
@@ -1044,6 +1048,9 @@ enum StreamSlotReadAdmission {
   STREAM_SLOT_READ_ADMISSION_HEAD = 2;
   STREAM_SLOT_READ_ADMISSION_CONTINUATION = 3;
   STREAM_SLOT_READ_ADMISSION_WAIT_READY = 4;
+  // A read of the stream session of one invocation, without a public session. It skips every
+  // public-session check and changes no session expiry. Only the worker service may use it.
+  STREAM_SLOT_READ_ADMISSION_INVOCATION = 5;
 }
 
 message StreamSlotItem {

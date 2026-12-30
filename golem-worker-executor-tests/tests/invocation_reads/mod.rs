@@ -97,6 +97,7 @@ mod authority_surfaces;
 mod deleted_handle_authority;
 mod deleting_handle_authority;
 mod lifecycle_boundaries;
+mod scoped_retries;
 
 /// Grants the management permissions of invocation handles while its flag is set, and denies
 /// every check otherwise.
