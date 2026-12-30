@@ -17,7 +17,7 @@ permissions:
 
 env:
   BUILD_TARGET: "x86_64-unknown-linux-gnu"
-  WASM_RQUICKJS_VERSION: "13032d251bc95f0e78e1dd260735d485e26c24f0"
+  WASM_RQUICKJS_VERSION: "0.5.9"
   WASI_SDK_VERSION: "25"
   WASI_SDK_PATH: /opt/wasi-sdk
 
