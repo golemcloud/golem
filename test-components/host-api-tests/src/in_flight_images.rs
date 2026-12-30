@@ -2,9 +2,12 @@
 //! they wait, for the tests of runtime images that are taken while invocations run.
 
 use crate::raw_wasi_http::read_body;
-use crate::snapshot_card_recovery::raw::{derive_scope_card, id};
+use crate::snapshot_card_recovery::{
+    self,
+    raw::{derive_scope_card, id, labelled_wallet},
+};
 use futures_concurrency::prelude::*;
-use golem_rust::agentic::{AgentStream, spawn_local};
+use golem_rust::agentic::{AgentStream, Cancelled, spawn_local};
 use golem_rust::bindings::golem::agent::invocation_context::cancel_requested;
 use golem_rust::golem_schema::CardId;
 use golem_rust::schema::wit::direct;
@@ -16,6 +19,7 @@ use golem_rust::{
 };
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 const HEAP_WORDS: usize = 1 << 17;
@@ -181,6 +185,28 @@ async fn read_with_requests(
     answers.join(";")
 }
 
+/// Starts background work with a heap: `naps` steps with a timer of `millis` and a request with the
+/// `tag`. Then it adds the checksum of the heap and the answers to `finished`. Gives the checksum.
+fn work_in_background(
+    tag: String,
+    millis: u64,
+    naps: u32,
+    finished: Rc<RefCell<Vec<String>>>,
+) -> String {
+    let heap = computed_heap(1);
+    let sum = format!("{:x}", checksum(&heap));
+    spawn_local(async move {
+        let mut answers = Vec::new();
+        for index in 0..naps {
+            nap(millis).await;
+            answers.push(request(&format!("{tag}-{index}")).await);
+        }
+        let result = format!("{:x} {}", checksum(&heap), answers.join(";"));
+        finished.borrow_mut().push(result);
+    });
+    sum
+}
+
 /// An agent whose overlapping invocations share the agent value.
 #[agent_definition(
     snapshotting = "enabled",
@@ -207,12 +233,14 @@ pub trait OverlappingWalkers {
     /// Fills a heap, reads the `items` of the walkers `target` and sends a request with the `tag`
     /// for each. Each answer also goes to the shared log.
     async fn read_items_of(&self, tag: String, target: String, count: u32, millis: u64) -> String;
+    /// Gives a result at once, and goes on with `work_in_background`, which adds to the shared log.
+    async fn return_then_walk(&self, tag: String, millis: u64, naps: u32) -> String;
     /// The shared log.
     fn log(&self) -> Vec<String>;
 }
 
 struct OverlappingWalkersImpl {
-    log: RefCell<Vec<String>>,
+    log: Rc<RefCell<Vec<String>>>,
     walks: Cell<u32>,
     waiting: RefCell<Vec<Waker>>,
 }
@@ -221,7 +249,7 @@ struct OverlappingWalkersImpl {
 impl OverlappingWalkers for OverlappingWalkersImpl {
     fn new(_name: String) -> Self {
         Self {
-            log: RefCell::default(),
+            log: Rc::default(),
             walks: Cell::default(),
             waiting: RefCell::default(),
         }
@@ -301,6 +329,10 @@ impl OverlappingWalkers for OverlappingWalkersImpl {
         })
         .await;
         format!("{:x} {answers}", checksum(&heap))
+    }
+
+    async fn return_then_walk(&self, tag: String, millis: u64, naps: u32) -> String {
+        work_in_background(tag, millis, naps, self.log.clone())
     }
 
     fn log(&self) -> Vec<String> {
@@ -391,20 +423,38 @@ pub trait SerialWaiter {
         groups: AgentStream<AgentStream<String>>,
         others: AgentStream<String>,
     ) -> String;
+    /// Gives a result at once, and goes on with `work_in_background`, which keeps its result too.
+    async fn return_then_work(&mut self, millis: u64, naps: u32) -> String;
+    /// As `return_then_work`, but ends as a cancelled invocation.
+    async fn cancel_then_work(&mut self, millis: u64, naps: u32) -> Result<String, Cancelled>;
+    /// Starts a request to `path` and a timer of `millis` before its result. The background work
+    /// waits for both, sends another request and keeps the answers.
+    async fn return_with_open_calls(&mut self, path: String, millis: u64) -> String;
+    /// Calls `count_scope_cards_around_return` of the waiter `target` with a scope card.
+    async fn lend_scope_card(&mut self, target: String, millis: u64) -> u32;
+    /// Gives how many scope cards the wallet lists. The background work waits for a timer of
+    /// `millis` and keeps how many it lists then.
+    async fn count_scope_cards_around_return(&mut self, millis: u64) -> u32;
     /// The results of the methods above so far.
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
     fn derived_cards(&self) -> Vec<CardId>;
 }
 
+/// How many scope cards the wallet lists.
+async fn count_scope_cards() -> u32 {
+    let cards = labelled_wallet().await;
+    cards.iter().filter(|(kind, _)| *kind == "scope").count() as u32
+}
+
 struct SerialWaiterImpl {
-    finished: Vec<String>,
+    finished: Rc<RefCell<Vec<String>>>,
     derived_cards: Vec<CardId>,
 }
 
 impl SerialWaiterImpl {
     fn finish(&mut self, result: String) -> String {
-        self.finished.push(result.clone());
+        self.finished.borrow_mut().push(result.clone());
         result
     }
 }
@@ -413,7 +463,7 @@ impl SerialWaiterImpl {
 impl SerialWaiter for SerialWaiterImpl {
     fn new(_name: String) -> Self {
         Self {
-            finished: Vec::new(),
+            finished: Rc::default(),
             derived_cards: Vec::new(),
         }
     }
@@ -694,8 +744,61 @@ impl SerialWaiter for SerialWaiterImpl {
         ))
     }
 
+    async fn return_then_work(&mut self, millis: u64, naps: u32) -> String {
+        work_in_background(
+            "background".to_string(),
+            millis,
+            naps,
+            self.finished.clone(),
+        )
+    }
+
+    async fn cancel_then_work(&mut self, millis: u64, naps: u32) -> Result<String, Cancelled> {
+        self.return_then_work(millis, naps).await;
+        Err(Cancelled)
+    }
+
+    async fn return_with_open_calls(&mut self, path: String, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let sum = format!("{:x}", checksum(&heap));
+        let finished = self.finished.clone();
+        let mut calls = Box::pin(async move { (request(&path), nap(millis)).join().await });
+        // Starts both calls.
+        let started = std::future::poll_fn(|cx| Poll::Ready(calls.as_mut().poll(cx))).await;
+        assert!(started.is_pending());
+        spawn_local(async move {
+            let (answer, _) = calls.await;
+            let last = request("after").await;
+            finished
+                .borrow_mut()
+                .push(format!("{:x} {answer} {last}", checksum(&heap)));
+        });
+        sum
+    }
+
+    async fn lend_scope_card(&mut self, target: String, millis: u64) -> u32 {
+        let card = snapshot_card_recovery::derive_scope_card().await;
+        SerialWaiterClient::upsert(target)
+            .await
+            .with_scope_card(&card)
+            .count_scope_cards_around_return(millis)
+            .await
+    }
+
+    async fn count_scope_cards_around_return(&mut self, millis: u64) -> u32 {
+        let heap = computed_heap(1);
+        let finished = self.finished.clone();
+        let count = count_scope_cards().await;
+        spawn_local(async move {
+            nap(millis).await;
+            let result = format!("{:x} {}", checksum(&heap), count_scope_cards().await);
+            finished.borrow_mut().push(result);
+        });
+        count
+    }
+
     fn finished(&self) -> Vec<String> {
-        self.finished.clone()
+        self.finished.borrow().clone()
     }
 
     fn derived_cards(&self) -> Vec<CardId> {

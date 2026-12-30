@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 
 /// The page size of the delta encoding. Wasm pages are 64 KiB, so every memory length is a
 /// multiple of it.
@@ -483,6 +483,7 @@ pub struct GuestTaskImage {
     pub context_slots: Vec<u32>,
     pub thread: u32,
     pub set: u32,
+    pub returned: bool,
     /// The retry policy scopes that the task has open, innermost last.
     pub retry_scopes: Vec<RetryScopeImage>,
 }
@@ -505,6 +506,9 @@ pub struct WaitableSet {
 pub struct HostCallImage {
     /// The `Start` of the call.
     pub start: OplogIndex,
+    /// Whether the guest made the call before the export of its invocation returned, so that the
+    /// call keeps the scope card of the invocation.
+    pub before_cut_off: bool,
     pub task: u32,
     pub handle: u32,
     pub set: Option<u32>,
@@ -675,6 +679,9 @@ pub struct StreamRead {
 pub struct InvocationImage {
     /// The `AgentInvocationStarted` of the invocation.
     pub start: OplogIndex,
+    /// The entry of the result, if the export returned before the image and only the background
+    /// work of the invocation goes on.
+    pub terminal: Option<OplogIndex>,
     /// The next ordinal of a guest import call under each anchor of the invocation.
     pub import_ordinals: Vec<(OplogIndex, u64)>,
     pub retry_point: OplogIndex,

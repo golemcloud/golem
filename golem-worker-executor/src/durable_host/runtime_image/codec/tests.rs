@@ -220,6 +220,7 @@ fn populated() -> RuntimeImage {
                 context_slots: vec![11, 12],
                 thread: 2,
                 set: 4,
+                returned: true,
                 retry_scopes: vec![retry_scope(8)],
             }],
             sets: vec![WaitableSet {
@@ -228,6 +229,7 @@ fn populated() -> RuntimeImage {
             }],
             calls: vec![HostCallImage {
                 start: OplogIndex::from_u64(21),
+                before_cut_off: true,
                 task: 0,
                 handle: 5,
                 set: Some(4),
@@ -331,6 +333,7 @@ fn populated() -> RuntimeImage {
         },
         invocations: vec![InvocationImage {
             start: OplogIndex::from_u64(20),
+            terminal: Some(OplogIndex::from_u64(22)),
             import_ordinals: vec![(OplogIndex::from_u64(20), 3)],
             retry_point: OplogIndex::from_u64(19),
             scope_card_mint_ordinal: 6,

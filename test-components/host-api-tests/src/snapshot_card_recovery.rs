@@ -316,7 +316,7 @@ fn lower_positive(grant: PatternGrant) -> Bounds {
     }
 }
 
-async fn derive_scope_card() -> ScopeCard {
+pub async fn derive_scope_card() -> ScopeCard {
     let parent = parent_card().await;
     let grant = retained_inspect_grant(&parent).await;
     permissions::derive_scope(&[(&parent).into()], &lower_positive(grant))

@@ -1035,7 +1035,8 @@ message RuntimeImageDescription {
 
 // The entries before a runtime image that were still open when it was taken.
 message RuntimeImageOpenEntries {
-  // The `AgentInvocationStarted` entry of each invocation in flight.
+  // The `AgentInvocationStarted` entry of each invocation in flight, and the entry of its result
+  // if its export returned before the image.
   repeated uint64 invocations = 1;
   // The entries of the durable calls in flight that the guest had not received.
   repeated uint64 calls = 2;

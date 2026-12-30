@@ -1050,7 +1050,10 @@ declare module 'golem:api/oplog@1.5.0' {
    * of an idle agent
    */
   export type RuntimeImageOpenEntries = {
-    /** The `agent-invocation-started` entry of each invocation in flight, in ascending order */
+    /**
+     * The `agent-invocation-started` entry of each invocation in flight, and the entry of its
+     * result if its export returned before the image, in ascending order
+     */
     invocations: OplogIndex[];
     /**
      * The entries of the durable calls in flight that the guest had not received, in

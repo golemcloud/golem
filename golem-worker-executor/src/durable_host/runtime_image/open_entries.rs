@@ -17,9 +17,10 @@
 
 use crate::services::oplog::{Oplog, UnreadableOplog};
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
+use golem_common::model::InvocationId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_common::model::regions::DeletedRegions;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Reads the entries that `open` names, the open entries of the image at `record`, and checks
 /// that replay can start from them. The inner error says why it cannot; no start can use such a
@@ -111,18 +112,44 @@ pub(crate) async fn late_call(
         .map(|(index, _)| index))
 }
 
+/// The invocation whose result `entry` recorded at the return of its export. Its
+/// `AgentInvocationSettled` follows when its background work ended.
+pub(crate) fn result_of(entry: &OplogEntry) -> Option<InvocationId> {
+    match entry {
+        OplogEntry::AgentInvocationFinished {
+            invocation_id,
+            awaits_settlement: true,
+            ..
+        }
+        | OplogEntry::AgentInvocationFailed {
+            entity_parent_start_index: None,
+            invocation_id,
+            awaits_settlement: true,
+            ..
+        } => Some(*invocation_id),
+        _ => None,
+    }
+}
+
 /// Checks that replay can start from the entries that `open` names. `entries` holds at least them.
 pub(crate) fn check(
     open: &RuntimeImageOpenEntries,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<(), String> {
+    let mut starts = BTreeSet::new();
+    // The open invocations whose result is not found.
+    let mut running = BTreeSet::new();
     for index in &open.invocations {
-        if !matches!(
-            entries.get(index),
-            Some(OplogEntry::AgentInvocationStarted { .. })
-        ) {
+        let entry = entries.get(index);
+        if let Some(OplogEntry::AgentInvocationStarted { invocation_id, .. }) = entry {
+            starts.insert(*index);
+            running.insert(*invocation_id);
+        } else if !entry
+            .and_then(result_of)
+            .is_some_and(|invocation| running.remove(&invocation))
+        {
             return Err(format!(
-                "the open entry {index} does not start an invocation"
+                "the open entry {index} is neither the start nor the result of an open invocation"
             ));
         }
     }
@@ -137,8 +164,7 @@ pub(crate) fn check(
             }) => {
                 let owned = match parent_start_index {
                     Some(parent) => calls.contains_key(parent),
-                    None => invocation_id
-                        .is_some_and(|id| open.invocations.binary_search(&id.anchor).is_ok()),
+                    None => invocation_id.is_some_and(|id| starts.contains(&id.anchor)),
                 };
                 if !owned {
                     return Err(format!(

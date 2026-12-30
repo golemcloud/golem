@@ -15,12 +15,15 @@
 use super::check;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    DurableFunctionType, DurableInvocationId, OplogEntry, OplogIndex, OplogPayload,
+    DurableFunctionType, DurableInvocationId, FinishedResult, OplogEntry, OplogIndex, OplogPayload,
 };
-use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload, Timestamp};
+use golem_common::model::{
+    AgentInvocationResult, InvocationRequestOperation, StoredAgentInvocationPayload, Timestamp,
+};
 use test_r::test;
 
 fn index(index: u64) -> OplogIndex {
@@ -28,10 +31,14 @@ fn index(index: u64) -> OplogIndex {
 }
 
 fn invocation() -> OplogEntry {
+    invocation_with_id(1)
+}
+
+fn invocation_with_id(id: u128) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
         ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
-        invocation_id: uuid::Uuid::from_u128(1).into(),
+        invocation_id: uuid::Uuid::from_u128(id).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
         payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
             caller: golem_common::model::caller::Caller::anonymous(),
@@ -47,6 +54,21 @@ fn invocation() -> OplogEntry {
             pinned_card_ids: Vec::new(),
             scope_card_id: None,
         }),
+    }
+}
+
+/// The result of the invocation `id`, whose background work can follow it with `awaits_settlement`.
+fn result(id: u128, awaits_settlement: bool) -> OplogEntry {
+    OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: uuid::Uuid::from_u128(id).into(),
+        result: FinishedResult::Payload(OplogPayload::Inline(Box::new(
+            AgentInvocationResult::AgentInitialization,
+        ))),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement,
     }
 }
 
@@ -147,9 +169,71 @@ fn a_result_needs_its_open_call_and_a_call_has_one_result() {
 }
 
 #[test]
+fn a_result_belongs_to_one_open_invocation_whose_background_work_goes_on() {
+    let accepted = check_entries(
+        &[2, 3, 4, 6],
+        [
+            (2, invocation_with_id(1)),
+            (3, invocation_with_id(2)),
+            (4, result(1, true)),
+            (5, start(2, None)),
+            (6, invocation_with_id(3)),
+        ],
+    );
+    assert_eq!(accepted, Ok(()));
+    for (invocations, entries) in [
+        // No open invocation has the result.
+        (
+            vec![2, 4],
+            vec![(2, invocation_with_id(1)), (4, result(2, true))],
+        ),
+        // The invocation ended with its result.
+        (
+            vec![2, 4],
+            vec![(2, invocation_with_id(1)), (4, result(1, false))],
+        ),
+        // It has two results.
+        (
+            vec![2, 4, 5],
+            vec![
+                (2, invocation_with_id(1)),
+                (4, result(1, true)),
+                (5, result(1, true)),
+            ],
+        ),
+    ] {
+        let error = check_entries(&invocations, entries).unwrap_err();
+        assert!(
+            error.contains("neither the start nor the result of an open invocation"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_call_belongs_to_the_start_of_an_invocation_and_not_to_its_result() {
+    let entries = |anchor| {
+        [
+            (2, invocation_with_id(1)),
+            (4, result(1, true)),
+            (5, start(anchor, None)),
+        ]
+    };
+    assert_eq!(check_entries(&[2, 4], entries(2)), Ok(()));
+    let error = check_entries(&[2, 4], entries(4)).unwrap_err();
+    assert!(
+        error.contains("the open call 5 belongs to no open invocation or call"),
+        "{error}"
+    );
+}
+
+#[test]
 fn entries_of_the_wrong_kind_are_refused() {
     let error = check_entries(&[2], [(2, start(2, None))]).unwrap_err();
-    assert!(error.contains("does not start an invocation"), "{error}");
+    assert!(
+        error.contains("neither the start nor the result of an open invocation"),
+        "{error}"
+    );
 
     let error = check_entries(&[2], [(2, invocation()), (3, invocation())]).unwrap_err();
     assert!(error.contains("belongs to no durable call"), "{error}");
