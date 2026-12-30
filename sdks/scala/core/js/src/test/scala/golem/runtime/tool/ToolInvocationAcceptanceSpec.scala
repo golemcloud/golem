@@ -13,10 +13,10 @@ package golem.runtime.tool
 import golem.{AgentId, Datetime, InvocationId}
 import golem.host.{SchemaWireInterop, ToolWireInterop}
 import golem.host.js.{JsAgentId, JsUuid}
+import golem.reflection.DynamicToolClient
 import golem.runtime.rpc.{AgentRpcError, AgentRpcException, InvocationStatus}
 import golem.runtime.rpc.host.WasmRpcApi
-import golem.host.js.schema.JsSchemaGraph
-import golem.runtime.tool.client.{ToolResultDecoder, ToolRpcClient}
+import golem.runtime.tool.client.ToolRpcClient
 import golem.schema.{AgentStream, IntoSchema, SchemaValue}
 import golem.schema.wire.SchemaWire
 import golem.tool._
@@ -45,8 +45,8 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
     val id                             = InvocationId(owner, uuid)
     var calls                          = List.empty[(String, List[String])]
     var lookedUp: Option[InvocationId] = None
-    var toolOutcome: js.Any            = encoded
-    var decoders                       = List.empty[js.Dynamic]
+    var outputCase                     = "tool"
+    var toolOutcome: js.Any            = encoded.value
     var outerFailure: Option[js.Any]   = None
     private val rawId                  = js.Dynamic.literal(
       owner = owner match {
@@ -60,12 +60,8 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
       "status" -> js.Any.fromFunction0(() => js.Promise.resolve("completed")),
       "cancel" -> js.Any.fromFunction0(() => js.Promise.resolve(false)),
       "await_" -> js.Any.fromFunction0(() =>
-        outerFailure.fold(js.Promise.resolve[js.Any](variant("tool", toolOutcome)))(js.Promise.reject)
-      ),
-      "awaitTool" -> js.Any.fromFunction1 { (decoder: js.Dynamic) =>
-        decoders = decoders :+ decoder
-        outerFailure.fold(js.Promise.resolve[js.Any](toolOutcome.asInstanceOf[js.Dynamic].value))(js.Promise.reject)
-      }
+        outerFailure.fold(js.Promise.resolve[js.Any](variant(outputCase, toolOutcome)))(js.Promise.reject)
+      )
     )
     private val rpc = js.Dynamic.literal(
       "trigger" -> js.Any.fromFunction3 { (path: js.Array[String], _: js.Any, stdin: js.Any) =>
@@ -106,21 +102,18 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
         )
       ZIO
         .foreach(owners) { owner =>
-          val host   = new Host(owner)
-          val result = ToolResultDecoder.wire(Some(wireInput.graph))
+          val host = new Host(owner)
           host.install()
           for {
-            triggered <-
-              ZIO.fromFuture(_ =>
-                ToolRpcClient.trigger("lookup-alias", List("nested", "run"), input, None, Some(result), decodeError)
-              )
+            triggered <- ZIO.fromFuture(_ =>
+                           ToolRpcClient.trigger("lookup-alias", List("nested", "run"), input, None, decodeError)
+                         )
             scheduled <- ZIO.fromFuture(_ =>
                            ToolRpcClient.scheduleWire[Nothing, String](
                              "lookup-alias",
                              Datetime.fromEpochMillis(1000),
                              List("nested", "run"),
                              Right(wireInput),
-                             result,
                              _ => Left("undeclared")
                            )(_ => Right("decoded"))
                          )
@@ -128,10 +121,8 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
             typed      = scheduled.toOption.get
             value     <- ZIO.fromFuture(_ => handle.awaitResult())
             wireValue <- ZIO.fromFuture(_ => typed.awaitResult())
-            rebuilt    = ToolRpcClient.get(InvocationId.parse(handle.id.toString).toOption.get, Some(result), decodeError)
+            rebuilt    = ToolRpcClient.get(InvocationId.parse(handle.id.toString).toOption.get, decodeError)
             again     <- ZIO.fromFuture(_ => rebuilt.awaitResult())
-            dynamic    = ToolRpcClient.get(host.id, None, decodeError)
-            untyped   <- ZIO.fromFuture(_ => dynamic.awaitResult())
             status    <- ZIO.fromFuture(_ => rebuilt.status())
             cancelled <- ZIO.fromFuture(_ => rebuilt.cancel())
           } yield assertTrue(
@@ -140,11 +131,7 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
             rebuilt.id == host.id,
             host.lookedUp.contains(host.id),
             value == again,
-            value == untyped,
-            host.decoders.size == 3,
-            host.decoders.forall(js.special.strictEquals(_, host.decoders.head)),
-            SchemaWireInterop.graphFromJs(host.decoders.head.schema.asInstanceOf[JsSchemaGraph]) == wireInput.graph,
-            value.toOption.get.result.contains(input),
+            value == Right(Some(input.value)),
             wireValue == Right("decoded"),
             status == InvocationStatus.Completed,
             !cancelled,
@@ -152,6 +139,22 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
           )
         }
         .map(_.reduce(_ && _))
+    },
+    test("a dynamic client awaits the bare value and refuses the output of an agent") {
+      val host = new Host(InvocationId.Owner.Tool("standalone-tool"))
+      host.install()
+      val dynamic = new DynamicToolClient("lookup-alias").getInvocation(host.id)
+      for {
+        value  <- ZIO.fromFuture(_ => dynamic.awaitResult())
+        _       = host.toolOutcome = js.undefined
+        absent <- ZIO.fromFuture(_ => dynamic.awaitResult())
+        _       = host.outputCase = "agent"
+        agent  <- ZIO.fromFuture(_ => dynamic.awaitResult().failed)
+      } yield assertTrue(
+        value == Right(Some(input.value)),
+        absent == Right(None),
+        agent == AgentRpcException(AgentRpcError.Protocol("expected a tool invocation output, got agent"))
+      )
     },
     test("rejected accepted payloads and decoder exceptions release terminal streams exactly once") {
       ZIO
@@ -170,7 +173,7 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
             val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
             for {
               encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
-              _        = host.toolOutcome = encoded
+              _        = host.toolOutcome = encoded.value
               _        = host.outerFailure =
                     if (mode.endsWith("unknown") || mode == "model-error-throw")
                       Some(
@@ -188,7 +191,6 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
                                 Nil,
                                 Right(wireInput),
                                 None,
-                                ToolResultDecoder.wire(Some(payload.graph)),
                                 _ => Left("undeclared")
                               ) { _ =>
                                 if (mode.endsWith("throw")) throw new IllegalArgumentException("decode failed")
@@ -203,7 +205,6 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
                                 "lookup-alias",
                                 Nil,
                                 input,
-                                None,
                                 None,
                                 _ => throw new IllegalArgumentException("error decode failed")
                               )
@@ -240,7 +241,7 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
           val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
           for {
             encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
-            _        = host.toolOutcome = encoded
+            _        = host.toolOutcome = encoded.value
             _        = host.outerFailure =
                   if (mode.endsWith("success")) None
                   else
@@ -253,29 +254,28 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
             terminal <- ZIO.fromFuture { _ =>
                           if (mode.startsWith("wire"))
                             ToolRpcClient
-                              .getWire[golem.schema.TypedSchemaValue, golem.schema.TypedSchemaValue](
+                              .getWire[SchemaValue, SchemaValue](
                                 host.id,
-                                ToolResultDecoder.wire(Some(payload.graph)),
-                                error => Right(SchemaWire.typedSchemaValueFromWit(error.payload))
+                                error => Right(SchemaWire.typedSchemaValueFromWit(error.payload).value)
                               ) { result =>
-                                Right(SchemaWire.typedSchemaValueFromWit(result.result.get))
+                                Right(SchemaWire.schemaValueFromWit(result.result.get))
                               }
                               .awaitResult()
                           else
                             ToolRpcClient
                               .decodeInvocation(
-                                ToolRpcClient.get[golem.schema.TypedSchemaValue](
+                                ToolRpcClient.get[SchemaValue](
                                   host.id,
-                                  None,
-                                  error => if (mode.endsWith("unknown")) Left("undeclared") else Right(error.payload)
+                                  error =>
+                                    if (mode.endsWith("unknown")) Left("undeclared") else Right(error.payload.value)
                                 )
-                              )(result => Right(result.result.get))
+                              )(result => Right(result.get))
                               .awaitResult()
                         }
             retained = releases == 0
             _        = terminal match {
-                  case Right(value)                               => SchemaWire.releaseOwned(value.value)
-                  case Left(ToolError.Tool(value))                => SchemaWire.releaseOwned(value.value)
+                  case Right(value)                               => SchemaWire.releaseOwned(value)
+                  case Left(ToolError.Tool(value))                => SchemaWire.releaseOwned(value)
                   case Left(ToolError.UnknownToolError(_, value)) => SchemaWire.releaseOwned(value.value)
                   case other                                      => throw new IllegalStateException(s"unexpected terminal $other")
                 }
@@ -355,16 +355,8 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
               ZIO.fromFuture { _ =>
                 if (mode == "schedule")
                   ToolRpcClient
-                    .schedule[Nothing](
-                      "lookup-alias",
-                      Datetime.fromEpochMillis(0),
-                      Nil,
-                      value,
-                      None,
-                      _ => Left("undeclared")
-                    )
-                else
-                  ToolRpcClient.trigger[Nothing]("lookup-alias", Nil, value, Some(stdin), None, _ => Left("undeclared"))
+                    .schedule[Nothing]("lookup-alias", Datetime.fromEpochMillis(0), Nil, value, _ => Left("undeclared"))
+                else ToolRpcClient.trigger[Nothing]("lookup-alias", Nil, value, Some(stdin), _ => Left("undeclared"))
               }
             untouched = releases == 0
             _         = if (mode == "construct") SchemaWire.releaseOwned(value.value)
@@ -385,10 +377,9 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
       val host = new Host(InvocationId.Owner.Tool("standalone-tool"))
       host.install()
       host.declared("rejected")
-      val model = ToolRpcClient.get(host.id, None, decodeError)
+      val model = ToolRpcClient.get(host.id, decodeError)
       val wire  = ToolRpcClient.getWire[String, String](
         host.id,
-        ToolResultDecoder.wire(None),
         error => if (error.name == "rejected") Right("wire-error") else Left("undeclared")
       )(_ => Right("ok"))
       for {

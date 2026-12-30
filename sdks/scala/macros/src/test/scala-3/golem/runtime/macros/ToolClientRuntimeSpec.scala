@@ -59,7 +59,7 @@ object ToolClientRuntimeSpec extends ZIOSpecDefault {
   }
 
   private final class RecordingTransport(
-    response: Either[ToolRpcFailure, ToolInvokeResult]
+    response: Either[ToolRpcFailure, Option[SchemaValue]]
   ) extends ToolRpcTransport {
     var lastCommandPath: List[String]       = Nil
     var lastInput: Option[TypedSchemaValue] = None
@@ -87,8 +87,8 @@ object ToolClientRuntimeSpec extends ZIOSpecDefault {
   private lazy val remoteModel      = ToolClientRuntime.prefixInputModel(gitDescriptor, List("remote"))
   private lazy val gitErrorSchema   = ToolErrorSchemaDerivation.derive[GitError]
 
-  private def ok(text: String): Either[ToolRpcFailure, ToolInvokeResult] =
-    Right(ToolInvokeResult(Some(IntoSchema[String].toTyped(text))))
+  private def ok(text: String): Either[ToolRpcFailure, Option[SchemaValue]] =
+    Right(Some(SchemaValue.StringValue(text)))
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolClientRuntimeSpec")(
@@ -132,10 +132,7 @@ object ToolClientRuntimeSpec extends ZIOSpecDefault {
             ToolClientRuntime.complete(
               ToolClientRuntime
                 .run[GitError](transport, List("status"), input, None, gitErrorSchema.fromErrorValue(_))
-            )(r =>
-              ToolClientRuntime
-                .decodeValueResult(r, implicitly[FromSchema[String]], implicitly[IntoSchema[String]].graph)
-            )
+            )(ToolClientRuntime.decodeValueResult(_, implicitly[FromSchema[String]]))
           )
           .map { result =>
             val record = transport.lastInput.map(_.value)
@@ -201,10 +198,7 @@ object ToolClientRuntimeSpec extends ZIOSpecDefault {
           .fromFuture(_ =>
             ToolClientRuntime.complete(
               ToolClientRuntime.runInfallible(transport, List("remote", "add"), input, None)
-            )(r =>
-              ToolClientRuntime
-                .decodeValueResult(r, implicitly[FromSchema[String]], implicitly[IntoSchema[String]].graph)
-            )
+            )(ToolClientRuntime.decodeValueResult(_, implicitly[FromSchema[String]]))
           )
           .map { result =>
             val record = transport.lastInput.map(_.value)
@@ -223,6 +217,18 @@ object ToolClientRuntimeSpec extends ZIOSpecDefault {
               )
             )
           }
+      },
+      test("a missing, unexpected or undecodable result is a protocol error") {
+        def isProtocolError(result: Either[ToolError[Nothing], Any]) =
+          result.left.toOption.exists { case ToolError.Rpc(RpcError.Protocol(_)) => true; case _ => false }
+        assertTrue(
+          isProtocolError(ToolClientRuntime.decodeValueResult(None, implicitly[FromSchema[String]])),
+          isProtocolError(
+            ToolClientRuntime.decodeValueResult(Some(SchemaValue.S32Value(1)), implicitly[FromSchema[String]])
+          ),
+          isProtocolError(ToolClientRuntime.decodeUnitResult(Some(SchemaValue.StringValue("extra")))),
+          ToolClientRuntime.decodeUnitResult(None) == Right(())
+        )
       },
       test("remote custom errors decode into the declared error type") {
         val payload   = gitErrorSchema.toErrorValue(GitError.Bad("nope")).toOption.get

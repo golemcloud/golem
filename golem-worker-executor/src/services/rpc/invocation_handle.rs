@@ -48,7 +48,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         let key = invocation_id.id();
         let resolved_target = ResolvedTarget::existing(target.clone());
@@ -75,7 +75,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                     caller,
                     ancestors,
                     operation,
-                    known_contract,
+                    known_contracts,
                 )
                 .await;
                 answer_after_deletion(&worker, result).await
@@ -205,7 +205,7 @@ async fn answer<Ctx: WorkerCtx>(
     caller: &Caller,
     ancestors: &golem_common::base_model::InvocationAncestors,
     operation: InvocationHandleOperation,
-    known_contract: Option<[u8; 32]>,
+    known_contracts: &[[u8; 32]],
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
         None => not_found_result(),
@@ -214,7 +214,7 @@ async fn answer<Ctx: WorkerCtx>(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
             InvocationHandleOperation::Await => {
-                awaited(worker, target, key, ancestors, known_contract).await?
+                awaited(worker, target, key, ancestors, known_contracts).await?
             }
             InvocationHandleOperation::Cancel => cancelled(worker, key, caller).await?,
             InvocationHandleOperation::RegisterWaiter => {
@@ -231,13 +231,13 @@ async fn answer<Ctx: WorkerCtx>(
 /// Waits for the invocation's result, or for the refusal of a wait that would never end; see
 /// [`Worker::observe_invocation_result`].
 ///
-/// The answer holds the contract of a tool result unless its digest is `known_contract`.
+/// The answer holds the contract of a tool result unless its digest is in `known_contracts`.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
     ancestors: &golem_common::base_model::InvocationAncestors,
-    known_contract: Option<[u8; 32]>,
+    known_contracts: &[[u8; 32]],
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
     let base = InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
@@ -255,7 +255,7 @@ async fn awaited<Ctx: WorkerCtx>(
                 .component_id
                 .and(output.component_revision);
             invocation_output(base, output)?
-                .into_handle_result(known_contract)
+                .into_handle_result(known_contracts)
                 .await?
         }
         Ok(ObservedInvocationResult::Session {
@@ -264,7 +264,7 @@ async fn awaited<Ctx: WorkerCtx>(
             target,
         }) => {
             session_output(base, value, component_revision, target)?
-                .into_handle_result(known_contract)
+                .into_handle_result(known_contracts)
                 .await?
         }
     })
@@ -287,7 +287,7 @@ enum AwaitedOutcome {
 impl AwaitedTerminal {
     async fn into_handle_result(
         self,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
         let output = |result| {
             invocation_handle_success::Result::Output(InvocationSessionResult {
@@ -309,7 +309,7 @@ impl AwaitedTerminal {
             AwaitedOutcome::Tool(Ok(success)) => {
                 invocation_handle_success::Result::ToolSuccess(HandleToolSuccess {
                     value: match success.result {
-                        Some(typed) => Some(tool_value(*typed, known_contract).await?),
+                        Some(typed) => Some(tool_value(*typed, known_contracts).await?),
                         None => None,
                     },
                     invocation: Some(self.invocation),
@@ -319,10 +319,10 @@ impl AwaitedTerminal {
     }
 }
 
-/// The value of a tool result, with its contract unless the awaiting code holds it.
+/// The value of a tool result, with its contract unless the awaiting owner holds it.
 async fn tool_value(
     typed: golem_common::schema::TypedSchemaValue,
-    known_contract: Option<[u8; 32]>,
+    known_contracts: &[[u8; 32]],
 ) -> Result<HandleToolValue, WorkerExecutorError> {
     let (schema, value) = typed.into_parts();
     let contract = EncodedContract::encode(Arc::new(ToolResultContract {
@@ -334,7 +334,7 @@ async fn tool_value(
     Ok(HandleToolValue {
         value: Some(value.try_into().map_err(WorkerExecutorError::runtime)?),
         contract_digest: digest.to_vec(),
-        contract: (known_contract != Some(digest)).then(|| contract.into_bytes()),
+        contract: (!known_contracts.contains(&digest)).then(|| contract.into_bytes()),
     })
 }
 
@@ -560,9 +560,9 @@ mod tests {
         .encode()
         .unwrap();
         for (known, sent) in [
-            (None, Some(bytes.clone())),
-            (Some([7; 32]), Some(bytes)),
-            (Some(digest), None),
+            (vec![], Some(bytes.clone())),
+            (vec![[7; 32]], Some(bytes)),
+            (vec![[7; 32], digest], None),
         ] {
             let terminal = AwaitedTerminal {
                 invocation: base(),
@@ -574,7 +574,7 @@ mod tests {
                 })),
             };
             let invocation_handle_success::Result::ToolSuccess(success) =
-                terminal.into_handle_result(known).await.unwrap()
+                terminal.into_handle_result(&known).await.unwrap()
             else {
                 panic!("a tool success is not an output");
             };
@@ -596,7 +596,7 @@ mod tests {
             outcome: AwaitedOutcome::Tool(Ok(SerializableToolInvocationResult { result: None })),
         };
         let invocation_handle_success::Result::ToolSuccess(success) =
-            terminal.into_handle_result(None).await.unwrap()
+            terminal.into_handle_result(&[]).await.unwrap()
         else {
             panic!("a tool success is not an output");
         };

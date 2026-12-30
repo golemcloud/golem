@@ -408,7 +408,7 @@ impl RpcDecorator for ToolHandleTerminal {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -420,7 +420,7 @@ impl RpcDecorator for ToolHandleTerminal {
         };
         use golem_common::model::oplog::ToolResultContract;
         let mut result = inner
-            .invocation_handle(id, caller, ancestors, operation, auth, known_contract)
+            .invocation_handle(id, caller, ancestors, operation, auth, known_contracts)
             .await?;
         if operation == InvocationHandleOperation::Await
             && self.target.lock().unwrap().as_ref() == Some(id)

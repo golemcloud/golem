@@ -150,7 +150,7 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostToolResultDecoder, HostWasmRpc, Invocation, ToolResultDecoder, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
@@ -6023,19 +6023,6 @@ impl HostInvocation for TestWorkerCtx {
     }
 }
 
-impl HostToolResultDecoder for TestWorkerCtx {
-    async fn new(
-        &mut self,
-        schema: Option<golem_schema::schema::wit::wire::SchemaGraph>,
-    ) -> anyhow::Result<Resource<ToolResultDecoder>> {
-        HostToolResultDecoder::new(&mut self.durable_ctx, schema).await
-    }
-
-    async fn drop(&mut self, rep: Resource<ToolResultDecoder>) -> anyhow::Result<()> {
-        HostToolResultDecoder::drop(&mut self.durable_ctx, rep).await
-    }
-}
-
 impl InvocationContextManagement for TestWorkerCtx {
     fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
         self.durable_ctx.remove_span(span_id)
@@ -10893,7 +10880,7 @@ impl RpcDecorator for ObservedAwaits {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -10904,7 +10891,7 @@ impl RpcDecorator for ObservedAwaits {
             ancestors,
             operation,
             auth,
-            known_contract,
+            known_contracts,
         );
         if operation
             == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await
@@ -11817,7 +11804,7 @@ impl RpcDecorator for WakeRecording {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -11835,7 +11822,7 @@ impl RpcDecorator for WakeRecording {
                 ancestors,
                 operation,
                 auth,
-                known_contract,
+                known_contracts,
             )
             .await
     }
@@ -12002,7 +11989,7 @@ impl Rpc for HeldCancelRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -12021,7 +12008,7 @@ impl Rpc for HeldCancelRpc {
                 ancestors,
                 operation,
                 auth,
-                known_contract,
+                known_contracts,
             )
             .await
     }

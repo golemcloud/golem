@@ -454,7 +454,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         if !matches!(auth, AuthCtx::System | AuthCtx::Agent(_)) {
             return Err(WorkerExecutorError::invalid_request(
@@ -482,7 +482,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     ancestors,
                     operation,
                     auth,
-                    known_contract,
+                    known_contracts,
                 )
                 .await
         } else {
@@ -493,7 +493,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 ancestors,
                 operation,
                 auth,
-                known_contract,
+                known_contracts,
             )
             .await
         };

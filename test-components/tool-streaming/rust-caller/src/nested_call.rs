@@ -1,16 +1,18 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{InputStream, spawn_local};
 use golem_rust::golem_agentic::golem::tool::host::{
-    self as host, InvocationResult, ToolOutput, ToolRpc, ToolStdin,
+    self as host, ToolOutput, ToolRpc, ToolStdin,
 };
-use golem_rust::schema::wit::wire::{RpcError, TypedSchemaValue};
+use golem_rust::schema::wit::wire::{RpcError, SchemaValueTree, TypedSchemaValue};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-type Terminal = Result<Rc<InvocationResult>, Rc<RpcError>>;
-type CallTask = wit_bindgen::JoinHandle<Result<InvocationResult, RpcError>>;
+/// The value of a tool result, or `None` when the command declares no result.
+pub(super) type ToolValue = Option<SchemaValueTree>;
+type Terminal = Result<Rc<ToolValue>, Rc<RpcError>>;
+type CallTask = wit_bindgen::JoinHandle<Result<ToolValue, RpcError>>;
 
 #[derive(Default)]
 struct State {

@@ -1,4 +1,5 @@
 import type * as Common from "golem:tool/common@0.1.0"
+import type * as Core from "golem:core/types@2.0.0"
 import { describe, expect, it, vi } from "vitest"
 import { Deferred, Effect, Exit, Fiber, Schema, SchemaGetter } from "effect"
 import * as ToolSchema from "../src/Schema.js"
@@ -48,16 +49,11 @@ describe("tool client rejected payload ownership", () => {
           start: () =>
             Effect.succeed({
               result: Effect.succeed({
-                result: {
-                  graph: Effect.runSync(compile(schema)).schemaGraph,
-                  value: {
-                    root: 2,
-                    valueNodes: [
-                      ...endpoints.map((val) => ({ tag: "stream-value" as const, val })),
-                      { tag: "record-value", val: [0, 1] },
-                    ],
-                  },
-                },
+                root: 2,
+                valueNodes: [
+                  ...endpoints.map((val) => ({ tag: "stream-value" as const, val })),
+                  { tag: "record-value", val: [0, 1] },
+                ],
               }),
               stdout: (async function* () {})(),
               cancel: Effect.void,
@@ -105,7 +101,7 @@ describe("tool client rejected payload ownership", () => {
           transport: {
             start: () =>
               Effect.succeed({
-                result: Effect.succeed({ result: payload }),
+                result: Effect.succeed(payload.value),
                 stdout: (async function* () {})(),
                 cancel: Effect.void,
                 detach: Effect.void,
@@ -176,7 +172,7 @@ describe("tool client rejected payload ownership", () => {
               start: () =>
                 Effect.succeed({
                   result: Effect.suspend(
-                    (): Effect.Effect<{ result: Common.TypedSchemaValue }, unknown> =>
+                    (): Effect.Effect<Core.SchemaValueTree, unknown> =>
                       mode.startsWith("custom") || mode.startsWith("unknown")
                         ? Effect.fail({
                             tag: "custom-error",
@@ -185,7 +181,7 @@ describe("tool client rejected payload ownership", () => {
                               payload,
                             },
                           })
-                        : Effect.succeed({ result: payload }),
+                        : Effect.succeed(payload.value),
                   ).pipe(Effect.onExit(() => Deferred.succeed(arrived, undefined))),
                   stderr: (async function* () {})(),
                   cancel: Effect.void,
@@ -289,7 +285,7 @@ describe("tool client rejected payload ownership", () => {
               Effect.succeed({
                 result: declared
                   ? Effect.fail({ tag: "custom-error", val: { name: "rejected", payload } })
-                  : Effect.succeed({ result: payload }),
+                  : Effect.succeed(payload.value),
                 cancel: Effect.void,
                 detach: Effect.void,
               }),
@@ -302,7 +298,7 @@ describe("tool client rejected payload ownership", () => {
     },
   )
 
-  it.each(["graph", "unit", "malformed", "attachments"])(
+  it.each(["graph", "unit", "malformed"])(
     "discards resources on pre-decode rejection: %s",
     async (mode) => {
       const dispose = vi.fn(() => {
@@ -337,10 +333,7 @@ describe("tool client rejected payload ownership", () => {
               result:
                 mode === "graph"
                   ? Effect.fail({ tag: "custom-error", val: { name: "rejected", payload } })
-                  : Effect.succeed({
-                      result: payload,
-                      ...(mode === "attachments" ? { stdout: (async function* () {})() } : {}),
-                    }),
+                  : Effect.succeed(payload.value),
               cancel: Effect.void,
               detach: Effect.void,
             }),
@@ -373,7 +366,7 @@ describe("tool client rejected payload ownership", () => {
         transport: {
           start: () =>
             Effect.succeed({
-              result: Effect.succeed({ result: payload }),
+              result: Effect.succeed(payload.value),
               cancel: Effect.void,
               detach: Effect.void,
             }),
@@ -407,7 +400,7 @@ describe("tool client rejected payload ownership", () => {
             Effect.succeed({
               result:
                 mode === "result"
-                  ? Effect.succeed({ result: payload })
+                  ? Effect.succeed(payload.value)
                   : Effect.fail({
                       tag: "custom-error",
                       val: { name: mode === "unknown" ? "future" : "rejected", payload },
@@ -444,7 +437,7 @@ describe("tool client rejected payload ownership", () => {
           transport: {
             start: () =>
               Effect.succeed({
-                result: Effect.succeed({ result: payload }),
+                result: Effect.succeed(payload.value),
                 cancel: Effect.void,
                 detach: Effect.void,
               }),
@@ -483,7 +476,7 @@ describe("tool client rejected payload ownership", () => {
             transport: {
               start: () =>
                 Effect.succeed({
-                  result: Effect.succeed({ result: payload }),
+                  result: Effect.succeed(payload.value),
                   cancel: Effect.void,
                   detach: Effect.void,
                 }),

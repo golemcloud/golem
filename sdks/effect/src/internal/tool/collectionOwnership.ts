@@ -1,4 +1,4 @@
-import type * as Common from "golem:tool/common@0.1.0"
+import type * as Core from "golem:core/types@2.0.0"
 import { Context } from "effect"
 
 // Keep adoption rollback tied to the wire tree, not to its mutable nodes. A
@@ -20,7 +20,7 @@ export const restoreCapabilityAdoption = (tree: object): void => {
 export class CollectionOwnership extends Context.Service<
   CollectionOwnership,
   {
-    readonly retain: (payload: Common.TypedSchemaValue | undefined) => void
+    readonly retain: (value: Core.SchemaValueTree | undefined) => void
     readonly retainDiscard: (discard: () => Promise<void>) => void
   }
 >()("effect-golem/internal/CollectionOwnership") {}

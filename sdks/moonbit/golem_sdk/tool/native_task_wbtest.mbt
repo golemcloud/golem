@@ -49,8 +49,7 @@ test "a cancelled result waiter leaves the native operation and sibling waiter r
       assert_eq(tool_client_host_count(9), 0)
     })
     match invocation.get() {
-      Ok(result) =>
-        @schema.WireReader::new(result.result.unwrap().value).abort()
+      Ok(result) => @schema.WireReader::new(result.unwrap()).abort()
       Err(_) => fail("waiter cancellation changed the native result")
     }
     invocation.drop()
@@ -83,7 +82,7 @@ test "cancelled nested tool input releases unstarted sibling producers" {
     @async-core.with_task_group(group => {
       let call = group.spawn(() => {
         ignore(signal.complete(()))
-        let result : Result[InvocationResult, ToolError[NoToolError]] = invoke_and_await(
+        let result : Result[@model.SchemaValue?, ToolError[NoToolError]] = invoke_and_await(
           @toolHost.ToolRpc::ToolRpc(151),
           [],
           input,

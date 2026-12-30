@@ -103,13 +103,6 @@ declare module 'golem:agent/host@2.0.0' {
      */
     schedule(scheduledTime: Datetime, methodName: string, input: SchemaValueTree): Promise<Invocation>;
   }
-  export class ToolResultDecoder {
-    /**
-     * `none` expects a command that declares no result, which differs from a command that
-     * declares an empty result.
-     */
-    constructor(schema: SchemaGraph | undefined);
-  }
   export class Invocation {
     /**
      * Rebuilds the handle of the invocation with the given ID. Makes no remote call.
@@ -128,20 +121,14 @@ declare module 'golem:agent/host@2.0.0' {
     /**
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
      * An agent result is `none` for a `unit` output and `some(value)` for a `single`
-     * output. A tool result retains its schema and any declared error payload.
+     * output. A tool result is `none` for a command that declares no result. The host does not
+     * compare the declared result with the one that the caller expects. A declared tool error
+     * keeps the schema of its payload.
      * Fails with `cancelled` when the invocation was withdrawn before it started, or ended
      * early because a cancel request reached it.
      * @throws RpcError
      */
     await_(): Promise<InvocationOutput>;
-    /**
-     * Awaits the result of a tool invocation like `await`, and returns its value without its
-     * schema. Fails with `protocol-error` when the tool declares another result than `decoder`
-     * expects, or when the invocation is not a tool invocation. An error of the tool or of the
-     * call is returned whatever `decoder` expects.
-     * @throws RpcError
-     */
-    awaitTool(decoder: ToolResultDecoder): Promise<SchemaValueTree | undefined>;
     /**
      * Withdraws the invocation if it has not started yet, and returns `true`. When it has
      * started, records a cancel request, which the invocation's code observes through

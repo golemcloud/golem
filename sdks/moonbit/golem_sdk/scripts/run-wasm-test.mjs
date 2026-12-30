@@ -451,8 +451,6 @@ const resourceDrops = {
   "accepted-tool-call": 0,
   "invocation-rebuild": 0,
   "invocation-drop": 0,
-  "tool-result-decoder": 0,
-  "tool-result-decoder-drop": 0,
   "tool-rpc-drop": 0,
   "tool-output-readable": 0,
   "tool-output-cancel-read": 0,
@@ -603,27 +601,12 @@ const importObject = {
         memory.setInt32(ret + 40, toolReplyNode, true)
         memory.setInt32(ret + 44, 1, true)
       } else {
-        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(None)
-      }
-      return 2
-    },
-    "[constructor]tool-result-decoder"() {
-      return 8000 + ++resourceDrops["tool-result-decoder"]
-    },
-    "[resource-drop]tool-result-decoder"() { resourceDrops["tool-result-decoder-drop"]++ },
-    "[async-lower][method]invocation.await-tool"(_handle, decoder, ret) {
-      if (decoder <= 8000) throw new Error("unknown tool result decoder")
-      const memory = new DataView(instance.exports.memory.buffer)
-      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
-      if (acceptedToolCancelled) {
-        memory.setUint8(ret, 1)
-        memory.setUint8(ret + 4, 7)
-        permissionHostWriteString(memory, ret + 8, "invocation was cancelled")
-      } else if (toolHostMode === 16) {
-        // Some(schema-value-tree) with the value node of `tool-host-reply`.
-        memory.setUint8(ret + 4, 1)
-        memory.setInt32(ret + 8, toolReplyNode, true)
-        memory.setInt32(ret + 12, 1, true)
+        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool
+        if (toolHostMode === 16) {
+          memory.setUint8(ret + 8, 1) // Some(schema-value-tree)
+          memory.setInt32(ret + 12, toolReplyNode, true)
+          memory.setInt32(ret + 16, 1, true)
+        }
       }
       return 2
     },
@@ -810,10 +793,6 @@ const importObject = {
           return resourceDrops["invocation-drop"]
         case 14:
           return resourceDrops["tool-rpc-drop"]
-        case 15:
-          return resourceDrops["tool-result-decoder"]
-        case 16:
-          return resourceDrops["tool-result-decoder-drop"]
         default:
           throw new Error(`unknown resource kind requested by test: ${kind}`)
       }
@@ -1121,22 +1100,22 @@ for (const imported of WebAssembly.Module.imports(module)) {
         case "[async-lower][method]tool-rpc.invoke-and-await": {
           resourceDrops["native-tool-call"]++
           const resultPtr = args[1]
-          new Uint8Array(instance.exports.memory.buffer, resultPtr, 56).fill(0)
+          new Uint8Array(instance.exports.memory.buffer, resultPtr, 52).fill(0)
           if (toolHostMode >= 4 && toolHostMode <= 7) {
             const custom = toolHostMode === 5 || toolHostMode === 7
-            const payload = custom ? resultPtr + 20 : resultPtr + 8
+            const value = custom ? resultPtr + 40 : resultPtr + 8
             if (custom) {
               memory.setUint8(resultPtr, 1)
               memory.setUint8(resultPtr + 4, 5)
               memory.setUint8(resultPtr + 8, 5)
               memory.setInt32(resultPtr + 12, toolReplyEmpty[2], true)
+              memory.setInt32(resultPtr + 20, toolReplyEmpty[0], true)
+              memory.setInt32(resultPtr + 28, toolReplyEmpty[1], true)
             } else {
               memory.setUint8(resultPtr + 4, 1)
             }
-            memory.setInt32(payload, toolReplyEmpty[0], true)
-            memory.setInt32(payload + 8, toolReplyEmpty[1], true)
-            memory.setInt32(payload + 20, toolReplyNode, true)
-            memory.setInt32(payload + 24, 1, true)
+            memory.setInt32(value, toolReplyNode, true)
+            memory.setInt32(value + 4, 1, true)
             if (toolHostMode <= 5) {
               toolPendingGet = true
               return (901 << 4) | 1
@@ -1155,8 +1134,6 @@ for (const imported of WebAssembly.Module.imports(module)) {
           } else {
             memory.setUint8(resultPtr, 0)
             memory.setUint8(resultPtr + 4, 0)
-            memory.setUint8(resultPtr + 40, 0)
-            memory.setUint8(resultPtr + 48, 0)
           }
           resourceDrops["native-tool-terminal"]++
           return 2

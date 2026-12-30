@@ -40,23 +40,8 @@ func HostInvocationOps(raw *host.Invocation) InvocationOps {
 		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 			return h.raw.Await()
 		},
-		AwaitTool: func(d *ToolResultDecoder) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.RpcError] {
-			// The cleanup drops the decoder, which must outlive this await.
-			defer runtime.KeepAlive(d)
-			return h.raw.AwaitTool(d.host())
-		},
 		Cancel: func() witTypes.Result[bool, types.RpcError] { return h.raw.Cancel() },
 	}
-}
-
-// host is the host's decoder, which it drops when d is collected.
-func (d *ToolResultDecoder) host() *host.ToolResultDecoder {
-	d.once.Do(func() {
-		raw := host.MakeToolResultDecoder(d.Expected())
-		runtime.AddCleanup(d, func(r *host.ToolResultDecoder) { r.Drop() }, raw)
-		d.resource = raw
-	})
-	return d.resource.(*host.ToolResultDecoder)
 }
 
 // GetInvocationOps are the operations of the invocation with the ID. Building

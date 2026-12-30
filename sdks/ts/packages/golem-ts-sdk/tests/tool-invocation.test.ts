@@ -2,16 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { ToolRpc, createOutput, createStdin } from 'golem:tool/host@0.1.0';
 import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
-import type { InvocationOwner } from 'golem:core/types@2.0.0';
+import type { InvocationOutput, InvocationOwner } from 'golem:core/types@2.0.0';
 import { toolDefinition, getExtendedToolDefinition } from '../src/tool';
-import { ToolType } from '../src/toolReflection';
+import { DynamicToolClient, ToolType } from '../src/toolReflection';
 import { encodeTool } from '../src/internal/tool';
 import { s } from '../src/schema/markers';
 import { client } from '../src/toolClient';
 import { InvocationId } from '../src/invocationId';
 import { mapInvocation } from '../src/bridge/agent';
 import { createToolClientRuntime, createToolClientTransport } from '../src/bridge/tool';
-import { typedSchemaValueToWit, t, v } from '../src/internal/schema-model';
+import { schemaValueToWit, typedSchemaValueToWit, t, v } from '../src/internal/schema-model';
 import { currentImportSignal, takeDroppedImports } from './mocks/importAbort';
 
 const empty = () =>
@@ -27,7 +27,7 @@ describe('tool invocation handles and native calls', () => {
       takeDroppedImports();
       const raw = {
         id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-        awaitTool: vi.fn(() => new Promise<never>(() => {})),
+        await_: vi.fn(() => new Promise<never>(() => {})),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
       };
@@ -40,7 +40,7 @@ describe('tool invocation handles and native calls', () => {
       const rejected = expect(handle.awaitResult({ signal: controller.signal })).rejects.toBe(
         reason,
       );
-      await vi.waitFor(() => expect(raw.awaitTool).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(raw.await_).toHaveBeenCalledOnce());
       handle[Symbol.dispose]();
       expect(raw[Symbol.dispose]).not.toHaveBeenCalled();
       controller.abort(reason);
@@ -56,7 +56,7 @@ describe('tool invocation handles and native calls', () => {
     const error = { tag: 'denied', val: 'remote denial' };
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      awaitTool: () => {
+      await_: () => {
         const terminal = Promise.reject(error);
         queueMicrotask(() => queueMicrotask(() => controller.abort(new Error('too late'))));
         return terminal;
@@ -87,7 +87,7 @@ describe('tool invocation handles and native calls', () => {
     const error = { tag, val: 'terminal details' };
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      awaitTool: async () => {
+      await_: async () => {
         throw error;
       },
       [Symbol.dispose]: vi.fn(),
@@ -144,13 +144,13 @@ describe('tool invocation handles and native calls', () => {
     if (failure === 'malformedError') payload.graph = text('').graph;
     const invocation = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      awaitTool: async () => {
+      await_: async () => {
         if (failure === 'malformedError')
           throw {
             tag: 'remote-tool-error',
             val: { tag: 'custom-error', val: { name: 'failed', payload } },
           };
-        return payload.value;
+        return { tag: 'tool', val: payload.value };
       },
       [Symbol.dispose]: vi.fn(),
     };
@@ -235,15 +235,10 @@ describe('tool invocation handles and native calls', () => {
     });
     const input = { graph: { defs: new Map(), root: t.record([]) }, value: v.record([]) };
     await expect(
-      runtime.accept!([], input, undefined, undefined, undefined, () => undefined, onError),
+      runtime.accept!([], input, undefined, undefined, () => undefined, onError),
     ).rejects.toBe(mapped);
     expect(() =>
-      runtime.getInvocation!(
-        new InvocationId({ tool: 'probe' }, uuid),
-        undefined,
-        () => undefined,
-        onError,
-      ),
+      runtime.getInvocation!(new InvocationId({ tool: 'probe' }, uuid), () => undefined, onError),
     ).toThrow(mapped);
     expect(onError).toHaveBeenNthCalledWith(1, denied);
     expect(onError).toHaveBeenNthCalledWith(2, denied);
@@ -256,7 +251,7 @@ describe('tool invocation handles and native calls', () => {
     const raw = {
       id: () => ({ owner, id: uuid }),
       status: vi.fn(async () => 'completed' as const),
-      awaitTool: vi.fn(async (_decoder: { readonly schema: unknown }) => text('done').value),
+      await_: async () => ({ tag: 'tool', val: text('done').value }),
       cancel: vi.fn(async () => false),
       [Symbol.dispose]: vi.fn(),
     };
@@ -279,18 +274,74 @@ describe('tool invocation handles and native calls', () => {
     expect(schedule).toHaveBeenCalledWith(at, [], expect.anything());
     await expect(method.getInvocation(parsed).awaitResult()).resolves.toBe('done');
     expect(HostInvocation.get).toHaveBeenCalledWith({ owner, id: uuid });
-    const decoders = raw.awaitTool.mock.calls.map(([decoder]) => decoder);
-    expect(decoders).toHaveLength(3);
-    expect(new Set(decoders).size).toBe(1);
-    expect(decoders[0].schema).toEqual(text('').graph);
     handle[Symbol.dispose]();
     expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+  });
+
+  const accepted = (output: InvocationOutput) => ({
+    trigger: async () => ({
+      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+      await_: async () => output,
+    }),
+    invokeAndAwait: async () => output.val,
+  });
+
+  it.each<{ failure: string; returns: z.ZodType; output: InvocationOutput }>([
+    { failure: 'missing', returns: z.string(), output: { tag: 'tool', val: undefined } },
+    { failure: 'unexpected', returns: z.void(), output: { tag: 'tool', val: text('x').value } },
+    { failure: 'agent', returns: z.string(), output: { tag: 'agent', val: text('x').value } },
+  ])('reports a $failure result as a protocol error', async ({ returns, output }) => {
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return accepted(output) as never;
+    });
+    const method = client(toolDefinition('probe').body((body) => body.returns(returns))).probe;
+    await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
+      cause: { tag: 'rpc', error: { tag: 'protocol-error' } },
+    });
+  });
+
+  it.each([
+    { name: 'fitting', value: v.string('done'), message: undefined },
+    { name: 'mistyped', value: v.bool(true), message: 'returned an invalid output' },
+    { name: 'missing', value: undefined, message: 'returned no value' },
+  ])('checks a $name reflected value against the discovered output', async ({ value, message }) => {
+    const output = { tag: 'tool' as const, val: value && schemaValueToWit(value) };
+    vi.mocked(ToolRpc.create).mockReturnValue(accepted(output) as never);
+    const command = new ToolType({
+      lookupName: 'probe',
+      definition: encodeTool(
+        getExtendedToolDefinition(toolDefinition('probe').body((body) => body.returns(z.string()))),
+      ),
+      implementedBy: { uuid },
+    }).client.command([]);
+    for (const result of [
+      command.invokeValue(v.record([])),
+      command.triggerValue(v.record([])).then((handle) => handle.awaitResult()),
+    ]) {
+      if (message === undefined) await expect(result).resolves.toEqual(value);
+      else
+        await expect(result).rejects.toMatchObject({
+          name: 'ToolRemoteOutputError',
+          message: expect.stringContaining(message),
+        });
+    }
+  });
+
+  it('returns the bare value from a dynamic client', async () => {
+    vi.mocked(ToolRpc.create).mockReturnValue(
+      accepted({ tag: 'tool', val: text('done').value }) as never,
+    );
+    const dynamic = new DynamicToolClient('probe');
+    const input = { graph: { defs: new Map(), root: t.record([]) }, value: v.record([]) };
+    await expect(dynamic.invoke([], input)).resolves.toEqual(v.string('done'));
+    const handle = await dynamic.trigger([], input);
+    await expect(handle.awaitResult()).resolves.toEqual(v.string('done'));
   });
 
   it('decodes the command-specific declared error from an accepted terminal', async () => {
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      awaitTool: async () => {
+      await_: async () => {
         throw {
           tag: 'remote-tool-error',
           val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
@@ -332,7 +383,7 @@ describe('tool invocation handles and native calls', () => {
     });
     expect(takeDroppedImports()).toBe(1);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return { invokeAndAwait: async () => ({}) } as never;
+      return { invokeAndAwait: async () => undefined } as never;
     });
     const completed = createToolClientTransport('probe').start(
       [],

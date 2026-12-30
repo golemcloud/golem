@@ -266,13 +266,13 @@ final class ScalaToolReflectionCallerImpl(name: String) extends ScalaToolReflect
           dynamic <- new DynamicToolClient("scala-reflection-test").invoke(command.path, dynamicInput)
         } yield {
           val decodedDynamic = dynamic.left.map(_.toString).flatMap { raw =>
-            (command.result, raw.result) match {
+            (command.result, raw) match {
               case (Some(schema), Some(output)) =>
                 schema
-                  .validateValue(output.value)
+                  .validateValue(output)
                   .left
                   .map(_.map(_.message).mkString("; "))
-                  .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
+                  .flatMap(_ => schema.unpackJson(output).left.map(_.message))
               case _ => Left("missing or unexpected tool result")
             }
           }

@@ -447,7 +447,8 @@ async fn search() -> Result<Vec<String>, Box<dyn std::error::Error>> {
 for an unnamed reusable definition. Both are fallible. They validate the local
 typed schema before transport creation and invocation but intentionally do not
 discover the remote function. Use `DynamicToolClient` only for already packed
-`TypedSchemaValue` inputs and explicit command paths.
+`TypedSchemaValue` inputs and explicit command paths. Its results are bare
+`SchemaValue`s; a discovered command supplies the schema that interprets them.
 
 ## Durable and Ephemeral Lifecycles
 

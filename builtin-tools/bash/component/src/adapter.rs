@@ -10,7 +10,6 @@ use bash_shell::session::Session;
 use golem_rust::bindings::golem::tool::streams::{
     ByteStreamCloseCause, ByteStreamFailure, StreamWriteError,
 };
-use golem_schema::TypedSchemaValue;
 use golem_schema::tool::{
     Tool,
     process::{
@@ -18,6 +17,7 @@ use golem_schema::tool::{
         render_custom_error, render_result,
     },
 };
+use golem_schema::{SchemaGraph, TypedSchemaValue};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
@@ -77,6 +77,7 @@ impl Catalog {
                 stdin,
                 stdout,
                 stderr,
+                result,
                 result_is_status,
                 errors,
             } => Ok(Invocation {
@@ -86,6 +87,7 @@ impl Catalog {
                 stdin,
                 stdout,
                 stderr,
+                result,
                 result_is_status,
                 errors,
             }),
@@ -114,6 +116,7 @@ struct Invocation {
     stdin: bool,
     stdout: bool,
     stderr: bool,
+    result: Option<SchemaGraph>,
     result_is_status: bool,
     errors: BTreeMap<String, u8>,
 }
@@ -253,17 +256,17 @@ fn apply_result(
     output: &mut CommandOutput,
     stdout: bool,
     result_is_status: bool,
-    wire: Option<golem_rust::schema::wit::wire::TypedSchemaValue>,
+    declared: Option<&SchemaGraph>,
+    wire: Option<golem_rust::schema::wit::wire::SchemaValueTree>,
 ) {
     if stdout && !result_is_status {
         return;
     }
     let result = wire
-        .as_ref()
-        .map(golem_rust::decode_typed_schema_value)
+        .map(golem_rust::decode_schema_value)
         .transpose()
         .map_err(|error| format!("result: {error:?}"))
-        .and_then(|typed| render_result(stdout, result_is_status, typed.as_ref()));
+        .and_then(|value| render_result(stdout, result_is_status, declared, value.as_ref()));
     match result {
         Ok(result) => {
             if output.exit_code == 0 {

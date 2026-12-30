@@ -834,13 +834,13 @@ message InvocationHandleRequest {
   // invocation that has not started is refused when it would wait for an invocation of this
   // call tree.
   golem.worker.InvocationAncestors ancestors = 7;
-  // The 32-byte digest of the tool result contract that the awaiting code holds. The answer to an
-  // await leaves out a contract with this digest. It grants no authority.
-  optional bytes known_contract_digest = 8;
+  // The 32-byte digests of tool result contracts that the oplog of the awaiting owner holds. The
+  // answer to an await leaves out a contract with one of these digests. They grant no authority.
+  repeated bytes known_contract_digests = 8;
 }
 
 // A successful tool result. Its schema is the result contract of the tool, which the answer holds
-// only when the awaiting code does not have it.
+// only when the awaiting owner does not have it.
 message HandleToolSuccess {
   // The execution metadata and the stream mappings of the invocation, without its result.
   golem.worker.InvocationSessionResult invocation = 1;
@@ -852,7 +852,7 @@ message HandleToolValue {
   golem.schema.SchemaValue value = 1;
   // The SHA-256 of the serialized contract.
   bytes contract_digest = 2;
-  // The serialized contract, absent when known_contract_digest is contract_digest.
+  // The serialized contract, absent when known_contract_digests has contract_digest.
   optional bytes contract = 3;
 }
 

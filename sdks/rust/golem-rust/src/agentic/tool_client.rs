@@ -27,18 +27,19 @@ use std::task::{Context, Poll};
 #[cfg(test)]
 use std::task::{Wake, Waker};
 
-use crate::TypedSchemaValue;
 use crate::agentic::AmbientToolRpc;
 use crate::agentic::DirectToolError;
 use crate::agentic::InputStream;
+use crate::agentic::reflection::WireOutput;
 use crate::bindings::golem::tool::host::{
-    self, ToolOutput as HostToolOutput, ToolRpc as HostToolRpc, ToolStdin as HostToolStdin,
+    ToolOutput as HostToolOutput, ToolRpc as HostToolRpc, ToolStdin as HostToolStdin,
 };
 use crate::golem_agentic::golem::tool::host as agentic_host_api;
 use crate::schema::validation::subtyping::is_equivalent_cross_graph;
 use crate::schema::wit::wire::{RpcError as WitRpcError, ToolError as WitToolError};
-use crate::schema::{FromSchema, FromSchemaError, IntoSchema};
+use crate::schema::{FromSchema, FromSchemaError};
 use crate::tool::RawCustomToolError;
+use crate::{SchemaValue, TypedSchemaValue};
 
 /// RPC-level failures reported while invoking a remote tool.
 #[derive(Clone, Debug, PartialEq)]
@@ -602,7 +603,8 @@ impl Error for RemoteToolError {}
 /// Decoded successful result of `tool-rpc.invoke-and-await`.
 #[derive(Clone)]
 pub struct InvocationResult {
-    pub result: Option<TypedSchemaValue>,
+    /// The value without its schema, or `None` for a command that declares no result.
+    pub result: Option<SchemaValue>,
 }
 
 /// Direct wire completion used by generated typed clients.
@@ -677,7 +679,7 @@ pub async fn invoke_and_await_direct_with_error_decoder<E, R: ToolRpcClient>(
         .map_err(|error| {
             decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
         })?;
-    decode_direct_wire_invocation_result(result)
+    Ok(direct_invocation_result(result))
 }
 
 pub async fn invoke_and_await_direct_infallible<R: ToolRpcClient>(
@@ -692,25 +694,10 @@ pub async fn invoke_and_await_direct_infallible<R: ToolRpcClient>(
         .invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
         .await
         .map_err(map_infallible_rpc_error)?;
-    decode_direct_wire_invocation_result(result)
+    Ok(direct_invocation_result(result))
 }
 
-fn decode_direct_wire_invocation_result<E>(
-    result: host::InvocationResult,
-) -> Result<DirectInvocationResult, ToolError<E>> {
-    if result.stdout.is_some() || result.stderr.is_some() {
-        return Err(tool_protocol_error(
-            "tool result unexpectedly contained an embedded output stream",
-        ));
-    }
-    Ok(direct_invocation_result(
-        result.result.map(|result| result.value),
-    ))
-}
-
-fn direct_invocation_result(
-    value: Option<crate::schema::wit::wire::SchemaValueTree>,
-) -> DirectInvocationResult {
+fn direct_invocation_result(value: WireOutput) -> DirectInvocationResult {
     let (root, nodes) = match value {
         Some(value) => (Some(value.root), value.value_nodes),
         None => (None, Vec::new()),
@@ -721,46 +708,9 @@ fn direct_invocation_result(
     }
 }
 
-/// The result that a client expects of one tool command. All handles of the command share it, so
-/// its schema crosses the component boundary once, when a handle first awaits a result.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct ToolResultDecoder(Rc<ToolResultDecoderState>);
-
-struct ToolResultDecoderState {
-    expected: Box<dyn Fn() -> Option<crate::schema::wit::wire::SchemaGraph>>,
-    raw: OnceCell<crate::bindings::golem::agent::host::ToolResultDecoder>,
-}
-
-impl std::fmt::Debug for ToolResultDecoder {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolResultDecoder").finish_non_exhaustive()
-    }
-}
-
-impl ToolResultDecoder {
-    /// `expected` returns the declared result, or `None` for a command that declares none.
-    pub fn new(
-        expected: impl Fn() -> Option<crate::schema::wit::wire::SchemaGraph> + 'static,
-    ) -> Self {
-        Self(Rc::new(ToolResultDecoderState {
-            expected: Box::new(expected),
-            raw: OnceCell::new(),
-        }))
-    }
-
-    pub(crate) fn raw(&self) -> &crate::bindings::golem::agent::host::ToolResultDecoder {
-        self.0.raw.get_or_init(|| {
-            crate::bindings::golem::agent::host::ToolResultDecoder::new(
-                (self.0.expected)().as_ref(),
-            )
-        })
-    }
-}
-
 /// Decodes a structured invocation result and pairs it with its independently
 /// acquired stdout stream.
-pub fn decode_result_with_stdout<T: FromSchema + IntoSchema, E>(
+pub fn decode_result_with_stdout<T: FromSchema, E>(
     result: InvocationResult,
     stdout: InputStream,
 ) -> Result<(T, InputStream), ToolError<E>> {
@@ -769,9 +719,7 @@ pub fn decode_result_with_stdout<T: FromSchema + IntoSchema, E>(
 }
 
 /// Decodes an invocation result declared to carry a value.
-pub fn decode_result_value<T: FromSchema + IntoSchema, E>(
-    result: InvocationResult,
-) -> Result<T, ToolError<E>> {
+pub fn decode_result_value<T: FromSchema, E>(result: InvocationResult) -> Result<T, ToolError<E>> {
     decode_expected_value(result.result)
 }
 
@@ -790,23 +738,8 @@ pub fn decode_result_empty<E>(result: InvocationResult) -> Result<(), ToolError<
     expect_no_value(result.result)
 }
 
-fn decode_expected_value<T: FromSchema + IntoSchema, E>(
-    value: Option<TypedSchemaValue>,
-) -> Result<T, ToolError<E>> {
-    let value = expect_value(value)?;
-    let expected = crate::schema::try_into_schema_graph::<T>()
-        .map_err(|error| protocol_error(error.to_string()))?;
-    if !is_equivalent_cross_graph(
-        value.graph(),
-        &value.graph().root,
-        &expected,
-        &expected.root,
-    ) {
-        return Err(protocol_error(
-            "tool result schema does not match the expected result schema".to_string(),
-        ));
-    }
-    T::from_value(value.value()).map_err(|error| protocol_error(error.to_string()))
+fn decode_expected_value<T: FromSchema, E>(value: Option<SchemaValue>) -> Result<T, ToolError<E>> {
+    T::from_value(&expect_value(value)?).map_err(|error| protocol_error(error.to_string()))
 }
 
 /// Validates a custom error payload against the caller-owned error declaration before decoding it.
@@ -847,7 +780,7 @@ pub fn decode_declared_tool_error<E: super::ToolErrorSchema>(
 }
 
 /// Requires the declared result value to be present in an invocation result.
-pub fn expect_value<E>(value: Option<TypedSchemaValue>) -> Result<TypedSchemaValue, ToolError<E>> {
+pub fn expect_value<E>(value: Option<SchemaValue>) -> Result<SchemaValue, ToolError<E>> {
     value.ok_or_else(|| protocol_error("tool result did not contain a value".to_string()))
 }
 
@@ -858,7 +791,7 @@ pub fn tool_protocol_error<E>(message: impl Into<String>) -> ToolError<E> {
 }
 
 /// Rejects an invocation result that unexpectedly carries a value.
-pub fn expect_no_value<E>(value: Option<TypedSchemaValue>) -> Result<(), ToolError<E>> {
+pub fn expect_no_value<E>(value: Option<SchemaValue>) -> Result<(), ToolError<E>> {
     if value.is_some() {
         return Err(protocol_error(
             "tool result unexpectedly contained a value".to_string(),
@@ -881,7 +814,7 @@ pub trait ToolRpcClient {
         stdin: Option<Self::Stdin>,
         stdout: Option<Self::Stdout>,
         stderr: Option<Self::Stderr>,
-    ) -> Result<host::InvocationResult, WitRpcError> {
+    ) -> Result<WireOutput, WitRpcError> {
         self.invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
             .await
     }
@@ -893,7 +826,7 @@ pub trait ToolRpcClient {
         stdin: Option<Self::Stdin>,
         stdout: Option<Self::Stdout>,
         stderr: Option<Self::Stderr>,
-    ) -> Result<host::InvocationResult, WitRpcError>;
+    ) -> Result<WireOutput, WitRpcError>;
 }
 
 #[doc(hidden)]
@@ -907,7 +840,7 @@ pub trait StartedToolRpcClient {
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<WireOutput, WitRpcError>>>> {
         self.start_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
     }
 
@@ -918,7 +851,7 @@ pub trait StartedToolRpcClient {
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>>;
+    ) -> Pin<Box<dyn Future<Output = Result<WireOutput, WitRpcError>>>>;
 }
 
 impl ToolRpcClient for HostToolRpc {
@@ -933,7 +866,7 @@ impl ToolRpcClient for HostToolRpc {
         stdin: Option<Self::Stdin>,
         stdout: Option<Self::Stdout>,
         stderr: Option<Self::Stderr>,
-    ) -> Result<host::InvocationResult, WitRpcError> {
+    ) -> Result<WireOutput, WitRpcError> {
         self.invoke_and_await(command_path.to_vec(), input, stdin, stdout, stderr)
             .await
     }
@@ -951,7 +884,7 @@ impl ToolRpcClient for AmbientToolRpc {
         stdin: Option<Self::Stdin>,
         stdout: Option<Self::Stdout>,
         stderr: Option<Self::Stderr>,
-    ) -> Result<host::InvocationResult, WitRpcError> {
+    ) -> Result<WireOutput, WitRpcError> {
         self.inner
             .invoke_and_await(command_path.to_vec(), input, stdin, stdout, stderr)
             .await
@@ -970,7 +903,7 @@ impl StartedToolRpcClient for AmbientToolRpc {
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<WireOutput, WitRpcError>>>> {
         self.inner
             .start_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
     }
@@ -988,7 +921,7 @@ impl ToolRpcClient for crate::golem_agentic::golem::tool::host::ToolRpc {
         stdin: Option<Self::Stdin>,
         stdout: Option<Self::Stdout>,
         stderr: Option<Self::Stderr>,
-    ) -> Result<host::InvocationResult, WitRpcError> {
+    ) -> Result<WireOutput, WitRpcError> {
         self.invoke_and_await(command_path.to_vec(), input, stdin, stdout, stderr)
             .await
     }
@@ -1006,7 +939,7 @@ impl StartedToolRpcClient for Rc<crate::golem_agentic::golem::tool::host::ToolRp
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
+    ) -> Pin<Box<dyn Future<Output = Result<WireOutput, WitRpcError>>>> {
         let rpc = Rc::clone(self);
         let command_path = command_path.to_vec();
         Box::pin(async move {
@@ -1025,9 +958,9 @@ fn direct_tool_decoder<T, E>(
         i32,
     ) -> Result<Option<E>, String>
     + 'static,
-) -> impl Fn(super::reflection::ToolWireValue) -> Result<T, ToolError<E>> {
-    move |value| {
-        let value = value.map_err(|error| {
+) -> impl Fn(super::reflection::ToolWireResult) -> Result<T, ToolError<E>> {
+    move |result| {
+        let value = result.map_err(|error| {
             decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
         })?;
         decode(direct_invocation_result(value))
@@ -1040,38 +973,19 @@ pub(crate) fn model_tool_decoder<T, E>(
 ) -> impl Fn(super::reflection::ToolWireResult) -> Result<T, ToolError<E>> {
     move |result| {
         let result = result.map_err(|error| map_rpc_error(error, &decode_error))?;
-        decode(decode_wire_invocation_result(host::InvocationResult {
-            result,
-            stdout: None,
-            stderr: None,
-        })?)
+        decode(decode_wire_invocation_result(result)?)
     }
 }
 
-/// Decodes the value of a result whose schema the host checked against a [`ToolResultDecoder`].
-pub(crate) fn model_tool_value_decoder<T, E>(
-    decode: impl Fn(Option<crate::SchemaValue>) -> Result<T, ToolError<E>> + 'static,
-    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
-) -> impl Fn(super::reflection::ToolWireValue) -> Result<T, ToolError<E>> {
-    move |value| {
-        let value = value
-            .map_err(|error| map_rpc_error(error, &decode_error))?
-            .map(crate::decode_schema_value)
-            .transpose()
-            .map_err(|error| protocol_error(format!("failed to decode tool result: {error}")))?;
-        decode(value)
-    }
-}
-
-/// Starts a top-level tool invocation, or schedules it when `at` is set.
-pub(crate) async fn accept_tool_invocation<E>(
+pub(crate) async fn accept_tool_invocation<T: 'static, E: 'static>(
     rpc: &agentic_host_api::ToolRpc,
     at: Option<crate::ScheduledTime>,
     path: &[String],
     input: &TypedSchemaValue,
     stdin: Option<InputStream>,
-    decode_error: &impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String>,
-) -> Result<crate::bindings::golem::agent::host::Invocation, ToolError<E>> {
+    decode: impl Fn(InvocationResult) -> Result<T, ToolError<E>> + 'static,
+    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
+) -> Result<super::reflection::Invocation<Result<T, ToolError<E>>>, ToolError<E>> {
     let input = crate::encode_typed_schema_value_async(input)
         .await
         .map_err(|error| tool_protocol_error(error.to_string()))?;
@@ -1082,16 +996,17 @@ pub(crate) async fn accept_tool_invocation<E>(
                 .await
         }
     }
-    .map_err(|error| map_rpc_error(error, decode_error))?;
-    // Both bindings import the same `invocation` resource, so its handle moves between them.
-    Ok(unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) })
+    .map_err(|error| map_rpc_error(error, &decode_error))?;
+    let raw =
+        unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
+    super::reflection::Invocation::from_tool(raw, model_tool_decoder(decode, decode_error))
+        .map_err(|error| tool_protocol_error(error.to_string()))
 }
 
 /// Rebuilds a typed tool handle without starting or resolving its target.
 #[doc(hidden)]
 pub fn tool_invocation<T: 'static, E: 'static>(
     id: &super::reflection::OwnedInvocationId,
-    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1101,12 +1016,10 @@ pub fn tool_invocation<T: 'static, E: 'static>(
     ) -> Result<Option<E>, String>
     + 'static,
 ) -> super::reflection::Invocation<Result<T, ToolError<E>>> {
-    super::reflection::Invocation::from_tool_value(
-        super::reflection::raw_invocation(id),
-        decoder,
+    super::reflection::Invocation::tool_from_id(
+        id,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
-    .expect("an owned invocation ID is already validated")
 }
 
 /// Durably accepts a top-level tool invocation using already encoded input.
@@ -1116,7 +1029,6 @@ pub async fn trigger_tool_invocation_direct_input<T: 'static, E: 'static>(
     command_path: &[String],
     input: crate::schema::wit::wire::TypedSchemaValue,
     stdin: Option<InputStream>,
-    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1135,9 +1047,8 @@ pub async fn trigger_tool_invocation_direct_input<T: 'static, E: 'static>(
         })?;
     let raw =
         unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
-    super::reflection::Invocation::from_tool_value(
+    super::reflection::Invocation::from_tool(
         raw,
-        decoder,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
     .map_err(|error| tool_protocol_error(error.to_string()))
@@ -1150,7 +1061,6 @@ pub async fn schedule_tool_invocation_direct_input<T: 'static, E: 'static>(
     at: crate::ScheduledTime,
     command_path: &[String],
     input: crate::schema::wit::wire::TypedSchemaValue,
-    decoder: ToolResultDecoder,
     decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
     recognizes_error: fn(&str) -> bool,
     decode_error: impl Fn(
@@ -1169,9 +1079,8 @@ pub async fn schedule_tool_invocation_direct_input<T: 'static, E: 'static>(
         })?;
     let raw =
         unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
-    super::reflection::Invocation::from_tool_value(
+    super::reflection::Invocation::from_tool(
         raw,
-        decoder,
         direct_tool_decoder(decode, recognizes_error, decode_error),
     )
     .map_err(|error| tool_protocol_error(error.to_string()))
@@ -1472,21 +1381,9 @@ pub struct CollectedToolInvocation<T, E> {
     pub stderr: Result<Option<Vec<u8>>, agentic_host_api::ByteStreamFailure>,
 }
 
-fn decode_wire_invocation_result<E>(
-    result: host::InvocationResult,
-) -> Result<InvocationResult, ToolError<E>> {
-    let host::InvocationResult {
-        result,
-        stdout,
-        stderr,
-    } = result;
-    if stdout.is_some() || stderr.is_some() {
-        return Err(protocol_error(
-            "tool result unexpectedly contained an embedded output stream".to_string(),
-        ));
-    }
+fn decode_wire_invocation_result<E>(result: WireOutput) -> Result<InvocationResult, ToolError<E>> {
     let result = result
-        .map(crate::decode_typed_schema_value_owned)
+        .map(crate::decode_schema_value)
         .transpose()
         .map_err(|error| protocol_error(format!("failed to decode tool result: {error}")))?;
     Ok(InvocationResult { result })
@@ -1644,7 +1541,7 @@ pub async fn start_tool_invocation_direct_input<T: 'static, E: 'static>(
                     .await
                     .map_err(|_| ToolError::Rpc(RpcError::Cancelled))?
                     .map_err(|error| cache_direct_error(error, recognizes_error))?;
-                decode_direct_wire_invocation_result(result)
+                Ok(direct_invocation_result(result))
             })
         },
     ));
@@ -1880,21 +1777,25 @@ mod tests {
     }
 
     #[test]
-    fn generated_result_decoder_accepts_resolved_graph_equivalence() {
-        let value = RemotePayload {
+    fn generated_result_decoder_requires_a_value_of_the_expected_shape() {
+        let decode =
+            |result| decode_result_value::<CallerPayload, Infallible>(InvocationResult { result });
+        let expected = CallerPayload {
             message: "ok".to_string(),
+        };
+        assert_eq!(decode(Some(expected.to_value())).unwrap(), expected);
+        for malformed in [None, Some(SchemaValue::U32(1))] {
+            assert!(matches!(
+                decode(malformed),
+                Err(ToolError::Rpc(RpcError::Protocol(_)))
+            ));
         }
-        .into_typed_schema_value()
-        .unwrap();
-        assert_eq!(
-            decode_result_value::<CallerPayload, Infallible>(InvocationResult {
-                result: Some(value),
-            })
-            .unwrap(),
-            CallerPayload {
-                message: "ok".to_string(),
-            }
-        );
+        assert!(matches!(
+            decode_result_empty::<Infallible>(InvocationResult {
+                result: Some(expected.to_value()),
+            }),
+            Err(ToolError::Rpc(RpcError::Protocol(_)))
+        ));
     }
 
     #[test]
@@ -1914,7 +1815,7 @@ mod tests {
 
     #[test]
     async fn direct_completion_observers_decode_non_clone_values_without_models() {
-        use crate::schema::wit::{direct, wire};
+        use crate::schema::wit::direct;
         struct ResultOnly(u32);
         impl direct::FromWire for ResultOnly {
             fn read_wire(
@@ -1930,14 +1831,9 @@ mod tests {
             move || {
                 source.set(source.get() + 1);
                 Box::pin(async {
-                    decode_direct_wire_invocation_result::<Infallible>(host::InvocationResult {
-                        result: Some(wire::TypedSchemaValue {
-                            graph: direct::schema::<u32>(),
-                            value: direct::encode(&83u32).unwrap(),
-                        }),
-                        stdout: None,
-                        stderr: None,
-                    })
+                    Ok::<_, ToolError<Infallible>>(direct_invocation_result(Some(
+                        direct::encode(&83u32).unwrap(),
+                    )))
                 })
             },
         ));
@@ -2090,7 +1986,7 @@ mod tests {
             name: "usage".to_string(),
             payload: crate::encode_typed_schema_value(&payload).unwrap(),
         }));
-        let error: host::RpcError = error;
+        let error: crate::bindings::golem::tool::host::RpcError = error;
         let error: agentic_host_api::RpcError = error;
         let recorded = oplog::ExternalToolResultParameters { result: Err(error) };
         let error = recorded.result.unwrap_err();
@@ -2446,7 +2342,7 @@ mod tests {
             _stdin: Option<Self::Stdin>,
             _stdout: Option<Self::Stdout>,
             _stderr: Option<Self::Stderr>,
-        ) -> Result<host::InvocationResult, WitRpcError> {
+        ) -> Result<WireOutput, WitRpcError> {
             let payload = "bad flag".to_string().into_typed_schema_value().unwrap();
             let wire_payload = crate::encode_typed_schema_value(&payload).unwrap();
 
@@ -2478,7 +2374,7 @@ mod tests {
             _stdin: Option<Self::Stdin>,
             _stdout: Option<Self::Stdout>,
             _stderr: Option<Self::Stderr>,
-        ) -> Result<host::InvocationResult, WitRpcError> {
+        ) -> Result<WireOutput, WitRpcError> {
             Err(match self.0 {
                 FakeFailure::Denied => WitRpcError::Denied("no access".to_string()),
                 FakeFailure::RemoteInvalidInput => WitRpcError::RemoteToolError(

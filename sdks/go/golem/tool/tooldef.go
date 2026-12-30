@@ -333,8 +333,6 @@ type commandEntry struct {
 	outputs bool
 	spec    *CommandSpec
 	invoke  func(*OutputContext, reflect.Value) (reflect.Value, error)
-	// result is the declared result, which the handles of the command share.
-	result *link.ToolResultDecoder
 
 	resolved bool
 	layout   *commandLayout
@@ -354,12 +352,6 @@ func declareBody[A any, O any](n *toolNode, spec func(*A, *CommandSpec), outputs
 	ce := &commandEntry{
 		node: n, argsType: reflect.TypeFor[A](), outType: reflect.TypeFor[O](), outputs: outputs, spec: s,
 	}
-	ce.result = link.NewToolResultDecoder(func() witTypes.Option[types.SchemaGraph] {
-		if ce.outType == reflect.TypeFor[golem.Unit]() {
-			return witTypes.None[types.SchemaGraph]()
-		}
-		return witTypes.Some(ce.node.entry.d.GraphForType(ce.outType))
-	})
 	e := n.entry
 	for _, msg := range s.state.errs {
 		e.fail("command %s: %s", n.label(), msg)

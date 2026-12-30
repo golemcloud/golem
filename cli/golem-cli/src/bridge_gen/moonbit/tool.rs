@@ -379,21 +379,6 @@ impl MoonBitToolBridgeGenerator {
             success_type.clone()
         };
 
-        let expected = format!("__golem_{}_{method_name}_result", client.struct_name);
-        if accepted == Some(false) {
-            let declared = match self.plan.result_schema(body) {
-                Some(result) => format!(
-                    "Some(@model.schema_graph_to_wit({}))",
-                    emit_schema_graph_literal(&result)
-                ),
-                None => "None".to_string(),
-            };
-            writer.line("///|");
-            writer.line(format!(
-                "let {expected} : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(() => {declared})"
-            ));
-            writer.blank();
-        }
         write_doc(writer, &node);
         writer.line("///|");
         writer.line("#warnings(\"-unused_try\")");
@@ -475,12 +460,10 @@ impl MoonBitToolBridgeGenerator {
         if let Some(scheduled) = accepted {
             let call = if scheduled {
                 format!(
-                    "self.client.schedule(__golem_scheduled_at, {path}, input, {error_decoder}, expected=Some({expected}))"
+                    "self.client.schedule(__golem_scheduled_at, {path}, input, {error_decoder})"
                 )
             } else {
-                format!(
-                    "self.client.trigger({path}, input, {stdin}, {error_decoder}, expected=Some({expected}))"
-                )
+                format!("self.client.trigger({path}, input, {stdin}, {error_decoder})")
             };
             writer.line(format!("match {call} {{"));
             writer.indent();
@@ -509,7 +492,7 @@ impl MoonBitToolBridgeGenerator {
                 writer.indent();
                 self.result_decode(writer, body, true)?;
                 writer.dedent();
-                writer.line(format!("}}, expected=Some({expected}))"));
+                writer.line("})");
                 writer.dedent();
                 writer.line("}");
             }
@@ -583,21 +566,24 @@ impl MoonBitToolBridgeGenerator {
         wire: bool,
     ) -> anyhow::Result<()> {
         if wire {
-            writer.line("let result_value = match result.result {");
+            writer.line("let result_value = match result {");
             writer.indent();
             writer.line("None => None");
-            writer.line("Some(value) => try { Some(@model_host.typed_schema_value_from_wit(value)) } catch {");
+            writer.line(
+                "Some(value) => try { Some(@model_host.schema_value_from_wit(value)) } catch {",
+            );
             writer.indent();
             writer.line("error => return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
             writer.dedent();
             writer.line("}");
             writer.dedent();
             writer.line("}");
-        } else {
-            writer.line("let result_value = result.result");
         }
+        let result_value = if wire { "result_value" } else { "result" };
         if let Some(result) = &body.result {
-            writer.line("let typed = match @tool.expect_value(result_value) {");
+            writer.line(format!(
+                "let value = match @tool.expect_value({result_value}) {{"
+            ));
             writer.indent();
             writer.line("Ok(value) => value");
             writer.line("Err(error) => return Err(error)");
@@ -605,7 +591,7 @@ impl MoonBitToolBridgeGenerator {
             writer.line("}");
             let decoded = guest_codec_source(
                 self.inner
-                    .decode_expr_with_multimodal("typed.value", &result.type_)?,
+                    .decode_expr_with_multimodal("value", &result.type_)?,
             );
             writer.line(format!("let decoded = try {{ {decoded} }} catch{{"));
             writer.indent();
@@ -614,7 +600,7 @@ impl MoonBitToolBridgeGenerator {
             writer.line("}");
             writer.line("Ok(decoded)");
         } else {
-            writer.line("match @tool.expect_no_value(result_value) {");
+            writer.line(format!("match @tool.expect_no_value({result_value}) {{"));
             writer.indent();
             writer.line("Err(error) => Err(error)");
             writer.line("Ok(_) => Ok(())");
@@ -1311,6 +1297,10 @@ mod tests {
             "self.client.trigger([\"value-only\"],",
             "self.client.schedule(__golem_scheduled_at, [\"value-only\"],",
             "@model.typed_schema_value_to_wit_async(input)",
+            "Some(value) => try { Some(@model_host.schema_value_from_wit(value)) } catch {",
+            "let value = match @tool.expect_value(result_value) {",
+            "let value = match @tool.expect_value(result) {",
+            "match @tool.expect_no_value(result_value) {",
         ] {
             assert!(source.contains(expected), "missing {expected}:\n{source}");
         }

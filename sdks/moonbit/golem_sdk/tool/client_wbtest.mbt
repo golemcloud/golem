@@ -1,6 +1,6 @@
 ///|
 test "collect preserves every result and output outcome" {
-  let result : Result[InvocationResult, ToolError[NoToolError]] = Err(
+  let result : Result[@model.SchemaValue?, ToolError[NoToolError]] = Err(
     ToolError::Rpc(RpcError::Cancelled("withdrawn")),
   )
   let collected = select_collected_terminals(

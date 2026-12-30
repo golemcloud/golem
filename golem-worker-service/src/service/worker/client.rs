@@ -6157,7 +6157,7 @@ mod rejection_mapping_tests {
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
                 ancestors: None,
-                known_contract_digest: None,
+                known_contract_digests: Vec::new(),
             };
             let error = client.invocation_handle(request.clone()).await.unwrap_err();
             if routing_error {

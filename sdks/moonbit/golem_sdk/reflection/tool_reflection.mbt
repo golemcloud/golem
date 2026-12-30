@@ -231,32 +231,16 @@ async fn[E] encode_reflected_input(
 
 ///|
 fn[E] decode_reflected_result(
-  result : @toolCommon.InvocationResult,
-) -> Result[@tool.InvocationResult, @tool.ToolError[E]] {
-  let decoded = match result.result {
-    Some(value) => {
-      let decoded = @model_host.typed_schema_value_from_wit(value) catch {
-        error => {
-          match result.stdout {
-            Some(stdout) => stdout.drop_sync()
-            None => ()
-          }
-          match result.stderr {
-            Some(stderr) => stderr.drop_sync()
-            None => ()
-          }
-          return Err(
-            reflected_protocol_error(
-              "failed to decode tool result: \{Repr(error)}",
-            ),
-          )
-        }
-      }
-      Some(decoded)
-    }
-    None => None
+  result : @types.SchemaValueTree?,
+) -> Result[@model.SchemaValue?, @tool.ToolError[E]] {
+  guard result is Some(value) else { return Ok(None) }
+  let decoded = @model_host.schema_value_from_wit(value) catch {
+    error =>
+      return Err(
+        reflected_protocol_error("failed to decode tool result: \{Repr(error)}"),
+      )
   }
-  Ok({ result: decoded, stdout: result.stdout, stderr: result.stderr, })
+  Ok(Some(decoded))
 }
 
 ///|
@@ -269,6 +253,9 @@ struct ReflectedToolInvocation {
 }
 
 ///|
+/// Fully dynamic client for manually packed tool calls. A result is the bare
+/// value, without its schema, and `None` for a command that declares no result:
+/// discover the tool type to interpret the value with `ToolCommand::result`.
 #derive(Debug, Eq)
 pub(all) struct DynamicToolClient {
   name : String
@@ -828,55 +815,25 @@ fn tool_value_matches(
 ///|
 fn ToolCommand::decode_result(
   self : ToolCommand,
-  wire_outcome : @toolCommon.InvocationResult,
+  wire_outcome : @types.SchemaValueTree?,
 ) -> Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]] {
   let outcome = match decode_reflected_result(wire_outcome) {
     Ok(outcome) => outcome
     Err(error) => return Err(error)
   }
-  match outcome.stdout {
-    Some(stdout) => {
-      stdout.drop_sync()
-      return Err(
-        reflected_protocol_error(
-          "remote tool returned an embedded stdout stream",
-        ),
-      )
-    }
-    None => ()
-  }
-  match outcome.stderr {
-    Some(stderr) => {
-      stderr.drop_sync()
-      return Err(
-        reflected_protocol_error(
-          "remote tool returned an embedded stderr stream",
-        ),
-      )
-    }
-    None => ()
-  }
-  match (self.result, outcome.result) {
+  match (self.result, outcome) {
     (None, None) => Ok(None)
     (Some(schema), Some(payload)) => {
-      if payload.graph.root != schema.root {
-        payload.value.release_resources(@model_host.resource_drops())
-        return Err(
-          reflected_protocol_error(
-            "remote tool result schema does not match its declaration",
-          ),
-        )
-      }
-      schema.validate_value(payload.value) catch {
+      schema.validate_value(payload) catch {
         error => {
-          payload.value.release_resources(@model_host.resource_drops())
+          payload.release_resources(@model_host.resource_drops())
           return Err(reflected_protocol_error("\{Repr(error)}"))
         }
       }
-      Ok(Some(payload.value))
+      Ok(Some(payload))
     }
     (_, Some(payload)) => {
-      payload.value.release_resources(@model_host.resource_drops())
+      payload.release_resources(@model_host.resource_drops())
       Err(reflected_protocol_error("remote tool returned an unexpected value"))
     }
     _ => Err(reflected_protocol_error("remote tool omitted a declared value"))
@@ -1089,14 +1046,9 @@ pub async fn ToolCommand::trigger_value(
     Ok(wire) => wire
     Err(error) => return Err(error)
   }
-  client.trigger_wire(
-    self.path,
-    wire,
-    stdin,
-    self.wire_error_decoder(),
-    value => self.decode_result(value),
-    expected=Some(self.expected_result()),
-  )
+  client.trigger_wire(self.path, wire, stdin, self.wire_error_decoder(), value => {
+    self.decode_result(value)
+  })
 }
 
 ///|
@@ -1191,7 +1143,7 @@ pub async fn DynamicToolClient::invoke_value(
   path : Array[String],
   input : @model.TypedSchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
-) -> Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]] {
+) -> Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]] {
   let client = match @tool.ToolClient::try_new(self.name) {
     Ok(client) => client
     Err(error) => return Err(error)
@@ -1251,7 +1203,7 @@ pub async fn DynamicToolClient::trigger_value(
   stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[
   @rpc.Invocation[
-    Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]],
+    Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]],
   ],
   @tool.ToolError[ReflectedToolCustomError],
 ] {

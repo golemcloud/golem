@@ -1,6 +1,6 @@
 /** Runtime support for exact graph-backed generated tool bridges. @since 1.6.0 */
 import type * as Host from "golem:tool/host@0.1.0"
-import type { RpcError } from "golem:core/types@2.0.0"
+import type { RpcError, SchemaValueTree } from "golem:core/types@2.0.0"
 import type * as Common from "golem:tool/common@0.1.0"
 import { Effect, Exit, Option, Result, Scope, Stream } from "effect"
 import * as Bridge from "./Bridge.js"
@@ -15,7 +15,6 @@ import { liveToolStart, ToolClientError, ToolTransport } from "./Tool.js"
 import { schemaGraphsEquivalent, type TypedSchemaValue } from "./internal/schema-model/model.js"
 import { schemaValueMatches } from "./internal/reflection/schemaValidation.js"
 import { bindResultDetach, resultDetach, wholeToolCall } from "./internal/tool/resultObserver.js"
-import { ToolResultDecoder } from "./internal/tool/resultDecoder.js"
 import { CollectionOwnership } from "./internal/tool/collectionOwnership.js"
 import {
   decodedToolFailure,
@@ -29,14 +28,14 @@ import {
 } from "./internal/schema-model/wit.js"
 
 export * from "./Bridge.js"
-export { schemaGraphToWit, ToolResultDecoder, ToolTransport }
+export { ToolTransport }
 export type { ToolTransport as ToolTransportShape } from "./Tool.js"
 
 /** Effect input stream accepted by generated clients. @since 1.6.0 @category streams */
 export type ToolInputStream<E = never, R = never> = Stream.Stream<Uint8Array, E, R>
-/** Low-level result returned by a tool invocation. @since 1.6.0 @category models */
+/** The result of a tool command, without its schema; absent when the command declares none. @since 1.6.0 @category models */
 export interface ToolInvocationResult {
-  readonly result?: Common.TypedSchemaValue
+  readonly result?: SchemaValueTree
 }
 /** Runtime error preserved by generated clients. @since 1.6.0 @category errors */
 export type ToolRuntimeError<E> =
@@ -70,7 +69,6 @@ export interface ToolClientRuntime {
     input: TypedSchemaValue,
     stdin: ToolInputStream<unknown, any> | undefined,
     at: Host.Datetime | undefined,
-    resultDecoder: ToolResultDecoder,
     decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
     onError: (error: unknown) => never,
   ): Effect.Effect<
@@ -80,7 +78,6 @@ export interface ToolClientRuntime {
   >
   getInvocation?<T, E>(
     id: InvocationId,
-    resultDecoder: ToolResultDecoder,
     decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
     onError: (error: unknown) => never,
   ): Effect.Effect<
@@ -135,7 +132,7 @@ const byteStream = <E>(source: AsyncIterator<Host.ByteStreamItem>, channel: "std
 
 /** Adapt the contextual Effect tool transport to the exact generated-client runtime. @since 1.6.0 @category constructors */
 export const createToolClientRuntime = (tool: string, reflected = false): ToolClientRuntime => ({
-  accept: (path, input, stdin, at, resultDecoder, decode, onError) =>
+  accept: (path, input, stdin, at, decode, onError) =>
     Effect.gen(function* () {
       const host = yield* ToolClient
       return yield* withUnsentToolInput(
@@ -164,7 +161,6 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
                 },
                 catch: (error) => runtimeError<never>("tool acceptance failed", error),
               }),
-              resultDecoder,
               (terminal) =>
                 terminal.tag === "ok"
                   ? decode({ result: terminal.val })
@@ -176,7 +172,7 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
           }),
       )
     }),
-  getInvocation: (id, resultDecoder, decode, onError) =>
+  getInvocation: (id, decode, onError) =>
     Effect.gen(function* () {
       const host = yield* ToolClient
       return yield* toolInvocation(
@@ -191,7 +187,6 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
             }),
           catch: (error) => runtimeError<never>("invocation lookup failed", error),
         }),
-        resultDecoder,
         (terminal) =>
           terminal.tag === "ok"
             ? decode({ result: terminal.val })
@@ -254,11 +249,11 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
           Effect.tap((result) =>
             Effect.serviceOption(CollectionOwnership).pipe(
               Effect.map((owner) => {
-                if (Option.isSome(owner)) owner.value.retain(result.result)
+                if (Option.isSome(owner)) owner.value.retain(result)
               }),
             ),
           ),
-          Effect.map((result) => ({ result: result.result })),
+          Effect.map((result) => ({ result })),
           Effect.mapError((error) => runtimeError<E>("tool result failed", error)),
           Effect.tapError((error) =>
             Effect.serviceOption(CollectionOwnership).pipe(
@@ -269,7 +264,7 @@ export const createToolClientRuntime = (tool: string, reflected = false): ToolCl
                   error.error.tag === "remote-tool-error" &&
                   error.error.val.tag === "custom-error"
                 )
-                  owner.value.retain(error.error.val.val.payload)
+                  owner.value.retain(error.error.val.val.payload.value)
               }),
             ),
           ),
@@ -306,7 +301,7 @@ export const collectToolInvocation = <
       ? Effect.succeed(undefined)
       : Stream.runCollect(stream).pipe(Effect.map(concatBytes))
   return Effect.suspend(() => {
-    const payloads = new Set<Common.TypedSchemaValue>()
+    const values = new Set<SchemaValueTree>()
     const discards = new Set<() => Promise<void>>()
     return Effect.scoped(
       Effect.all(
@@ -320,8 +315,8 @@ export const collectToolInvocation = <
     ).pipe(
       Effect.map(([result, stdout, stderr]) => ({ result, stdout, stderr })),
       Effect.provideService(CollectionOwnership, {
-        retain: (payload) => {
-          if (payload) payloads.add(payload)
+        retain: (value) => {
+          if (value) values.add(value)
         },
         retainDiscard: (discard) => {
           discards.add(discard)
@@ -329,8 +324,8 @@ export const collectToolInvocation = <
       }),
       Effect.onExit((exit) =>
         Effect.all([
-          Effect.forEach(payloads, (payload) =>
-            discardRejectedPayload(payload, exit).pipe(Effect.ignoreCause),
+          Effect.forEach(values, (value) =>
+            discardRejectedPayload(value, exit).pipe(Effect.ignoreCause),
           ),
           Effect.forEach(discards, (discard) =>
             Exit.isFailure(exit) ? Effect.promise(discard).pipe(Effect.ignoreCause) : Effect.void,
@@ -368,10 +363,13 @@ const concatBytes = (chunks: ReadonlyArray<Uint8Array>): Uint8Array => {
   return result
 }
 
+/** Check that a value without a schema fits the expected type. @since 1.6.0 @category codecs */
+export const schemaValueConforms = (expected: Bridge.SchemaGraph, value: Bridge.SchemaValue) =>
+  schemaValueMatches(expected, expected.root, value)
+
 /** Check the exact graph shape before generated decoding. @since 1.6.0 @category codecs */
 export const typedSchemaValueConforms = (expected: Bridge.SchemaGraph, actual: TypedSchemaValue) =>
-  schemaGraphsEquivalent(expected, actual.graph) &&
-  schemaValueMatches(expected, expected.root, actual.value)
+  schemaGraphsEquivalent(expected, actual.graph) && schemaValueConforms(expected, actual.value)
 
 /** Lift and decode a typed wire value under one capability transaction. @since 1.6.0 @category codecs */
 export const decodeTypedSchemaValue = <A>(
@@ -418,7 +416,6 @@ export {
   type StartedToolInvocation as StartedFunctionInvocation,
   type ToolClientRuntime as FunctionClientRuntime,
   createToolClientRuntime as createFunctionClientRuntime,
-  ToolResultDecoder as FunctionResultDecoder,
   collectToolInvocation as collectFunctionInvocation,
   startedToolInvocation as startedFunctionInvocation,
   splitToolRpcError as splitFunctionRpcError,

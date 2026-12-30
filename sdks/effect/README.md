@@ -761,6 +761,7 @@ clients, reflected `invoke*`, or generated `.collect` still cancels the invocati
 Use started calls when either output is required and drain both outputs concurrently.
 `Reflection.DynamicToolClient` accepts a
 caller-packed value when the deployed schema is unavailable and does not infer validation rules.
+It returns the bare schema value of the result; discover the tool type to interpret it.
 Reflected failures are typed Effect errors, including `ToolReflectionError` for malformed output.
 
 `WitTypes.PermissionCard` (`permission-card { polymorphic: false }`) represents a concrete

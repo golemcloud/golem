@@ -296,14 +296,13 @@ impl RustToolBridgeGenerator {
             if is_accessor {
                 methods.push(self.accessor_method(index, ident)?);
             } else {
-                let handle_names =
-                    ["trigger", "schedule", "invocation", "result_decoder"].map(|suffix| {
-                        self::ident(method_naming.fresh(format!(
-                            "{}_{}",
-                            ident.to_string().trim_start_matches("r#"),
-                            suffix
-                        )))
-                    });
+                let handle_names = ["trigger", "schedule", "invocation"].map(|suffix| {
+                    self::ident(method_naming.fresh(format!(
+                        "{}_{}",
+                        ident.to_string().trim_start_matches("r#"),
+                        suffix
+                    )))
+                });
                 methods.push(self.leaf_method(index, ident, handle_names)?);
             }
         }
@@ -382,7 +381,7 @@ impl RustToolBridgeGenerator {
         &mut self,
         command_index: usize,
         method_ident: Ident,
-        handle_names: [Ident; 4],
+        handle_names: [Ident; 3],
     ) -> anyhow::Result<TokenStream> {
         let node = self.node(command_index)?.clone();
         let body = node
@@ -481,14 +480,7 @@ impl RustToolBridgeGenerator {
         };
         let decode = self.started_result_decode(body)?;
         let (recognizes, decode_error) = self.error_decoder(command_index, body)?;
-        let [trigger, schedule, invocation, result_decoder] = handle_names;
-        let expected = match self.plan.result_schema(body) {
-            Some(schema) => {
-                let schema = schema_graph::graph_clone(self.schema_graphs.intern(schema));
-                quote! { Some(#schema) }
-            }
-            None => quote! { None },
-        };
+        let [trigger, schedule, invocation] = handle_names;
         let schedule_method = if body.stdin.as_ref().is_some_and(|stdin| stdin.required) {
             quote! {}
         } else {
@@ -496,7 +488,7 @@ impl RustToolBridgeGenerator {
                 pub async fn #schedule(&self, #at: golem_rust::ScheduledTime, #(#schedule_param_defs),*) -> Result<#handle_type, golem_rust::agentic::ToolError<#error_type>> {
                     #input
                     golem_rust::agentic::schedule_tool_invocation_direct_input(
-                        &self.rpc, #at, &[#(#path_tokens),*], __input, Self::#result_decoder(),
+                        &self.rpc, #at, &[#(#path_tokens),*], __input,
                         #decode, #recognizes, #decode_error,
                     ).await
                 }
@@ -513,7 +505,7 @@ impl RustToolBridgeGenerator {
             pub async fn #trigger(&self, #(#param_defs),*) -> Result<#handle_type, golem_rust::agentic::ToolError<#error_type>> {
                 #input
                 golem_rust::agentic::trigger_tool_invocation_direct_input(
-                    &self.rpc, &[#(#path_tokens),*], __input, #stdin_expr, Self::#result_decoder(),
+                    &self.rpc, &[#(#path_tokens),*], __input, #stdin_expr,
                     #decode, #recognizes, #decode_error,
                 ).await
             }
@@ -521,15 +513,7 @@ impl RustToolBridgeGenerator {
             #schedule_method
 
             pub fn #invocation(&self, id: &golem_rust::agentic::reflection::OwnedInvocationId) -> #handle_type {
-                golem_rust::agentic::tool_invocation(id, Self::#result_decoder(), #decode, #recognizes, #decode_error)
-            }
-
-            fn #result_decoder() -> golem_rust::agentic::ToolResultDecoder {
-                thread_local! {
-                    static DECODER: golem_rust::agentic::ToolResultDecoder =
-                        golem_rust::agentic::ToolResultDecoder::new(|| #expected);
-                }
-                DECODER.with(Clone::clone)
+                golem_rust::agentic::tool_invocation(id, #decode, #recognizes, #decode_error)
             }
         })
     }

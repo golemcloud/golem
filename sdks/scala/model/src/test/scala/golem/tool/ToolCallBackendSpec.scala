@@ -92,18 +92,18 @@ object ToolCallBackendSpec extends ZIOSpecDefault {
 
   private def prepared[E, A](
     errors: ToolDeclaredErrorDecoder[E],
-    decode: Option[TypedSchemaValue] => Either[String, A],
+    decode: Option[SchemaValue] => Either[String, A],
     input: Either[ToolInvokeError[Nothing], TypedSchemaValue] = Right(unitInput)
   ): PreparedToolCall[ToolInputStream, E, A] =
     PreparedToolCall(List("run"), input, None, errors, decode)
 
   private def success(
-    value: Option[TypedSchemaValue] = None,
+    value: Option[SchemaValue] = None,
     stdout: Option[ToolInputStream] = None,
     stderr: Option[ToolInputStream] = None,
-    terminal: Option[Future[Either[ToolRpcFailure, ToolInvokeResult]]] = None
+    terminal: Option[Future[Either[ToolRpcFailure, Option[SchemaValue]]]] = None
   ): ToolRpcStarted =
-    ToolRpcStarted(stdout, stderr, terminal.getOrElse(Future.successful(Right(ToolInvokeResult(value)))), () => ())
+    ToolRpcStarted(stdout, stderr, terminal.getOrElse(Future.successful(Right(value))), () => ())
 
   def spec: Spec[Any, Any] = suite("ToolCallBackendSpec")(
     test("awaited calls decode declared custom errors through the ambient policy") {
@@ -139,7 +139,7 @@ object ToolCallBackendSpec extends ZIOSpecDefault {
       }
     },
     test("stdout-bearing calls expose stdout before terminal completion") {
-      val terminal = Promise[Either[ToolRpcFailure, ToolInvokeResult]]()
+      val terminal = Promise[Either[ToolRpcFailure, Option[SchemaValue]]]()
       val stream   = new EmptyStream
       val backend  = new AmbientToolCallBackend(
         new FakeTransport(Right(success(stdout = Some(stream), terminal = Some(terminal.future))))
@@ -157,7 +157,7 @@ object ToolCallBackendSpec extends ZIOSpecDefault {
       started match {
         case Right(invocation) =>
           val exposedBeforeCompletion = invocation.stdout.contains(stream) && !invocation.result.isCompleted
-          terminal.success(Right(ToolInvokeResult(None)))
+          terminal.success(Right(None))
           ZIO.fromFuture(_ => invocation.result).map(result => assertTrue(exposedBeforeCompletion, result == Right(())))
         case Left(error) => ZIO.succeed(assertNever(s"expected started invocation, got $error"))
       }
@@ -167,7 +167,7 @@ object ToolCallBackendSpec extends ZIOSpecDefault {
       val backend   = new AmbientToolCallBackend(transport)
       val call      = prepared(
         NoDeclaredErrors,
-        (_: Option[TypedSchemaValue]) => Right(()),
+        (_: Option[SchemaValue]) => Right(()),
         Left(ToolInvokeError.InvalidInput("bad local input"))
       )
 
@@ -177,25 +177,20 @@ object ToolCallBackendSpec extends ZIOSpecDefault {
         case other => assertNever(s"expected local protocol error, got $other")
       }
     },
-    test("concrete result schema rejection releases an owned capability") {
+    test("a concrete result that does not decode releases an owned capability") {
       val handle = GuestSecretHandle.fromRaw(new Object)
       val result = ToolCallPreparation.decodeConcreteValue(
-        Some(TypedSchemaValue(IntoSchema[Int].graph, SchemaValue.SecretValue(handle))),
-        ConcreteCodec.derived[GuestSecretHandle]
+        Some(SchemaValue.SecretValue(handle)),
+        ConcreteCodec.string
       )
 
       assertTrue(result.isLeft, !handle.isPresent)
     },
-    test("concrete result schema rejection releases an aliased owned capability") {
+    test("a concrete result that does not decode releases an aliased owned capability") {
       val handle = GuestSecretHandle.fromRaw(new Object)
       val result = scala.util.Try(
         ToolCallPreparation.decodeConcreteValue(
-          Some(
-            TypedSchemaValue(
-              IntoSchema[Int].graph,
-              SchemaValue.TupleValue(List(SchemaValue.SecretValue(handle), SchemaValue.SecretValue(handle)))
-            )
-          ),
+          Some(SchemaValue.TupleValue(List(SchemaValue.SecretValue(handle), SchemaValue.SecretValue(handle)))),
           ConcreteCodec.derived[GuestSecretHandle]
         )
       )

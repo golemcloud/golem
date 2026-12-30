@@ -21,8 +21,7 @@ use crate::durable_host::{
 use crate::metrics::wasm::record_allocated_memory;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
 use crate::preview2::golem::agent::host::{
-    Host as AgentHost, HostInvocation, HostToolResultDecoder, HostWasmRpc, Invocation,
-    ToolResultDecoder, WasmRpc,
+    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use crate::resource_runtime::{ResourceStore, Uri};
 use crate::services::active_agents::ActiveAgents;
@@ -927,19 +926,6 @@ impl HostInvocation for Context {
 
     async fn drop(&mut self, rep: Resource<Invocation>) -> anyhow::Result<()> {
         HostInvocation::drop(&mut self.durable_ctx, rep).await
-    }
-}
-
-impl HostToolResultDecoder for Context {
-    async fn new(
-        &mut self,
-        schema: Option<golem_schema::schema::wit::wire::SchemaGraph>,
-    ) -> anyhow::Result<Resource<ToolResultDecoder>> {
-        HostToolResultDecoder::new(&mut self.durable_ctx, schema).await
-    }
-
-    async fn drop(&mut self, rep: Resource<ToolResultDecoder>) -> anyhow::Result<()> {
-        HostToolResultDecoder::drop(&mut self.durable_ctx, rep).await
     }
 }
 

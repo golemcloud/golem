@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
@@ -478,14 +477,7 @@ func (c Command) pack(args map[string]any) (types.TypedSchemaValue, error) {
 
 // ToolClient invokes a discovered tool. Arguments are packed and
 // validated against the snapshot before anything is sent.
-type ToolClient struct {
-	tool Tool
-
-	resultsMu sync.Mutex
-	// results holds the declared result of each command that was admitted or
-	// reconstructed, by the index of its node.
-	results map[int32]*link.ToolResultDecoder
-}
+type ToolClient struct{ tool Tool }
 
 // Tool returns the snapshot this client was built from.
 func (c *ToolClient) Tool() Tool { return c.tool }
@@ -505,8 +497,8 @@ func (c *ToolClient) command(path []string) (Command, error) {
 }
 
 // Call runs a command with named arguments and returns its result as canonical
-// JSON, or nil when the command produces none; its outputs, if any, are
-// discarded. Start a command to read them.
+// JSON, validated against the snapshot, or nil when the command produces none;
+// its outputs, if any, are discarded. Start a command to read them.
 func (c *ToolClient) Call(path []string, args map[string]any) (any, error) {
 	inv, err := c.Start(path, args, nil)
 	if err != nil {
@@ -532,33 +524,9 @@ func (c *ToolClient) Start(path []string, args map[string]any, stdin io.Reader) 
 		return nil, &tool.CallError{Tool: c.tool.Name(), CommandPath: path, Kind: tool.CallInvalidInput,
 			Message: "the command requires standard input"}
 	}
-	output := cmd.Output()
 	name := c.tool.Name()
 	inv, err := link.StartToolCall(name, path, input, stdin,
-		tool.Streams{Stdout: body.Stdout.IsSome(), Stderr: body.Stderr.IsSome()}, false,
-		func(res witTypes.Option[types.TypedSchemaValue]) (any, error) {
-			out, declared := output.Get()
-			value, has := optionFromWit(res).Get()
-			switch {
-			case has && !declared:
-				return nil, &tool.CallError{Tool: name, CommandPath: path, Kind: tool.CallInvalidResult,
-					Message: "the command returned a value but declares none"}
-			case !has && declared:
-				return nil, &tool.CallError{Tool: name, CommandPath: path, Kind: tool.CallInvalidResult,
-					Message: "the command returned nothing but declares a result"}
-			case !has:
-				return nil, nil
-			}
-			v, err := witschema.ValueToCore(value.Value)
-			if err == nil {
-				var unpacked any
-				unpacked, err = out.UnpackJSON(v)
-				if err == nil {
-					return unpacked, nil
-				}
-			}
-			return nil, &tool.CallError{Tool: name, CommandPath: path, Kind: tool.CallInvalidResult, Message: err.Error()}
-		})
+		tool.Streams{Stdout: body.Stdout.IsSome(), Stderr: body.Stderr.IsSome()}, false, cmd.resultDecoder(name, path))
 	if err != nil {
 		return nil, err
 	}

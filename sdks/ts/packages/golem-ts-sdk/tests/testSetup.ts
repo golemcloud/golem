@@ -43,9 +43,6 @@ vi.mock('golem:agent/durable-streams@2.0.0', () => ({
 }));
 
 vi.mock('golem:agent/host@2.0.0', () => ({
-  ToolResultDecoder: class {
-    constructor(readonly schema: unknown) {}
-  },
   getAllAgentTypes: vi.fn(async () => []),
   getAgentType: vi.fn(async (agentTypeName: string) => {
     if (agentTypeName === 'FooAgent') {

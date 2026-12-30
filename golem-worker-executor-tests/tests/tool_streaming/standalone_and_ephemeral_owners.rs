@@ -15,6 +15,7 @@
 //! Standalone tool owners and the guest invocation ID of a tool.
 
 use super::standalone_fixture::BaselineOwnerComponentService;
+use super::support::result_contracts;
 use super::*;
 use crate::rpc::guest_invocation_handles::HandleAnswer;
 use golem_common::model::card::EffectiveSurface;
@@ -141,8 +142,152 @@ async fn a_pending_standalone_tool_wakes_its_suspended_handle_waiter(
     Ok(())
 }
 
+/// For each successful tool await, how many contracts it named and whether it got one.
+#[derive(Default)]
+struct ContractTransfers(std::sync::Mutex<Vec<(usize, bool)>>);
+
+#[async_trait::async_trait]
+impl RpcDecorator for ContractTransfers {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn golem_worker_executor::services::rpc::Rpc,
+        invocation_id: &OwnedInvocationId,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &golem_service_base::model::auth::AuthCtx,
+        known_contracts: &[[u8; 32]],
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success;
+        let answer = inner
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contracts,
+            )
+            .await?;
+        if let Some(invocation_handle_success::Result::ToolSuccess(success)) = &answer.result {
+            let value = success.value.as_ref().expect("a tool value");
+            self.0
+                .lock()
+                .unwrap()
+                .push((known_contracts.len(), value.contract.is_some()));
+        }
+        Ok(answer)
+    }
+}
+
+impl ContractTransfers {
+    fn take(&self) -> Vec<(usize, bool)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn an_agent_gets_the_contract_of_a_repeated_tool_result_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("agent_rpc_rust")] probe: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let transfers = Arc::new(ContractTransfers::default());
+    let mut overrides = fixture.overrides.clone();
+    overrides.wrap_rpc = Some(transfers.clone().wrap_rpc());
+    let executor = executor.restart_with(Teardown::Drop, overrides).await?;
+    let probe_component = executor
+        .component_dep(&fixture.context.default_environment_id, probe)
+        .store()
+        .await?;
+    let probe_key = agent_key!("HandleProbe", "repeated-tool-awaits");
+    let waiter = executor
+        .start_agent(&probe_component.id, probe_key.clone())
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&waiter).await?.fingerprint;
+    let mut call = fixture
+        .call(&executor, &IdempotencyKey::fresh().value, "native-order")
+        .await?;
+    call.request.caller = Some(
+        golem_worker_executor_test_utils::callers::agent_in(
+            waiter.agent_id,
+            AgentTypeName("HandleProbe".into()),
+            fingerprint,
+            waiter.environment_id,
+        )
+        .into(),
+    );
+    let tool = ToolName::try_from("streaming").unwrap();
+    fixture.environment.set_tool_type_id(
+        fixture.context.default_environment_id,
+        tool.clone(),
+        fixture.tools.deployment.registered_tools[&tool].type_id,
+    );
+    call.attach(&executor).await?.result().await?;
+    let id = call.invocation_id.to_string();
+    let await_tool = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let answer = executor
+            .invoke_and_await_agent(
+                &probe_component,
+                &probe_key,
+                "await_tool",
+                data_value!("streaming", id.clone()),
+            )
+            .await?
+            .into_typed::<HandleAnswer>()?;
+        assert_eq!(answer, HandleAnswer::Unit);
+        Ok(())
+    };
+
+    await_tool(&executor).await?;
+    await_tool(&executor).await?;
+    assert_eq!(transfers.take(), [(0, true), (1, false)]);
+    let executor = executor.restart(Teardown::Drop).await?;
+    await_tool(&executor).await?;
+    assert_eq!(
+        transfers.take(),
+        [(1, false)],
+        "completed awaits replay locally, and the oplog still has their contract"
+    );
+
+    let contracts = result_contracts(&executor, &waiter.agent_id).await?;
+    let entries: Vec<_> = contracts.schemas.keys().copied().collect();
+    let [contract] = entries[..] else {
+        anyhow::bail!("expected one contract entry: {entries:?}");
+    };
+    assert_eq!(contracts.named_by_ends, [contract; 3]);
+    let oplog = executor.get_oplog(&waiter, OplogIndex::INITIAL).await?;
+    let shown: Vec<_> = oplog
+        .starts_of("golem::rpc::invocation::await")
+        .iter()
+        .map(|start| match &oplog.call(start.oplog_index).ends[..] {
+            [end] => match &end.entry {
+                PublicOplogEntry::End(end) => end.response.clone().expect("a recorded response"),
+                other => panic!("expected an End: {other:?}"),
+            },
+            ends => panic!("expected one End: {ends:?}"),
+        })
+        .collect();
+    assert_eq!(shown.len(), 3);
+    assert!(
+        shown.iter().all(|response| response == &shown[0]),
+        "the public oplog shows the result of a repeated await like the first one: {shown:?}"
+    );
+    Ok(())
+}
+
 /// One await answers with the value and its contract. Only an await that names the digest of that
-/// contract gets the value alone.
+/// contract among those it knows gets the value alone.
 async fn assert_contract_sent_unless_known(
     rpc: &dyn golem_worker_executor::services::rpc::Rpc,
     handle: &OwnedInvocationId,
@@ -153,7 +298,7 @@ async fn assert_contract_sent_unless_known(
     };
     use golem_common::model::oplog::ToolResultContract;
 
-    let awaited = async |known_contract| -> anyhow::Result<HandleToolValue> {
+    let awaited = async |known_contracts: &[[u8; 32]]| -> anyhow::Result<HandleToolValue> {
         let answer = rpc
             .invocation_handle(
                 handle,
@@ -161,7 +306,7 @@ async fn assert_contract_sent_unless_known(
                 &Default::default(),
                 InvocationHandleOperation::Await,
                 &golem_service_base::model::auth::AuthCtx::System,
-                known_contract,
+                known_contracts,
             )
             .await?;
         match answer.result {
@@ -171,13 +316,13 @@ async fn assert_contract_sent_unless_known(
             other => anyhow::bail!("expected a tool success: {other:?}"),
         }
     };
-    let first = awaited(None).await?;
+    let first = awaited(&[]).await?;
     let contract = first.contract.clone().expect("an unknown contract is sent");
     let digest = ToolResultContract::digest_of(&contract);
     assert_eq!(first.contract_digest, digest);
-    assert_eq!(awaited(Some([0; 32])).await?, first);
+    assert_eq!(awaited(&[[0; 32]]).await?, first);
     assert_eq!(
-        awaited(Some(digest)).await?,
+        awaited(&[[0; 32], digest]).await?,
         HandleToolValue {
             contract: None,
             ..first
@@ -337,7 +482,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                         &Default::default(),
                         Operation::Await,
                         &AuthCtx::System,
-                        None,
+                        &[],
                     )
                     .await?;
                 let output = crate::invocation_reads::awaited_result(observed.result)?;
@@ -352,7 +497,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                     &Default::default(),
                     Operation::Status,
                     &unprivileged_auth,
-                    None,
+                    &[],
                 )
                 .await
                 .unwrap_err();
@@ -372,7 +517,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                         &Default::default(),
                         Operation::Status,
                         &unprivileged_auth,
-                        None,
+                        &[],
                     )
                     .await
                     .unwrap_err();
@@ -534,7 +679,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
                     caller: Some(Caller::entry(handle_caller.clone()).into()),
                     auth_ctx: Some(golem_service_base::model::auth::AuthCtx::System.into()),
                     operation: operation as i32,
-                    known_contract_digest: None,
+                    known_contract_digests: Vec::new(),
                 },
             )
             .await?

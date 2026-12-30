@@ -28,6 +28,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
+/// How many contracts an await names to its target. A contract that is not named is sent again,
+/// which costs only its bytes.
+const MAX_KNOWN_CONTRACTS: usize = 64;
+
 pub struct ToolResultContracts {
     by_digest: Mutex<HashMap<[u8; 32], OplogIndex>>,
 }
@@ -43,6 +47,20 @@ impl ToolResultContracts {
                     .collect(),
             ),
         }
+    }
+
+    /// The digests of the contracts with the latest entries, at most [`MAX_KNOWN_CONTRACTS`].
+    pub fn known_digests(&self) -> Vec<[u8; 32]> {
+        let mut known: Vec<_> = self
+            .by_digest
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(digest, index)| (*index, *digest))
+            .collect();
+        known.sort_unstable_by(|left, right| right.cmp(left));
+        known.truncate(MAX_KNOWN_CONTRACTS);
+        known.into_iter().map(|(_, digest)| digest).collect()
     }
 
     /// The entry of `contract` in `oplog`, the worker's own oplog, appended when it has none.
@@ -136,37 +154,56 @@ impl EncodedContract {
 /// The contract of a tool result that an entry is about to record, with the index of the worker
 /// that owns the entry.
 #[derive(Clone)]
-pub struct ToolContractUse {
-    contracts: Arc<ToolResultContracts>,
-    contract: Arc<ToolResultContract>,
-    encoded: Arc<OnceCell<Arc<EncodedContract>>>,
+pub struct ToolContractUse(UsedContract);
+
+#[derive(Clone)]
+enum UsedContract {
+    Recorded(OplogIndex),
+    Declared {
+        contracts: Arc<ToolResultContracts>,
+        contract: Arc<ToolResultContract>,
+        encoded: Arc<OnceCell<Arc<EncodedContract>>>,
+    },
 }
 
 impl ToolContractUse {
     pub fn new(contracts: Arc<ToolResultContracts>, contract: ToolResultContract) -> Self {
-        Self {
+        Self(UsedContract::Declared {
             contracts,
             contract: Arc::new(contract),
             encoded: Arc::default(),
-        }
+        })
+    }
+
+    /// The use of the contract with the digest `digest`, if `contracts` has its entry.
+    pub fn of_recorded(contracts: &ToolResultContracts, digest: &[u8; 32]) -> Option<Self> {
+        let index = *contracts.by_digest.lock().unwrap().get(digest)?;
+        Some(Self(UsedContract::Recorded(index)))
     }
 
     /// The use of a contract that is already encoded. Its entry stores these exact bytes.
     pub fn of_encoded(contracts: Arc<ToolResultContracts>, contract: Arc<EncodedContract>) -> Self {
-        Self {
+        Self(UsedContract::Declared {
             contracts,
             contract: contract.contract.clone(),
             encoded: Arc::new(OnceCell::new_with(Some(contract))),
-        }
+        })
     }
 
     /// The entry that the next entry of `oplog`, the worker's own oplog, names. Only live
     /// execution records, so replay encodes no contract.
     pub async fn record(&self, oplog: &Arc<dyn Oplog>) -> Result<OplogIndex, OplogError> {
-        let contract = self
-            .encoded
+        let (contracts, contract, encoded) = match &self.0 {
+            UsedContract::Recorded(index) => return Ok(*index),
+            UsedContract::Declared {
+                contracts,
+                contract,
+                encoded,
+            } => (contracts, contract, encoded),
+        };
+        let encoded = encoded
             .get_or_try_init(|| async {
-                EncodedContract::encode(self.contract.clone())
+                EncodedContract::encode(contract.clone())
                     .await
                     .map(Arc::new)
                     .map_err(|error| {
@@ -176,6 +213,6 @@ impl ToolContractUse {
                     })
             })
             .await?;
-        self.contracts.find_or_append(oplog, contract).await
+        contracts.find_or_append(oplog, encoded).await
     }
 }

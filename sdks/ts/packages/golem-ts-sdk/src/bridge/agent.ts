@@ -29,8 +29,7 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
-import type { ToolResultDecoder } from '../internal/tool/resultDecoder';
-import { withWireValueOwnership } from '../tool';
+import { withWireTreeOwnership, withWireValueOwnership } from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-input'; readonly details: string }
@@ -200,7 +199,6 @@ export class Invocation<T> {
         invocation.decodeFailure
           ? async (error) => f(await invocation.decodeFailure!(error))
           : undefined,
-        invocation.resultDecoder,
       );
     };
   }
@@ -210,37 +208,34 @@ export class Invocation<T> {
     decode: DecodeTerminal<T>,
     id: InvocationId,
     private readonly decodeFailure?: (error: RpcError) => T | Promise<T>,
-    private readonly resultDecoder?: ToolResultDecoder,
   ) {
     this.#resource = resource;
     this.#decode = decode;
     this.id = id;
   }
 
-  /**
-   * @internal Wrap a tool invocation with its command-specific result and error decoder. A client
-   * that knows the declared result passes `resultDecoder`; without it, each awaited result brings
-   * its schema.
-   */
+  /** @internal Wrap a tool invocation with its command-specific result and error decoder. */
   static fromTool<T>(
     raw: HostInvocation,
     decode: (
-      result: import('golem:core/types@2.0.0').Result<
-        import('golem:core/types@2.0.0').TypedSchemaValue | undefined,
-        import('golem:core/types@2.0.0').RpcError
-      >,
+      result: import('golem:core/types@2.0.0').Result<SchemaValueTree | undefined, RpcError>,
     ) => T | Promise<T>,
-    resultDecoder?: ToolResultDecoder,
   ): Invocation<T> {
     return new Invocation(
       { raw, disposed: false, released: false, pending: 0 },
       (output) => {
-        if (output.tag !== 'tool') throw new Error('Expected a tool invocation output');
+        if (output.tag !== 'tool')
+          return decode({
+            tag: 'err',
+            val: {
+              tag: 'protocol-error',
+              val: `expected a tool invocation output, got ${output.tag}`,
+            },
+          });
         return decode({ tag: 'ok', val: output.val });
       },
       invocationIdFromHost(raw.id()),
       (error) => decode({ tag: 'err', val: error }),
-      resultDecoder,
     );
   }
 
@@ -283,15 +278,9 @@ export class Invocation<T> {
   async awaitResult(options: InvocationAwaitOptions = {}): Promise<T> {
     const { signal } = options;
     throwIfAborted(signal);
-    const { resultDecoder } = this;
     let output: InvocationOutput;
     try {
-      output = await this.#use(
-        async (raw): Promise<InvocationOutput> =>
-          resultDecoder
-            ? { tag: 'tool', val: await resultDecoder.await(raw, signal) }
-            : withSignal(signal, () => raw.await_()),
-      );
+      output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
       if (signal?.aborted && Object.is(error, signal.reason)) throw error;
       if (this.decodeFailure) {
@@ -307,8 +296,8 @@ export class Invocation<T> {
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
     if (output.tag === 'tool') {
-      const payload = output.val;
-      if (payload) return withWireValueOwnership(payload, () => this.#decode(output));
+      const value = output.val;
+      if (value) return withWireTreeOwnership(value, () => this.#decode(output));
     }
     return this.#decode(output);
   }

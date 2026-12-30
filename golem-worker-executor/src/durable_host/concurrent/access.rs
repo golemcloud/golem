@@ -269,7 +269,6 @@ impl<P: DropPolicy> AccessTerminalGuard<P> {
                 discard_marker: Some(marker),
                 ..
             } => CompletionDelivery {
-                tool_contract: None,
                 state: CompletionDeliveryState::Live(Box::new(LiveDelivery {
                     marker,
                     trap_context,

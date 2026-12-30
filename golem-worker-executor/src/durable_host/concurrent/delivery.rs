@@ -280,8 +280,6 @@ pub(super) fn task_for_marker_receipt(
 /// global replay cursor until [`Self::delivered`] observes the actual guest-facing boundary.
 pub struct CompletionDelivery {
     pub(super) state: CompletionDeliveryState,
-    /// The contract that the replayed `End` names.
-    pub(super) tool_contract: Option<RecordedToolContract>,
 }
 
 pub(super) enum CompletionDeliveryState {
@@ -382,15 +380,6 @@ pub(super) struct LiveDelivery {
 }
 
 impl CompletionDelivery {
-    pub(super) fn with_tool_contract(mut self, contract: Option<RecordedToolContract>) -> Self {
-        self.tool_contract = contract;
-        self
-    }
-
-    pub fn tool_contract(&self) -> Option<RecordedToolContract> {
-        self.tool_contract
-    }
-
     /// Owns an accepted terminal until persistence completes. Cancellation leaves the receipt
     /// with this token so discard and teardown settlement cannot overtake the terminal.
     pub async fn wait_terminal(
@@ -427,7 +416,6 @@ impl CompletionDelivery {
         teardown: TeardownProbe,
     ) -> Self {
         Self {
-            tool_contract: None,
             state: CompletionDeliveryState::Live(Box::new(LiveDelivery {
                 marker: CompletionMarkerRecord {
                     start_idx: start_index,
@@ -444,7 +432,6 @@ impl CompletionDelivery {
 
     pub(in crate::durable_host) fn unarmed() -> Self {
         Self {
-            tool_contract: None,
             state: CompletionDeliveryState::Unarmed,
         }
     }
@@ -464,7 +451,6 @@ impl CompletionDelivery {
         teardown: TeardownProbe,
     ) -> Self {
         Self {
-            tool_contract: None,
             state: CompletionDeliveryState::ReplayDelivered(match disposition {
                 ReplayDeliveryDisposition::Immediate => ReplayDelivery::Immediate,
                 ReplayDeliveryDisposition::AtMarker(marker_index) => ReplayDelivery::AtMarker {
@@ -492,7 +478,6 @@ impl CompletionDelivery {
 
     pub(super) fn replay_discarded() -> Self {
         Self {
-            tool_contract: None,
             state: CompletionDeliveryState::ReplayDiscarded,
         }
     }
@@ -978,7 +963,6 @@ impl CompletionDelivery {
         .await?;
         let recorder = CompletionMarkerRecorder::new(oplog, replay_state);
         Ok(Self {
-            tool_contract: None,
             state: CompletionDeliveryState::Live(Box::new(LiveDelivery {
                 marker: CompletionMarkerRecord {
                     start_idx,
@@ -1006,7 +990,6 @@ impl CompletionDelivery {
     /// call's recorded partial result): delivered immediately, nothing to reconcile.
     pub(crate) fn test_replay_delivered_immediate() -> Self {
         Self {
-            tool_contract: None,
             state: CompletionDeliveryState::ReplayDelivered(ReplayDelivery::Immediate),
         }
     }

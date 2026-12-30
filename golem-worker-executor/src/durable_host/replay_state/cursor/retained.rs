@@ -463,29 +463,22 @@ impl RetainedClaims<'_> {
     ) -> Resolution {
         let marker = self.completion_marker(start_index);
         match entry {
-            OplogEntry::End {
-                response,
-                tool_contract,
-                ..
-            } => match marker {
+            OplogEntry::End { response, .. } => match marker {
                 Some(CompletionMarker::Discarded(marker_idx)) => {
                     Resolution::CompletedButDiscarded {
                         end_idx: terminal_idx,
                         marker_idx,
                         response: response.clone(),
-                        tool_contract: *tool_contract,
                     }
                 }
                 Some(CompletionMarker::Delivered(marker_idx)) => Resolution::Completed {
                     end_idx: terminal_idx,
                     response: response.clone(),
-                    tool_contract: *tool_contract,
                     delivery_marker: Some(marker_idx),
                 },
                 None => Resolution::Completed {
                     end_idx: terminal_idx,
                     response: response.clone(),
-                    tool_contract: *tool_contract,
                     delivery_marker: None,
                 },
             },
@@ -581,12 +574,7 @@ pub struct Prefetch {
 
 impl Prefetch {
     pub async fn resolve(self, cursor: &ReplayCursor) -> Result<(), WorkerExecutorError> {
-        let OplogEntry::End {
-            response,
-            tool_contract,
-            ..
-        } = self.terminal.load().await?
-        else {
+        let OplogEntry::End { response, .. } = self.terminal.load().await? else {
             return Err(WorkerExecutorError::recovery_required(
                 "invalid buffered End",
             ));
@@ -613,14 +601,12 @@ impl Prefetch {
             CompletionMarker::Delivered(marker_idx) => Resolution::Completed {
                 end_idx,
                 response,
-                tool_contract,
                 delivery_marker: Some(marker_idx),
             },
             CompletionMarker::Discarded(marker_idx) => Resolution::CompletedButDiscarded {
                 end_idx,
                 marker_idx,
                 response,
-                tool_contract,
             },
         };
         st.starts

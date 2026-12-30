@@ -38,13 +38,8 @@ it('starts every cancellation before waiting for a shared producer to close', as
           settledResult: Promise.resolve({
             status: 'fulfilled',
             value: {
-              result: {
-                graph: schemaGraphToWit(compileSchema(s.stream(s.u32())).graph),
-                value: {
-                  root: 999,
-                  valueNodes: endpoints.map((val) => ({ tag: 'stream-value' as const, val })),
-                },
-              },
+              root: 999,
+              valueNodes: endpoints.map((val) => ({ tag: 'stream-value' as const, val })),
             },
           }),
           cancel() {},
@@ -171,7 +166,7 @@ it.each(['result', 'custom-error', 'raw-result'])(
         start: () => ({
           settledResult: Promise.resolve(
             mode !== 'custom-error'
-              ? { status: 'fulfilled' as const, value: { result: payload } }
+              ? { status: 'fulfilled' as const, value: payload.value }
               : {
                   status: 'rejected' as const,
                   reason: {
@@ -230,7 +225,7 @@ it.each(['result', 'failed', 'future'])('retains accepted stream ownership: %s',
     const runtime = client(definition, {
       transport: {
         start: () => ({
-          settledResult: Promise.resolve({ status: 'fulfilled', value: { result: payload } }),
+          settledResult: Promise.resolve({ status: 'fulfilled', value: payload.value }),
           cancel() {},
         }),
       },
@@ -247,45 +242,6 @@ it.each(['result', 'failed', 'future'])('retains accepted stream ownership: %s',
   }
   expect(close).not.toHaveBeenCalled();
   expect(next).not.toHaveBeenCalled();
-});
-
-it('disposes owned results when their wire schema mismatches the local contract', async () => {
-  const dispose = vi.fn();
-  const schema = z.object({ secret: s.secret(z.string()), count: s.u32() });
-  const definition = toolDefinition('probe').body((body) => body.returns(schema));
-  const runtime = client(definition, {
-    transport: {
-      start: () => ({
-        settledResult: Promise.resolve({
-          status: 'fulfilled',
-          value: {
-            result: {
-              graph: schemaGraphToWit(
-                compileSchema(z.object({ secret: s.secret(z.string()), count: z.boolean() })).graph,
-              ),
-              value: {
-                valueNodes: [
-                  { tag: 'secret-value', val: { [Symbol.dispose]: dispose } },
-                  { tag: 'bool-value', val: true },
-                  { tag: 'record-value', val: [0, 1] },
-                ],
-                root: 2,
-              },
-            },
-          },
-        }),
-        cancel() {},
-      }),
-    },
-  });
-  await expect(runtime.probe({})).rejects.toMatchObject({
-    name: 'ToolCallError',
-    cause: {
-      tag: 'rpc',
-      error: { tag: 'protocol-error', val: expect.stringContaining('schema does not match') },
-    },
-  });
-  expect(dispose).toHaveBeenCalledOnce();
 });
 
 it.each(['graph', 'value', 'malformed', 'unknown-malformed'])(
@@ -367,23 +323,20 @@ it('disposes all unexpected unit-command resources once, including aliased nodes
   });
   const sibling = vi.fn();
   const raw = { [Symbol.dispose]: dispose } as never;
-  const payload = {
-    graph: schemaGraphToWit(compileSchema(z.string()).graph),
-    value: {
-      root: 0,
-      valueNodes: [
-        { tag: 'secret-value' as const, val: raw },
-        { tag: 'secret-value' as const, val: raw },
-        { tag: 'quota-token-handle' as const, val: { [Symbol.dispose]: sibling } as never },
-      ],
-    },
+  const value = {
+    root: 0,
+    valueNodes: [
+      { tag: 'secret-value' as const, val: raw },
+      { tag: 'secret-value' as const, val: raw },
+      { tag: 'quota-token-handle' as const, val: { [Symbol.dispose]: sibling } as never },
+    ],
   };
   const runtime = client(
     toolDefinition('probe').body((body) => body),
     {
       transport: {
         start: () => ({
-          settledResult: Promise.resolve({ status: 'fulfilled', value: { result: payload } }),
+          settledResult: Promise.resolve({ status: 'fulfilled', value }),
           cancel() {},
         }),
       },
@@ -397,7 +350,7 @@ it('disposes all unexpected unit-command resources once, including aliased nodes
   });
   expect(dispose).toHaveBeenCalledOnce();
   expect(sibling).toHaveBeenCalledOnce();
-  expect(payload.value.valueNodes.every((node) => node.val === undefined)).toBe(true);
+  expect(value.valueNodes.every((node) => node.val === undefined)).toBe(true);
 });
 
 it.each([
@@ -414,17 +367,12 @@ it.each([
           settledResult: Promise.resolve({
             status: 'fulfilled',
             value: {
-              result: {
-                graph: schemaGraphToWit(compileSchema(schema).graph),
-                value: {
-                  valueNodes: [
-                    { tag: 'secret-value', val: { [Symbol.dispose]: dispose } },
-                    scalar,
-                    { tag: 'record-value', val: [0, 1] },
-                  ],
-                  root: 2,
-                },
-              },
+              valueNodes: [
+                { tag: 'secret-value', val: { [Symbol.dispose]: dispose } as never },
+                scalar as never,
+                { tag: 'record-value', val: [0, 1] },
+              ],
+              root: 2,
             },
           }),
           cancel() {},

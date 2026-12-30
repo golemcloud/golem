@@ -19,7 +19,6 @@ struct Invocation[T] {
   raw : @agentHost.Invocation
   decode : (@types.InvocationOutput) -> T raise
   decode_error : (@types.RpcError) -> T raise
-  tool_result : ToolResultDecoder?
 }
 
 ///|
@@ -43,28 +42,19 @@ pub fn[T] Invocation::from_raw(
 }
 
 ///|
-/// Owns a shared invocation and decodes its agent or tool outcome. A tool
-/// client that knows the declared result passes `tool_result`; without it, each
-/// awaited result brings its schema.
+/// Owns a shared invocation and decodes its agent or tool outcome.
 pub fn[T] Invocation::from_output(
   raw : @agentHost.Invocation,
   decode : (@types.InvocationOutput) -> T raise,
   decode_error~ : (@types.RpcError) -> T raise = error => raise error,
-  tool_result~ : ToolResultDecoder? = None,
 ) -> Invocation[T] {
-  {
-    id: InvocationId::from_wit(raw.id()),
-    raw,
-    decode,
-    decode_error,
-    tool_result,
-  }
+  { id: InvocationId::from_wit(raw.id()), raw, decode, decode_error, }
 }
 
 ///|
-fn release_tool_output(value : @types.TypedSchemaValue?) -> Unit {
+fn release_tool_output(value : @types.SchemaValueTree?) -> Unit {
   match value {
-    Some(value) => @schema.WireReader::new(value.value).abort()
+    Some(value) => @schema.WireReader::new(value).abort()
     None => ()
   }
 }
@@ -85,13 +75,11 @@ pub fn[T] Invocation::get_output(
   id : InvocationId,
   decode : (@types.InvocationOutput) -> T raise,
   decode_error~ : (@types.RpcError) -> T raise = error => raise error,
-  tool_result~ : ToolResultDecoder? = None,
 ) -> Invocation[T] {
   Invocation::from_output(
     @agentHost.Invocation::get(id.to_wit()),
     decode,
     decode_error~,
-    tool_result~,
   )
 }
 
@@ -107,7 +95,6 @@ pub fn[T, U] Invocation::map(
     raw: self.raw,
     decode: output => f((self.decode)(output)),
     decode_error: error => f((self.decode_error)(error)),
-    tool_result: self.tool_result,
   }
 }
 
@@ -134,11 +121,7 @@ pub async fn[T] Invocation::status(self : Invocation[T]) -> InvocationStatus {
 /// cancelled before it started, and the error of `decode` when the result does
 /// not decode. Every call asks the host again.
 pub async fn[T] Invocation::await_result(self : Invocation[T]) -> T {
-  let awaited = match self.tool_result {
-    Some(decoder) => decoder.await_result(self.raw)
-    None => self.raw.await_()
-  }
-  match awaited {
+  match self.raw.await_() {
     Ok(output) => (self.decode)(output)
     Err(error) => (self.decode_error)(error)
   }
@@ -161,9 +144,6 @@ pub async fn[T] Invocation::cancel(self : Invocation[T]) -> Bool {
 ///|
 /// Releases the handle. The invocation keeps running.
 pub fn[T] Invocation::drop(self : Invocation[T]) -> Unit {
-  if self.tool_result is Some(decoder) {
-    decoder.release_with_handle()
-  }
   self.raw.drop()
 }
 

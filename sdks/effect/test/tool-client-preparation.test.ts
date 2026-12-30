@@ -36,7 +36,7 @@ const transport: ToolTransport = {
         (node) => node.tag === "string-value" && node.val === "error",
       )
         ? Effect.fail(rejected)
-        : Effect.succeed({ result: success }),
+        : Effect.succeed(success.value),
       cancel: Effect.void,
       detach: Effect.void,
     }),
@@ -84,7 +84,6 @@ describe("tool client codec preparation", () => {
 
   it("caches preparation but keeps result ownership pending through each stdout completion", async () => {
     const schema = ToolSchema.Secret(Schema.String)
-    const graph = Effect.runSync(realCompile(schema)).schemaGraph
     const disposals: ReturnType<typeof vi.fn>[] = []
     const remote = client(
       toolDefinition("owned-results").body((body) => body.returns(schema).output()),
@@ -95,15 +94,8 @@ describe("tool client codec preparation", () => {
             disposals.push(dispose)
             return Effect.succeed({
               result: Effect.succeed({
-                result: {
-                  graph,
-                  value: {
-                    root: 0,
-                    valueNodes: [
-                      { tag: "secret-value", val: { [Symbol.dispose]: dispose } } as never,
-                    ],
-                  },
-                },
+                root: 0,
+                valueNodes: [{ tag: "secret-value", val: { [Symbol.dispose]: dispose } } as never],
               }),
               stdout: (async function* () {})(),
               cancel: Effect.void,

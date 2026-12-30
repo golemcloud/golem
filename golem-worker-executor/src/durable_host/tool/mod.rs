@@ -98,7 +98,7 @@ use response::executed_tool_response;
 use response::first_output_limit_error;
 pub(crate) use response::project_tool_error;
 use response::project_tool_response;
-pub(crate) use response::project_tool_response_value;
+use response::project_underlying_response;
 use response::publish_output_completions;
 use response::validate_declared_tool_error;
 use response::validate_declared_tool_result;
@@ -151,7 +151,7 @@ use crate::preview2::golem::core::types::RpcError as WitRpcError;
 use crate::preview2::golem::tool::host::{
     ByteStreamCloseCause, ByteStreamFailure, Host, HostToolOutput, HostToolRpc,
     HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore,
-    HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
+    HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore,
     RegisteredTool as WitRegisteredTool, StreamWriteError, TypedSchemaValue,
 };
 use crate::preview2::golem::tool::streams::{

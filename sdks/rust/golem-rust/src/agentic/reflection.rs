@@ -1411,28 +1411,10 @@ impl From<host::InvocationStatus> for InvocationStatus {
     }
 }
 
-type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
-pub(crate) type ToolWireResult =
-    Result<Option<crate::schema::wit::wire::TypedSchemaValue>, crate::schema::wit::wire::RpcError>;
-pub(crate) type ToolWireValue =
-    Result<Option<crate::schema::wit::wire::SchemaValueTree>, crate::schema::wit::wire::RpcError>;
+pub(crate) type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
+pub(crate) type ToolWireResult = Result<WireOutput, crate::schema::wit::wire::RpcError>;
 type DecodeOutput<T> =
     Rc<dyn Fn(Result<host::InvocationOutput, host::RpcError>) -> Result<T, GolemReflectError>>;
-type DecodeToolValue<T> = Rc<dyn Fn(ToolWireValue) -> Result<T, GolemReflectError>>;
-
-/// How a handle awaits its invocation.
-enum AwaitOutput<T> {
-    /// A tool result arrives with its schema.
-    Output(DecodeOutput<T>),
-    /// The host checks the schema of a tool result against the decoder, and only the value
-    /// arrives.
-    ToolValue(super::tool_client::ToolResultDecoder, DecodeToolValue<T>),
-}
-
-/// Rebuilds the host handle of the invocation with the given ID. Makes no remote call.
-pub(crate) fn raw_invocation(id: &OwnedInvocationId) -> host::Invocation {
-    host::Invocation::get(&id.into())
-}
 
 fn decode_agent_output<T>(
     output: Result<host::InvocationOutput, host::RpcError>,
@@ -1475,7 +1457,7 @@ fn decode_tool_output<T>(
 pub struct Invocation<T> {
     id: OwnedInvocationId,
     raw: host::Invocation,
-    output: AwaitOutput<T>,
+    decode: DecodeOutput<T>,
 }
 
 impl<T> std::fmt::Debug for Invocation<T> {
@@ -1504,9 +1486,7 @@ impl<T> Invocation<T> {
         Ok(Self {
             id: OwnedInvocationId::from_wire(raw.id())?,
             raw,
-            output: AwaitOutput::Output(Rc::new(move |output| {
-                decode_agent_output(output, &decode)
-            })),
+            decode: Rc::new(move |output| decode_agent_output(output, &decode)),
         })
     }
 
@@ -1516,14 +1496,11 @@ impl<T> Invocation<T> {
     ) -> Self {
         Self {
             id: id.clone(),
-            raw: raw_invocation(id),
-            output: AwaitOutput::Output(Rc::new(move |output| {
-                decode_agent_output(output, &decode)
-            })),
+            raw: host::Invocation::get(&id.into()),
+            decode: Rc::new(move |output| decode_agent_output(output, &decode)),
         }
     }
 
-    /// The handle of a tool invocation whose client does not know the declared result.
     pub(crate) fn from_tool(
         raw: host::Invocation,
         decode: impl Fn(ToolWireResult) -> T + 'static,
@@ -1531,21 +1508,16 @@ impl<T> Invocation<T> {
         Ok(Self {
             id: OwnedInvocationId::from_wire(raw.id())?,
             raw,
-            output: AwaitOutput::Output(Rc::new(move |output| decode_tool_output(output, &decode))),
+            decode: Rc::new(move |output| decode_tool_output(output, &decode)),
         })
     }
 
-    /// The handle of a tool invocation whose client expects the result that `decoder` names.
-    pub(crate) fn from_tool_value(
-        raw: host::Invocation,
-        decoder: super::tool_client::ToolResultDecoder,
-        decode: impl Fn(ToolWireValue) -> T + 'static,
-    ) -> Result<Self, GolemReflectError> {
-        Ok(Self {
-            id: OwnedInvocationId::from_wire(raw.id())?,
-            raw,
-            output: AwaitOutput::ToolValue(decoder, Rc::new(move |value| Ok(decode(value)))),
-        })
+    pub(crate) fn tool_from_id(
+        id: &OwnedInvocationId,
+        decode: impl Fn(ToolWireResult) -> T + 'static,
+    ) -> Self {
+        Self::from_tool(host::Invocation::get(&id.into()), decode)
+            .expect("an owned invocation ID is already validated")
     }
 
     /// The handle of an invocation that a generated client triggered or scheduled.
@@ -1569,18 +1541,11 @@ impl<T> Invocation<T> {
     where
         T: 'static,
     {
-        let output = match self.output {
-            AwaitOutput::Output(decode) => {
-                AwaitOutput::Output(Rc::new(move |output| f(decode(output)?)))
-            }
-            AwaitOutput::ToolValue(decoder, decode) => {
-                AwaitOutput::ToolValue(decoder, Rc::new(move |value| f(decode(value)?)))
-            }
-        };
+        let decode = self.decode;
         Invocation {
             id: self.id,
             raw: self.raw,
-            output,
+            decode: Rc::new(move |output| f(decode(output)?)),
         }
     }
 
@@ -1603,12 +1568,8 @@ impl<T> Invocation<T> {
     /// Fails with [`GolemReflectError::Cancelled`] when the invocation was withdrawn before it
     /// started, or ended early because a cancel request reached it.
     pub async fn await_result(&self) -> Result<T, GolemReflectError> {
-        match &self.output {
-            AwaitOutput::Output(decode) => decode(self.raw.await_().await),
-            AwaitOutput::ToolValue(decoder, decode) => {
-                decode(self.raw.await_tool(decoder.raw()).await)
-            }
-        }
+        let output = self.raw.await_().await;
+        (self.decode)(output)
     }
 
     /// Withdraws the invocation if it has not started yet, and returns `true`. When it has

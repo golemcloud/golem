@@ -575,7 +575,8 @@ expose independent stdout and stderr streams, result, `collect`, and cancellatio
 calls; use them when either output is required. Drain every declared output concurrently with
 observing the result, or use `collect()` to settle all three. Result failures take precedence over
 output failures. Consume or cancel every started call. `DynamicToolClient` accepts a caller-packed typed schema value without pretending to
-know the deployed schema. Reflected output failures reject with `ToolRemoteOutputError`.
+know the deployed schema, and returns the bare schema value of a result; discover the tool type to
+interpret it. Reflected output failures reject with `ToolRemoteOutputError`.
 
 ## Retrying user code
 

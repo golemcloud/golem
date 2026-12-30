@@ -2100,7 +2100,7 @@ fn guest_tool_client_tree_compiles_and_uses_sdk_native_protocol() {
     }
     assert!(
         source.contains(
-            "base.typedSchemaValueConforms(expectedResultGraph, invocationResult.result)"
+            "base.schemaValueConforms(expectedResultGraph, invocationResult.result)"
         )
     );
     assert!(source.contains("base.typedSchemaValueConforms(expectedGraph, typed)"));

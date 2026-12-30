@@ -172,7 +172,7 @@ pub(super) async fn handle_request(
             caller: Some(caller.clone().into()),
             auth_ctx: Some(auth.clone().into()),
             operation: operation as i32,
-            known_contract_digest: None,
+            known_contract_digests: Vec::new(),
         })
         .await?
         .into_inner()

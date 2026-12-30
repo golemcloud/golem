@@ -13,19 +13,19 @@ import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
 import type { InvocationId } from '../invocationId';
 import { Invocation } from './agent';
 export { InvocationId } from '../invocationId';
-export { ToolResultDecoder } from '../internal/tool/resultDecoder';
 export type ToolError = import('golem:core/types@2.0.0').ToolError;
 export type RpcError = import('golem:core/types@2.0.0').RpcError;
 import {
   preflightWitTypedSchemaValue,
+  schemaValueFromWit,
   typedSchemaValueFromWit,
   typedSchemaValueToWit,
   typedSchemaValueToWitAsync,
+  type SchemaValue,
   type TypedSchemaValue,
 } from '../internal/schema-model';
 import { relinquishSchemaValueCapabilities } from '../schema/codec';
-import type { ToolResultDecoder } from '../internal/tool/resultDecoder';
-import { discardUnsentToolInput, withWireValueOwnership } from '../tool';
+import { discardUnsentToolInput, withWireTreeOwnership, withWireValueOwnership } from '../tool';
 import {
   decodedToolError,
   deferredToolResult,
@@ -51,8 +51,9 @@ export {
   type ToolInputStream,
 } from '../internal/tool/startedToolInvocation';
 
+/** The result of a tool command, without its schema. A command that declares no result has none. */
 export interface ToolInvocationResult {
-  readonly result?: TypedSchemaValue;
+  readonly result?: SchemaValue;
 }
 
 export interface RawToolInvocation {
@@ -200,7 +201,7 @@ async function startToolInvocation(
   let detached = false;
   let delivered = false;
   let disposed = false;
-  let unclaimed: Parameters<typeof withWireValueOwnership>[0] | undefined;
+  let unclaimed: Parameters<typeof withWireTreeOwnership>[0] | undefined;
   let resolveDetachment!: () => void;
   const dispose = () => {
     if (disposed) return;
@@ -215,7 +216,7 @@ async function startToolInvocation(
       // including endpoints a typed decoder has not reached.
       void Promise.resolve()
         .then(() =>
-          withWireValueOwnership(value, () => {
+          withWireTreeOwnership(value, () => {
             throw new Error('tool result observer is detached');
           }),
         )
@@ -247,19 +248,16 @@ async function startToolInvocation(
         outcome.status === 'rejected' ? (outcome.reason as RpcError | undefined) : undefined;
       const value =
         outcome.status === 'fulfilled'
-          ? outcome.value.result
+          ? outcome.value
           : error?.tag === 'remote-tool-error' && error.val?.tag === 'custom-error'
-            ? error.val.val?.payload
+            ? error.val.val?.payload?.value
             : undefined;
       if (value !== undefined) {
         // Lifting clears owned wire nodes. Retain endpoint identities until
         // the public result is delivered, not merely until a mapper lifts it.
         unclaimed = {
           ...value,
-          value: {
-            ...value.value,
-            valueNodes: value.value.valueNodes.map((node) => ({ ...node })),
-          },
+          valueNodes: value.valueNodes.map((node) => ({ ...node })),
         };
       }
       if (detached) releaseTerminal();
@@ -331,13 +329,11 @@ export interface ToolClientRuntime {
     input: TypedSchemaValue,
     stdin: ToolInputStream | undefined,
     at: Parameters<ToolRpc['schedule']>[0] | undefined,
-    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ): Promise<Invocation<T>>;
   getInvocation?<T>(
     id: InvocationId,
-    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ): Invocation<T>;
@@ -361,40 +357,30 @@ export function createToolClientRuntime(
 ): ToolClientRuntime {
   const wrap = <T>(
     raw: HostInvocation,
-    resultDecoder: ToolResultDecoder | undefined,
     decode: (result: ToolInvocationResult) => T,
     onError: (error: unknown) => never,
   ) =>
-    Invocation.fromTool(
-      raw,
-      (terminal) => {
-        if (terminal.tag === 'err') return onError(terminal.val);
-        return decode({
-          result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
-        });
-      },
-      resultDecoder,
-    );
+    Invocation.fromTool(raw, (terminal) => {
+      if (terminal.tag === 'err') return onError(terminal.val);
+      return decode({
+        result: terminal.val === undefined ? undefined : schemaValueFromWit(terminal.val),
+      });
+    });
   return {
-    async accept(commandPath, input, stdin, at, resultDecoder, decode, onError) {
+    async accept(commandPath, input, stdin, at, decode, onError) {
       if (!transport.accept) throw new Error('The transport does not support invocation handles');
       const encoded = await typedSchemaValueToWitAsync(input);
       try {
-        return wrap(
-          await transport.accept(commandPath, encoded, stdin, at),
-          resultDecoder,
-          decode,
-          onError,
-        );
+        return wrap(await transport.accept(commandPath, encoded, stdin, at), decode, onError);
       } catch (error) {
         return onError(error);
       }
     },
-    getInvocation(id, resultDecoder, decode, onError) {
+    getInvocation(id, decode, onError) {
       if (!transport.getInvocation)
         throw new Error('The transport does not support invocation handles');
       try {
-        return wrap(transport.getInvocation(id), resultDecoder, decode, onError);
+        return wrap(transport.getInvocation(id), decode, onError);
       } catch (error) {
         return onError(error);
       }
@@ -455,7 +441,7 @@ export function createToolClientRuntime(
           stdout: invocation.stdout,
           stderr: invocation.stderr,
           settledResult: mapSettledToolResult(invocation.settledResult, (value) => ({
-            result: value.result === undefined ? undefined : typedSchemaValueFromWit(value.result),
+            result: value === undefined ? undefined : schemaValueFromWit(value),
           })),
           cancel: () => invocation.cancel(),
         };

@@ -11,7 +11,6 @@ import {
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "golemcloud/golem_sdk/tool",
-  "golemcloud/golem_sdk/tool-core",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
@@ -134,12 +133,12 @@ pub async fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Se
 pub(all) struct DynamicToolClient {
   name : String
 }
-pub fn DynamicToolClient::get_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]]
-pub async fn DynamicToolClient::invoke_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]
+pub fn DynamicToolClient::get_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]]
+pub async fn DynamicToolClient::invoke_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]
 pub fn DynamicToolClient::new(String) -> Self
-pub async fn DynamicToolClient::schedule_value(Self, @system-clock.Instant, Array[String], @schema_model.TypedSchemaValue) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::schedule_value(Self, @system-clock.Instant, Array[String], @schema_model.TypedSchemaValue) -> Result[@rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
 pub async fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
-pub async fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
+pub async fn DynamicToolClient::trigger_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@rpc.Invocation[Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]], @tool.ToolError[ReflectedToolCustomError]]
 
 #alias(FullActorClient)
 pub(all) struct FullAgentClient {

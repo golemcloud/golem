@@ -68,7 +68,7 @@ impl Rpc for TransientFailures {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-        known_contract: Option<[u8; 32]>,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -83,7 +83,7 @@ impl Rpc for TransientFailures {
                 ancestors,
                 operation,
                 auth,
-                known_contract,
+                known_contracts,
             )
             .await
     }

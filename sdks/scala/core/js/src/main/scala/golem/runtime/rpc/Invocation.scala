@@ -169,7 +169,7 @@ object Invocation {
 
   /** The handle of a host `invocation` resource. */
   private[golem] def fromHost(raw: WasmRpcApi.RawInvocation): Invocation[Option[JsSchemaValueTree]] =
-    fromHostDecoded(raw, golem.FutureInterop.fromPromise(raw.await_())) { output =>
+    fromHostDecoded(raw) { output =>
       if (output.tag == "agent")
         Future.successful(output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]].toOption)
       else
@@ -178,12 +178,8 @@ object Invocation {
         )
     }
 
-  /**
-   * The handle of a host `invocation` resource whose result `await` reads,
-   * again for every call of `awaitResult`.
-   */
-  private[golem] def fromHostDecoded[Raw, Out](raw: WasmRpcApi.RawInvocation, await: => Future[Raw])(
-    decode: Raw => Future[Out],
+  private[golem] def fromHostDecoded[Out](raw: WasmRpcApi.RawInvocation)(
+    decode: WasmRpcApi.RawInvocationOutput => Future[Out],
     reject: Any => Future[Out] = error =>
       Future.failed(AgentRpcException(AgentRpcError.fromRpcError(WasmRpcApi.decodeRpcError(error))))
   ): Invocation[Out] =
@@ -195,7 +191,7 @@ object Invocation {
         def awaitRaw(): Future[Out] = {
           implicit val ec = GolemExecutionContext.global
           val awaited     =
-            try await
+            try golem.FutureInterop.fromPromise(raw.await_())
             catch { case NonFatal(error) => Future.failed(error) }
           awaited.transformWith {
             case scala.util.Success(output)                        => decode(output)

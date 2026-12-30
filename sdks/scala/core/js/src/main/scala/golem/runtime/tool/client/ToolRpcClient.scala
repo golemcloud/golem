@@ -18,14 +18,13 @@ package golem.runtime.tool.client
 
 import golem.{Datetime, FutureInterop, InvocationId}
 import golem.host.SchemaWireInterop
-import golem.host.js.tool.JsInvocationResult
-import golem.host.js.schema.JsTypedSchemaValue
+import golem.host.js.schema.{JsSchemaValueTree, JsTypedSchemaValue}
 import golem.runtime.tool.JsToolInputStream
 import golem.runtime.rpc.{Invocation, AgentRpcError, AgentRpcException}
 import golem.runtime.rpc.host.WasmRpcApi
 import golem.runtime.tool.host.{ImportCancellation, ToolHostApi}
-import golem.schema.{AgentStreamOwnership, TypedSchemaValue}
-import golem.schema.wire.{SchemaWire, WitTypedSchemaValue}
+import golem.schema.{AgentStreamOwnership, SchemaValue, TypedSchemaValue}
+import golem.schema.wire.{SchemaWire, WitSchemaValueTree, WitTypedSchemaValue}
 import golem.tool._
 
 import scala.concurrent.{Future, Promise}
@@ -57,18 +56,13 @@ object ToolRpcClient {
         Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
     }
 
-  /**
-   * Accepts independent work. A client that knows the declared result of the
-   * command passes `result`; without it, each awaited result brings its schema.
-   */
   def trigger[E](
     toolName: String,
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream],
-    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
-  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], Option[SchemaValue]]]]] =
     accept(
       toolName,
       commandPath,
@@ -78,17 +72,15 @@ object ToolRpcClient {
       ToolHostApi.decodeRpcFailure,
       ToolRpcFailure.ProtocolError(_)
     )
-      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, result, decodeError)))
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
 
-  /** [[trigger]] that starts no earlier than `at`. */
   def schedule[E](
     toolName: String,
     at: Datetime,
     commandPath: List[String],
     input: TypedSchemaValue,
-    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
-  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]] =
+  ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], Option[SchemaValue]]]]] =
     accept(
       toolName,
       commandPath,
@@ -98,24 +90,23 @@ object ToolRpcClient {
       ToolHostApi.decodeRpcFailure,
       ToolRpcFailure.ProtocolError(_)
     )
-      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, result, decodeError)))
+      .map(_.left.map(mapModelFailure(_, decodeError)).map(modelHandle(_, decodeError)))
 
   /** Rebuilds a tool handle without submitting work or making a remote call. */
   def get[E](
     id: InvocationId,
-    result: Option[ToolResultDecoder],
     decodeError: NamedToolError => Either[String, E]
-  ): Invocation[Either[ToolError[E], ToolInvokeResult]] =
-    modelHandle(WasmRpcApi.getInvocation(id), result, decodeError)
+  ): Invocation[Either[ToolError[E], Option[SchemaValue]]] =
+    modelHandle(WasmRpcApi.getInvocation(id), decodeError)
 
   /**
    * Applies the external generated client's codec without changing handle
    * identity.
    */
-  def decodeInvocation[E, A](handle: Invocation[Either[ToolError[E], ToolInvokeResult]])(
-    decode: ToolInvokeResult => Either[ToolError[E], A]
+  def decodeInvocation[E, A](handle: Invocation[Either[ToolError[E], Option[SchemaValue]]])(
+    decode: Option[SchemaValue] => Either[ToolError[E], A]
   ): Invocation[Either[ToolError[E], A]] =
-    mapAccepted(handle)(result => result.result.foreach(value => SchemaWire.releaseOwned(value.value)))(
+    mapAccepted(handle)(_.foreach(SchemaWire.releaseOwned(_)))(
       _.flatMap(decode)
     )
 
@@ -172,8 +163,10 @@ object ToolRpcClient {
       case _ => ()
     })(Left(WireToolClientRuntime.mapFailure(failure, decode))).swap.toOption.get
 
-  def completeAcceptance[E, A](call: Future[Either[ToolError[E], Invocation[Either[ToolError[E], ToolInvokeResult]]]])(
-    decode: ToolInvokeResult => Either[ToolError[E], A]
+  def completeAcceptance[E, A](
+    call: Future[Either[ToolError[E], Invocation[Either[ToolError[E], Option[SchemaValue]]]]]
+  )(
+    decode: Option[SchemaValue] => Either[ToolError[E], A]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] = call.map(_.map(decodeInvocation(_)(decode)))
 
   def triggerWire[E, A](
@@ -181,28 +174,26 @@ object ToolRpcClient {
     commandPath: List[String],
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
     stdin: Option[ToolInputStream],
-    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
-    acceptWire(toolName, commandPath, input, stdin, None, result, decodeError)(decode)
+    acceptWire(toolName, commandPath, input, stdin, None, decodeError)(decode)
 
   def scheduleWire[E, A](
     toolName: String,
     at: Datetime,
     commandPath: List[String],
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
-    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
   ): Future[Either[ToolError[E], Invocation[Either[ToolError[E], A]]]] =
-    acceptWire(toolName, commandPath, input, None, Some(at), result, decodeError)(decode)
+    acceptWire(toolName, commandPath, input, None, Some(at), decodeError)(decode)
 
-  def getWire[E, A](id: InvocationId, result: ToolResultDecoder, decodeError: WireCustomToolError => Either[String, E])(
+  def getWire[E, A](id: InvocationId, decodeError: WireCustomToolError => Either[String, E])(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
-  ): Invocation[Either[ToolError[E], A]] = wireHandle(WasmRpcApi.getInvocation(id), result, decodeError)(decode)
+  ): Invocation[Either[ToolError[E], A]] = wireHandle(WasmRpcApi.getInvocation(id), decodeError)(decode)
 
   private def acceptWire[E, A](
     toolName: String,
@@ -210,7 +201,6 @@ object ToolRpcClient {
     input: Either[ToolError[Nothing], WitTypedSchemaValue],
     stdin: Option[ToolInputStream],
     at: Option[Datetime],
-    result: ToolResultDecoder,
     decodeError: WireCustomToolError => Either[String, E]
   )(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
@@ -228,7 +218,7 @@ object ToolRpcClient {
           WireToolRpcFailure.ProtocolError(_)
         ).map {
           case Left(error) => Left(mapWireFailure(error, decodeError))
-          case Right(raw)  => Right(wireHandle(raw, result, decodeError)(decode))
+          case Right(raw)  => Right(wireHandle(raw, decodeError)(decode))
         }
     }
 
@@ -290,61 +280,34 @@ object ToolRpcClient {
     }
   }
 
-  private def awaitTool(
-    raw: WasmRpcApi.RawInvocation,
-    result: Option[ToolResultDecoder]
-  ): Future[Option[JsTypedSchemaValue]] =
-    result.fold(FutureInterop.fromPromise(raw.await_()).map(toolOutput))(_.awaitResult(raw))
-
-  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): Option[JsTypedSchemaValue] =
-    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsTypedSchemaValue]].toOption
+  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsSchemaValueTree] =
+    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
     else throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
 
-  private def modelHandle[E](
-    raw: WasmRpcApi.RawInvocation,
-    result: Option[ToolResultDecoder],
-    decodeError: NamedToolError => Either[String, E]
-  ) =
-    Invocation.fromHostDecoded(raw, awaitTool(raw, result))(
+  private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
+    Invocation.fromHostDecoded(raw)(
       output => {
-        var payload = Option.empty[TypedSchemaValue]
-        Future.successful(ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(value.value))) {
-          Right(
-            ToolInvokeResult(
-              output.map { value =>
-                val lifted = SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
-                payload = Some(lifted)
-                lifted
-              }
-            )
-          )
+        val result  = toolOutput(output)
+        var payload = Option.empty[SchemaValue]
+        Future.successful(ownedTerminal(payload.foreach(SchemaWire.releaseOwned(_))) {
+          payload =
+            result.toOption.map(value => SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value)))
+          Right(payload)
         })
       },
       error => terminalFailure(error)(mapModelFailure(ToolHostApi.decodeRpcFailure(error), decodeError))
     )
 
-  private def wireHandle[E, A](
-    raw: WasmRpcApi.RawInvocation,
-    result: ToolResultDecoder,
-    decodeError: WireCustomToolError => Either[String, E]
-  )(
+  private def wireHandle[E, A](raw: WasmRpcApi.RawInvocation, decodeError: WireCustomToolError => Either[String, E])(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
-  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw, awaitTool(raw, Some(result)))(
+  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw)(
     output => {
-      var payload = Option.empty[WitTypedSchemaValue]
+      val result  = toolOutput(output)
+      var payload = Option.empty[WitSchemaValueTree]
       Future.successful(
-        ownedTerminal(
-          payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))
-        ) {
-          decode(
-            WireToolInvokeResult(
-              output.map { value =>
-                val lifted = SchemaWireInterop.typedFromJs(value)
-                payload = Some(lifted)
-                lifted
-              }
-            )
-          )
+        ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(value)))) {
+          payload = result.toOption.map(SchemaWireInterop.valueTreeFromJs)
+          decode(WireToolInvokeResult(payload))
         }
       )
     },
@@ -426,7 +389,7 @@ private[golem] final class JsWireToolRpcTransport(
           )
           endpoints.moved()
           lease.observe(started)(
-            value => Right(WireToolInvokeResult(value.result.toOption.map(SchemaWireInterop.typedFromJs))),
+            value => Right(WireToolInvokeResult(value.toOption.map(SchemaWireInterop.valueTreeFromJs))),
             {
               case js.JavaScriptException(error) => Left(ToolHostApi.decodeWireRpcFailure(error))
               case scala.util.control.NonFatal(error)
@@ -445,7 +408,7 @@ private[golem] final class JsWireToolRpcTransport(
               case Left(WireToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload)))) =>
                 SchemaWire.releaseOwned(payload.value)
               case Right(result) =>
-                result.result.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))
+                result.result.foreach(value => SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(value)))
               case Left(WireToolRpcFailure.RemoteToolError(error)) =>
                 SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(error.payload).value)
               case _ => ()
@@ -506,7 +469,7 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
         Left(failure)
       case Right(jsInput) =>
         val endpoints = new ToolEndpointOwnership
-        val lease     = new ToolResultObserver[Either[ToolRpcFailure, ToolInvokeResult]]
+        val lease     = new ToolResultObserver[Either[ToolRpcFailure, Option[SchemaValue]]]
         def output()  = ToolHostApi.createOutput().map { pair => endpoints.own(pair._1); pair }
         // The host creates each endpoint in turn; the returned streams read once it exists.
         val stdinEndpoints = ToolRpcEndpoints.stdin(stdin).map { prepared =>
@@ -545,7 +508,7 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
               {
                 case Left(ToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload)))) =>
                   SchemaWire.releaseOwned(payload.value)
-                case Right(result)                                                                               => result.result.foreach(value => SchemaWire.releaseOwned(value.value))
+                case Right(result)                                                                               => result.foreach(SchemaWire.releaseOwned(_))
                 case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.UnknownToolError(_, value))) =>
                   SchemaWire.releaseOwned(value.value)
                 case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.Tool(value))) =>
@@ -645,17 +608,9 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
     case ByteStreamFailure.Failed(message)   => js.Dynamic.literal(tag = "failed", `val` = message)
   }
 
-  private def decodeResult(result: JsInvocationResult): Either[ToolRpcFailure, ToolInvokeResult] =
-    try {
-      if (result.stdout.isDefined || result.stderr.isDefined)
-        Left(ToolRpcFailure.ProtocolError("tool result unexpectedly contained output streams"))
-      else
-        Right(
-          ToolInvokeResult(
-            result.result.toOption.map(js => SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(js)))
-          )
-        )
-    } catch {
+  private def decodeResult(result: js.UndefOr[JsSchemaValueTree]): Either[ToolRpcFailure, Option[SchemaValue]] =
+    try Right(result.toOption.map(value => SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value))))
+    catch {
       case t: Throwable =>
         Left(ToolRpcFailure.ProtocolError(s"failed to decode tool result: ${String.valueOf(t.getMessage)}"))
     }
@@ -727,7 +682,7 @@ private[golem] final class ToolResultObserver[A] {
     case _                              => settled = true; delivered.tryComplete(outcome); ()
   }
 
-  def invoke(call: => js.Promise[JsInvocationResult]): js.Promise[JsInvocationResult] =
+  def invoke(call: => js.Promise[js.UndefOr[JsSchemaValueTree]]): js.Promise[js.UndefOr[JsSchemaValueTree]] =
     cancellation.run(call)
 
   def checkCancellation(): Unit = cancellation.check()
@@ -743,8 +698,8 @@ private[golem] final class ToolResultObserver[A] {
     ()
   }
 
-  def observe(raw: js.Promise[JsInvocationResult])(
-    decode: JsInvocationResult => A,
+  def observe(raw: js.Promise[js.UndefOr[JsSchemaValueTree]])(
+    decode: js.UndefOr[JsSchemaValueTree] => A,
     failure: Throwable => A,
     ownsCapabilities: A => Boolean,
     discard: A => Unit

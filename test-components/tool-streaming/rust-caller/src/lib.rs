@@ -15,7 +15,7 @@ use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure};
 use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::GuestPermissionCardHandle;
-use golem_rust::schema::wit::wire::{RpcError, ToolError as WireToolError};
+use golem_rust::schema::wit::wire::{RpcError, SchemaValueNode, ToolError as WireToolError};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, PromiseId,
     SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition,
@@ -38,7 +38,7 @@ mod call_tree;
 mod nested_call;
 mod result_cache;
 mod wallet_recovery;
-use nested_call::{NestedCall, NestedRpc, Rpc as ToolRpc};
+use nested_call::{NestedCall, NestedRpc, Rpc as ToolRpc, ToolValue};
 
 #[allow(dead_code)]
 mod definition_owned_proxy {
@@ -903,70 +903,10 @@ fn owned_invocation_id(id: &golem_rust::schema::wit::wire::InvocationId) -> Stri
     )
 }
 
-/// The invocation that `await_built_value` awaits and the result that it expects, as
-/// `built-await:<invocation>,<result>;`. The result `any` awaits without a decoder. A test
-/// replaces this text in the built component, and gets a revision that runs differently on the
-/// same recorded history.
-static BUILT_AWAIT: [u8; 48] = *b"built-await:first,string;.......................";
-
-/// A decoder that expects the result that `expected` names.
-fn result_decoder(
-    expected: &str,
-) -> golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder {
-    let documented_string = || {
-        let mut schema = SchemaType::string();
-        schema.metadata_mut().doc = Some("A text that this client documents".to_string());
-        schema
-    };
-    let schema = match expected {
-        "no-result" => None,
-        "string" => Some(SchemaType::string()),
-        "documented-string" => Some(documented_string()),
-        "unit" => Some(SchemaType::tuple(vec![])),
-        "u64" => Some(SchemaType::u64()),
-        "secret" => Some(SchemaType::secret(Default::default())),
-        other => panic!("unknown expected result {other}"),
-    };
-    let schema = schema.map(|schema| {
-        golem_rust::schema::wit::encode_graph(&SchemaGraph::anonymous(schema)).unwrap()
-    });
-    golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder::new(schema.as_ref())
-}
-
-async fn await_any_value(id: &str) -> String {
-    use golem_rust::schema::wit::wire::InvocationOutput;
-    match invocation_handle(id).await_().await.expect("a result") {
-        InvocationOutput::Tool(Some(result)) => {
-            let value = decode_typed_schema_value_owned(result).unwrap();
-            format!("value: {}", String::from_value(value.value()).unwrap())
-        }
-        InvocationOutput::Agent(Some(value)) => {
-            let value = golem_rust::decode_schema_value(value).unwrap();
-            format!("agent value: {}", String::from_value(&value).unwrap())
-        }
-        output => panic!("unexpected output {output:?}"),
-    }
-}
-
-async fn await_tool_value(
-    id: &str,
-    decoder: &golem_rust::golem_agentic::golem::agent::host::ToolResultDecoder,
-) -> String {
-    match invocation_handle(id).await_tool(decoder).await {
-        Ok(None) => "no result".to_string(),
-        Ok(Some(value)) => match golem_rust::decode_schema_value(value).unwrap() {
-            SchemaValue::String(value) => format!("value: {value}"),
-            SchemaValue::Secret(_) => "a secret".to_string(),
-            other => panic!("unexpected tool value {other:?}"),
-        },
-        Err(RpcError::ProtocolError(_)) => "protocol error".to_string(),
-        Err(RpcError::Denied(_)) => "denied".to_string(),
-        Err(RpcError::RemoteToolError(WireToolError::CustomError(error))) => {
-            format!("tool error: {}", error.name)
-        }
-        Err(error) => panic!("unexpected await failure: {error:?}"),
-    }
-}
+/// The invocation that `await_built_value` awaits, as `built-await:<invocation>;`. A test replaces
+/// this text in the built component, and gets a revision that runs differently on the same recorded
+/// history.
+static BUILT_AWAIT: [u8; 32] = *b"built-await:first;..............";
 
 fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host::Invocation {
     use golem_rust::golem_agentic::golem::agent::host;
@@ -1014,12 +954,8 @@ pub trait ToolStreamingCaller {
     async fn trigger_outcome(&self, id: String) -> String;
     async fn await_trigger(&self, id: String) -> String;
     async fn await_input_failure(&self, id: String) -> u64;
-    /// Awaits the tool invocation `id` `times` times with one result decoder, which expects the
-    /// result that `expected` names. Returns the outcome of each await.
-    async fn await_tool_values(&self, id: String, expected: String, times: u32) -> Vec<String>;
-    /// Awaits one of two tool invocations or an agent invocation. [`BUILT_AWAIT`] chooses the
-    /// invocation and the expected result.
-    async fn await_built_value(&self, first: String, second: String, agent: String) -> String;
+    /// Awaits one of two tool invocations. [`BUILT_AWAIT`] chooses the invocation.
+    async fn await_built_value(&self, first: String, second: String) -> String;
     async fn nested_trigger_probe(&self) -> String;
     #[read_only]
     fn read_owner_file(&self, path: String) -> String;
@@ -1440,23 +1376,29 @@ fn raw_middleware_probe_input(value: &str) -> golem_rust::schema::wit::wire::Typ
     golem_rust::encode_typed_schema_value(&value).expect("encode raw middleware probe wire input")
 }
 
-fn decode_middleware_probe_result(result: tool_host::InvocationResult) -> String {
-    let value =
-        decode_typed_schema_value_owned(result.result.expect("middleware probe returns a result"))
-            .expect("decode middleware probe result");
-    String::from_value(value.value()).expect("middleware probe result is a string")
+fn decode_tool_value(value: ToolValue) -> SchemaValue {
+    golem_rust::decode_schema_value(value.expect("the tool returns a value"))
+        .expect("decode the tool value")
 }
 
-fn decode_no_stream_result(result: tool_host::InvocationResult) -> String {
-    let value = decode_typed_schema_value_owned(result.result.expect("no-stream returns a result"))
-        .expect("decode no-stream result");
-    String::from_value(value.value()).expect("no-stream result is a string")
+/// The root node of a tool value that several observers share.
+fn shared_root(value: &ToolValue) -> &SchemaValueNode {
+    let tree = value.as_ref().expect("the tool returns a value");
+    &tree.value_nodes[tree.root as usize]
 }
 
-fn decode_dynamic_mcp_result(result: tool_host::InvocationResult) -> String {
-    let value = decode_typed_schema_value_owned(result.result.expect("MCP tool returns a result"))
-        .expect("decode MCP tool result");
-    let SchemaValue::Record { fields } = value.value() else {
+fn decode_middleware_probe_result(result: ToolValue) -> String {
+    let value = decode_tool_value(result);
+    String::from_value(&value).expect("middleware probe result is a string")
+}
+
+fn decode_no_stream_result(result: ToolValue) -> String {
+    let value = decode_tool_value(result);
+    String::from_value(&value).expect("no-stream result is a string")
+}
+
+fn decode_dynamic_mcp_result(result: ToolValue) -> String {
+    let SchemaValue::Record { fields } = decode_tool_value(result) else {
         panic!("MCP result is a record");
     };
     let SchemaValue::Record { fields } = &fields[0] else {
@@ -1539,13 +1481,11 @@ async fn try_invoke_filesystem_tool<T: FromSchema>(
         .invoke_and_await(Vec::new(), input, None, None, None)
         .await
         .map_err(describe_filesystem_error)?;
-    let value = decode_typed_schema_value_owned(
-        result
-            .result
-            .ok_or_else(|| format!("filesystem tool '{name}' returned no result"))?,
+    let value = golem_rust::decode_schema_value(
+        result.ok_or_else(|| format!("filesystem tool '{name}' returned no result"))?,
     )
     .map_err(|error| format!("decode filesystem tool '{name}' result: {error}"))?;
-    T::from_value(value.value())
+    T::from_value(&value)
         .map_err(|error| format!("convert filesystem tool '{name}' result: {error}"))
 }
 
@@ -1669,7 +1609,7 @@ fn closed_raw_stdin() -> tool_host::ToolStdin {
 
 async fn raw_result(
     future: &NestedCall,
-) -> Result<std::rc::Rc<tool_host::InvocationResult>, std::rc::Rc<RpcError>> {
+) -> Result<std::rc::Rc<ToolValue>, std::rc::Rc<RpcError>> {
     future.observe().await
 }
 
@@ -2139,37 +2079,27 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("observe reflected trigger")
             .expect("successful reflected tool");
         assert_eq!(
-            String::from_value(reflected.result.unwrap().value()).unwrap(),
+            String::from_value(&reflected.result.unwrap()).unwrap(),
             direct,
         );
         direct
     }
 
-    async fn await_tool_values(&self, id: String, expected: String, times: u32) -> Vec<String> {
-        let decoder = result_decoder(&expected);
-        let mut outcomes = Vec::new();
-        for _ in 0..times {
-            outcomes.push(await_tool_value(&id, &decoder).await);
-        }
-        outcomes
-    }
-
-    async fn await_built_value(&self, first: String, second: String, agent: String) -> String {
+    async fn await_built_value(&self, first: String, second: String) -> String {
+        use golem_rust::schema::wit::wire::InvocationOutput;
         // The volatile read keeps the compiler from folding the text into the code.
         let built = unsafe { std::ptr::read_volatile(&BUILT_AWAIT) };
         let built = std::str::from_utf8(&built).unwrap();
-        let choice = built.strip_prefix("built-await:").unwrap();
-        let (choice, _) = choice.split_once(';').unwrap();
-        let (invocation, expected) = choice.split_once(',').unwrap();
-        let id = match invocation {
-            "first" => first,
-            "second" => second,
-            "agent" => agent,
-            other => panic!("unknown invocation {other}"),
+        let id = match built.trim_end_matches('.') {
+            "built-await:first;" => first,
+            "built-await:second;" => second,
+            other => panic!("unknown built await {other}"),
         };
-        match expected {
-            "any" => await_any_value(&id).await,
-            expected => await_tool_value(&id, &result_decoder(expected)).await,
+        match invocation_handle(&id).await_().await.expect("a result") {
+            InvocationOutput::Tool(Some(value)) => {
+                String::from_value(&golem_rust::decode_schema_value(value).unwrap()).unwrap()
+            }
+            output => panic!("unexpected output {output:?}"),
         }
     }
 
@@ -3621,17 +3551,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         vec![
             decode_middleware_probe_result(synchronous),
             "detached-native-call-started".to_string(),
-            String::from_value(
-                golem_rust::decode_typed_schema_value(
-                    asynchronous
-                        .result
-                        .as_ref()
-                        .expect("middleware probe result"),
-                )
-                .expect("decode middleware probe result")
-                .value(),
-            )
-            .expect("middleware probe result is a string"),
+            match shared_root(&asynchronous) {
+                SchemaValueNode::StringValue(text) => text.clone(),
+                other => panic!("middleware probe result is a string, got {other:?}"),
+            },
         ]
     }
 
@@ -3864,13 +3787,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .into_iter()
             .map(|result| {
                 let result = result.expect("aggregate clock result");
-                let value = golem_rust::decode_typed_schema_value(
-                    result.result.as_ref().expect("clock result"),
-                )
-                .expect("decode clock result");
-                u64::from_value(value.value())
-                    .expect("clock result is u64")
-                    .to_string()
+                match shared_root(&result) {
+                    SchemaValueNode::U64Value(value) => value.to_string(),
+                    other => panic!("clock result is u64, got {other:?}"),
+                }
             })
             .collect();
         evidence.push(
@@ -4116,13 +4036,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         });
         let stdout = stdout.unwrap_or_else(|error| panic!("read '{tool}' stdout: {error}"));
         let stderr = stderr.unwrap_or_else(|error| panic!("read '{tool}' stderr: {error}"));
-        let value = decode_typed_schema_value_owned(
-            result
-                .result
-                .unwrap_or_else(|| panic!("built-in CLI tool '{tool}' returned no result")),
+        let value = golem_rust::decode_schema_value(
+            result.unwrap_or_else(|| panic!("built-in CLI tool '{tool}' returned no result")),
         )
         .unwrap_or_else(|error| panic!("decode built-in CLI tool '{tool}' result: {error}"));
-        let exit_code = golem_rust::tool::ProcessExitStatus::from_value(value.value())
+        let exit_code = golem_rust::tool::ProcessExitStatus::from_value(&value)
             .unwrap_or_else(|error| panic!("convert built-in CLI tool '{tool}' result: {error}"))
             .exit_code
             .into();
@@ -4344,11 +4262,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 )
                 .await
                 .expect("invoke decorated typed output tool");
-            let value = decode_typed_schema_value_owned(
-                result.result.expect("decorated typed output has a result"),
-            )
-            .expect("decode decorated typed output result");
-            AgentStream::<TypedOutputEvidence>::from_value(value.value())
+            AgentStream::<TypedOutputEvidence>::from_value(&decode_tool_value(result))
                 .expect("decorated result is a projected typed stream")
         };
         let first = output
@@ -4421,11 +4335,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .invoke_and_await(vec!["consume".to_string()], input, None, None, None)
             .await
             .expect("invoke typed input tool");
-        let value = decode_typed_schema_value_owned(
-            result.result.expect("typed input tool returns evidence"),
-        )
-        .expect("decode typed input evidence");
-        Vec::<TypedInputEvidence>::from_value(value.value()).expect("typed input evidence shape")
+        Vec::<TypedInputEvidence>::from_value(&decode_tool_value(result)).expect("typed input evidence shape")
     }
 
     async fn reject_typed_input(&self, missing_tool: bool) -> bool {
@@ -6764,9 +6674,7 @@ async fn run_bash_script(script: String, arrived: impl Fn(&[u8], &[u8])) -> Bash
     };
     let (result, (), ()) = (run, read_stdout, read_stderr).join().await;
     let result = result.expect("bash result");
-    let value = decode_typed_schema_value_owned(result.result.expect("bash returns its result"))
-        .expect("decode bash result");
-    let SchemaValue::Record { fields } = value.value() else {
+    let SchemaValue::Record { fields } = decode_tool_value(result) else {
         panic!("bash returns a record")
     };
     let [SchemaValue::U8(exit_code), _] = fields.as_slice() else {

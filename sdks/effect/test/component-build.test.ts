@@ -270,9 +270,9 @@ describe("capability-sensitive component exports", () => {
       ).toEqual(optional)
     }
     const stringCodec = EffectRuntime.Effect.runSync(compile(EffectRuntime.Schema.String))
-    let response: EffectRuntime.Effect.Effect<any, unknown> = EffectRuntime.Effect.succeed({
-      result: { graph: stringCodec.schemaGraph, value: schemaValueToWit(v.string("71")) },
-    })
+    let response: EffectRuntime.Effect.Effect<any, unknown> = EffectRuntime.Effect.succeed(
+      schemaValueToWit(v.string("71")),
+    )
     const cancel = vi.fn()
     vi.stubGlobal("__concreteToolStart", (name: string, path: string[], input: any) => {
       expect(name).toBe("remote-tool")
@@ -292,9 +292,7 @@ describe("capability-sensitive component exports", () => {
       )
     try {
       expect(await invokeTool()).toEqual(v.ok(v.f64(71)))
-      response = EffectRuntime.Effect.succeed({
-        result: { graph: stringCodec.schemaGraph, value: schemaValueToWit(v.f64(71)) },
-      })
+      response = EffectRuntime.Effect.succeed(schemaValueToWit(v.f64(71)))
       expect(await invokeTool()).toEqual(v.err(v.string("result")))
       response = EffectRuntime.Effect.fail({
         tag: "custom-error",

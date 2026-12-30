@@ -37,7 +37,10 @@ import {
   type HttpMountSpec,
   type HttpPrefixSpec,
 } from './http';
-import type { SchemaValueStream } from 'golem:core/types@2.0.0';
+import type {
+  SchemaValueStream,
+  SchemaValueTree as WireSchemaValueTree,
+} from 'golem:core/types@2.0.0';
 import { unwrapSchemaValueStream } from './internal/schema-model/schemaValueStreamHandle';
 import {
   deferredStartedToolInvocation,
@@ -81,10 +84,12 @@ import {
 } from './internal/tool';
 import {
   preflightWitTypedSchemaValue,
+  preflightWitValueTree,
   schemaGraphFromWit,
   schemaGraphsEquivalent,
+  schemaValueFromWit,
   t,
-  typedSchemaValueFromWit,
+  type SchemaValue,
   type TypedSchemaValue,
 } from './internal/schema-model';
 import { ToolRegistry } from './internal/registry/toolRegistry';
@@ -99,7 +104,6 @@ import {
   ToolMiddlewareRegistry,
 } from './internal/registry/toolMiddlewareRegistry';
 import { closeAsyncIterable, isAsyncIterable } from './internal/tool/asyncIterable';
-import { ToolResultDecoder } from './internal/tool/resultDecoder';
 import { compileSchema, SchemaCompilationError } from './schema/adapter';
 import {
   directSchemaValueFromWit,
@@ -978,7 +982,7 @@ export interface UniversalToolMiddlewareOptions<
 export interface ToolClientInvocationResult {
   readonly stdout?: AsyncIterable<ByteStreamItem>;
   readonly stderr?: AsyncIterable<ByteStreamItem>;
-  readonly settledResult: Promise<SettledToolResult<{ readonly result?: WireTypedSchemaValue }>>;
+  readonly settledResult: Promise<SettledToolResult<WireSchemaValueTree | undefined>>;
   cancel(): void;
 }
 
@@ -2201,21 +2205,16 @@ function createToolClientMethod(
       );
     }
   };
-  const resultDecoder = new ToolResultDecoder(() => commandBody.result?.codec.graph);
   const wrap = (raw: import('golem:agent/host@2.0.0').Invocation) =>
-    Invocation.fromTool(
-      raw,
-      async (terminal) => {
-        if (terminal.tag === 'err')
-          throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
-        try {
-          return await decodeToolClientResult(commandBody, { result: terminal.val }, callName);
-        } catch (error) {
-          throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
-        }
-      },
-      resultDecoder,
-    );
+    Invocation.fromTool(raw, async (terminal) => {
+      if (terminal.tag === 'err')
+        throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
+      try {
+        return await decodeToolClientResult(commandBody, terminal.val, callName);
+      } catch (error) {
+        throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
+      }
+    });
   const accept = async (
     args: Record<string, unknown>,
     at?: import('golem:tool/host@0.1.0').Datetime,
@@ -2248,22 +2247,23 @@ function createToolClientMethod(
 
 function decodeToolClientResult(
   body: ExtendedCommandBody,
-  invocation: { readonly result?: WireTypedSchemaValue },
+  result: WireSchemaValueTree | undefined,
   callName: string,
 ): unknown {
-  const hasResult = invocation.result !== undefined;
-
-  if (!body.result && hasResult) {
-    return withWireValueOwnership(invocation.result!, () => {
+  if (!body.result) {
+    if (result === undefined) return undefined;
+    return withWireTreeOwnership(result, () => {
       throw new Error('unit command returned an unexpected result');
     });
   }
-  if (body.result && !hasResult) {
-    throw new Error('structured command result is missing');
-  }
-  return body.result
-    ? decodeWireValue(body.result.codec, invocation.result!, `${callName} result`)
-    : undefined;
+  if (result === undefined) throw new Error('structured command result is missing');
+  const { codec } = body.result;
+  const position = `${callName} result`;
+  return withWireTreeOwnership(result, (lift) => {
+    if (codec.direct) return decodeDirectWireValue(codec, result, position);
+    preflightWitValueTree(result.valueNodes, result.root);
+    return decodeSchemaValue(codec, lift(), position);
+  });
 }
 
 interface ToolUnderlyingInvocationResult {
@@ -2503,9 +2503,9 @@ export function decodeDeclaredToolError(
       }
       return err(errorCase.name);
     }
-    const decoded = decodeTypedValue(
+    const decoded = decodeSchemaValue(
       errorCase.payloadCodec,
-      payload,
+      payload.value,
       `${callName} custom error "${errorCase.name}"`,
     );
     return err(errorCase.name, decoded);
@@ -2518,18 +2518,24 @@ function decodeWireValue(
   position: string,
 ): unknown {
   return withWireValueOwnership(wire, (lift) => {
-    if (codec.direct) {
-      try {
-        return directSchemaValueFromWit(codec, wire.value);
-      } catch (error) {
-        throw new Error(
-          `${position} does not conform to the local definition: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    if (codec.direct) return decodeDirectWireValue(codec, wire.value, position);
     validateWireSchema(codec.graph, wire, position);
-    return decodeTypedValue(codec, lift(), position);
+    return decodeSchemaValue(codec, lift().value, position);
   });
+}
+
+function decodeDirectWireValue(
+  codec: SchemaCodec,
+  tree: WireSchemaValueTree,
+  position: string,
+): unknown {
+  try {
+    return directSchemaValueFromWit(codec, tree);
+  } catch (error) {
+    throw new Error(
+      `${position} does not conform to the local definition: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 // A decoder and its enclosing observer can reject the same endpoints. Both
@@ -2557,14 +2563,24 @@ export async function discardUnsentToolInput(wire: WireTypedSchemaValue): Promis
   }
 }
 
-/** @internal Own wire endpoints through final validation and conversion. */
+/** @internal Own the wire endpoints of a typed value through final validation and conversion. */
 export function withWireValueOwnership<T>(
   wire: WireTypedSchemaValue,
   decode: (lift: () => TypedSchemaValue) => T,
 ): T | Promise<never> {
+  return withWireTreeOwnership(wire?.value, (lift) =>
+    decode(() => ({ graph: schemaGraphFromWit(wire.graph), value: lift() })),
+  );
+}
+
+/** @internal Own wire endpoints through final validation and conversion. */
+export function withWireTreeOwnership<T>(
+  tree: WireSchemaValueTree,
+  decode: (lift: () => SchemaValue) => T,
+): T | Promise<never> {
   const resources = new Map<object, Array<{ tag: string; val: unknown }>>();
   const streams = new Set<SchemaValueStream>();
-  const nodes = wire?.value?.valueNodes;
+  const nodes = tree?.valueNodes;
   for (const node of Array.isArray(nodes) ? nodes : []) {
     if (
       (node?.tag === 'secret-value' ||
@@ -2579,10 +2595,10 @@ export function withWireValueOwnership<T>(
       if (node.tag === 'stream-value') streams.add(node.val);
     }
   }
-  let typed: TypedSchemaValue | undefined;
+  let lifted: SchemaValue | undefined;
   const reject = (error: unknown): never | Promise<never> => {
     if (isDecodedToolError(error)) throw error;
-    if (typed !== undefined) relinquishSchemaValueCapabilities(typed.value);
+    if (lifted !== undefined) relinquishSchemaValueCapabilities(lifted);
     const dispose = (): never => {
       for (const [raw, nodes] of resources) {
         for (const node of nodes) node.val = undefined;
@@ -2619,7 +2635,7 @@ export function withWireValueOwnership<T>(
     })();
   };
   try {
-    const value = decode(() => (typed = typedSchemaValueFromWit(wire)));
+    const value = decode(() => (lifted = schemaValueFromWit(tree)));
     return value instanceof Promise ? (value.catch(reject) as T) : value;
   } catch (error) {
     return reject(error);
@@ -2637,11 +2653,11 @@ function validateWireSchema(
   }
 }
 
-function decodeTypedValue(codec: SchemaCodec, typed: TypedSchemaValue, position: string): unknown {
-  if (!schemaValueConforms(codec.graph, codec.graph.root, typed.value)) {
+function decodeSchemaValue(codec: SchemaCodec, value: SchemaValue, position: string): unknown {
+  if (!schemaValueConforms(codec.graph, codec.graph.root, value)) {
     throw new Error(`${position} does not conform to the local definition`);
   }
-  return codec.fromValue(typed.value);
+  return codec.fromValue(value);
 }
 
 function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {

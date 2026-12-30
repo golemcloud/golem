@@ -40,13 +40,13 @@ func newUnderlyingLayer(tool *underlying.UnderlyingTool) underlyingLayer {
 		return guardCancel(toolCall{
 			stdout: optionalReader("stdout", out),
 			stderr: optionalReader("stderr", errOut),
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+			wait: func() (toolResult, *types.RpcError) {
 				r := res.Get()
 				if r.Tag() == witTypes.ResultErr {
 					e := r.Err()
-					return witTypes.None[types.TypedSchemaValue](), &e
+					return toolResult{}, &e
 				}
-				return r.Ok(), nil
+				return typedResult(r.Ok()), nil
 			},
 			cancel: res.Cancel,
 			drop:   res.Drop,

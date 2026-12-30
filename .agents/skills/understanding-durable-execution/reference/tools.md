@@ -504,16 +504,20 @@ Ordinary tool clients use native async `tool-rpc.invoke-and-await` for nested wo
 
 Agent, tool and middleware host operations use `golem:core/types.rpc-error`. The `invocation-output` variant carries only successful agent or tool values; `invocation.await` returns terminal failures in its outer result. Declared tool failures retain their typed name and payload in `remote-tool-error`. The await boundary authorizes secret holds in either a successful value or a declared error before recording the result. Delivery encodes resource handles in the receiving context, also during replay. The internal tool execution/oplog error remains tool-only; its boundary conversion preserves every case, with unit cancellation projected as `cancelled("tool invocation was cancelled")`.
 
-`invocation.await-tool` awaits a tool invocation for a client that knows the declared result. It
-records the same call as `invocation.await`. The guest builds one `tool-result-decoder` per
-command, so the schema crosses the component boundary once, and each await returns only the value.
-The host checks the contract of the result against the decoder with `is_equivalent_cross_graph`. A
-result that the decoder refuses, also the output of an agent invocation, becomes a recorded
-`protocol-error` before its secrets are admitted. An error of the tool or of the call passes the
-decoder unchanged. In replay, a recorded success that the decoder refuses is a divergence, and an
-equivalent decoder with other documentation accepts it. The decoder remembers the last contract
-that it accepted and sends its digest with the next await; the target leaves the contract out of
-the answer only when the digest matches. Tests: `tests/tool_streaming/trigger/result_decoder.rs`.
+A tool result reaches a guest caller as a bare value, like the result of an agent method:
+`invocation.await` and `tool-rpc.invoke-and-await` return no schema, and the host does not compare
+the declared result with the one that the caller expects. A generated client decodes the value as
+the type it was built with, a discovered client validates it against the discovered result, and a
+dynamic client returns it as it is. A declared tool error keeps the schema of its payload, and a
+middleware still gets and returns typed results.
+
+The `End` of an await records the value and names a `ToolResultContract` entry of the awaiting
+owner. An await sends the digests of the contracts that this owner's oplog holds, at most 64, and
+the target leaves a contract with one of these digests out of its answer. A left-out contract that
+the owner does not have is an error. Replay returns the recorded value without reading the
+contract. Tests: `an_agent_gets_the_contract_of_a_repeated_tool_result_once` in
+`tests/tool_streaming/standalone_and_ephemeral_owners.rs` and
+`tests/tool_streaming/trigger/updated_await.rs`.
 
 The root entity request records the complete resolved universal → monomorphic → leaf plan once.
 Each descendant request stores only the root `Start` and plan position; replay loads and validates

@@ -29,8 +29,8 @@ const TRIGGER_FN: &str = "golem::tool::host::tool-rpc::trigger";
 const PREPARE_TRIGGER_FN: &str = "golem::tool::internal::prepare-start";
 
 mod input;
-mod result_decoder;
 mod retries;
+mod updated_await;
 
 #[derive(Clone, Copy)]
 enum TriggerRejection {

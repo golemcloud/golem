@@ -343,7 +343,7 @@ object ToolClientSpec extends ZIOSpecDefault {
                   ToolRpcStarted(
                     None,
                     None,
-                    Future.successful(Right(ToolInvokeResult(None))),
+                    Future.successful(Right(None)),
                     () => cancelled = true,
                     () => detached = true
                   )

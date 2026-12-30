@@ -26,24 +26,11 @@ pub fn MoonbitStreamingClient::drop(self : MoonbitStreamingClient) -> Unit {
 
 ///|
 ///
-let __golem_MoonbitStreamingClient_stream_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[UInt64])))
-  },
-)
-
-///|
-///
 pub fn MoonbitStreamingClient::get_stream_invocation(
   _self : MoonbitStreamingClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[UInt64, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(
-    id,
-    fn(_, _) { None },
-    @tool.decode_wire_result_value,
-    expected=Some(__golem_MoonbitStreamingClient_stream_result),
-  )
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
 }
 
 ///|
@@ -101,7 +88,6 @@ pub async fn MoonbitStreamingClient::trigger_stream(
       Some(stdin),
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitStreamingClient_stream_result),
     )
 }
 
@@ -195,18 +181,6 @@ pub fn CanonicalGrepClient::drop(self : CanonicalGrepClient) -> Unit {
 
 ///|
 ///
-let __golem_CanonicalGrepClient_canonical_grep_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(
-      @schema.wire_schema(
-        (@schema.type_tag() : @schema.TypeTag[Array[CanonicalGrepHit]]),
-      ),
-    )
-  },
-)
-
-///|
-///
 pub fn CanonicalGrepClient::get_canonical_grep_invocation(
   _self : CanonicalGrepClient,
   id : @rpc.InvocationId,
@@ -233,7 +207,6 @@ pub fn CanonicalGrepClient::get_canonical_grep_invocation(
       }
     },
     @tool.decode_wire_result_value,
-    expected=Some(__golem_CanonicalGrepClient_canonical_grep_result),
   )
 }
 
@@ -389,7 +362,6 @@ pub async fn CanonicalGrepClient::trigger_canonical_grep(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGrepClient_canonical_grep_result),
     )
 }
 
@@ -557,14 +529,6 @@ pub async fn CanonicalGrepClient::canonical_grep(
 
 ///|
 ///
-let __golem_CanonicalGrepClient_replace_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[UInt64])))
-  },
-)
-
-///|
-///
 pub fn CanonicalGrepClient::get_replace_invocation(
   _self : CanonicalGrepClient,
   id : @rpc.InvocationId,
@@ -589,7 +553,6 @@ pub fn CanonicalGrepClient::get_replace_invocation(
       }
     },
     @tool.decode_wire_result_value,
-    expected=Some(__golem_CanonicalGrepClient_replace_result),
   )
 }
 
@@ -709,7 +672,6 @@ pub async fn CanonicalGrepClient::trigger_replace(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGrepClient_replace_result),
     )
 }
 
@@ -830,7 +792,6 @@ pub async fn CanonicalGrepClient::schedule_replace(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGrepClient_replace_result),
     )
 }
 
@@ -975,18 +936,6 @@ pub fn CanonicalGitClient::drop(self : CanonicalGitClient) -> Unit {
 
 ///|
 ///
-let __golem_CanonicalGitClient_commit_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(
-      @schema.wire_schema(
-        (@schema.type_tag() : @schema.TypeTag[CanonicalCommitResult]),
-      ),
-    )
-  },
-)
-
-///|
-///
 pub fn CanonicalGitClient::get_commit_invocation(
   _self : CanonicalGitClient,
   id : @rpc.InvocationId,
@@ -1019,7 +968,6 @@ pub fn CanonicalGitClient::get_commit_invocation(
       }
     },
     @tool.decode_wire_result_value,
-    expected=Some(__golem_CanonicalGitClient_commit_result),
   )
 }
 
@@ -1208,7 +1156,6 @@ pub async fn CanonicalGitClient::trigger_commit(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGitClient_commit_result),
     )
 }
 
@@ -1398,7 +1345,6 @@ pub async fn CanonicalGitClient::schedule_commit(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGitClient_commit_result),
     )
 }
 
@@ -1616,12 +1562,6 @@ pub fn CanonicalGitClient::remote(
 
 ///|
 ///
-let __golem_CanonicalGitRemoteClient_add_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitRemoteClient::get_add_invocation(
   _self : CanonicalGitRemoteClient,
   id : @rpc.InvocationId,
@@ -1640,7 +1580,6 @@ pub fn CanonicalGitRemoteClient::get_add_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitRemoteClient_add_result),
   )
 }
 
@@ -1814,7 +1753,6 @@ pub async fn CanonicalGitRemoteClient::trigger_add(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_add_result),
     )
 }
 
@@ -1989,7 +1927,6 @@ pub async fn CanonicalGitRemoteClient::schedule_add(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_add_result),
     )
 }
 
@@ -2164,12 +2101,6 @@ pub async fn CanonicalGitRemoteClient::add(
 
 ///|
 ///
-let __golem_CanonicalGitRemoteClient_remove_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitRemoteClient::get_remove_invocation(
   _self : CanonicalGitRemoteClient,
   id : @rpc.InvocationId,
@@ -2188,7 +2119,6 @@ pub fn CanonicalGitRemoteClient::get_remove_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitRemoteClient_remove_result),
   )
 }
 
@@ -2301,7 +2231,6 @@ pub async fn CanonicalGitRemoteClient::trigger_remove(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_remove_result),
     )
 }
 
@@ -2415,7 +2344,6 @@ pub async fn CanonicalGitRemoteClient::schedule_remove(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_remove_result),
     )
 }
 
@@ -2529,12 +2457,6 @@ pub async fn CanonicalGitRemoteClient::remove(
 
 ///|
 ///
-let __golem_CanonicalGitRemoteClient_set_url_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitRemoteClient::get_set_url_invocation(
   _self : CanonicalGitRemoteClient,
   id : @rpc.InvocationId,
@@ -2553,7 +2475,6 @@ pub fn CanonicalGitRemoteClient::get_set_url_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitRemoteClient_set_url_result),
   )
 }
 
@@ -2720,7 +2641,6 @@ pub async fn CanonicalGitRemoteClient::trigger_set_url(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_set_url_result),
     )
 }
 
@@ -2888,7 +2808,6 @@ pub async fn CanonicalGitRemoteClient::schedule_set_url(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitRemoteClient_set_url_result),
     )
 }
 
@@ -3085,12 +3004,6 @@ pub fn CanonicalGitClient::stash(
 
 ///|
 ///
-let __golem_CanonicalGitStashClient_stash_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitStashClient::get_stash_invocation(
   _self : CanonicalGitStashClient,
   id : @rpc.InvocationId,
@@ -3109,7 +3022,6 @@ pub fn CanonicalGitStashClient::get_stash_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitStashClient_stash_result),
   )
 }
 
@@ -3210,7 +3122,6 @@ pub async fn CanonicalGitStashClient::trigger_stash(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_stash_result),
     )
 }
 
@@ -3312,7 +3223,6 @@ pub async fn CanonicalGitStashClient::schedule_stash(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_stash_result),
     )
 }
 
@@ -3414,12 +3324,6 @@ pub async fn CanonicalGitStashClient::stash(
 
 ///|
 ///
-let __golem_CanonicalGitStashClient_pop_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitStashClient::get_pop_invocation(
   _self : CanonicalGitStashClient,
   id : @rpc.InvocationId,
@@ -3438,7 +3342,6 @@ pub fn CanonicalGitStashClient::get_pop_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitStashClient_pop_result),
   )
 }
 
@@ -3547,7 +3450,6 @@ pub async fn CanonicalGitStashClient::trigger_pop(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_pop_result),
     )
 }
 
@@ -3657,7 +3559,6 @@ pub async fn CanonicalGitStashClient::schedule_pop(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_pop_result),
     )
 }
 
@@ -3767,12 +3668,6 @@ pub async fn CanonicalGitStashClient::pop(
 
 ///|
 ///
-let __golem_CanonicalGitStashClient_apply_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalGitStashClient::get_apply_invocation(
   _self : CanonicalGitStashClient,
   id : @rpc.InvocationId,
@@ -3791,7 +3686,6 @@ pub fn CanonicalGitStashClient::get_apply_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalGitStashClient_apply_result),
   )
 }
 
@@ -3900,7 +3794,6 @@ pub async fn CanonicalGitStashClient::trigger_apply(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_apply_result),
     )
 }
 
@@ -4010,7 +3903,6 @@ pub async fn CanonicalGitStashClient::schedule_apply(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalGitStashClient_apply_result),
     )
 }
 
@@ -4120,18 +4012,6 @@ pub async fn CanonicalGitStashClient::apply(
 
 ///|
 ///
-let __golem_CanonicalGitClient_log_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(
-      @schema.wire_schema(
-        (@schema.type_tag() : @schema.TypeTag[Array[CanonicalLogEntry]]),
-      ),
-    )
-  },
-)
-
-///|
-///
 pub fn CanonicalGitClient::get_log_invocation(
   _self : CanonicalGitClient,
   id : @rpc.InvocationId,
@@ -4158,7 +4038,6 @@ pub fn CanonicalGitClient::get_log_invocation(
       }
     },
     @tool.decode_wire_result_value,
-    expected=Some(__golem_CanonicalGitClient_log_result),
   )
 }
 
@@ -4355,7 +4234,6 @@ pub async fn CanonicalGitClient::trigger_log(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGitClient_log_result),
     )
 }
 
@@ -4553,7 +4431,6 @@ pub async fn CanonicalGitClient::schedule_log(
         }
       },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_CanonicalGitClient_log_result),
     )
 }
 
@@ -4773,12 +4650,6 @@ pub fn CanonicalBigBoundClient::drop(self : CanonicalBigBoundClient) -> Unit {
 
 ///|
 ///
-let __golem_CanonicalBigBoundClient_canonical_big_bound_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => None
-)
-
-///|
-///
 pub fn CanonicalBigBoundClient::get_canonical_big_bound_invocation(
   _self : CanonicalBigBoundClient,
   id : @rpc.InvocationId,
@@ -4803,7 +4674,6 @@ pub fn CanonicalBigBoundClient::get_canonical_big_bound_invocation(
       }
     },
     @tool.decode_wire_result_empty,
-    expected=Some(__golem_CanonicalBigBoundClient_canonical_big_bound_result),
   )
 }
 
@@ -4882,7 +4752,6 @@ pub async fn CanonicalBigBoundClient::trigger_canonical_big_bound(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalBigBoundClient_canonical_big_bound_result),
     )
 }
 
@@ -4962,7 +4831,6 @@ pub async fn CanonicalBigBoundClient::schedule_canonical_big_bound(
         }
       },
       @tool.decode_wire_result_empty,
-      expected=Some(__golem_CanonicalBigBoundClient_canonical_big_bound_result),
     )
 }
 
@@ -5066,24 +4934,11 @@ pub fn MoonbitReflectionTestClient::drop(self : MoonbitReflectionTestClient) -> 
 
 ///|
 ///
-let __golem_MoonbitReflectionTestClient_echo_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
-  },
-)
-
-///|
-///
 pub fn MoonbitReflectionTestClient::get_echo_invocation(
   _self : MoonbitReflectionTestClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(
-    id,
-    fn(_, _) { None },
-    @tool.decode_wire_result_value,
-    expected=Some(__golem_MoonbitReflectionTestClient_echo_result),
-  )
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
 }
 
 ///|
@@ -5136,7 +4991,6 @@ pub async fn MoonbitReflectionTestClient::trigger_echo(
       None,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_echo_result),
     )
 }
 
@@ -5191,7 +5045,6 @@ pub async fn MoonbitReflectionTestClient::schedule_echo(
       __golem_input,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_echo_result),
     )
 }
 
@@ -5244,24 +5097,11 @@ pub async fn MoonbitReflectionTestClient::echo(
 
 ///|
 ///
-let __golem_MoonbitReflectionTestClient_optional_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
-  },
-)
-
-///|
-///
 pub fn MoonbitReflectionTestClient::get_optional_invocation(
   _self : MoonbitReflectionTestClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(
-    id,
-    fn(_, _) { None },
-    @tool.decode_wire_result_value,
-    expected=Some(__golem_MoonbitReflectionTestClient_optional_result),
-  )
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
 }
 
 ///|
@@ -5318,7 +5158,6 @@ pub async fn MoonbitReflectionTestClient::trigger_optional(
       None,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_optional_result),
     )
 }
 
@@ -5377,7 +5216,6 @@ pub async fn MoonbitReflectionTestClient::schedule_optional(
       __golem_input,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_optional_result),
     )
 }
 
@@ -5434,24 +5272,11 @@ pub async fn MoonbitReflectionTestClient::optional(
 
 ///|
 ///
-let __golem_MoonbitReflectionTestClient_canonical_values_result : @rpc.ToolResultDecoder = @rpc.ToolResultDecoder::new(
-  () => {
-    Some(@schema.wire_schema((@schema.type_tag() : @schema.TypeTag[String])))
-  },
-)
-
-///|
-///
 pub fn MoonbitReflectionTestClient::get_canonical_values_invocation(
   _self : MoonbitReflectionTestClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
-  @tool.get_invocation(
-    id,
-    fn(_, _) { None },
-    @tool.decode_wire_result_value,
-    expected=Some(__golem_MoonbitReflectionTestClient_canonical_values_result),
-  )
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
 }
 
 ///|
@@ -5551,7 +5376,6 @@ pub async fn MoonbitReflectionTestClient::trigger_canonical_values(
       None,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_canonical_values_result),
     )
 }
 
@@ -5653,7 +5477,6 @@ pub async fn MoonbitReflectionTestClient::schedule_canonical_values(
       __golem_input,
       fn(_, _) { None },
       @tool.decode_wire_result_value,
-      expected=Some(__golem_MoonbitReflectionTestClient_canonical_values_result),
     )
 }
 

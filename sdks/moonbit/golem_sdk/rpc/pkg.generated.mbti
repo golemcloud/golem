@@ -47,10 +47,10 @@ type Invocation[T]
 pub async fn[T] Invocation::await_result(Self[T]) -> T
 pub async fn[T] Invocation::cancel(Self[T]) -> Bool
 pub fn[T] Invocation::drop(Self[T]) -> Unit
-pub fn[T] Invocation::from_output(@host.Invocation, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise, tool_result? : ToolResultDecoder?) -> Self[T]
+pub fn[T] Invocation::from_output(@host.Invocation, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise) -> Self[T]
 pub fn[T] Invocation::from_raw(@host.Invocation, (@types.SchemaValueTree?) -> T raise) -> Self[T]
 pub fn[T] Invocation::get(InvocationId, (@types.SchemaValueTree?) -> T raise) -> Self[T]
-pub fn[T] Invocation::get_output(InvocationId, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise, tool_result? : ToolResultDecoder?) -> Self[T]
+pub fn[T] Invocation::get_output(InvocationId, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise) -> Self[T]
 pub fn[T] Invocation::id(Self[T]) -> InvocationId
 pub fn[T, U] Invocation::map(Self[T], (T) -> U raise) -> Self[U]
 pub async fn[T] Invocation::status(Self[T]) -> InvocationStatus
@@ -115,10 +115,6 @@ pub(all) enum InvocationStatus {
 pub fn InvocationStatus::equal(Self, Self) -> Bool
 pub fn InvocationStatus::not_equal(Self, Self) -> Bool
 pub fn InvocationStatus::to_repr(Self) -> @debug.Repr
-
-type ToolResultDecoder
-pub fn ToolResultDecoder::for_handle(() -> @types.SchemaGraph? raise) -> Self
-pub fn ToolResultDecoder::new(() -> @types.SchemaGraph? raise) -> Self
 
 // Type aliases
 

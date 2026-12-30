@@ -15,9 +15,9 @@ import (
 var admitToolCall = admitToolCallHost
 
 func accepted[O any](ce *commandEntry, target string, ops link.InvocationOps) *golem.Invocation[O] {
-	return golem.NewToolInvocation(ops, strings.Join(ce.node.path, "."), ce.result, func(result witTypes.Option[types.TypedSchemaValue]) (O, error) {
+	return golem.NewToolInvocation(ops, strings.Join(ce.node.path, "."), func(result witTypes.Option[types.SchemaValueTree]) (O, error) {
 		var zero O
-		out, err := ce.finish(target, toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) { return result, nil }})
+		out, err := ce.decodeResult(target, result)
 		if err != nil {
 			return zero, err
 		}

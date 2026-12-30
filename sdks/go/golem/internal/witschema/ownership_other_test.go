@@ -149,7 +149,7 @@ func TestSharedErrorsAndWrongInvocationOutputsReleaseRejectedCapabilities(t *tes
 					Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(tree)))
 					},
-				}, "command", nil, func(witTypes.Option[types.TypedSchemaValue]) (golem.Unit, error) {
+				}, "command", func(witTypes.Option[types.SchemaValueTree]) (golem.Unit, error) {
 					t.Fatal("wrong output reached the tool decoder")
 					return golem.Unit{}, nil
 				}, nil)
@@ -158,7 +158,7 @@ func TestSharedErrorsAndWrongInvocationOutputsReleaseRejectedCapabilities(t *tes
 				inv := link.AnyInvocation(link.InvocationOps{
 					ID: types.InvocationId{Owner: types.MakeInvocationOwnerAgent(types.AgentId{})},
 					Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
-						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.Some(payload)))
+						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.Some(tree)))
 					},
 				}, "method", func(witTypes.Option[types.SchemaValueTree]) (any, error) {
 					t.Fatal("wrong output reached the agent decoder")

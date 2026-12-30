@@ -43,17 +43,6 @@ pub extend RemoteToolError with Eq::{equal, not_equal}
 pub extend RemoteToolError with Debug::{to_repr}
 
 ///|
-fn release_optional_value(
-  value : @model.TypedSchemaValue?,
-  drops : @model.SchemaValueResourceDrops,
-) -> Unit {
-  match value {
-    Some(value) => value.value.release_resources(drops)
-    None => ()
-  }
-}
-
-///|
 pub(all) struct CollectedToolInvocation[T, E] {
   result : Result[T, ToolError[E]]
   stdout : Result[Bytes?, ToolStreamError]
@@ -78,8 +67,8 @@ priv struct ToolInvocationObserver[E] {
   cancel_operation : Ref[() -> Unit]
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?
   changed : @async-core.CondVar
-  cached_result : Ref[Result[@toolCommon.InvocationResult, @types.RpcError]?]
-  delivered_result : Ref[Result[@toolCommon.InvocationResult, ToolError[E]]?]
+  cached_result : Ref[Result[@types.SchemaValueTree?, @types.RpcError]?]
+  delivered_result : Ref[Result[@types.SchemaValueTree?, ToolError[E]]?]
   detached : Ref[Bool]
   observing : Ref[Bool]
   disposed : Ref[Bool]
@@ -88,7 +77,7 @@ priv struct ToolInvocationObserver[E] {
 ///|
 async fn[E] ToolInvocationObserver::get(
   self : ToolInvocationObserver[E],
-) -> Result[@toolCommon.InvocationResult, ToolError[E]] {
+) -> Result[@types.SchemaValueTree?, ToolError[E]] {
   self.observe()
   if self.detached.val {
     return Err(tool_protocol_error("result observer was detached"))
@@ -134,17 +123,7 @@ fn[E] ToolInvocationObserver::dispose(self : ToolInvocationObserver[E]) -> Unit 
     self.disposed.val = true
     if self.delivered_result.val is None {
       match self.cached_result.val {
-        Some(Ok(result)) => {
-          if result.result is Some(payload) {
-            @model.drop_wit_capabilities(payload.value)
-          }
-          if result.stdout is Some(stream) {
-            stream.drop_sync()
-          }
-          if result.stderr is Some(stream) {
-            stream.drop_sync()
-          }
-        }
+        Some(Ok(Some(value))) => @model.drop_wit_capabilities(value)
         Some(Err(@types.RemoteToolError(@types.CustomError(error)))) =>
           @model.drop_wit_capabilities(error.payload.value)
         Some(
@@ -162,7 +141,7 @@ fn[E] ToolInvocationObserver::dispose(self : ToolInvocationObserver[E]) -> Unit 
 ///|
 pub struct TypedToolInvocation[T, E] {
   priv invocation : ToolInvocation[E]
-  priv decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]]
+  priv decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]]
   priv terminal : Ref[Result[T, ToolError[E]]?]
   stdout : @async-core.Stream[Byte]?
   stderr : @async-core.Stream[Byte]?
@@ -173,7 +152,7 @@ pub fn[T, E] typed_invocation(
   invocation : ToolInvocation[E],
   stdout : Bool,
   stderr : Bool,
-  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+  decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]],
 ) -> Result[TypedToolInvocation[T, E], ToolError[E]] {
   if stdout && invocation.stdout is None {
     return Err(
@@ -297,7 +276,7 @@ pub fn[E] ToolInvocation::drop(self : ToolInvocation[E]) -> Unit {
 ///|
 pub async fn[E] ToolInvocation::get(
   self : ToolInvocation[E],
-) -> Result[@toolCommon.InvocationResult, ToolError[E]] {
+) -> Result[@types.SchemaValueTree?, ToolError[E]] {
   self.observer.get()
 }
 
@@ -362,7 +341,7 @@ async fn[T, E] collect_tool_channels(
 /// cancellation and runtime aborts remain outside the collected envelope.
 pub async fn[E] ToolInvocation::collect(
   self : ToolInvocation[E],
-) -> CollectedToolInvocation[@toolCommon.InvocationResult, E] {
+) -> CollectedToolInvocation[@types.SchemaValueTree?, E] {
   collect_tool_channels(self.stdout, self.stderr, () => self.get())
 }
 
@@ -520,15 +499,17 @@ pub async fn[E] ToolClient::start(
 }
 
 ///|
+/// Submits a call and returns the handle of the accepted invocation. A result
+/// is a value of the result type that the command declares, without the schema
+/// of that type, and `None` for a command that declares no result.
 pub async fn[E] ToolClient::trigger(
   self : ToolClient,
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
-  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[
-  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  @rpc.Invocation[Result[@model.SchemaValue?, ToolError[E]]],
   ToolError[E],
 ] {
   let wire_input = try {
@@ -550,19 +531,20 @@ pub async fn[E] ToolClient::trigger(
     stdin,
     fn(_, _) -> Result[NoToolError, String]? { None },
     result => Ok(result),
-    expected~,
   )
   model_accepted_invocation(accepted, decode_error)
 }
 
 ///|
+/// Awaits a value of the result type that the command declares, without the
+/// schema of that type, and `None` for a command that declares no result.
 pub async fn[E] ToolClient::invoke_and_await(
   self : ToolClient,
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   invoke_and_await(self.rpc, command_path, input, stdin, decode_error)
 }
 
@@ -572,7 +554,7 @@ pub async fn[E : @schema.FromSchema] ToolClient::invoke_and_await_payload_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   invoke_and_await_payload_error(self.rpc, command_path, input, stdin)
 }
 
@@ -583,7 +565,7 @@ pub async fn[E : ToolErrorSchema] ToolClient::invoke_and_await_tool_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   invoke_and_await_tool_error(self.rpc, command_path, input, stdin)
 }
 
@@ -594,7 +576,7 @@ pub async fn ToolClient::invoke_and_await_no_tool_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[NoToolError]] {
+) -> Result[@model.SchemaValue?, ToolError[NoToolError]] {
   invoke_and_await_no_tool_error(self.rpc, command_path, input, stdin)
 }
 
@@ -605,7 +587,7 @@ pub async fn[E] invoke_and_await(
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   let wire_input = try {
     errdefer {
       release_failed_tool_input(input, @model_host.resource_drops())
@@ -650,7 +632,7 @@ pub async fn[E : @schema.FromSchema] invoke_and_await_payload_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   invoke_and_await(rpc, command_path, input, stdin, fn(_name, value) {
     Some(decode_custom_tool_error(value))
   })
@@ -663,7 +645,7 @@ pub async fn[E : ToolErrorSchema] invoke_and_await_tool_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[E]] {
+) -> Result[@model.SchemaValue?, ToolError[E]] {
   invoke_and_await(rpc, command_path, input, stdin, fn(name, value) {
     @toolCore.decode_named_tool_error(name, value)
   })
@@ -676,157 +658,46 @@ pub async fn invoke_and_await_no_tool_error(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
-) -> Result[InvocationResult, ToolError[NoToolError]] {
+) -> Result[@model.SchemaValue?, ToolError[NoToolError]] {
   invoke_and_await(rpc, command_path, input, stdin, fn(_name, _value) { None })
 }
 
 ///|
 fn[E] decode_invocation_result(
-  result : @toolCommon.InvocationResult,
-) -> Result[InvocationResult, ToolError[E]] {
-  if result.stdout is Some(_) || result.stderr is Some(_) {
-    match result.stdout {
-      Some(stdout) => stdout.drop_sync()
-      None => ()
-    }
-    match result.stderr {
-      Some(stderr) => stderr.drop_sync()
-      None => ()
-    }
-    return Err(
-      tool_protocol_error(
-        "tool result unexpectedly returned output streams; attachments use pre-created endpoints",
-      ),
-    )
+  result : @types.SchemaValueTree?,
+) -> Result[@model.SchemaValue?, ToolError[E]] {
+  guard result is Some(value) else { return Ok(None) }
+  let decoded = @model_host.schema_value_from_wit(value) catch {
+    e =>
+      return Err(
+        tool_protocol_error("failed to decode tool result: \{Repr(e)}"),
+      )
   }
-  let decoded = match result.result {
-    Some(value) => {
-      let decoded_value = @model_host.typed_schema_value_from_wit(value) catch {
-        e => {
-          match result.stdout {
-            Some(stdout) => stdout.drop_sync()
-            None => ()
-          }
-          match result.stderr {
-            Some(stderr) => stderr.drop_sync()
-            None => ()
-          }
-          return Err(
-            tool_protocol_error("failed to decode tool result: \{Repr(e)}"),
-          )
-        }
-      }
-      Some(decoded_value)
-    }
-    None => None
-  }
-  Ok({ result: decoded, stdout: None, stderr: None, })
+  Ok(Some(decoded))
 }
 
 ///|
-pub fn[T : @schema.FromSchema + @schema.IntoSchema, E] decode_result_with_stdout(
-  result : InvocationResult,
-) -> Result[(T, @async-core.Stream[Byte]), ToolError[E]] {
-  let drops = @model_host.resource_drops()
-  let stdout = match expect_stdout(result.stdout) {
-    Ok(stdout) => stdout
-    Err(e) => {
-      release_optional_value(result.result, drops)
-      return Err(e)
-    }
-  }
-  match decode_expected_value(result.result, drops) {
-    Ok(value) => Ok((value, stdout))
-    Err(e) => {
-      stdout.drop_sync()
-      Err(e)
-    }
-  }
-}
-
-///|
-pub fn[T : @schema.FromSchema + @schema.IntoSchema, E] decode_result_value(
-  result : InvocationResult,
+pub fn[T : @schema.FromSchema, E] decode_result_value(
+  result : @model.SchemaValue?,
 ) -> Result[T, ToolError[E]] {
-  let drops = @model_host.resource_drops()
-  match expect_no_stdout(result.stdout) {
-    Err(e) => {
-      release_optional_value(result.result, drops)
-      Err(e)
-    }
-    Ok(_) => decode_expected_value(result.result, drops)
+  let value = match expect_value(result) {
+    Ok(value) => value
+    Err(e) => return Err(e)
   }
-}
-
-///|
-pub fn[E] decode_result_stdout_only(
-  result : InvocationResult,
-) -> Result[@async-core.Stream[Byte], ToolError[E]] {
-  let drops = @model_host.resource_drops()
-  let stdout = match expect_stdout(result.stdout) {
-    Ok(stdout) => stdout
-    Err(e) => {
-      release_optional_value(result.result, drops)
-      return Err(e)
+  try @schema.from_value_as(value) catch {
+    e => {
+      value.release_resources(@model_host.resource_drops())
+      Err(tool_protocol_error("failed to decode tool result: \{Repr(e)}"))
     }
-  }
-  match expect_no_value_with_resource_drops(result.result, drops) {
-    Ok(_) => Ok(stdout)
-    Err(e) => {
-      stdout.drop_sync()
-      Err(e)
-    }
-  }
-}
-
-///|
-pub fn[E] decode_result_empty(
-  result : InvocationResult,
-) -> Result[Unit, ToolError[E]] {
-  let drops = @model_host.resource_drops()
-  match expect_no_stdout(result.stdout) {
-    Err(e) => {
-      release_optional_value(result.result, drops)
-      Err(e)
-    }
-    Ok(_) => expect_no_value_with_resource_drops(result.result, drops)
-  }
-}
-
-///|
-pub fn[E] expect_stdout(
-  stdout : @async-core.Stream[Byte]?,
-) -> Result[@async-core.Stream[Byte], ToolError[E]] {
-  match stdout {
-    Some(stdout) => Ok(stdout)
-    None =>
-      Err(
-        tool_protocol_error(
-          "tool result did not contain declared stdout stream",
-        ),
-      )
-  }
-}
-
-///|
-pub fn[E] expect_no_stdout(
-  stdout : @async-core.Stream[Byte]?,
-) -> Result[Unit, ToolError[E]] {
-  match stdout {
-    Some(stdout) => {
-      stdout.drop_sync()
-      Err(
-        tool_protocol_error("tool result unexpectedly contained stdout stream"),
-      )
-    }
-    None => Ok(())
+  } noraise {
+    decoded => Ok(decoded)
   }
 }
 
 ///|
 pub fn[E] expect_value(
-  value : @model.TypedSchemaValue?,
-) -> Result[@model.TypedSchemaValue, ToolError[E]] {
+  value : @model.SchemaValue?,
+) -> Result[@model.SchemaValue, ToolError[E]] {
   match value {
     Some(value) => Ok(value)
     None => Err(tool_protocol_error("tool result did not contain a value"))
@@ -835,19 +706,11 @@ pub fn[E] expect_value(
 
 ///|
 pub fn[E] expect_no_value(
-  value : @model.TypedSchemaValue?,
-) -> Result[Unit, ToolError[E]] {
-  expect_no_value_with_resource_drops(value, @model_host.resource_drops())
-}
-
-///|
-fn[E] expect_no_value_with_resource_drops(
-  value : @model.TypedSchemaValue?,
-  drops : @model.SchemaValueResourceDrops,
+  value : @model.SchemaValue?,
 ) -> Result[Unit, ToolError[E]] {
   match value {
     Some(value) => {
-      value.value.release_resources(drops)
+      value.release_resources(@model_host.resource_drops())
       Err(tool_protocol_error("tool result unexpectedly contained a value"))
     }
     None => Ok(())
@@ -858,42 +721,6 @@ fn[E] expect_no_value_with_resource_drops(
 #alias(function_protocol_error)
 pub fn[E] tool_protocol_error(message : String) -> ToolError[E] {
   ToolError::Rpc(RpcError::Protocol(message))
-}
-
-///|
-fn[T : @schema.FromSchema + @schema.IntoSchema, E] decode_expected_value(
-  value : @model.TypedSchemaValue?,
-  drops : @model.SchemaValueResourceDrops,
-) -> Result[T, ToolError[E]] {
-  let value = match expect_value(value) {
-    Ok(value) => value
-    Err(e) => return Err(e)
-  }
-  let tag : @schema.TypeTag[T] = @schema.type_tag()
-  let expected = @schema.schema_graph_of_tag(tag) catch {
-    error => {
-      value.value.release_resources(drops)
-      return Err(
-        tool_protocol_error("failed to build client result schema: \{error}"),
-      )
-    }
-  }
-  if value.graph != expected {
-    value.value.release_resources(drops)
-    return Err(
-      tool_protocol_error(
-        "tool result schema does not match the client result schema",
-      ),
-    )
-  }
-  try @schema.from_value_as(value.value) catch {
-    e => {
-      value.value.release_resources(drops)
-      Err(tool_protocol_error("failed to decode tool result: \{Repr(e)}"))
-    }
-  } noraise {
-    decoded => Ok(decoded)
-  }
 }
 
 ///|

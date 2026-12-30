@@ -29,9 +29,7 @@ function fixture(result: { readonly malformed?: boolean } = {}) {
   const start = vi.fn((_path, _input) => ({
     settledResult: Promise.resolve({
       status: 'fulfilled' as const,
-      value: {
-        result: result.malformed ? undefined : { graph: output.graph, value: output.toValue('ok') },
-      },
+      value: { result: result.malformed ? undefined : output.toValue('ok') },
     }),
     cancel: vi.fn(),
   }));
@@ -303,7 +301,7 @@ describe('native tool reflection', () => {
     const start = vi.fn((_path, _input) => ({
       settledResult: Promise.resolve({
         status: 'fulfilled' as const,
-        value: { result: { graph: output.graph, value: output.toValue('ok') } },
+        value: { result: output.toValue('ok') },
       }),
       cancel: vi.fn(),
     }));
@@ -435,7 +433,7 @@ describe('native tool reflection', () => {
     const start = vi.fn(() => ({
       settledResult: Promise.resolve({
         status: 'fulfilled' as const,
-        value: { result: { graph: output.graph, value: v.f64(Number.NaN) } },
+        value: { result: v.f64(Number.NaN) },
       }),
       cancel: vi.fn(),
     }));

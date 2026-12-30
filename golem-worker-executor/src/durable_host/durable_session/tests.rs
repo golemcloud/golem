@@ -3627,7 +3627,7 @@ impl Rpc for AttachedProducerRpc {
         _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
-        _known_contract: Option<[u8; 32]>,
+        _known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,

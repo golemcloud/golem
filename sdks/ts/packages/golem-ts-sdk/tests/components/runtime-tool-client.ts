@@ -63,19 +63,12 @@ const remoteClient = client(remote, {
           settledResult: Promise.resolve({
             status: 'fulfilled',
             value: {
-              result: {
-                graph: schemaGraphToWit(
-                  compileSchema(z.object({ secret: s.secret(z.string()), count: s.u32() })).graph,
-                ),
-                value: {
-                  valueNodes: [
-                    { tag: 'secret-value', val: secret },
-                    { tag: 'u32-value', val: -1 },
-                    { tag: 'record-value', val: [0, 1] },
-                  ],
-                  root: 2,
-                },
-              },
+              valueNodes: [
+                { tag: 'secret-value', val: secret },
+                { tag: 'u32-value', val: -1 },
+                { tag: 'record-value', val: [0, 1] },
+              ],
+              root: 2,
             },
           }),
           cancel() {},
@@ -86,31 +79,26 @@ const remoteClient = client(remote, {
       return {
         settledResult: Promise.resolve({
           status: 'fulfilled',
-          value: {
-            result: {
-              graph: input.graph,
-              value:
-                asymmetricCalls === 2
-                  ? {
-                      valueNodes: [
-                        { tag: 'string-value', val: 'wrong-list-element' },
-                        { tag: 'list-value', val: [0] },
-                        { tag: 'record-value', val: [0, 1] },
-                      ],
-                      root: 2,
-                    }
-                  : {
-                      valueNodes: [
-                        { tag: 'string-value', val: validInput ? 'left' : 'bad-input' },
-                        { tag: 'u16-value', val: 2 },
-                        { tag: 'u16-value', val: 9 },
-                        { tag: 'list-value', val: [1, 2] },
-                        { tag: 'record-value', val: [0, 3] },
-                      ],
-                      root: 4,
-                    },
-            },
-          },
+          value:
+            asymmetricCalls === 2
+              ? {
+                  valueNodes: [
+                    { tag: 'string-value', val: 'wrong-list-element' },
+                    { tag: 'list-value', val: [0] },
+                    { tag: 'record-value', val: [0, 1] },
+                  ],
+                  root: 2,
+                }
+              : {
+                  valueNodes: [
+                    { tag: 'string-value', val: validInput ? 'left' : 'bad-input' },
+                    { tag: 'u16-value', val: 2 },
+                    { tag: 'u16-value', val: 9 },
+                    { tag: 'list-value', val: [1, 2] },
+                    { tag: 'record-value', val: [0, 3] },
+                  ],
+                  root: 4,
+                },
         }),
         cancel() {},
       };

@@ -100,20 +100,23 @@ declare module 'golem:tool/host@0.1.0' {
      */
     schedule(scheduledTime: Datetime, commandPath: string[], input: TypedSchemaValue): Promise<Invocation>;
     /**
-     * Waits for the structured terminal. Callers that supplied stdout or
+     * Waits for the structured terminal. The result is `none` for a command
+     * that declares no result, and otherwise a value of its declared result
+     * type. The host does not compare that type with the one that the caller
+     * expects. Callers that supplied stdout or
      * stderr must drive this wait and every already-created reader
      * concurrently. Callers that manually created an open stdin must likewise
      * drive its writer concurrently; see `create-stdin`.
      * @throws RpcError
      */
-    invokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): Promise<InvocationResult>;
+    invokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): Promise<SchemaValueTree | undefined>;
   }
   export type Tool = golemTool010Common.Tool;
-  export type InvocationResult = golemTool010Common.InvocationResult;
   export type ByteStreamFailure = golemTool010Streams.ByteStreamFailure;
   export type ByteStreamItem = golemTool010Streams.ByteStreamItem;
   export type ByteStreamCloseCause = golemTool010Streams.ByteStreamCloseCause;
   export type StreamWriteError = golemTool010Streams.StreamWriteError;
+  export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
   export type ComponentId = golemCore200Types.ComponentId;
   export type RpcError = golemCore200Types.RpcError;

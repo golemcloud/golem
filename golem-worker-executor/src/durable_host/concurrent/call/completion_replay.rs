@@ -738,7 +738,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 return Err(error);
             }
         };
-        let tool_contract = outcome.tool_contract();
         match classify_replay_resolution(outcome) {
             ReplayedResolution::Delivered(payload, disposition) => {
                 self.state = pending_call.accept_terminal().into_session();
@@ -763,8 +762,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                             self.trap_context(),
                             self.cleanup_sink.clone(),
                             self.teardown_probe(),
-                        )
-                        .with_tool_contract(tool_contract),
+                        ),
                     ),
                 )))
             }
@@ -796,7 +794,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 Ok(DeferredReplayResolution::Resolved(Box::new(
                     DeferredCallReplayOutcome::Replayed(
                         response,
-                        CompletionDelivery::replay_discarded().with_tool_contract(tool_contract),
+                        CompletionDelivery::replay_discarded(),
                     ),
                 )))
             }

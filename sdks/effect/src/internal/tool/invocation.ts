@@ -1,7 +1,6 @@
 import { Effect } from "effect"
 import type * as Core from "golem:core/types@2.0.0"
 import type * as Host from "golem:agent/host@2.0.0"
-import type { ToolResultDecoder } from "./resultDecoder.js"
 import { withSignal } from "wasm-rquickjs:import-abort"
 import { makeInvocation } from "../rpc.js"
 import { restoreEncodedCapabilities } from "../schema-model/wit.js"
@@ -36,15 +35,11 @@ export const withUnsentToolInput = <A, E, R, E2, R2>(
     }),
   )
 
-/**
- * The handle of an accepted tool invocation. A client that knows the declared result passes
- * `resultDecoder`; without it, each awaited result brings its schema.
- */
+/** The handle of an accepted tool invocation. */
 export const toolInvocation = <A, E, E2, R>(
   acquire: Effect.Effect<Host.Invocation, E>,
-  resultDecoder: ToolResultDecoder | undefined,
   decode: (
-    output: Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>,
+    output: Core.Result<Core.SchemaValueTree | undefined, Core.RpcError>,
   ) => Effect.Effect<A, E2, R>,
 ) =>
   Effect.acquireRelease(acquire, (raw) =>
@@ -57,12 +52,14 @@ export const toolInvocation = <A, E, E2, R>(
           status: () => raw.status(),
           await: async (
             signal,
-          ): Promise<Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>> => {
+          ): Promise<Core.Result<Core.SchemaValueTree | undefined, Core.RpcError>> => {
             try {
-              if (resultDecoder) return { tag: "ok", val: await resultDecoder.await(raw, signal) }
               const output = await withSignal(signal, () => raw.await_())
               if (output.tag !== "tool")
-                throw { tag: "protocol-error", val: "expected a tool invocation output" }
+                throw {
+                  tag: "protocol-error",
+                  val: `expected a tool invocation output, got ${output.tag}`,
+                }
               return { tag: "ok", val: output.val }
             } catch (cause) {
               return { tag: "err", val: cause as Core.RpcError }
@@ -76,7 +73,7 @@ export const toolInvocation = <A, E, E2, R>(
             output.tag === "ok"
               ? output.val
               : output.val?.tag === "remote-tool-error" && output.val.val.tag === "custom-error"
-                ? output.val.val.val.payload
+                ? output.val.val.val.payload.value
                 : undefined,
             Effect.suspend(() => decode(output)),
           ),

@@ -2,10 +2,10 @@
 /// Decodes a shared tool outcome, retaining declared errors as typed data.
 pub fn[T, E] decode_invocation_output(
   output : @types.InvocationOutput,
-  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+  decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]],
 ) -> Result[T, ToolError[E]] {
   match output {
-    Tool(value) => decode({ result: value, stdout: None, stderr: None, })
+    Tool(value) => decode(value)
     Agent(value) => {
       if value is Some(value) {
         @schema.WireReader::new(value).abort()
@@ -16,19 +16,15 @@ pub fn[T, E] decode_invocation_output(
 }
 
 ///|
-/// Rebuilds a tool handle without submitting work. A client that knows the
-/// declared result passes `expected`.
 pub fn[T, E] get_invocation(
   id : @rpc.InvocationId,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
-  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
-  expected~ : @rpc.ToolResultDecoder? = None,
+  decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]],
 ) -> @rpc.Invocation[Result[T, ToolError[E]]] {
   @rpc.Invocation::get_output(
     id,
     output => decode_invocation_output(output, decode),
     decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
-    tool_result=expected,
   )
 }
 
@@ -55,14 +51,12 @@ fn[E] model_accepted_error(
 ///|
 fn[E] model_accepted_invocation(
   accepted : Result[
-    @rpc.Invocation[
-      Result[@toolCommon.InvocationResult, ToolError[NoToolError]],
-    ],
+    @rpc.Invocation[Result[@types.SchemaValueTree?, ToolError[NoToolError]]],
     ToolError[NoToolError],
   ],
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
 ) -> Result[
-  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  @rpc.Invocation[Result[@model.SchemaValue?, ToolError[E]]],
   ToolError[E],
 ] {
   accepted
@@ -83,8 +77,7 @@ pub async fn[T, E] ToolClient::trigger_wire(
   input : @types.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
-  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
-  expected~ : @rpc.ToolResultDecoder? = None,
+  decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]],
 ) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
   if self.dropped.val {
     @model.drop_wit_capabilities(input.value)
@@ -107,7 +100,6 @@ pub async fn[T, E] ToolClient::trigger_wire(
           raw,
           output => decode_invocation_output(output, decode),
           decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
-          tool_result=expected,
         ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
@@ -121,8 +113,7 @@ pub async fn[T, E] ToolClient::schedule_wire(
   command_path : Array[String],
   input : @types.TypedSchemaValue,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
-  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
-  expected~ : @rpc.ToolResultDecoder? = None,
+  decode : (@types.SchemaValueTree?) -> Result[T, ToolError[E]],
 ) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
   if self.dropped.val {
     @model.drop_wit_capabilities(input.value)
@@ -142,7 +133,6 @@ pub async fn[T, E] ToolClient::schedule_wire(
           raw,
           output => decode_invocation_output(output, decode),
           decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
-          tool_result=expected,
         ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
@@ -156,9 +146,8 @@ pub async fn[E] ToolClient::schedule(
   command_path : Array[String],
   input : @model.TypedSchemaValue,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
-  expected~ : @rpc.ToolResultDecoder? = None,
 ) -> Result[
-  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  @rpc.Invocation[Result[@model.SchemaValue?, ToolError[E]]],
   ToolError[E],
 ] {
   let wire = try {
@@ -173,7 +162,6 @@ pub async fn[E] ToolClient::schedule(
     wire,
     fn(_, _) -> Result[NoToolError, String]? { None },
     result => Ok(result),
-    expected~,
   )
   model_accepted_invocation(accepted, decode_error)
 }
@@ -185,7 +173,7 @@ pub async fn[E] ToolClient::invoke_and_await_wire(
   input : @types.TypedSchemaValue,
   stdin : @async-core.Stream[Byte]?,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
-) -> Result[@toolCommon.InvocationResult, ToolError[E]] {
+) -> Result[@types.SchemaValueTree?, ToolError[E]] {
   match
     self.rpc.invoke_and_await(
       command_path,
@@ -240,18 +228,12 @@ fn[E] map_wire_rpc_error(
 
 ///|
 pub fn[T : @schema.FromWire, E] decode_wire_result_value(
-  result : @toolCommon.InvocationResult,
+  result : @types.SchemaValueTree?,
 ) -> Result[T, ToolError[E]] {
-  if expect_no_stdout(result.stdout) is Err(error) {
-    if result.result is Some(value) {
-      @schema.WireReader::new(value.value).abort()
-    }
-    return Err(error)
-  }
-  guard result.result is Some(value) else {
+  guard result is Some(value) else {
     return Err(tool_protocol_error("tool result did not contain a value"))
   }
-  try @schema.from_wire(value.value) catch {
+  try @schema.from_wire(value) catch {
     error => Err(tool_protocol_error(repr(error)))
   } noraise {
     value => Ok(value)
@@ -260,16 +242,11 @@ pub fn[T : @schema.FromWire, E] decode_wire_result_value(
 
 ///|
 pub fn[E] decode_wire_result_empty(
-  result : @toolCommon.InvocationResult,
+  result : @types.SchemaValueTree?,
 ) -> Result[Unit, ToolError[E]] {
-  let stdout = expect_no_stdout(result.stdout)
-  if result.result is Some(value) {
-    @schema.WireReader::new(value.value).abort()
-    return Err(
-      tool_protocol_error("tool result unexpectedly contained a value"),
-    )
-  }
-  stdout
+  guard result is Some(value) else { return Ok(()) }
+  @schema.WireReader::new(value).abort()
+  Err(tool_protocol_error("tool result unexpectedly contained a value"))
 }
 
 ///|

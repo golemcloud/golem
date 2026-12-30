@@ -9,9 +9,8 @@ import { Cause, Context, Deferred, Duration, Effect, Exit, Schema, Scope, Stream
 import { AbortableStreamIterable } from "./internal/abortableStreamIterable.js"
 import { ToolClient } from "./host/ToolClient.js"
 import { toolInvocation, withUnsentToolInput } from "./internal/tool/invocation.js"
-import { ToolResultDecoder } from "./internal/tool/resultDecoder.js"
 import type { Invocation, InvocationId } from "./InvocationId.js"
-import { parseUuid } from "golem:core/types@2.0.0"
+import { parseUuid, type SchemaValueTree } from "golem:core/types@2.0.0"
 import { agentIdToWit } from "./internal/agentId.js"
 import {
   type BodyModel,
@@ -49,7 +48,8 @@ export class ToolClientError extends Error {
 
 /** Invocation returned by an injectable transport. Async iterables stay behind this seam. @since 1.6.0 @category models */
 export interface TransportInvocation {
-  readonly result: Effect.Effect<Common.InvocationResult, unknown>
+  /** The bare result value; absent when the command declares no result. */
+  readonly result: Effect.Effect<SchemaValueTree | undefined, unknown>
   readonly stdout?: AsyncIterable<Host.ByteStreamItem>
   readonly stderr?: AsyncIterable<Host.ByteStreamItem>
   readonly cancel: Effect.Effect<void>
@@ -184,9 +184,9 @@ export const liveToolStart = (
               // Continue releasing unsent attachments.
             }
           }
-          await Effect.runPromise(discardRejectedPayload(input, Effect.fail(undefined))).catch(
-            () => undefined,
-          )
+          await Effect.runPromise(
+            discardRejectedPayload(input.value, Effect.fail(undefined)),
+          ).catch(() => undefined)
         }
         const { inputEndpoints, stdout, stderr } = yield* Effect.tryPromise({
           try: async () => {
@@ -256,9 +256,9 @@ export const liveToolStart = (
     }
     const observer = yield* makeResultObserver(future, async (result, error) => {
       const remote = remoteToolError(error)
-      const payload =
-        result?.result ?? (remote?.tag === "custom-error" ? remote.val.payload : undefined)
-      await Effect.runPromise(discardRejectedPayload(payload, Effect.fail(undefined))).catch(
+      const value =
+        result ?? (remote?.tag === "custom-error" ? remote.val.payload.value : undefined)
+      await Effect.runPromise(discardRejectedPayload(value, Effect.fail(undefined))).catch(
         () => undefined,
       )
     })
@@ -446,7 +446,7 @@ function clientCompiled(
                       )
                       if (!declared)
                         return discardRejectedPayload(
-                          toolError.val.payload,
+                          toolError.val.payload.value,
                           Deferred.await(consumed),
                         ).pipe(
                           Effect.andThen(
@@ -460,7 +460,7 @@ function clientCompiled(
                           ),
                         )
                       return discardRejectedPayload(
-                        toolError.val.payload,
+                        toolError.val.payload.value,
                         Effect.gen(function* () {
                           const codec = yield* declared.codec.pipe(
                             Effect.mapError(
@@ -512,23 +512,16 @@ function clientCompiled(
               const decodedResult = invocationResult.pipe(
                 Effect.flatMap((result) =>
                   discardRejectedPayload(
-                    result.result,
+                    result,
                     Effect.gen(function* () {
-                      if (result.stdout !== undefined || result.stderr !== undefined)
-                        return yield* Effect.fail(
-                          new ToolClientError(
-                            "result",
-                            "tool returned output attachments in its result",
-                          ),
-                        )
                       if (!command.output) {
-                        if (result.result !== undefined)
+                        if (result !== undefined)
                           return yield* Effect.fail(
                             new ToolClientError("result", "unexpected remote result"),
                           )
                         return yield* consumeSucceeded
                       }
-                      if (!result.result)
+                      if (!result)
                         return yield* Effect.fail(new ToolClientError("result", "missing result"))
                       const output = yield* command.output.pipe(
                         Effect.mapError((cause) => new ToolClientError("result", cause)),
@@ -536,7 +529,7 @@ function clientCompiled(
                       return yield* withCapabilityTransaction((transaction) =>
                         Effect.gen(function* () {
                           const model = yield* Effect.try(() =>
-                            schemaValueFromWit(result.result!.value, transaction),
+                            schemaValueFromWit(result, transaction),
                           ).pipe(Effect.mapError((cause) => new ToolClientError("result", cause)))
                           const decoded = yield* output
                             .decodeModel(model)
@@ -567,7 +560,7 @@ function clientCompiled(
   for (const command of commands) {
     const decode = (
       terminal: import("golem:core/types@2.0.0").Result<
-        Common.TypedSchemaValue | undefined,
+        SchemaValueTree | undefined,
         import("golem:core/types@2.0.0").RpcError
       >,
     ): Effect.Effect<any, any, any> => {
@@ -576,29 +569,34 @@ function clientCompiled(
         error?.tag === "custom-error"
           ? command.errors.find((entry) => entry.name === error.val.name)
           : undefined
-      const payload =
+      const tree =
         terminal.tag === "ok"
           ? terminal.val
           : error?.tag === "custom-error"
-            ? error.val.payload
+            ? error.val.payload.value
             : undefined
       return discardRejectedPayload(
-        payload,
+        tree,
         Effect.gen(function* () {
           if (terminal.tag === "err" && (!declared || error?.tag !== "custom-error"))
             return yield* Effect.fail(new ToolClientError("invoke", terminal.val))
           const codecEffect = terminal.tag === "err" ? declared!.codec : command.output
           if (!codecEffect) {
-            if (payload)
+            if (tree)
               return yield* Effect.fail(new ToolClientError("result", "unexpected remote result"))
             return undefined
           }
-          if (!payload) return yield* Effect.fail(new ToolClientError("result", "missing result"))
+          if (!tree) return yield* Effect.fail(new ToolClientError("result", "missing result"))
           const codec = yield* codecEffect
-          if (!sameWireGraph(codec.schemaGraph, payload.graph))
-            return yield* Effect.fail(new ToolClientError("result", "remote schema does not match"))
+          if (
+            error?.tag === "custom-error" &&
+            !sameWireGraph(codec.schemaGraph, error.val.payload.graph)
+          )
+            return yield* Effect.fail(
+              new ToolClientError("result", "custom error schema does not match"),
+            )
           const value = yield* withCapabilityTransaction((transaction) =>
-            Effect.try(() => schemaValueFromWit(payload.value, transaction)).pipe(
+            Effect.try(() => schemaValueFromWit(tree, transaction)).pipe(
               Effect.flatMap(codec.decodeModel),
             ),
           )
@@ -620,11 +618,6 @@ function clientCompiled(
         ),
       )
     }
-    let declaredResult: ToolResultDecoder | undefined
-    const resultDecoder = Effect.map(command.output ?? Effect.succeed(undefined), (codec) => {
-      declaredResult ??= new ToolResultDecoder(() => codec?.schemaGraph)
-      return declaredResult
-    })
     const accept = (
       input: Record<string, unknown>,
       at?: Host.Datetime,
@@ -633,7 +626,6 @@ function clientCompiled(
       Effect.gen(function* () {
         const host = yield* ToolClient
         const codec = yield* command.input
-        const expected = yield* resultDecoder
         const canonical = Object.fromEntries(
           command.fields.map((field) => [
             field,
@@ -659,7 +651,6 @@ function clientCompiled(
                 },
                 catch: (cause) => new ToolClientError("invoke", cause),
               }),
-              expected,
               decode,
             )
           }),
@@ -686,7 +677,6 @@ function clientCompiled(
                 }),
               catch: (cause) => new ToolClientError("invoke", cause),
             }),
-            yield* resultDecoder,
             decode,
           )
         }),

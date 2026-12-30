@@ -1251,13 +1251,11 @@ fn a_replayed_cancellation_of_a_recorded_completion_has_the_end_as_expected_step
             end_idx: OplogIndex::from_u64(9),
             response: None,
             delivery_marker: None,
-            tool_contract: None,
         },
         Resolution::CompletedButDiscarded {
             end_idx: OplogIndex::from_u64(9),
             marker_idx: OplogIndex::from_u64(11),
             response: None,
-            tool_contract: None,
         },
     ] {
         let error = expect_cancelled_resolution(&resolution).unwrap_err();
