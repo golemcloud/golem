@@ -543,6 +543,10 @@ async fn a_write_to_the_private_directory_of_a_tool_keeps_tool_results(
         ])
         .await?;
 
+    assert!(
+        results[1].len() == 16 && results[1].chars().all(|digit| digit.is_ascii_hexdigit()),
+        "the write succeeds: {results:?}"
+    );
     assert_eq!(
         results[2], results[1],
         "a call that writes only to its private directory has a reusable result"
