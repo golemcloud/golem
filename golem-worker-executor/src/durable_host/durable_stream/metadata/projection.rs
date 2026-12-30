@@ -15,7 +15,7 @@
 use super::*;
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::storage::keyvalue::{
-    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
 use desert_rust::BinaryDeserializer;
 use golem_common::model::durable_stream::StreamForkCutRecord;
@@ -57,24 +57,27 @@ impl From<crate::services::oplog::UnreadableOplog> for ProjectionError {
     }
 }
 
-/// A read of the stream session index storage that did not answer. The index of an agent is read
-/// in place of its oplog, so the read is a temporary read failure of that agent, not a session
-/// failure.
-pub(crate) fn unanswered_index_read(
+/// A failed operation on the stream session index storage. The index of an agent is read in place
+/// of its oplog, so an operation that did not get an answer is a temporary read failure of that
+/// agent, not a session failure. One that the storage refused can fail each time, so it is an
+/// ordinary failure.
+pub(crate) fn failed_index_access(
     namespace: &KeyValueStorageNamespace,
-    error: String,
+    error: KeyValueStorageError,
 ) -> SessionError {
     match namespace {
-        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. } => {
+        KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
+            if error.is_retryable(true) =>
+        {
             SessionError::Unreadable(UnreadableOplog::new(
                 &owned_agent_id.agent_id,
                 OplogReadError::source_unavailable(
                     OplogReadSource::Other("stream session index"),
-                    error,
+                    String::from(error),
                 ),
             ))
         }
-        _ => SessionError::Failed(error),
+        _ => SessionError::Failed(error.into()),
     }
 }
 
@@ -89,7 +92,7 @@ pub(crate) async fn read_projection<T: BinaryDeserializer>(
         .with_entity("stream_session_index", api_name, entity_name)
         .get_attempt_deserialize(namespace.clone(), field)
         .await
-        .map_err(|error| unanswered_index_read(&namespace, error))?
+        .map_err(|error| failed_index_access(&namespace, error))?
         .transpose()
         .map_err(|_| ProjectionError::CacheMiss)
 }
@@ -165,7 +168,7 @@ impl Projection<'_> {
             .with_entity("worker", api_name, entity_name)
             .get_raw(self.namespace.clone(), &key.field()?)
             .await
-            .map_err(|error| unanswered_index_read(&self.namespace, error))?
+            .map_err(|error| failed_index_access(&self.namespace, error))?
             .as_deref()
             .map(|bytes| ProducerMetadataRow::decode_for_key(key, bytes))
             .transpose()

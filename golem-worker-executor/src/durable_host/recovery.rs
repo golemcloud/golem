@@ -704,10 +704,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .prepared_stream_session(&idempotency_key)
                 .await?
                 .is_some();
-            let execution_input = worker
-                .rehydrate_durable_streaming_input(&agent_invocation)
-                .await?;
-            let lowered = lower_invocation(
+            let continues_from_image = store
+                .as_context_mut()
+                .exclusive_ref()?
+                .durable_ctx()
+                .image_invocations
+                .contains_key(&oplog_index);
+            let execution_input = if continues_from_image {
+                None
+            } else {
+                worker
+                    .rehydrate_durable_streaming_input(&agent_invocation)
+                    .await?
+            };
+            let mut lowered = lower_invocation(
                 agent_invocation,
                 component_metadata.as_ref(),
                 store
@@ -717,6 +727,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .owner_context(),
                 execution_input,
             )?;
+            if continues_from_image {
+                lowered.drop_input();
+            }
             Ok::<_, WorkerExecutorError>((worker, uses_streams, lowered))
         }
         .await;

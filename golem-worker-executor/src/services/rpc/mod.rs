@@ -416,9 +416,9 @@ impl<E> DurableStreamRemoteError<E> {
         }
     }
 
-    /// The error of a producer request that failed with `error`. An expired read reaches the
-    /// caller as `OplogFailed` with the retained start. Apart from an unavailable store, `map`
-    /// gives the other errors from their text.
+    /// The error of a producer request that failed with `error`. A store or a storage that a later
+    /// request can find working again is unavailable. An expired read reaches the caller as
+    /// `OplogFailed` with the retained start. `map` gives the other errors from their text.
     pub(crate) fn from_producer(
         error: crate::durable_host::durable_stream::StreamStoreError,
         map: impl FnOnce(String) -> E,
@@ -431,6 +431,11 @@ impl<E> DurableStreamRemoteError<E> {
             // with the shard's new owner.
             crate::durable_host::durable_stream::StreamStoreError::RecoveryRequired
             | crate::durable_host::durable_stream::StreamStoreError::Fenced(_) => Self::Unavailable,
+            crate::durable_host::durable_stream::StreamStoreError::Unreadable(unreadable)
+                if unreadable.is_transient() =>
+            {
+                Self::Unavailable
+            }
             crate::durable_host::durable_stream::StreamStoreError::Unreadable(
                 oplog::UnreadableOplog {
                     agent_id,

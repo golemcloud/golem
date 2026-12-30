@@ -9,7 +9,7 @@ use crate::durable_host::attribution::Attributed;
 use crate::durable_host::stream_outcome::encode_outcome;
 use wasmtime::component::{FutureProducer, FutureReader, TerminalConsumption};
 
-struct InputCompletion {
+pub(super) struct InputCompletion {
     authored_by: StreamTerminalAuthor,
     terminal: StreamTerminal,
     source_offset: StreamOffset,
@@ -22,6 +22,17 @@ pub(super) struct InputCompletionSender {
 }
 
 impl InputCompletionSender {
+    pub(super) fn new() -> (Self, oneshot::Receiver<InputCompletion>) {
+        let (sender, completion) = oneshot::channel();
+        (
+            Self {
+                sender,
+                pending: None,
+            },
+            completion,
+        )
+    }
+
     pub(super) fn terminal(
         &mut self,
         authored_by: StreamTerminalAuthor,
@@ -44,7 +55,30 @@ impl InputCompletionSender {
     }
 }
 
-struct InputOutcomeProducer {
+/// Observes the read that takes the outcome, once its producer has prepared it.
+#[derive(Clone, Default)]
+pub(crate) struct OutcomeObserver(Arc<std::sync::Mutex<Option<StreamReadObserver>>>);
+
+impl OutcomeObserver {
+    /// Registers the observer with `future`, the future of the outcome.
+    pub(crate) fn register<Ctx: WorkerCtx>(
+        self,
+        store: StoreContextMut<'_, Ctx>,
+        future: &mut FutureReader<wire::StreamOutcome>,
+    ) -> wasmtime::Result<()> {
+        future.register_terminal_observer(store, move |consumption| {
+            if let Some(observer) = self.0.lock().expect("input outcome observer lock").take() {
+                let _ = observer(if consumption == TerminalConsumption::Delivered {
+                    consumption
+                } else {
+                    TerminalConsumption::NotDelivered
+                });
+            }
+        })
+    }
+}
+
+pub(crate) struct InputOutcomeProducer {
     completion: Option<oneshot::Receiver<InputCompletion>>,
     streams: StreamSession,
     reader_id: DurableReaderIdentity,
@@ -52,8 +86,33 @@ struct InputOutcomeProducer {
     /// The recorded observation of the outcome that `delivery` delivers.
     recorded_delivery: RecordedDelivery,
     outcome: Option<wire::StreamOutcome>,
-    observer: Arc<std::sync::Mutex<Option<StreamReadObserver>>>,
+    observer: OutcomeObserver,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Keeps the stream in reach of a runtime image.
+    _open: Arc<OpenInput>,
+}
+
+impl InputOutcomeProducer {
+    pub(super) fn new(
+        completion: oneshot::Receiver<InputCompletion>,
+        streams: StreamSession,
+        reader_id: DurableReaderIdentity,
+        observer: OutcomeObserver,
+        runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+        open: Arc<OpenInput>,
+    ) -> Self {
+        Self {
+            completion: Some(completion),
+            streams,
+            reader_id,
+            delivery: None,
+            recorded_delivery: RecordedDelivery::default(),
+            outcome: None,
+            observer,
+            runtime_teardown,
+            _open: open,
+        }
+    }
 }
 
 impl DurableInputProducer {
@@ -62,35 +121,31 @@ impl DurableInputProducer {
         mut self,
         store: &mut StoreContextMut<'_, Ctx>,
     ) -> wasmtime::Result<(Self, FutureReader<wire::StreamOutcome>)> {
-        let (sender, completion) = oneshot::channel();
-        let observer: Arc<std::sync::Mutex<Option<StreamReadObserver>>> = Default::default();
+        let (sender, completion) = InputCompletionSender::new();
+        let observer = OutcomeObserver::default();
+        let open = self.open_input();
         let producer = Attributed::new(
             store.data().durable_ctx().attribution.clone(),
-            InputOutcomeProducer {
-                completion: Some(completion),
-                streams: self.input.streams.clone(),
-                reader_id: self.input.reader_id.clone(),
-                delivery: None,
-                recorded_delivery: RecordedDelivery::default(),
-                outcome: None,
-                observer: observer.clone(),
-                runtime_teardown: self.runtime_teardown.clone(),
-            },
+            InputOutcomeProducer::new(
+                completion,
+                self.input.streams.clone(),
+                self.input.reader_id.clone(),
+                observer.clone(),
+                self.runtime_teardown.clone(),
+                open.clone(),
+            ),
         );
         let mut future = FutureReader::new(&mut *store, producer)?;
-        future.register_terminal_observer(&mut *store, move |consumption| {
-            if let Some(observer) = observer.lock().expect("input outcome observer lock").take() {
-                let _ = observer(if consumption == TerminalConsumption::Delivered {
-                    consumption
-                } else {
-                    TerminalConsumption::NotDelivered
-                });
-            }
-        })?;
-        self.completion = Some(InputCompletionSender {
-            sender,
-            pending: None,
-        });
+        observer.register(store.as_context_mut(), &mut future)?;
+        let id = store
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .host_ends
+            .input_outcome(&open);
+        future.set_host_end_id(&mut *store, id)?;
+        self.completion = Some(sender);
+        self.open = Some(open);
         Ok((self, future))
     }
 }
@@ -260,7 +315,7 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
         // Wasmtime runs the terminal observer later, outside the reading task: it records the
         // read for the invocation that made it (Rule 18).
         let reader = ctx.attribution.capture();
-        *self.observer.lock().expect("input outcome observer lock") =
+        *self.observer.0.lock().expect("input outcome observer lock") =
             Some(Box::new(move |consumption| {
                 reader.with(|| observer(consumption))
             }));

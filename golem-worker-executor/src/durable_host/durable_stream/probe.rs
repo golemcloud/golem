@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::{OplogReadError, OplogReadSource};
 
 /// Reads the stream session record of the entry at `index` in the oplog of `consumer`. A record
 /// that does not read is an unreadable oplog of `consumer` at `index`, for a time or for good as
@@ -35,6 +36,23 @@ async fn consumer_record(
                 error,
             ))
         })
+}
+
+/// The error of a read of the identity of `agent_id`. A read that a later one can repeat stays an
+/// unreadable oplog, so that it is not evidence about the attachment.
+fn unread_identity(agent_id: &AgentId, error: WorkerExecutorError) -> StreamStoreError {
+    match error {
+        WorkerExecutorError::RecoveryRequired { details, .. } => {
+            StreamStoreError::Unreadable(UnreadableOplog::new(
+                agent_id,
+                OplogReadError::source_unavailable(
+                    OplogReadSource::Other("agent identity"),
+                    details,
+                ),
+            ))
+        }
+        error => StreamStoreError::Oplog(error.to_string()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +182,7 @@ impl DbDirectStreamAttachmentConsumerProbe {
             .worker_service
             .resolve_agent_identity(&session_owner)
             .await
-            .map_err(|err| StreamStoreError::Oplog(err.to_string()))?
+            .map_err(|error| unread_identity(&session_owner.agent_id, error))?
         else {
             return Ok(ConsumerAttachmentStatus::Missing);
         };
@@ -247,7 +265,7 @@ impl DbDirectStreamAttachmentConsumerProbe {
             .worker_service
             .resolve_agent_identity(&consumer)
             .await
-            .map_err(|err| StreamStoreError::Oplog(err.to_string()))?
+            .map_err(|error| unread_identity(&consumer.agent_id, error))?
         else {
             return Ok(ConsumerAttachmentStatus::Missing);
         };

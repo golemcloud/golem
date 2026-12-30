@@ -125,7 +125,7 @@ pub struct RegisteredStream {
 
 /// Reads a payload of the stream history entry at `index` in the oplog of `agent_id`. A payload
 /// that does not read makes that oplog unreadable at `index`, with its read class.
-async fn download_history_record<
+pub(in crate::durable_host) async fn download_history_record<
     T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
 >(
     oplog: &dyn Oplog,

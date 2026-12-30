@@ -778,6 +778,7 @@ impl DefaultWorkerService {
             )
             .await
             .map(|_| ())
+            .map_err(Into::into)
     }
 
     async fn invalidate_invocation_result_index(

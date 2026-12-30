@@ -1278,9 +1278,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 requested_wait_millis.min(30_000)
             });
         let after = request.from_offset;
-        let producer = self.load_durable_stream_producer().await.map_err(|error| {
-            DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
-        })?;
+        let producer = self.remote_durable_stream_producer().await?;
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
         // A head read is the lookup that runs before the caller's access decision, so it changes

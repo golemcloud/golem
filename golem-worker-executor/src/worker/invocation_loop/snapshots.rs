@@ -606,7 +606,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
             return Err(CommandOutcome::Continue);
         };
-        let in_flight = match suspended::InFlight::of(store.data().durable_ctx()) {
+        let in_flight = match suspended::InFlight::of(store.data_mut().durable_ctx_mut()) {
             Ok(in_flight) => in_flight,
             Err(decline) => return Err(declined_runtime_image(&decline)),
         };

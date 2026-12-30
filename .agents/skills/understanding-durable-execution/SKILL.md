@@ -4044,6 +4044,12 @@ begins the invocation that owned it (`start_tasks` in `InvocationCall::begin`):
   request body without a known clean end.
 - A `cancel-requested` future waits for the delivery of its invocation, which that gives when it
   continues (`image_cancel_deliveries`).
+- The durable stream that the guest reads, the input of its invocation or the result of a call,
+  and the future of its outcome keep only the session, the stream in it and how many items the
+  guest consumed (`durable_session/input_image.rs`). The restore opens the session again and skips
+  the consumed items of its journal (`reopen`) before it writes to the instance, so an image that
+  does not fit the journal is rejected. The restored ends wait. When replay begins the invocation,
+  `start_restored` goes on with the rest of the journal and then with the source.
 
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 

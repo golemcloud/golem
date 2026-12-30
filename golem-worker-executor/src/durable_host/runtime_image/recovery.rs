@@ -36,7 +36,7 @@ use super::codec::{
 };
 use super::suspended::{self, ReadCallsError};
 use super::{open_entries, recipes};
-use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::{DurableWorkerCtx, durable_session};
 use crate::services::active_agents::{ActiveAgents, MemoryGrant};
 use crate::services::oplog::{OplogOps, OplogPayloadDownloadError, UnreadableOplog};
 use crate::services::{HasActiveAgents, HasOplog, HasWorker};
@@ -46,6 +46,7 @@ use golem_common::base_model::oplog::{
 };
 use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
 use golem_schema::Empty;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::AsContextMut;
@@ -270,6 +271,19 @@ async fn restore_with<Ctx: WorkerCtx>(
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
     let recorded_calls = read_open_calls(store, index, &open, last).await?;
+    let inputs = durable_session::reopen(
+        store.as_context_mut().data_mut().durable_ctx_mut(),
+        &last.store().inputs,
+    )
+    .await
+    .map_err(|error| {
+        let reason = format!("a durable stream of the image does not open: {error}");
+        match error {
+            WorkerExecutorError::RecoveryRequired { .. }
+            | WorkerExecutorError::OplogFenced { .. } => RestoreFailure::Unavailable(reason),
+            _ => RestoreFailure::Miss(ImageMiss::Shape(reason)),
+        }
+    })?;
 
     let started = Instant::now();
     let recipes = recipes::recipes::<Ctx>();
@@ -349,6 +363,7 @@ async fn restore_with<Ctx: WorkerCtx>(
         instance,
         last.store(),
         recorded_calls,
+        inputs,
         &host_reps,
     )
     .map_err(RestoreFailure::Broken)?;

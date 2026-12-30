@@ -14,7 +14,7 @@
 
 use crate::durable_host::durable_stream::metadata::{
     ProducerMetadataKey, ProducerMetadataProjection, ProducerMetadataRow, ProjectionError,
-    project_producer_metadata, read_projection, unanswered_index_read,
+    failed_index_access, project_producer_metadata, read_projection,
 };
 use crate::durable_host::durable_stream::{SessionControlMetadata, SessionError};
 use crate::metrics::workers::record_derived_cache_publication_failed;
@@ -28,7 +28,7 @@ use crate::services::worker::DurableStreamRecoveryMetadata;
 use crate::services::worker_fork::lineage::StreamForkLineage;
 use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use crate::storage::keyvalue::{
-    KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
 use bytes::Bytes;
 use golem_common::base_model::durable_stream::{
@@ -155,6 +155,16 @@ impl Drop for IndexLock {
     }
 }
 
+/// A failed write of the index. The oplog has everything that the index holds, so another attempt
+/// is safe.
+fn unpublished_index(
+    namespace: &KeyValueStorageNamespace,
+    error: KeyValueStorageError,
+) -> SessionError {
+    record_derived_cache_publication_failed("durable_stream_index");
+    failed_index_access(namespace, error)
+}
+
 impl StreamSessionIndexService {
     /// Reads `fields` together with the coverage marker. `fields[0]` is the marker.
     /// `decode_fields` receives the other fields. A cache miss refolds the index from the oplog
@@ -177,7 +187,7 @@ impl StreamSessionIndexService {
                 .with_entity("stream_session_index", api_name, entity_name)
                 .get_many_raw(namespace.clone(), fields.clone())
                 .await
-                .map_err(|error| unanswered_index_read(&namespace, error))?;
+                .map_err(|error| failed_index_access(&namespace, error))?;
             let expected = values[0].clone();
             let metadata = expected
                 .as_deref()
@@ -321,7 +331,7 @@ impl StreamSessionIndexService {
                     .get_raw(Self::namespace(&id, fingerprint), METADATA_FIELD)
                     .await
                     .map_err(|error| {
-                        unanswered_index_read(&Self::namespace(&id, fingerprint), error)
+                        failed_index_access(&Self::namespace(&id, fingerprint), error)
                     })?;
                 if current.as_ref() == Some(&expected) {
                     return result;
@@ -857,13 +867,13 @@ impl StreamSessionIndexService {
                 .with_entity("stream_session_index", "snapshot_clear", "metadata")
                 .get_raw(namespace.clone(), METADATA_FIELD)
                 .await
-                .map_err(|error| unanswered_index_read(&namespace, error))?;
+                .map_err(|error| failed_index_access(&namespace, error))?;
             let mut keys = self
                 .kv
                 .with("stream_session_index", "snapshot_clear")
                 .keys(namespace.clone())
                 .await
-                .map_err(|error| unanswered_index_read(&namespace, error))?;
+                .map_err(|error| failed_index_access(&namespace, error))?;
             if expected.is_none() && keys.is_empty() {
                 return Ok(());
             }
@@ -882,7 +892,8 @@ impl StreamSessionIndexService {
                     &deletions,
                     DERIVED_CACHE_EXPIRY,
                 )
-                .await?
+                .await
+                .map_err(String::from)?
             {
                 return Ok(());
             }
@@ -917,7 +928,7 @@ impl StreamSessionIndexService {
                 .with_entity("stream_session_index", "read", "metadata")
                 .get_raw(namespace.clone(), METADATA_FIELD)
                 .await
-                .map_err(|error| unanswered_index_read(&namespace, error))?;
+                .map_err(|error| failed_index_access(&namespace, error))?;
             if expected.is_none() {
                 let initial = Metadata {
                     generation: Uuid::new_v4(),
@@ -937,9 +948,7 @@ impl StreamSessionIndexService {
                         DERIVED_CACHE_EXPIRY,
                     )
                     .await
-                    .inspect_err(|_err| {
-                        record_derived_cache_publication_failed("durable_stream_index");
-                    })?
+                    .map_err(|error| unpublished_index(&namespace, error))?
                 {
                     continue;
                 }
@@ -1478,7 +1487,7 @@ impl StreamSessionIndexService {
                         .with_entity("stream_session_index", "read", "metadata")
                         .get_raw(namespace.clone(), METADATA_FIELD)
                         .await
-                        .map_err(|error| unanswered_index_read(&namespace, error))?;
+                        .map_err(|error| failed_index_access(&namespace, error))?;
                     if current == expected {
                         return Err(*error);
                     }
@@ -1500,9 +1509,7 @@ impl StreamSessionIndexService {
                     DERIVED_CACHE_EXPIRY,
                 )
                 .await
-                .inspect_err(|_err| {
-                    record_derived_cache_publication_failed("durable_stream_index");
-                })?;
+                .map_err(|error| unpublished_index(&namespace, error))?;
             // Reload after either winning the CAS or observing another executor's progress.
         }
     }
@@ -1532,19 +1539,19 @@ impl StreamSessionIndexService {
             .with("stream_session_index", "refold_read")
             .keys(namespace.clone())
             .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
+            .map_err(|error| failed_index_access(namespace, error))?;
         let scratch_values = scratch
             .with_entity("stream_session_index", "refold_read", "session")
             .get_many_raw(namespace.clone(), scratch_keys.clone().into())
             .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
+            .map_err(|error| failed_index_access(namespace, error))?;
         let retained = scratch_keys.iter().cloned().collect::<HashSet<_>>();
         let old_keys = self
             .kv
             .with("stream_session_index", "refold_publish")
             .keys(namespace.clone())
             .await
-            .map_err(|error| unanswered_index_read(namespace, error))?;
+            .map_err(|error| failed_index_access(namespace, error))?;
         let deletes = old_keys
             .iter()
             .filter(|key| !retained.contains(*key))
@@ -1572,7 +1579,8 @@ impl StreamSessionIndexService {
                 &deletes,
                 DERIVED_CACHE_EXPIRY,
             )
-            .await?;
+            .await
+            .map_err(|error| unpublished_index(namespace, error))?;
         // The next read uses shared storage, whether the CAS won or lost.
         Ok(horizon)
     }
@@ -1634,7 +1642,7 @@ impl StreamSessionIndexService {
                 .with_entity("stream_session_index", "read", "metadata")
                 .get_raw(namespace.clone(), METADATA_FIELD)
                 .await
-                .map_err(|error| unanswered_index_read(&namespace, error))?;
+                .map_err(|error| failed_index_access(&namespace, error))?;
             match marker.map(|bytes| decode::<Metadata>(&bytes)) {
                 // A refold of an unreadable coverage rebuilds through the committed tail, which
                 // can be above the horizon and can fail on an entry above it. Other reads repair

@@ -276,7 +276,8 @@ use call::*;
 use ephemeral::*;
 use execution::*;
 pub(super) use execution::{
-    add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal, rpc_retry_floor,
+    CallerStreamsContext, add_rpc_error_retry_properties, caller_durable_rpc_streams,
+    classify_rpc_error, permanent_refusal, rpc_retry_floor,
 };
 pub(crate) use host::lookup_keyed_agent_id_access;
 use remote_call::*;

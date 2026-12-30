@@ -1132,7 +1132,7 @@ impl StreamSession {
                     continue;
                 }
                 if let OplogEntry::StreamSession { record, .. } = entry {
-                    let record = self.download_record(record).await?;
+                    let record = self.download_record(index, record).await?;
                     let matches = match record {
                         StreamSessionRecord::ConsumerItemValue(record) => {
                             record.session_key == self.session_reference

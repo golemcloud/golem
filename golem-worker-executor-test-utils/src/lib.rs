@@ -1962,7 +1962,8 @@ impl TestWorkerExecutor {
             .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
     }
 
-    /// Fails the agent's next `Oplog::read` of the entry at `oplog_index`, as a storage that does
+    /// Fails the agent's next `Oplog::read` of the entry at `oplog_index`, or its next
+    /// `Oplog::read_exact` that starts there, as a storage that does
     /// not answer once. A start reads the open entries of a runtime image twice, first to select
     /// what it replays and then to restore. A fault of the storage below would also fail the reads
     /// of the other entries, so no start would get to the second read.
@@ -7077,6 +7078,26 @@ struct TestOplog {
 }
 
 impl TestOplog {
+    /// Takes the failure that [`TestWorkerExecutor::fail_next_oplog_read`] set for this entry.
+    fn take_read_failure(&self, oplog_index: OplogIndex) -> Result<(), UnreadableOplog> {
+        let is_set = self
+            .additional_test_deps
+            .oplog_read_failures
+            .lock()
+            .unwrap()
+            .remove(&(self.owned_agent_id.agent_id, oplog_index));
+        if is_set {
+            return Err(UnreadableOplog::new(
+                &self.owned_agent_id.agent_id,
+                golem_worker_executor::services::oplog::OplogReadError::source_unavailable(
+                    golem_worker_executor::services::oplog::OplogReadSource::Primary,
+                    "injected read failure",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// These boundaries are not storage commit timestamps. In particular, an enqueued
     /// delivery marker's receipt can be polled after the guest has continued.
     fn trace_append(&self, entry: &OplogEntry, index: Option<OplogIndex>, boundary: &str) {
@@ -8080,21 +8101,7 @@ impl Oplog for TestOplog {
         {
             return Ok(OplogEntry::grow_memory(0));
         }
-        if self
-            .additional_test_deps
-            .oplog_read_failures
-            .lock()
-            .unwrap()
-            .remove(&(self.owned_agent_id.agent_id, oplog_index))
-        {
-            return Err(UnreadableOplog::new(
-                &self.owned_agent_id.agent_id,
-                golem_worker_executor::services::oplog::OplogReadError::source_unavailable(
-                    golem_worker_executor::services::oplog::OplogReadSource::Primary,
-                    "injected read failure",
-                ),
-            ));
-        }
+        self.take_read_failure(oplog_index)?;
         let mut entry = self.oplog.read(oplog_index).await?;
         if matches!(entry, OplogEntry::Snapshot { .. }) {
             self.additional_test_deps
@@ -8154,6 +8161,7 @@ impl Oplog for TestOplog {
             .record_oplog_call(&self.owned_agent_id, "read_exact");
         self.additional_test_deps
             .record_oplog_entries_read(&self.owned_agent_id, n);
+        self.take_read_failure(oplog_index)?;
         self.oplog.read_exact(oplog_index, n).await
     }
 

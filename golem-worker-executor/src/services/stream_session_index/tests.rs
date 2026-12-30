@@ -129,7 +129,7 @@ async fn an_unanswered_coverage_read_is_a_temporary_read_failure_of_the_agent() 
     fixture.faults.fail(
         "read",
         1,
-        KeyValueStorageError::other("index storage did not answer"),
+        KeyValueStorageError::Transient("index storage did not answer".into()),
     );
 
     let error = fixture
@@ -148,7 +148,7 @@ async fn an_unanswered_snapshot_read_is_a_temporary_read_failure_of_the_agent() 
     fixture.faults.fail(
         "lookup",
         1,
-        KeyValueStorageError::other("index storage did not answer"),
+        KeyValueStorageError::Transient("index storage did not answer".into()),
     );
 
     let error = fixture
@@ -163,6 +163,30 @@ async fn an_unanswered_snapshot_read_is_a_temporary_read_failure_of_the_agent() 
         .expect_err("the snapshot read did not answer");
 
     assert!(unanswered_read(&error, &fixture.id), "{error:?}");
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_refused_snapshot_read_is_not_a_temporary_read_failure() {
+    let fixture = fixture("index-snapshot-read-refused").await;
+    fixture.faults.fail(
+        "lookup",
+        1,
+        KeyValueStorageError::Other("permission denied".into()),
+    );
+
+    let error = fixture
+        .index
+        .lookup_latest(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            &InvocationId(Uuid::from_u128(0x0016_28c6)),
+        )
+        .await
+        .expect_err("the storage refused the snapshot read");
+
+    assert!(error.contains("permission denied"), "{error:?}");
 }
 
 #[test]

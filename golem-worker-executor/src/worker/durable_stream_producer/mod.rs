@@ -320,6 +320,29 @@ impl DurableStreamProducerSlot {
         state.producer.is_some() || state.loading.is_some() || state.failure.is_some()
     }
 
+    /// The error of a remote request for which this slot gave no producer. The slot keeps the
+    /// failure of a reload for as long as its owner lives, so a later request gets the same one
+    /// even when the storage works again. The caller must not wait for that.
+    pub(super) fn remote_error(
+        &self,
+        error: StreamStoreError,
+    ) -> DurableStreamRemoteError<WorkerExecutorError> {
+        let reload_failed = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failure
+            .is_some();
+        match error {
+            StreamStoreError::Unreadable(unreadable)
+                if reload_failed && unreadable.is_transient() =>
+            {
+                WorkerExecutorError::runtime(unreadable.to_string()).into()
+            }
+            error => DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime),
+        }
+    }
+
     pub(super) async fn get_or_load<F, Fut>(
         self: &Arc<Self>,
         commit: DurableStreamCommit,
@@ -572,6 +595,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     pub(in crate::worker) fn durable_stream_commit(&self) -> DurableStreamCommit {
         Self::durable_stream_commit_for(self)
+    }
+    /// The producer for a request of another agent.
+    pub(in crate::worker) async fn remote_durable_stream_producer(
+        &self,
+    ) -> Result<Arc<DurableStreamStore>, DurableStreamRemoteError<WorkerExecutorError>> {
+        self.load_durable_stream_producer()
+            .await
+            .map_err(|error| self.durable_stream_producer.remote_error(error))
     }
     pub(in crate::worker) async fn load_durable_stream_producer(
         &self,

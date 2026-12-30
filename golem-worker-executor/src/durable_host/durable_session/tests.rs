@@ -22,7 +22,7 @@ use crate::durable_host::schema_value_stream::ExecutorProjectionStreams;
 use crate::durable_host::stream_bus::LiveStreamEventPayload;
 use crate::durable_host::stream_transport::{output_stream_pair, test_output_stream_pair};
 use crate::grpc::InvocationSessionSender;
-use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord};
+use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord, OplogOps};
 use crate::services::rpc::{DurableStreamRemoteError, RpcDemand, RpcError};
 use crate::worker::target::ResolvedTarget;
 use golem_common::base_model::component::ComponentRevision;
@@ -9385,7 +9385,7 @@ async fn check_dropped_input_cancellation(dropped: DroppedInput) {
     let current = oplog.current_oplog_index().await;
     let mut intents = 0;
     let mut cancellations = 0;
-    for (_, entry) in oplog
+    for (index, entry) in oplog
         .read_exact(OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
@@ -9393,7 +9393,7 @@ async fn check_dropped_input_cancellation(dropped: DroppedInput) {
         match entry {
             OplogEntry::StreamSession { record, .. } => {
                 if let StreamSessionRecord::ConsumerCancelIntent(intent) =
-                    streams.download_record(record).await.unwrap()
+                    streams.download_record(index, record).await.unwrap()
                     && intent.source
                         == producer
                             .local_binding(0, &handle, SessionStreamRole::Output)
@@ -9668,14 +9668,14 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
     assert!(source_cancelled.is_cancelled());
     let current = oplog.current_oplog_index().await;
     let mut intents = Vec::new();
-    for (_, entry) in oplog
+    for (index, entry) in oplog
         .read_exact(OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
         if let OplogEntry::StreamSession { record, .. } = entry
             && let StreamSessionRecord::ConsumerCancelIntent(record) =
-                guest.download_record(record).await.unwrap()
+                guest.download_record(index, record).await.unwrap()
         {
             intents.push(record);
         }
@@ -11733,7 +11733,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
         match entry {
             OplogEntry::StreamSession { record, .. } => {
                 if let StreamSessionRecord::ConsumerCancelIntent(record) =
-                    epoch3.download_record(record).await.unwrap()
+                    epoch3.download_record(index, record).await.unwrap()
                 {
                     intent_indexes.insert(record.source, (index, record.cancellation));
                 }
@@ -11908,7 +11908,7 @@ async fn nested_consumer_mappings_preserve_the_parent_input_or_output_role() {
         let OplogEntry::StreamSession { record, .. } = entry else {
             continue;
         };
-        let record = streams.download_record(record).await.unwrap();
+        let record = streams.download_record(index, record).await.unwrap();
         if matches!(record, StreamSessionRecord::Mapping(_)) {
             mapping_records += 1;
         }

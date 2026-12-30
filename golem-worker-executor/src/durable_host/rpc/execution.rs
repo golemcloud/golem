@@ -155,14 +155,23 @@ pub struct CallerStreamsContext<Ctx: WorkerCtx> {
 
 impl<Ctx: WorkerCtx> CallerStreamsContext<Ctx> {
     pub fn capture(ctx: &DurableWorkerCtx<Ctx>) -> Result<Self, Error> {
-        Ok(Self {
+        let caller = ctx.state.get_current_idempotency_key().ok_or_else(|| {
+            anyhow::anyhow!("durable streaming RPC requires a caller invocation key")
+        })?;
+        Ok(Self::of_invocation(ctx, caller))
+    }
+
+    /// The context of a call that the invocation `caller` made.
+    pub fn of_invocation(
+        ctx: &DurableWorkerCtx<Ctx>,
+        caller: golem_common::model::InvocationId,
+    ) -> Self {
+        Self {
             worker: ctx.public_state.worker(),
-            parent_key: ctx.state.get_current_idempotency_key().ok_or_else(|| {
-                anyhow::anyhow!("durable streaming RPC requires a caller invocation key")
-            })?,
+            parent_key: caller,
             entity_parent_start_index: ctx.entity_parent_start_index(),
             rpc: ctx.rpc(),
-        })
+        }
     }
 }
 
