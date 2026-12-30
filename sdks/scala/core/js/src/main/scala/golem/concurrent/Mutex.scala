@@ -13,6 +13,7 @@ final class Mutex {
   private var tail: Future[Unit] = Future.unit
 
   def withLock[A](body: => Future[A])(implicit ec: ExecutionContext): Future[A] = {
+    val scoped   = GolemExecutionContext.wrap(ec)
     val previous = tail
     val released = Promise[Unit]()
     tail = released.future
@@ -21,7 +22,7 @@ final class Mutex {
       result.transform { outcome =>
         released.success(())
         outcome
-      }
-    }
+      }(scoped)
+    }(scoped)
   }
 }

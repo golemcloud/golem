@@ -11,13 +11,14 @@ beforeEach(() => {
 });
 
 describe('Web Locks', () => {
-  it('releases held and queued locks when their invocation fails, without admitting its waiter', async () => {
+  it('cancels queued work on failure but keeps a running callback exclusive until it settles', async () => {
     const sdk = await import('../src');
     let release!: () => void;
     let enter!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     const entered = new Promise<void>((resolve) => (enter = resolve));
     let queuedRan = false;
+    const events: string[] = [];
     const pending: Promise<unknown>[] = [];
     sdk
       .defineAgent({
@@ -31,9 +32,10 @@ describe('Web Locks', () => {
           async fail() {
             pending.push(
               navigator.locks
-                .request('failed', () => {
+                .request('failed', async () => {
                   enter();
-                  return gate;
+                  await gate;
+                  events.push('first left');
                 })
                 .catch(() => {}),
             );
@@ -57,13 +59,16 @@ describe('Web Locks', () => {
       id: { highBits: 3n, lowBits: 4n },
     });
     await expect(sdk.guest.invoke('fail', input)).rejects.toMatchObject({ tag: 'custom-error' });
-    expect(await navigator.locks.request('failed', () => 'next invocation')).toBe(
-      'next invocation',
-    );
-    expect(queuedRan).toBe(false);
-    release();
-    await Promise.all(pending);
     vi.mocked(invocationId).mockReturnValue(undefined);
+    const next = navigator.locks.request('failed', () => events.push('next entered'));
+    expect(await navigator.locks.query()).toEqual({
+      held: [{ name: 'failed', mode: 'exclusive' }],
+      pending: [{ name: 'failed', mode: 'exclusive' }],
+    });
+    release();
+    await Promise.all([...pending, next]);
+    expect(queuedRan).toBe(false);
+    expect(events).toEqual(['first left', 'next entered']);
   });
 
   it('holds across awaits and releases after callback rejection', async () => {

@@ -163,7 +163,7 @@ async fn ts_web_locks_exclude_siblings_across_awaits(
 
 #[test]
 #[timeout("3m")]
-async fn ts_failed_invocation_releases_its_detached_lock(
+async fn ts_detached_callback_keeps_its_lock_until_settled_after_invocation_failure(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -182,27 +182,36 @@ async fn ts_failed_invocation_releases_its_detached_lock(
         )
         .await;
     assert!(failure.is_err_and(|error| error.to_string().contains("failed lock owner")));
-    let state: LockState = within(
-        WAIT,
-        "the failure to release its lock while detached work still waits",
-        probe.call("lockState", data_value!()),
-    )
+    let sibling = probe.call::<String>("lock", data_value!("next", release.clone()));
+    let release_holder = async {
+        poll_until(
+            WAIT,
+            POLL_INTERVAL,
+            "the sibling to queue behind the detached callback",
+            || async {
+                let state: LockState = probe.call("lockState", data_value!()).await?;
+                Ok(if state.held == 1.0 && state.pending == 1.0 {
+                    Ok(())
+                } else {
+                    Err(format!("{state:?}"))
+                })
+            },
+        )
+        .await?;
+        probe
+            .executor
+            .complete_promise(&probe.component.environment_id, &release, vec![1])
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = within(WAIT, "the sibling to acquire the released lock", async {
+        tokio::try_join!(sibling, release_holder)
+    })
     .await??;
+    assert_eq!(result, "next");
+    let state: LockState = probe.call("lockState", data_value!()).await?;
     assert_eq!(state.held, 0.0);
     assert_eq!(state.pending, 0.0);
-    probe
-        .executor
-        .complete_promise(&probe.component.environment_id, &release, vec![1])
-        .await?;
-    assert_eq!(
-        within(
-            WAIT,
-            "a sibling to acquire the failed owner's lock",
-            probe.call::<String>("lock", data_value!("next", release))
-        )
-        .await??,
-        "next"
-    );
     Ok(())
 }
 

@@ -3,7 +3,7 @@ import { invocationId } from 'golem:agent/invocation-context@2.0.0';
 interface Request {
   readonly name: string;
   readonly mode: LockMode;
-  readonly owner: string | undefined;
+  pendingOwner: string | undefined;
   readonly ready: () => void;
   readonly fail: (reason: unknown) => void;
   removeAbort?: () => void;
@@ -48,11 +48,13 @@ function release(request: Request): void {
   else grant(request.name);
 }
 
-/** A failed invocation must not retain a lock through detached work. */
-export function releaseInvocationLocks(reason: unknown): void {
+/** Cancel requests whose callbacks have not started, including grants awaiting their turn. */
+export function cancelPendingLocks(reason: unknown): void {
   const invocation = owner();
   if (invocation === undefined) return;
-  const owned = [...requests.values()].flat().filter((request) => request.owner === invocation);
+  const owned = [...requests.values()]
+    .flat()
+    .filter((request) => request.pendingOwner === invocation);
   // Remove all of the failed invocation's requests before admitting another holder.
   for (const request of owned) {
     request.cancelled = { reason };
@@ -97,7 +99,7 @@ export function installWebLocks(): void {
       }
       let request!: Request;
       const admitted = new Promise<void>((ready, fail) => {
-        request = { name, mode, owner: owner(), ready, fail, held: false };
+        request = { name, mode, pendingOwner: owner(), ready, fail, held: false };
       });
       queue.push(request);
       requests.set(name, queue);
@@ -115,6 +117,8 @@ export function installWebLocks(): void {
         // Register the continuation on the requesting invocation's task, not the releasing one.
         await admitted;
         if (request.cancelled) throw request.cancelled.reason;
+        // Only the callback's settlement can release the lock once it starts.
+        request.pendingOwner = undefined;
         return await callback({ name, mode });
       } finally {
         release(request);

@@ -742,6 +742,8 @@ In MoonBit, use `@actors.Mutex` to protect shared state across waits. `ctx.spawn
 
 Protect a critical section that spans a wait with `navigator.locks.request('name', async () => { ... })` in TypeScript, an Effect semaphore in Effect, or `new golem.concurrent.Mutex` and `mutex.withLock { ... }` in Scala. A callback's completion or failure releases its lock. Keep the mutex in actor state so overlapping calls use the same mutex. Whole-actor serial mode is simpler when every method needs exclusion, but it also queues unrelated calls behind slow work.
 
+In TypeScript, await the lock request or return its promise. If the invocation fails, the SDK cancels requests whose callbacks have not started. A callback that has already started keeps its lock until it finishes or throws, even if the invocation fails first. If the callback never finishes, other requests for the same exclusive lock keep waiting.
+
 Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another actor, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole actor:
 
 - A trap in one invocation stops every running invocation, and the retry policy applies to the actor.

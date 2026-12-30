@@ -5,7 +5,7 @@ import golem.runtime.annotations.agentImplementation
 
 import scala.collection.mutable
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class HumanAgentImpl(private val username: String) extends HumanAgent {

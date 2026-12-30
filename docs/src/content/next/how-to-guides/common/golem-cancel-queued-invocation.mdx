@@ -6,7 +6,9 @@ The `<AGENT_ID>` format depends on the actor's language — refer to the languag
 
 ## Background
 
-A serial actor processes invocations one at a time. Rust, Go and MoonBit actors admit concurrent invocations by default. Select serial admission with `#[agent_definition(serial = true)]` in Rust, `Serial: true` in Go's `golem.Spec`, or `#derive.agent(serial)` in MoonBit. Other SDKs default to serial admission. When an invocation arrives while a serial actor is already busy, it is **enqueued** (queued) and waits until the current invocation finishes. An actor whose invocations overlap starts an arriving invocation while others run, up to its maximum number of running invocations; beyond that, the invocation is queued in the same way. A **scheduled** invocation waits until its scheduled time. Pending and scheduled invocations can be canceled before they start processing. A running invocation gets a cancel request instead: its code observes the request and decides when to return.
+Actors admit overlapping invocations by default. To admit one invocation at a time, use `serial: true` on `defineAgent` in TypeScript or Effect, `@agentDefinition(serial = true)` in Scala, `#[agent_definition(serial = true)]` in Rust, `Serial: true` in Go's `golem.Spec`, or `#derive.agent(serial)` in MoonBit.
+
+An invocation is **enqueued** (queued) when a serial actor is busy or a concurrent actor has reached its limit of running invocations. A **scheduled** invocation waits until its scheduled time. Pending and scheduled invocations can be canceled before they start processing. A running invocation gets a cancel request instead: its code observes the request and decides when to return.
 
 An invocation is selected in one of two ways:
 

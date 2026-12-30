@@ -8,7 +8,7 @@ import zio.blocks.streams.Stream
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class StreamingAgentImpl(

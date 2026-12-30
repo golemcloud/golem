@@ -23,7 +23,7 @@ import golem.*
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
 
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentDefinition()
 trait Coordinator extends BaseAgent {

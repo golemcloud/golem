@@ -30,7 +30,7 @@ import { decodeSnapshotDatabases, SnapshotDatabases } from './internal/databaseS
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { ToolRegistry } from './internal/registry/toolRegistry';
 import { currentInvocationContext, type InvocationContext } from './caller';
-import { installWebLocks, releaseInvocationLocks } from './internal/webLocks';
+import { cancelPendingLocks, installWebLocks } from './internal/webLocks';
 import { validateLegacySnapshotPrincipal } from './internal/legacySnapshotPrincipal';
 import {
   encodeDeclaredToolErrorPayload,
@@ -431,11 +431,15 @@ async function invokeAgent(
     throw createCustomError(`Failed to invoke method ${methodName}: agent is not initialized`);
   }
   try {
-    const result = await initializedAgent.agent.invoke(methodName, input, currentInvocationContext());
+    const result = await initializedAgent.agent.invoke(
+      methodName,
+      input,
+      currentInvocationContext(),
+    );
     if (result.tag === 'ok') return result.val;
     throw result.val;
   } catch (error) {
-    releaseInvocationLocks(error);
+    cancelPendingLocks(error);
     throw error;
   }
 }

@@ -988,12 +988,20 @@ object AgentDefinitionMacro {
     symbol.annotations.collectFirst {
       case Apply(Select(New(tpt), _), args)
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
-        args.collectFirst { case NamedArg(`argName`, Literal(BooleanConstant(value))) =>
-          value
-        }.orElse {
-          if (positionalIndex >= 0) args.lift(positionalIndex).collect { case Literal(BooleanConstant(v)) => v }
-          else None
-        }
+        args.collectFirst { case NamedArg(`argName`, value) => value }
+          .orElse(args.lift(positionalIndex).filter {
+            case NamedArg(_, _) => false
+            case _              => true
+          })
+          .filterNot(_.symbol.name.contains("$default$"))
+          .flatMap { value =>
+            value.tpe.widenTermRefByName.dealias match {
+              case ConstantType(BooleanConstant(flag)) => Some(flag)
+              case _ if argName == "serial"            =>
+                report.errorAndAbort("serial must be a compile-time Boolean constant", value.pos)
+              case _ => None
+            }
+          }
     }.flatten
   }
 

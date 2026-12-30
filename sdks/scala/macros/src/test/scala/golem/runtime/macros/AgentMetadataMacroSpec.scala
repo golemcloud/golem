@@ -130,6 +130,16 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     def ping(): Future[String]
   }
 
+  object Flags {
+    final val Exclusive = true
+  }
+
+  @agentDefinition(serial = Flags.Exclusive)
+  trait ConstantSerialAgent {
+    class Id()
+    def ping(): Future[String]
+  }
+
   @agentDefinition()
   trait SumAgent {
     class Id()
@@ -367,6 +377,16 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("AgentMetadataMacroSpec")(
+      test("serial cannot depend on a runtime value") {
+        val errors: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+          import golem.runtime.annotations.*
+          def exclusive: Boolean = true
+          @agentDefinition(serial = exclusive)
+          trait A { class Id() }
+          golem.runtime.macros.AgentDefinitionMacro.generateWire[A]
+        """)
+        assertTrue(errors.exists(_.message.contains("serial must be a compile-time Boolean constant")))
+      },
       test("compiler-emitted wire metadata equals dynamic metadata encoding") {
         val compiled = AgentDefinitionMacro.generateWire[EchoAgent]
         val dynamic  = golem.runtime.WireAgentMetadata.fromModel(echoMetadata)
@@ -376,6 +396,8 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           !echoMetadata.serial,
           AgentMacros.agentMetadata[SerialAgent].serial,
           AgentDefinitionMacro.generateWire[SerialAgent].serial,
+          AgentMacros.agentMetadata[ConstantSerialAgent].serial,
+          AgentDefinitionMacro.generateWire[ConstantSerialAgent].serial,
           AgentDefinitionMacro.generateWire[SerialAgent] ==
             golem.runtime.WireAgentMetadata.fromModel(AgentMacros.agentMetadata[SerialAgent]),
           AgentDefinitionMacro
