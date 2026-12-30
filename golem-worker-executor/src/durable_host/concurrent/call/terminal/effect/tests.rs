@@ -90,6 +90,7 @@ async fn recorded_call(max_payload_size: usize) -> Call {
             observational_owner: None,
             durable_function_type: DurableFunctionType::ReadLocal,
             denial: None,
+            creation_record: None,
         },
         |_| Ok((HostRequest::NoInput(HostRequestNoInput {}), None)),
         |_, _| {},

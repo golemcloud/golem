@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::execution_state::InvocationAuthority;
+use super::super::execution_state::{AcceptedScope, InvocationAuthority};
 use super::super::*;
 use golem_common::model::card::RdbmsVerb;
 
@@ -801,29 +801,71 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         card_ids.into_iter().collect()
     }
 
-    /// Installs the scope card of the invocation the loop acts on.
-    pub(in crate::durable_host) async fn install_invocation_scope_card(
+    /// The start hook of the live `invocation`, which the loop acts on: validates the scope card it was accepted with and
+    /// installs it, before the invocation's first host call.
+    pub(in crate::durable_host) async fn start_invocation_authority(
         &mut self,
-        scope_card: Option<ScopeCard>,
-        root_cards: Vec<StoredCard>,
-        candidate_interest: Option<Arc<crate::services::card_interest::CardInterestContribution>>,
-    ) {
-        // Invocation scope is part of the effective authority but is not represented by a
-        // worker-status generation. Force the first live authorization for this invocation
-        // through the synchronized path so the cached expiration deadline includes its roots.
-        let scope_interest = candidate_interest.or_else(|| {
-            scope_card.as_ref().map(|scope| {
-                self.state
-                    .owner_wallet
-                    .interest
-                    .contribute(None, &scope.root_card_ids)
-            })
-        });
-        let handles = self
+        invocation: &AgentInvocation,
+    ) -> Result<(), WorkerExecutorError> {
+        let card = invocation.scope_card().cloned();
+        // The interest precedes the validation, so a revocation during it is not missed.
+        let interest = card.as_ref().map(|card| self.scope_card_interest(card));
+        let root_cards = match &card {
+            Some(card) => {
+                crate::services::card::validate_scope_card(self.state.card_service.as_ref(), card)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let replaced = self
             .state
             .loop_invocation_state_mut()
             .authority
-            .install_scope(scope_card, root_cards, scope_interest);
+            .start(AcceptedScope {
+                card,
+                root_cards,
+                interest,
+            });
+        self.apply_replaced_scope(replaced);
+        Ok(())
+    }
+
+    /// The recovery hook of the replayed `invocation`: installs the scope card of its recorded
+    /// acceptance, before the invocation's first replayed host call. The card was validated when
+    /// the invocation started, so replay does not ask the card service.
+    pub(in crate::durable_host) fn recover_invocation_authority(
+        &mut self,
+        invocation: &AgentInvocation,
+    ) {
+        let card = invocation.scope_card().cloned();
+        let interest = card.as_ref().map(|card| self.scope_card_interest(card));
+        let replaced = self
+            .state
+            .loop_invocation_state_mut()
+            .authority
+            .recover(AcceptedScope {
+                card,
+                root_cards: Vec::new(),
+                interest,
+            });
+        self.apply_replaced_scope(replaced);
+    }
+
+    fn scope_card_interest(
+        &self,
+        card: &ScopeCard,
+    ) -> Arc<crate::services::card_interest::CardInterestContribution> {
+        self.state
+            .owner_wallet
+            .interest
+            .contribute(None, &card.root_card_ids)
+    }
+
+    /// Retires the handles of the replaced scope and derives the surface with the new one. The
+    /// scope is not represented by a worker-status generation, so installing it made the surface
+    /// stale: the first live authorization of the invocation synchronizes, and the cached
+    /// expiration deadline then includes the scope's roots.
+    fn apply_replaced_scope(&mut self, handles: HashSet<u32>) {
         for rep in handles {
             permissions::retire_invocation_scope_handle(self.table(), rep);
         }
