@@ -498,7 +498,7 @@ pub struct WaitableSet {
 }
 
 /// A host call that a guest task waits for, as `wasmtime::snapshot::CallImage`, with its entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct HostCallImage {
     /// The `Start` of the call.
     pub start: OplogIndex,
@@ -508,6 +508,15 @@ pub struct HostCallImage {
     pub ty: u32,
     pub options: u32,
     pub retptr: u32,
+    /// The `own` handles of the guest that the call borrows, in the order it borrowed them.
+    pub lends: Vec<LentHandle>,
+}
+
+/// As `wasmtime::snapshot::LendImage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct LentHandle {
+    pub handle: u32,
+    pub table: u32,
 }
 
 /// A stream with both ends in the guest, as `wasmtime::snapshot::StreamImage`.

@@ -887,6 +887,15 @@ catalog! {
         metric RUNTIME_IMAGE_CAPTURE_TOTAL: CounterVec = Metric::new(
             "golem_runtime_image_capture_total", NoUnit, &["outcome"],
             "Runtime image captures at periodic snapshots, by outcome (full/link/declined)");
+        metric RUNTIME_IMAGE_POSTPONED_TOTAL: CounterVec = Metric::new(
+            "golem_runtime_image_postponed_total", NoUnit, &["function"],
+            "Runtime images postponed because an invocation waited for a host call that cannot \
+             run again from an image, by the host function of the call (custom for a function \
+             that the actor names)");
+        metric RUNTIME_IMAGE_PAUSE_SECONDS: Histogram = Metric::histogram(
+            "golem_runtime_image_pause_seconds", Seconds, &[], DEFAULT_TIME_BUCKETS,
+            "Time that running invocations stood still for an attempt to take a runtime image, \
+             with the upload of the image");
         metric RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL: Counter = Metric::new(
             "golem_runtime_image_written_bytes_total", Bytes, &[],
             "Bytes of the runtime image payloads that periodic snapshots wrote");

@@ -1206,6 +1206,11 @@ impl<F: Future> Future for CoordinatedRpc<F> {
     }
 }
 
+/// Decides whether a suspension that the owner is ready for waits for the root of the run
+/// ([`RuntimeStore::before_suspension`]).
+pub(crate) type SuspensionHold =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 pub(crate) struct RuntimeStore {
     owner: Arc<OwnerSuspension>,
     store_id: u64,
@@ -1216,6 +1221,10 @@ pub(crate) struct RuntimeStore {
     idle_waiter: Mutex<Option<Arc<IdleWait>>>,
     /// Notified at a blocked poll that ends the wait of [`Self::idle_or`].
     idle_reached: tokio::sync::Notify,
+    /// Whether a suspension waits for the root in [`Self::before_suspension`], while one waits.
+    suspension_hold: Mutex<Option<SuspensionHold>>,
+    /// Notified when the owner would suspend, but the root holds the suspension.
+    suspension_held: tokio::sync::Notify,
 }
 
 /// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
@@ -1268,7 +1277,41 @@ impl RuntimeStore {
             guest_blocked: tokio::sync::Notify::new(),
             idle_waiter: Mutex::new(None),
             idle_reached: tokio::sync::Notify::new(),
+            suspension_hold: Mutex::new(None),
+            suspension_held: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Completes when the owner is ready to suspend and `hold` gives true, and holds that
+    /// suspension. The policy asks `hold` for each suspension, so a root that already took the
+    /// image of the agent for one wait still holds the suspension of a later wait. The root that
+    /// waits here ends its run, takes the image, and runs the Store again.
+    pub async fn before_suspension(&self, hold: SuspensionHold) {
+        struct Released<'a>(&'a RuntimeStore);
+        impl Drop for Released<'_> {
+            fn drop(&mut self) {
+                *self.0.suspension_hold.lock().unwrap() = None;
+            }
+        }
+        let held = self.suspension_held.notified();
+        tokio::pin!(held);
+        held.as_mut().enable();
+        *self.suspension_hold.lock().unwrap() = Some(hold);
+        let _released = Released(self);
+        held.await;
+    }
+
+    /// Whether the root holds a suspension of the owner now; it then ends its run.
+    async fn suspension_is_held(&self) -> bool {
+        let hold = self.suspension_hold.lock().unwrap().clone();
+        let Some(hold) = hold else {
+            return false;
+        };
+        let held = hold().await;
+        if held {
+            self.suspension_held.notify_waiters();
+        }
+        held
     }
 
     /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
@@ -1833,6 +1876,9 @@ impl RuntimeStore {
                 let Some(attempt) = self.owner.prepare(Instant::now(), config.suspend_after) else {
                     continue;
                 };
+                if self.suspension_is_held().await {
+                    continue;
+                }
                 // Each eligible RPC wait registers with its target before the owner suspends, so
                 // that the target's wake, not a poll, resumes the owner; the attempt is then
                 // prepared again with the registrations' outcome.
@@ -1849,6 +1895,10 @@ impl RuntimeStore {
                         else {
                             continue;
                         };
+                        // The guest can have gone on to another wait during the registration.
+                        if self.suspension_is_held().await {
+                            continue;
+                        }
                         attempt
                     }
                 };

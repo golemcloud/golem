@@ -29,25 +29,31 @@
 use super::agent::PendingImage;
 use super::codec::{
     Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, ImageMiss, InvocationImage,
-    RetryScopeImage, StreamEnd, StreamRead, WaitableSet,
+    LentHandle, RetryScopeImage, StreamEnd, StreamRead, WaitableSet,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InvocationKey;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
 use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::golem::recipe::{record_chain, restore_chain};
+use crate::durable_host::golem::v1x::GetPromiseResultEntry;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
+use crate::durable_host::rpc::WasmRpcEntry;
+use crate::preview2::golem::agent::host::{HostInvocationWithStore, HostWasmRpcWithStore};
+use crate::preview2::golem_api_1_x::host::HostGetPromiseResultWithStore;
 use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
 use crate::worker::owner_lane::OwnerInvocationId;
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{DurableInvocationId, HostRequest, OplogEntry, OplogIndex};
+use golem_schema::schema::wit::encode_value;
+use golem_schema::schema::wit::wire::SchemaValueTree;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use wasmtime::component::Instance;
-use wasmtime::snapshot::{CallImage, ReissuedCall, SuspendedImage};
+use wasmtime::component::{HasSelf, Instance, Resource};
+use wasmtime::snapshot::{CallImage, LendImage, ReissuedCall, SuspendedImage};
 use wasmtime::{AsContextMut, StoreContextMut};
 use wasmtime_wasi::p3::bindings::clocks::monotonic_clock::HostWithStore;
 
@@ -55,7 +61,55 @@ use wasmtime_wasi::p3::bindings::clocks::monotonic_clock::HostWithStore;
 pub(crate) struct RecordedCall {
     id: DurableInvocationId,
     function: HostFunctionName,
-    request: HostRequest,
+    again: CallAgain,
+}
+
+/// What a recorded call takes from its request to run again. It borrows its resources from the
+/// guest, as the handles in its [`CallImage`].
+enum CallAgain {
+    WaitFor(u64),
+    WaitUntil(u64),
+    GetPromiseResult,
+    AwaitInvocation,
+    InvokeAndAwait {
+        method_name: String,
+        input: SchemaValueTree,
+    },
+}
+
+impl CallAgain {
+    fn of(function: &HostFunctionName, request: HostRequest) -> Result<Self, String> {
+        match (function, request) {
+            (
+                HostFunctionName::P3MonotonicClockWaitFor,
+                HostRequest::MonotonicClockDuration(request),
+            ) => Ok(Self::WaitFor(request.duration_in_nanos)),
+            (
+                HostFunctionName::P3MonotonicClockWaitUntil,
+                HostRequest::MonotonicClockTimestamp(request),
+            ) => Ok(Self::WaitUntil(request.nanos)),
+            (HostFunctionName::GolemApiGetPromiseResult, HostRequest::NoInput(_)) => {
+                Ok(Self::GetPromiseResult)
+            }
+            (
+                HostFunctionName::GolemRpcInvocationAwait,
+                HostRequest::GolemRpcInvocationHandle(_),
+            ) => Ok(Self::AwaitInvocation),
+            (
+                HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                HostRequest::GolemRpcInvoke(request),
+            ) => Ok(Self::InvokeAndAwait {
+                // The call moved the handles in its input to the target, so an input with one
+                // cannot be made again.
+                input: encode_value(&request.input)
+                    .map_err(|error| format!("the input of the call: {error}"))?,
+                method_name: request.method_name,
+            }),
+            (function, _) => Err(format!(
+                "the recorded request of {function} cannot run again from an image"
+            )),
+        }
+    }
 }
 
 /// Why the recorded calls of an image cannot be read.
@@ -106,10 +160,12 @@ pub(crate) async fn recorded_calls(
                     }
                 }
             })?;
+        let again = CallAgain::of(function_name, request)
+            .map_err(|reason| ReadCallsError::Miss(ImageMiss::Shape(reason)))?;
         calls.push(RecordedCall {
             id: *id,
             function: function_name.clone(),
-            request,
+            again,
         });
     }
     Ok(calls)
@@ -157,19 +213,25 @@ fn check_entries(
 pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
     matches!(
         function,
-        HostFunctionName::P3MonotonicClockWaitFor | HostFunctionName::P3MonotonicClockWaitUntil
+        HostFunctionName::P3MonotonicClockWaitFor
+            | HostFunctionName::P3MonotonicClockWaitUntil
+            | HostFunctionName::GolemApiGetPromiseResult
+            | HostFunctionName::GolemRpcInvocationAwait
+            | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
     )
 }
 
 /// Puts the guest tasks of an image into `instance`, whose memories and handle tables are
 /// restored, so that the next export calls continue them. Keeps the state of each invocation
-/// for [`continue_invocation`].
+/// for [`continue_invocation`]. `host_reps` gives the representation of each recreated host
+/// resource, by (sub)instance and guest handle.
 pub(crate) fn restore<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     instance: &Instance,
     guest: &GuestTasks,
     invocations: &[InvocationImage],
     recorded: Vec<RecordedCall>,
+    host_reps: &HashMap<(u32, u32), u32>,
 ) -> Result<(), String> {
     let image = SuspendedImage::try_from(guest)?;
     let contexts = guest
@@ -186,7 +248,27 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         .collect();
     let mut calls = Vec::with_capacity(recorded.len());
     for (call, recorded) in image.calls.iter().zip(recorded) {
-        calls.push(reissue(store, call, recorded)?);
+        let task = usize::try_from(call.task)
+            .ok()
+            .and_then(|task| image.tasks.get(task))
+            .ok_or_else(|| format!("a call of the image names the missing task {}", call.task))?;
+        let borrowed = call
+            .lends
+            .iter()
+            .map(|lend| {
+                host_reps
+                    .get(&(task.instance, lend.handle))
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "a call of the image borrows handle {} of instance {}, which holds no \
+                             recreated host resource",
+                            lend.handle, task.instance
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        calls.push(reissue(store, call, recorded, &borrowed)?);
     }
     instance
         .restore_suspended(&mut *store, &image, contexts, calls)
@@ -247,16 +329,18 @@ pub(crate) fn continue_invocation<Ctx: WorkerCtx>(
     Ok(())
 }
 
-/// Makes the recorded call `recorded` again as `call` of the image.
+/// Makes the recorded call `recorded` again as `call` of the image. `borrowed` are the
+/// representations of the resources that it borrows.
 fn reissue<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     call: &CallImage,
     recorded: RecordedCall,
+    borrowed: &[u32],
 ) -> Result<ReissuedCall, String> {
     let RecordedCall {
         id,
         function,
-        request,
+        again,
     } = recorded;
     // The call keeps the identity that it reserved when the guest made it. Its task had not
     // returned at the image, so the call was made before the cut-off of its invocation.
@@ -268,32 +352,85 @@ fn reissue<Ctx: WorkerCtx>(
         Ok(())
     };
     let store = store.as_context_mut();
-    match (function, request) {
-        (
-            HostFunctionName::P3MonotonicClockWaitFor,
-            HostRequest::MonotonicClockDuration(request),
-        ) => Ok(call.reissue_concurrent(store, before, move |accessor| {
-            Box::pin(async move {
-                let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
-                DurableP3::<Ctx>::wait_for(&accessor, request.duration_in_nanos).await?;
-                Ok(())
-            })
-        })),
-        (
-            HostFunctionName::P3MonotonicClockWaitUntil,
-            HostRequest::MonotonicClockTimestamp(request),
-        ) => Ok(call.reissue_concurrent(store, before, move |accessor| {
-            Box::pin(async move {
-                let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
-                DurableP3::<Ctx>::wait_until(&accessor, request.nanos).await?;
-                Ok(())
-            })
-        })),
-        (function, _) => Err(format!(
-            "the recorded request of {function} cannot run again from an image"
+    match (again, borrowed) {
+        (CallAgain::WaitFor(nanos), []) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    DurableP3::<Ctx>::wait_for(&accessor, nanos).await?;
+                    Ok(())
+                })
+            }))
+        }
+        (CallAgain::WaitUntil(nanos), []) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    DurableP3::<Ctx>::wait_until(&accessor, nanos).await?;
+                    Ok(())
+                })
+            }))
+        }
+        (CallAgain::GetPromiseResult, &[promise]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let promise = Resource::<GetPromiseResultEntry>::new_borrow(promise);
+                    let result = <Durable<Ctx> as HostGetPromiseResultWithStore<Ctx>>::get(
+                        &accessor, promise,
+                    )
+                    .await
+                    .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
+        (CallAgain::AwaitInvocation, &[invocation]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let invocation = Resource::new_borrow(invocation);
+                    let result = <Durable<Ctx> as HostInvocationWithStore<Ctx>>::await_(
+                        &accessor, invocation,
+                    )
+                    .await
+                    .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
+        // The scope card that the call lends to its target, if any, comes after its `self`.
+        (CallAgain::InvokeAndAwait { method_name, input }, &[rpc, ref scope_card @ ..])
+            if scope_card.len() <= 1 =>
+        {
+            let scope_card = scope_card.first().copied();
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let result = <Durable<Ctx> as HostWasmRpcWithStore<Ctx>>::invoke_and_await(
+                        &accessor,
+                        Resource::<WasmRpcEntry>::new_borrow(rpc),
+                        method_name,
+                        input,
+                        scope_card.map(Resource::new_borrow),
+                    )
+                    .await
+                    .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
+        (_, borrowed) => Err(format!(
+            "the call of {function} borrows {} resources",
+            borrowed.len()
         )),
     }
 }
+
+type Durable<Ctx> = HasSelf<DurableWorkerCtx<Ctx>>;
 
 impl HostCallImage {
     fn guest(&self) -> CallImage {
@@ -304,6 +441,14 @@ impl HostCallImage {
             ty: self.ty,
             options: self.options,
             retptr: self.retptr,
+            lends: self
+                .lends
+                .iter()
+                .map(|lend| LendImage {
+                    handle: lend.handle,
+                    table: lend.table,
+                })
+                .collect(),
         }
     }
 }
@@ -463,9 +608,9 @@ fn retry_scope_images(scopes: &[RetryPolicyScope]) -> Vec<RetryScopeImage> {
         .collect()
 }
 
-/// Adds the invocations in flight to the image of `pending`, and sets the open entries of its
-/// record. `entries` are the entries that replay sees from the start of the first of them to the
-/// end of the oplog.
+/// Adds the waitable sets and streams of the guest and the invocations in flight to the image of
+/// `pending`, and sets the open entries of its record. `entries` are the entries that replay sees
+/// from the start of the first invocation in flight to the end of the oplog; an idle agent has none.
 pub(crate) fn add_to_image<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     pending: &mut PendingImage,
@@ -512,7 +657,12 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         .collect::<Option<Vec<_>>>()
         .filter(|ids| ids.len() == guest.calls.len())
         .ok_or_else(|| Decline("a host call in flight has no durable identity".to_string()))?;
-    let trees = CallTrees::find(entries, &ids).map_err(Decline)?;
+    let trees = CallTrees::find(entries, &ids).map_err(|postponed| {
+        if let Some(function) = &postponed.by {
+            crate::metrics::workers::record_runtime_image_postponed(function);
+        }
+        Decline(postponed.reason)
+    })?;
     let mut tasks = Vec::with_capacity(guest.tasks.len());
     for (task, context) in guest.tasks.iter().zip(&locals.contexts) {
         let retry_scopes = match context {
@@ -564,6 +714,14 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
                 ty: call.ty,
                 options: call.options,
                 retptr: call.retptr,
+                lends: call
+                    .lends
+                    .iter()
+                    .map(|lend| LentHandle {
+                        handle: lend.handle,
+                        table: lend.table,
+                    })
+                    .collect(),
             })
             .collect(),
         streams: guest
@@ -609,13 +767,27 @@ struct CallTrees {
     entries: Vec<OplogIndex>,
 }
 
+/// Why the calls in flight cannot be in an image.
+#[derive(Debug)]
+struct Postponed {
+    /// The function of the call that cannot run again from an image.
+    by: Option<HostFunctionName>,
+    reason: String,
+}
+
+impl From<String> for Postponed {
+    fn from(reason: String) -> Self {
+        Self { by: None, reason }
+    }
+}
+
 impl CallTrees {
     /// Finds the calls `ids` in `entries`. Fails when one of them cannot run again from an image,
     /// or when another durable call is open.
     fn find(
         entries: &BTreeMap<OplogIndex, OplogEntry>,
         ids: &[DurableInvocationId],
-    ) -> Result<CallTrees, String> {
+    ) -> Result<CallTrees, Postponed> {
         let mut roots = vec![None; ids.len()];
         let mut members = BTreeSet::new();
         // The calls outside the trees that have no terminal yet.
@@ -637,12 +809,16 @@ impl CallTrees {
                                 .and_then(|id| ids.iter().position(|call| *call == id));
                             if let Some(position) = position {
                                 if !is_reissued(function_name) {
-                                    return Err(format!("a call of {function_name} is in flight"));
+                                    return Err(Postponed {
+                                        by: Some(function_name.clone()),
+                                        reason: format!("a call of {function_name} is in flight"),
+                                    });
                                 }
                                 if let Some(first) = roots[position].replace(*index) {
                                     return Err(format!(
                                         "the entries at {first} and {index} start the same call"
-                                    ));
+                                    )
+                                    .into());
                                 }
                             }
                             position.is_some()
@@ -654,7 +830,8 @@ impl CallTrees {
                     } else if observational_owner.is_some_and(|owner| members.contains(&owner)) {
                         return Err(format!(
                             "the call in flight at {index} belongs to a call of the guest"
-                        ));
+                        )
+                        .into());
                     } else {
                         others.insert(*index, function_name);
                     }
@@ -670,13 +847,16 @@ impl CallTrees {
             }
         }
         if let Some((index, function)) = others.first_key_value() {
-            return Err(format!("the call of {function} at {index} is in flight"));
+            return Err(Postponed {
+                by: Some((*function).clone()),
+                reason: format!("the call of {function} at {index} is in flight"),
+            });
         }
         let roots = roots
             .into_iter()
             .zip(ids)
             .map(|(root, id)| root.ok_or_else(|| format!("the call {id} has no Start")))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, String>>()?;
         Ok(CallTrees {
             roots,
             entries: found,

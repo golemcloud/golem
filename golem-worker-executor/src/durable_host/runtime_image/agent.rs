@@ -67,7 +67,8 @@ pub struct PendingImage {
     /// The executor memory for the image and the pages that its full image adds to the bases,
     /// and after [`Self::reserve_write`] for its stored copies while it is written.
     pub(crate) grant: MemoryGrant,
-    /// The waiting guest tasks, which the caller adds to the image with their entries.
+    /// The guest tasks with the waitable sets and streams of the guest, which the caller adds to the
+    /// image.
     pub guest_tasks: SuspendedImage,
     pub guest_locals: SuspendedLocals,
 }

@@ -732,6 +732,37 @@ impl EnvOverlayCaller for EnvOverlayCallerImpl {
     }
 }
 
+/// Calls a tool before and after a timer. Its snapshots are runtime images.
+#[agent_definition(snapshotting = "enabled", snapshot_kind = "runtime-image")]
+pub trait ToolCallsAroundTimer {
+    fn new(name: String) -> Self;
+
+    /// Calls `env-overlay-probe`, waits for a timer of `millis`, and calls it again.
+    async fn observe_twice(&self, millis: u64) -> Vec<Option<String>>;
+}
+
+struct ToolCallsAroundTimerImpl;
+
+#[agent_implementation]
+impl ToolCallsAroundTimer for ToolCallsAroundTimerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn observe_twice(&self, millis: u64) -> Vec<Option<String>> {
+        let first = EnvOverlayProbeClient::new()
+            .observe()
+            .await
+            .expect("the first tool call");
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
+        let second = EnvOverlayProbeClient::new()
+            .observe()
+            .await
+            .expect("the second tool call");
+        vec![first.golem_agent_id, second.golem_agent_id]
+    }
+}
+
 /// `EnvOverlayCaller` with `serial = false`: its primary calls and the tool invocations it hosts
 /// overlap.
 #[agent_definition(serial = false)]
@@ -5534,7 +5565,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         );
         cancelled.cancel();
         assert!(matches!(
-            raw_result(&cancelled).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&cancelled)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(cancelled_source);
@@ -6048,7 +6082,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
         assert!(matches!(
-            raw_result(&result).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&result)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(source);

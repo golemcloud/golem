@@ -190,6 +190,8 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_agent_status_flush_failed_total` | counter | `reason` | Cached actor status blob flushes that failed, by reason (background/forced) |
 | `golem_agent_snapshot_declined_total` | counter |  | Actor snapshot saves that deliberately declined with a message |
 | `golem_runtime_image_capture_total` | counter | `outcome` | Runtime image captures at periodic snapshots, by outcome (full/link/declined) |
+| `golem_runtime_image_postponed_total` | counter | `function` | Runtime images postponed because an invocation waited for a host call that cannot run again from an image, by the host function of the call (custom for a function that the actor names) |
+| `golem_runtime_image_pause_seconds` | histogram |  | Time that running invocations stood still for an attempt to take a runtime image, with the upload of the image |
 | `golem_runtime_image_written_bytes_total` | counter |  | Bytes of the runtime image payloads that periodic snapshots wrote |
 | `golem_runtime_image_restore_total` | counter | `outcome` | Runtime image restores at agent starts, by outcome (restored/miss/unavailable/broken) |
 | `golem_replay_metadata_scan_entries_total` | counter | `start` | Oplog entries scanned for recovery metadata when a replay generation starts, by the start of the replayed history (snapshot/initial) |

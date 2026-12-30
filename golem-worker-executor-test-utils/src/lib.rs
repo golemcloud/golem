@@ -1962,6 +1962,18 @@ impl TestWorkerExecutor {
             .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
     }
 
+    /// Fails the agent's next `Oplog::read` of the entry at `oplog_index`, as a storage that does
+    /// not answer once. A start reads the open entries of a runtime image twice, first to select
+    /// what it replays and then to restore. A fault of the storage below would also fail the reads
+    /// of the other entries, so no start would get to the second read.
+    pub fn fail_next_oplog_read(&self, agent_id: &AgentId, oplog_index: OplogIndex) {
+        self.additional_test_deps
+            .oplog_read_failures
+            .lock()
+            .unwrap()
+            .insert((*agent_id, oplog_index));
+    }
+
     /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
     /// sender also unblocks it.
     pub fn gate_next_replica_wait(
@@ -6958,6 +6970,15 @@ impl ResourceLimits for FixedInvocationLimitResourceLimits {
     }
 }
 
+/// Account limits for [`TestExecutorOverrides::resource_limits`] that bound only the HTTP and RPC
+/// calls of one invocation.
+pub fn fixed_invocation_limits(http_calls: u64, rpc_calls: u64) -> Arc<dyn ResourceLimits> {
+    Arc::new(FixedInvocationLimitResourceLimits {
+        per_invocation_http_call_limit: http_calls,
+        per_invocation_rpc_call_limit: rpc_calls,
+    })
+}
+
 /// Starts a worker executor that uses the production [`Context`] worker context,
 /// with specific per-invocation HTTP and RPC call limits enforced.
 ///
@@ -8059,6 +8080,21 @@ impl Oplog for TestOplog {
         {
             return Ok(OplogEntry::grow_memory(0));
         }
+        if self
+            .additional_test_deps
+            .oplog_read_failures
+            .lock()
+            .unwrap()
+            .remove(&(self.owned_agent_id.agent_id, oplog_index))
+        {
+            return Err(UnreadableOplog::new(
+                &self.owned_agent_id.agent_id,
+                golem_worker_executor::services::oplog::OplogReadError::source_unavailable(
+                    golem_worker_executor::services::oplog::OplogReadSource::Primary,
+                    "injected read failure",
+                ),
+            ));
+        }
         let mut entry = self.oplog.read(oplog_index).await?;
         if matches!(entry, OplogEntry::Snapshot { .. }) {
             self.additional_test_deps
@@ -8736,6 +8772,7 @@ pub struct AdditionalTestDeps {
     snapshot_download_failures: Arc<std::sync::Mutex<SnapshotDownloadFailures>>,
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
+    oplog_read_failures: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
@@ -8840,6 +8877,7 @@ impl AdditionalTestDeps {
             snapshot_download_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            oplog_read_failures: Arc::default(),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),

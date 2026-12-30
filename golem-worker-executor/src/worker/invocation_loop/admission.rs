@@ -153,6 +153,10 @@ impl AdmissionPolicy {
         }
     }
 
+    pub fn overlap(&self) -> InvocationOverlap {
+        self.overlap
+    }
+
     /// Whether the invocations of the agent may overlap: its agent type is not serial.
     pub fn overlapping(&self) -> bool {
         self.overlap == InvocationOverlap::Overlapping

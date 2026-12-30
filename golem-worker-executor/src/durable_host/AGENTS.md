@@ -323,6 +323,10 @@ and `load-snapshot`), so write calls and the tool-attachment constructors are re
 open or create anything. This is an interim restriction, not the permanent contract of the hooks;
 until it changes, do not add write paths for snapshotting mode. Snapshot admission is governed by `SnapshotBoundaryConditions`; do not add
 parallel boundary predicates.
+With `oplog.runtime_images_in_flight`, runtime images are also taken while invocations wait
+(`runtime_image/suspended.rs`). A new durable call postpones such an image unless
+`is_reissued` names it; name it only when a start can issue the call again from its recorded
+`Start` alone, and test it with a crash after the image and with a full replay of the same oplog.
 Automatic snapshots are revision-scoped baselines chosen at instance creation
 (`worker/snapshot_selection.rs`): the last usable entry, else the previous usable entry that the
 status fold keeps. A deterministic load failure or divergent replay suffix rejects exactly that

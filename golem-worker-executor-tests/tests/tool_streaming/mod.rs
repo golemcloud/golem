@@ -145,6 +145,7 @@ mod git_clocks_and_web_fetch;
 mod held_http_crash_recovery;
 mod host_primary;
 mod hosted_owner_replay;
+mod image_in_flight;
 mod live_cancellation_open_calls;
 mod middleware_and_native;
 mod middleware_approval;

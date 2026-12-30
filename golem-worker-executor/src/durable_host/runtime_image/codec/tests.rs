@@ -231,6 +231,16 @@ fn populated() -> RuntimeImage {
                 ty: 17,
                 options: 3,
                 retptr: 1024,
+                lends: vec![
+                    LentHandle {
+                        handle: 1,
+                        table: 3,
+                    },
+                    LentHandle {
+                        handle: 6,
+                        table: 2,
+                    },
+                ],
             }],
             streams: vec![GuestStream {
                 instance: 1,

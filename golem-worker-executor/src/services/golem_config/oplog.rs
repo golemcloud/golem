@@ -40,6 +40,9 @@ pub struct OplogConfig {
     /// full again. The links are counted across restores. A link as large as its full image also
     /// makes the next image full.
     pub runtime_image_links_per_full: u32,
+    /// Whether an agent whose periodic snapshots are runtime images also takes them while its
+    /// invocations run. Otherwise it takes them only when it is idle.
+    pub runtime_images_in_flight: bool,
     pub oplog_processor_snapshotting: SnapshotPolicy,
     /// Maximum number of oplog commits before the ForwardingOplog flushes
     /// buffered entries to oplog processor plugins.
@@ -103,6 +106,11 @@ impl SafeDisplay for OplogConfig {
             &mut result,
             "runtime image links per full image: {}",
             self.runtime_image_links_per_full
+        );
+        let _ = writeln!(
+            &mut result,
+            "runtime images in flight: {}",
+            self.runtime_images_in_flight
         );
         let _ = writeln!(&mut result, "oplog processor snapshotting:");
         let _ = writeln!(
@@ -233,6 +241,7 @@ impl Default for OplogConfig {
             default_snapshotting: SnapshotPolicy::default(),
             default_snapshot_kind: SnapshotKind::RuntimeImage,
             runtime_image_links_per_full: 16,
+            runtime_images_in_flight: false,
             oplog_processor_snapshotting: SnapshotPolicy::EveryNInvocation { count: 10 },
             plugin_max_commit_count: 3,
             plugin_max_elapsed_time: Duration::from_secs(5),
