@@ -3058,7 +3058,8 @@ pub mod invocation {
         /// the idempotency key of `--idempotency-key`, or a fresh key; it never uses the key of
         /// the original. The original keeps its state and result. An ephemeral agent runs one
         /// invocation only, so the retry refuses every invocation of an ephemeral agent before it
-        /// describes or starts anything; GOL-1085 removes ephemeral agents.
+        /// describes or starts anything; GOL-1085 removes ephemeral agents. A standalone tool
+        /// invocation cannot be retried yet (GOL-1417).
         ///
         /// The retry needs `invocation : read` on the original and every check of the new
         /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
@@ -3079,7 +3080,12 @@ pub mod invocation {
         /// deployment, which needs `environment : view`, `environment : view-deployment` and
         /// `environment : view-agent-types`, and reads the agent type of the component revision
         /// that the agent runs, which needs `agent : view` on the agent and `component : view`
-        /// on its component.
+        /// on its component. The invoke is not bound to the revision that this check read, so an
+        /// update of the agent between the check and the invoke is not detected. The check also
+        /// takes the component from the current deployment and the revision number from the
+        /// agent. If the agent type moved to another component while the agent still runs the
+        /// old one, the check reads the new component at that revision number, and can use the
+        /// wrong schema (GOL-2392).
         ///
         /// The retry of a tool invocation hosted by an agent starts the same tool command again,
         /// as a hosted exec, on the incarnation of the agent that ran the original. It needs

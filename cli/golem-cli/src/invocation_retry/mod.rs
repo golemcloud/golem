@@ -74,7 +74,7 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RetryError {
     #[error(
-        "a standalone tool invocation cannot be retried; retry an invocation of an agent method"
+        "a standalone tool invocation cannot be retried yet (GOL-1417); retry an invocation of an agent method"
     )]
     StandaloneTool,
     #[error("the run of an agent's constructor cannot be retried")]
