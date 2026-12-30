@@ -699,6 +699,145 @@ fn an_option_gets_the_shell_directory_only_when_it_declares_the_variable() {
     );
 }
 
+/// The stdout of `script` in a new shell that binds `tools`. Instead of a call, each bound tool
+/// writes the string fields of its input record to stdout, one per line.
+#[cfg(not(target_arch = "wasm32"))]
+fn input_records(tools: Vec<(&str, Tool)>, script: &str) -> String {
+    struct Invoker(Catalog);
+    struct Prepared(Invocation);
+    impl CommandInvoker for Invoker {
+        fn prepare(
+            &self,
+            name: &str,
+            args: &[String],
+            variables: &HashMap<String, String>,
+        ) -> Result<Box<dyn PreparedCommand>, CommandOutput> {
+            self.0
+                .prepare_invocation(name, args, variables)
+                .map(|call| Box::new(Prepared(call)) as Box<dyn PreparedCommand>)
+        }
+    }
+    impl PreparedCommand for Prepared {
+        fn takes_stdin(&self) -> bool {
+            false
+        }
+        fn invoke<'a>(
+            &'a self,
+            _: Option<Vec<u8>>,
+            _: OutputWriter<'a>,
+            _: OutputWriter<'a>,
+        ) -> CommandFuture<'a> {
+            Box::pin(async move {
+                let SchemaValue::Record { fields } = self.0.input.value() else {
+                    panic!("not a record")
+                };
+                let stdout = fields
+                    .iter()
+                    .map(|field| match field {
+                        SchemaValue::String(text) => format!("{text}\n"),
+                        other => panic!("not a string: {other:?}"),
+                    })
+                    .collect::<String>();
+                Ok(CommandOutput {
+                    stdout: stdout.into_bytes(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let descriptors = tools
+        .iter()
+        .map(|(name, _)| bash_shell::commands::CommandDescriptor {
+            name: name.to_string(),
+            help: String::new(),
+        })
+        .collect();
+    let tools = tools
+        .into_iter()
+        .map(|(name, tool)| (name.to_string(), tool))
+        .collect();
+    let invoker = Invoker(Catalog::new(tools).unwrap());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut shell = bash_shell::session::Session::new().await.unwrap();
+            shell
+                .register_commands(descriptors, std::sync::Arc::new(invoker))
+                .unwrap();
+            let output = shell.run(script).await;
+            assert!(
+                output.exit_code == 0 && output.stderr.is_empty(),
+                "{script}: {output:?}"
+            );
+            String::from_utf8(output.stdout).unwrap()
+        })
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn after_cd_a_tool_option_that_declares_pwd_gets_the_new_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(parent.join("repo")).unwrap();
+    let repo = parent.join("repo").display().to_string();
+    let parent = parent.display().to_string();
+    // The shape of `git`: a `--cwd` that declares `PWD`, beside a `--root` that declares nothing.
+    let mut cwd = option(
+        "cwd",
+        OptionShape::Scalar(SchemaType::string()),
+        Some(string("/")),
+    );
+    cwd.env_var = Some("PWD".into());
+    let root = option(
+        "root",
+        OptionShape::Scalar(SchemaType::string()),
+        Some(string("/workspace")),
+    );
+    let tool = tool_with(vec![cwd, root]);
+    for (line, expected) in [
+        ("tool run", format!("{repo}\n/workspace\n")),
+        // The directory, not what the script assigned to the variable.
+        ("PWD=/wrong; tool run", format!("{repo}\n/workspace\n")),
+        ("tool run --cwd /x", "/x\n/workspace\n".to_string()),
+    ] {
+        let script = format!("cd '{parent}'; cd repo; {line}");
+        assert_eq!(
+            input_records(vec![("tool", tool.clone())], &script),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn an_exported_variable_does_not_reach_a_tool_that_declares_nothing() {
+    // `--secret-x` has the name of the variable, but declares no variable.
+    let plain = tool_with(vec![option(
+        "secret-x",
+        OptionShape::Scalar(SchemaType::string()),
+        Some(string("unset")),
+    )]);
+    let mut secret = option(
+        "secret",
+        OptionShape::Scalar(SchemaType::string()),
+        Some(string("unset")),
+    );
+    secret.env_var = Some("SECRET_X".into());
+    let declared = tool_with(vec![secret]);
+    for (script, expected) in [
+        ("export SECRET_X=leaked; plain run", "unset\n"),
+        // A tool that declares the variable gets it from the same shell, but only when exported.
+        ("export SECRET_X=shown; declared run", "shown\n"),
+        ("SECRET_X=hidden; declared run", "unset\n"),
+    ] {
+        let tools = vec![("plain", plain.clone()), ("declared", declared.clone())];
+        assert_eq!(input_records(tools, script), expected, "{script}");
+    }
+}
+
 #[test]
 fn a_bound_tool_with_a_verbatim_dash_dash_tail_takes_it_without_the_separator() {
     // The shape of `node`, `npm`, `npx` and `tsc`, under a name the shell does not know.

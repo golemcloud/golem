@@ -1405,6 +1405,7 @@ dependencies = [
  "golem-schema",
  "log",
  "serde_json",
+ "tempfile",
  "tokio",
  "wasi-logger",
  "wit-bindgen 0.63.0",
