@@ -474,35 +474,31 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             truncated: false,
             holds_path: false,
         }];
-        let mut queue = VecDeque::from([0]);
-        while let Some(index) = queue.pop_front() {
-            if matches!(slots[index].target, Target::Tool) {
-                // The step of the invocation that called the tool read the tool's calls.
-                queue.extend(slots[index].children.iter().copied());
-                continue;
-            }
-            match slots[index].target {
-                Target::Unaccepted => {
-                    slots[index].node.state = CallTreeNodeState::NotStarted;
-                    continue;
-                }
-                Target::Unresolved => {
-                    slots[index].node.state = CallTreeNodeState::Partial;
-                    continue;
-                }
-                _ => {}
-            }
-            self.read_node(&mut slots, path, index).await?;
-            // Only the read of its parent places a step. When that read did not place the highest
-            // step, the walk down starts again below the parent, and does not read the rest of a
-            // tree that it discards.
-            if path
-                .highest_unplaced()
-                .is_some_and(|step| path.parent_slot(step) == index)
-            {
+        // The walk reads the invocations of the path first, each after the read of its parent
+        // placed it. When a read does not place the next step, the walk down starts again below
+        // that parent, and reads no node of the tree that it discards.
+        let mut read = vec![0];
+        while self
+            .read_slot(&mut slots, path, read[read.len() - 1])
+            .await?
+        {
+            let Some(step) = path.highest_unplaced() else {
+                break;
+            };
+            let next = path.parent_slot(step);
+            if read.contains(&next) {
                 break;
             }
-            queue.extend(slots[index].children.iter().copied());
+            read.push(next);
+        }
+        if path.highest_unplaced().is_none() {
+            let mut queue = VecDeque::from([0]);
+            while let Some(index) = queue.pop_front() {
+                if !read.contains(&index) {
+                    self.read_slot(&mut slots, path, index).await?;
+                }
+                queue.extend(slots[index].children.iter().copied());
+            }
         }
         let next = path.highest_unplaced().map(|step| {
             let parent = &path.steps[step].2;
@@ -523,6 +519,30 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             stopped_at: None,
         };
         Ok((tree, next))
+    }
+
+    /// Reads the node in `index` when it has an invocation to read, and gives whether it did. The
+    /// read of the invocation that called a tool read the tool's calls.
+    async fn read_slot(
+        &self,
+        slots: &mut Vec<Slot>,
+        path: &mut Path,
+        index: usize,
+    ) -> anyhow::Result<bool> {
+        match slots[index].target {
+            Target::Tool => return Ok(false),
+            Target::Unaccepted => {
+                slots[index].node.state = CallTreeNodeState::NotStarted;
+                return Ok(false);
+            }
+            Target::Unresolved => {
+                slots[index].node.state = CallTreeNodeState::Partial;
+                return Ok(false);
+            }
+            _ => {}
+        }
+        self.read_node(slots, path, index).await?;
+        Ok(true)
     }
 
     /// Reads one node. A refused read makes the node opaque: it shows only what its parent

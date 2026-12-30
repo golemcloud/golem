@@ -3309,10 +3309,13 @@ async fn from_root_walks_down_again_below_a_call_on_the_path_that_the_scan_allow
 
 /// A path of `parents` invocations and the traced invocation. Each parent awaits `fan_out`
 /// siblings from oplog index 3 on, and then calls the next invocation of the path at index
-/// `3 + fan_out`. Gives the invocations of the path, the root first, the siblings, and the oplogs.
+/// `3 + fan_out`. A parent `n` for which `padded(n)` holds instead makes `fan_out + 1` host calls
+/// that are not agent calls, and calls the next invocation at index `4 + fan_out`. Gives the
+/// invocations of the path, the root first, the siblings, and the oplogs.
 fn fan_out_path(
     parents: u128,
     fan_out: u128,
+    padded: impl Fn(usize) -> bool,
 ) -> (Vec<OwnedInvocationId>, Vec<AgentId>, Vec<(AgentId, Oplog)>) {
     let mut path = vec![OwnedInvocationId::new(
         agent(1),
@@ -3331,12 +3334,18 @@ fn fan_out_path(
             .map(|parent| ParentInvocation::Invocation(path[parent].clone()));
         let started = oplog.started_by(invocation.uuid(), "run", parent);
         if let Some(callee) = path.get(n + 1) {
-            for m in 0..fan_out {
-                let sibling = agent(0x100 * (n as u128 + 1) + m);
-                let key = 0x2000 + 0x100 * n as u128 + m;
-                oplog.awaited_call(Owner::Anchor(started), sibling, "run", key);
-                siblings.push(sibling);
-                oplogs.push((sibling, callee_oplog(sibling, "run", key)));
+            if padded(n) {
+                for _ in 0..=fan_out {
+                    oplog.host_call(Owner::Anchor(started), "padding");
+                }
+            } else {
+                for m in 0..fan_out {
+                    let sibling = agent(0x100 * (n as u128 + 1) + m);
+                    let key = 0x2000 + 0x100 * n as u128 + m;
+                    oplog.awaited_call(Owner::Anchor(started), sibling, "run", key);
+                    siblings.push(sibling);
+                    oplogs.push((sibling, callee_oplog(sibling, "run", key)));
+                }
             }
             let call = oplog.awaited_call(
                 Owner::Anchor(started),
@@ -3344,7 +3353,7 @@ fn fan_out_path(
                 "run",
                 0x1000 + n as u128 + 1,
             );
-            assert_eq!(call as u128, 3 + fan_out);
+            assert_eq!(call as u128, 3 + fan_out + u128::from(padded(n)));
         }
         oplog.settled(invocation.uuid());
         oplogs.push((agent_id, oplog));
@@ -3359,7 +3368,7 @@ async fn from_root_walks_down_again_before_it_reads_the_branches_that_it_discard
         // An allowance of `3 + fan_out` reaches the call on the path, and one entry less stops
         // after the siblings.
         for allowance in [3 + fan_out, 2 + fan_out] {
-            let (path, siblings, oplogs) = fan_out_path(parents, fan_out);
+            let (path, siblings, oplogs) = fan_out_path(parents, fan_out, |_| false);
             let traced = path.last().unwrap();
             let mut server = FakeServer::new(oplogs);
             server.scan_entries = allowance as u64;
@@ -3415,6 +3424,44 @@ async fn from_root_walks_down_again_before_it_reads_the_branches_that_it_discard
                 assert_eq!(create_reads, 2 * (parents + 1), "{size}");
             }
         }
+    }
+}
+
+#[test]
+async fn from_root_reads_no_branch_that_it_discards_when_the_scan_cutoffs_alternate() {
+    for (parents, fan_out) in [(4u128, 3u128), (10, 12)] {
+        let size = format!("parents: {parents}, fan out: {fan_out}");
+        // An allowance of `3 + fan_out` reaches the call on the path of each parent with
+        // siblings, and stops before the call on the path of each padded parent. The last parent
+        // is padded, so the tree holds only the traced invocation.
+        let (path, siblings, oplogs) = fan_out_path(parents, fan_out, |n| n % 2 == 1);
+        let traced = path.last().unwrap();
+        let mut server = FakeServer::new(oplogs);
+        server.scan_entries = 3 + fan_out as u64;
+
+        let tree = server.trace_from_root(traced, 1000).await;
+
+        let parent = &path[path.len() - 2];
+        assert_eq!(
+            tree.stopped_at,
+            Some(CallTreeStop {
+                agent_id: parent.agent_id().copied(),
+                invocation_id: Some(parent.to_string()),
+                reason: CallTreeStopReason::Partial,
+            }),
+            "{size}"
+        );
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(traced.to_string()), true)],
+            "{size}"
+        );
+        let reads = server.entry_reads.lock().unwrap().clone();
+        let sibling_reads = reads
+            .iter()
+            .filter(|(agent_id, _)| siblings.iter().any(|sibling| sibling.0 == *agent_id))
+            .count();
+        assert_eq!(sibling_reads, 0, "{size}");
     }
 }
 
