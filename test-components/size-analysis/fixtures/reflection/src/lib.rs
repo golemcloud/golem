@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Reflection {
     fn new() -> Self;
     async fn has_agent_type(&self, name: String) -> bool;

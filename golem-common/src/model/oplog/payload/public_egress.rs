@@ -21,20 +21,20 @@ use super::types::{
     SecretSubstitution, SerializableHttpMethod, SerializableP3HttpRequestOptions,
     SerializableP3HttpScheme, SerializableWebsocketReconstructionPolicy,
 };
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::schema::{IntoTypedSchemaValue, TypedSchemaValue};
 use std::collections::HashMap;
 
 fn markers(substitutions: Vec<SecretSubstitution>) -> Vec<String> {
     substitutions
         .into_iter()
-        .map(|entry| {
-            format!(
-                "‹secret {} r{}›",
-                entry.path.join("."),
-                entry.revision.get()
-            )
-        })
+        .map(|entry| secret_revision_marker(&entry.path, entry.revision))
         .collect()
+}
+
+/// The public form of a secret read: its path and revision, never its value.
+pub fn secret_revision_marker(path: &[String], revision: AgentSecretRevision) -> String {
+    format!("‹secret {} r{}›", path.join("."), revision.get())
 }
 
 #[derive(golem_schema_derive::IntoSchema)]

@@ -553,7 +553,7 @@ impl Rpc for RemoteInvocationRpc {
                 request_key: Some(InvocationRequestKey::Internal(key.clone()).into()),
                 idempotency_key: Some(key.into()),
                 expected_callee_fingerprint: Some(fingerprint.0.into()),
-                awaited_rpc_proof: Some(proof.into()),
+                awaited_rpc_proof: Some(proof.into_dispatch_wire()),
                 ancestors: Some(ancestors.into()),
                 context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
                     parent: Some((*self_agent_id).into()),
@@ -648,7 +648,8 @@ impl Rpc for RemoteInvocationRpc {
         let start = InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
                 requires_own_record: false,
-                awaited_rpc_proof: awaited_rpc_proof.map(Into::into),
+                awaited_rpc_proof: awaited_rpc_proof
+                    .map(golem_common::model::oplog::AwaitedRpcProof::into_dispatch_wire),
                 target: Some(proto_target.target),
                 constructor: proto_target.constructor,
                 component_id: proto_target.component_id,

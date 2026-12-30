@@ -16,7 +16,7 @@ A standard durable actor:
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u32;

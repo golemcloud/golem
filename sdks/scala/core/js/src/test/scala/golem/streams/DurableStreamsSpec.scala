@@ -256,7 +256,8 @@ object DurableStreamsSpec extends ZIOSpecDefault {
         val secret = new Secret[String](
           List("token"),
           () => throw new AssertionError("must not reveal"),
-          () => throw new AssertionError("must not load through Secret.handle")
+          () => throw new AssertionError("must not load through Secret.handle"),
+          (_, _, _) => throw new AssertionError("must not verify a signature")
         )
         for {
           stream <- DurableStreams.json[Int](url, auth = Some(secret))
@@ -293,7 +294,8 @@ object DurableStreamsSpec extends ZIOSpecDefault {
       val secret = new Secret[String](
         List("token"),
         () => throw new AssertionError("must not reveal"),
-        () => throw new AssertionError("must not load through Secret.handle")
+        () => throw new AssertionError("must not load through Secret.handle"),
+        (_, _, _) => throw new AssertionError("must not verify a signature")
       )
       ZIO.fromFuture { _ =>
         DurableStreams.byteWriter(url, producer = DurableStreamProducer("p"), auth = Some(secret)).failed.map {

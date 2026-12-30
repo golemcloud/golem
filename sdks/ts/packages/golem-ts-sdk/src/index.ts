@@ -121,7 +121,8 @@ export type {
   SnapshotRestoreContextView,
   MethodsRecord,
 } from './defineAgent';
-export { Secret } from './secret';
+export { Secret, verifyMac } from './secret';
+export type { MacAlgorithm, SignatureEncoding, VerifyMacOptions } from './secret';
 export { AgentStream } from './schema/agentStream';
 export { StreamError } from './internal/schema-model/errors';
 export type { StreamFailure } from './internal/schema-model/errors';
@@ -159,6 +160,7 @@ export { client, toolClientDefinition, ToolCallError } from './toolClient';
 export type { ToolClientDefinition } from './toolClient';
 export type {
   CamelCase,
+  CommandAnnotationsOptions,
   ConstraintRef,
   DocInput,
   ErrorOptions,

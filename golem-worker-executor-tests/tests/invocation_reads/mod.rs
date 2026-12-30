@@ -311,6 +311,7 @@ pub(super) async fn schedule_from(
                     starter.environment_id,
                 ),
                 scope_card: None,
+                authority: None,
             },
             Timestamp::now() + SCHEDULED_LATER,
         )
@@ -808,6 +809,7 @@ async fn complete_with_an_external_result(
                 target.environment_id,
             ),
             scope_card: None,
+            authority: None,
         })
         .await?;
     poll_until(
@@ -868,6 +870,7 @@ async fn invocations_are_read_by_id_and_listed_in_pages(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())

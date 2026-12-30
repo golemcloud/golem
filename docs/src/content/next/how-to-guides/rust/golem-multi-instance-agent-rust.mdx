@@ -50,7 +50,7 @@ a durable actor type:
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Counter {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u32;

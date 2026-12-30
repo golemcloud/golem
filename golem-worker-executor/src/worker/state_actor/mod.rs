@@ -459,6 +459,7 @@ enum StatusJob {
     },
     BindAwaitedRpc {
         binding: Box<AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
         done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
     },
     RecordDroppedRpc {
@@ -891,15 +892,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 ));
                             }
                             drop(status);
-                            state
-                                .deps
-                                .worker_service()
-                                .protect_awaited_rpc_history(
-                                    &state.owned_agent_id,
-                                    state.agent_mode,
-                                    state.fingerprint,
-                                )
-                                .await?;
                             let record = state
                                 .oplog
                                 .upload_payload_owned(AwaitedRpcRecord::Reserved {
@@ -972,15 +964,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         ));
                                     }
                                     drop(status);
-                                    state
-                                        .deps
-                                        .worker_service()
-                                        .protect_awaited_rpc_history(
-                                            &state.owned_agent_id,
-                                            state.agent_mode,
-                                            state.fingerprint,
-                                        )
-                                        .await?;
                                     let record = state
                                         .oplog
                                         .upload_payload_owned(AwaitedRpcRecord::Reserved {
@@ -1090,7 +1073,11 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         );
                         let _ = done.send(result);
                     }
-                    StatusJob::BindAwaitedRpc { binding, done } => {
+                    StatusJob::BindAwaitedRpc {
+                        binding,
+                        request,
+                        done,
+                    } => {
                         let result = async {
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
@@ -1106,6 +1093,9 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     "Awaited RPC binding belongs to another source incarnation",
                                 ));
                             }
+                            crate::services::rpc::awaited_rpc::check_binding_request(
+                                &binding, &request,
+                            )?;
                             let digest = binding.digest().map_err(WorkerExecutorError::runtime)?;
                             let status = state.last_known_status.load();
                             if let Some(existing) =
@@ -1120,15 +1110,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 };
                             }
                             drop(status);
-                            state
-                                .deps
-                                .worker_service()
-                                .protect_awaited_rpc_history(
-                                    &state.owned_agent_id,
-                                    state.agent_mode,
-                                    state.fingerprint,
-                                )
-                                .await?;
                             let record = state
                                 .oplog
                                 .upload_payload_owned(AwaitedRpcRecord::Bound { binding })
@@ -1527,7 +1508,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     )
                                 })?;
                                 let status = state.last_known_status.load();
-                                if !status.entity_replay_progress.open.contains_key(&start)
+                                // The bodies of a never-live agent only replay, so none of them
+                                // can receive a new request.
+                                if status.never_live
+                                    || !status.entity_replay_progress.open.contains_key(&start)
                                     || status.cancel_requests.contains_key(&scope)
                                 {
                                     return Ok(());
@@ -2028,9 +2012,14 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     pub async fn bind_awaited_rpc(
         &self,
         binding: Box<AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
         self.commit
-            .run_status_job(|done| StatusJob::BindAwaitedRpc { binding, done })
+            .run_status_job(|done| StatusJob::BindAwaitedRpc {
+                binding,
+                request,
+                done,
+            })
             .await
     }
 
@@ -2740,7 +2729,8 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         commit_level: CommitLevel,
         committed: Option<CommitReceipt>,
     ) -> Result<bool, OplogRefusal> {
-        self.commit_and_update_state_with_wallet(commit_level, committed, None)
+        // Keep the status fold and rebuild future out of each job in the actor's poll frame.
+        Box::pin(self.commit_and_update_state_with_wallet(commit_level, committed, None))
             .await
             .map(|outcome| outcome.changed)
     }
@@ -2994,10 +2984,8 @@ pub(in crate::worker) struct AppendAdmission {
     /// Whether the caller waits for the result: false for a call that returns an invocation
     /// handle, such as a trigger.
     pub caller_waits: bool,
-    /// Whether a snapshot load or save of the agent runs, read when the job runs.
-    pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
-    /// The invocations of the agent that wait in an import, read when the job runs.
-    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
+    /// What the running Store of the agent does, read when the job runs.
+    pub resident: crate::worker::ResidentWork,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,
 }
@@ -3018,8 +3006,7 @@ impl AppendAdmission {
                     operation: &self.operation,
                     caller_waits: self.caller_waits,
                 },
-                self.agent_work_runs.load(Ordering::Acquire),
-                &self.held,
+                &self.resident,
                 self.pending_bound,
                 now,
             ),
@@ -3745,6 +3732,7 @@ mod tests {
 
     fn result_at(terminal: OplogIndex) -> golem_common::model::InvocationResultPosition {
         golem_common::model::InvocationResultPosition {
+            stderr: Default::default(),
             terminal,
             request: None,
             end: golem_common::model::InvocationEnd::Completed,

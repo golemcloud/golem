@@ -48,6 +48,7 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
     stderr: bool,
     caller: golem_common::model::caller::Caller,
     env_overlay: golem_common::model::entity::EnvOverlay,
+    authority: Option<golem_common::model::card::RequestAuthority>,
 ) -> anyhow::Result<super::ToolInvokeResponse> {
     let (result, received) = super::oneshot::channel();
     let task = NativeToolTask {
@@ -60,6 +61,7 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
         result,
     };
     let access = super::access::NativeToolAccess::new(context.clone(), tasks.clone());
@@ -268,6 +270,9 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .context_mut()
         .shared
         .with_ctx(|ctx| ctx.state.replay_state.clone());
+    // A body that fails keeps its writers until the failure has reserved their terminals.
+    let mut outputs = [invocation.stdout, invocation.stderr];
+    let body_outputs = &mut outputs;
     let completed = async move {
         let result = await_native_entity_body(
             &runner_abort,
@@ -324,7 +329,25 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
             return (Ok(EntityBodyOutcome::Cancelled), Some(Box::new(retained) as Box<dyn RetainedEntityStore>));
         }
         let parent_end = if result.is_ok() {
-            retained.prepare_parent_end().await
+            // An output that the returned body left open ends as abandoned. The disposal records
+            // that terminal, which its reader needs, as the disposal of a guest writer does.
+            let disposed = retained.context_mut().shared.with_ctx(|ctx| {
+                body_outputs
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .try_for_each(|output| {
+                        durability::dispose_producer(
+                            ctx,
+                            output.producer,
+                            ByteStreamFailure::Abandoned,
+                            false,
+                        )
+                    })
+            });
+            match disposed {
+                Ok(()) => retained.prepare_parent_end().await,
+                Err(error) => Err(error.into()),
+            }
         } else {
             Ok(())
         };
@@ -365,10 +388,7 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         .as_ref()
         .is_err_and(crate::durable_host::is_tool_attachment_live_admission_rejection)
     {
-        for output in [invocation.stdout.as_ref(), invocation.stderr.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for output in outputs.iter().flatten() {
             output
                 .controller()
                 .reserve_owner_terminal(ByteStreamFailure::ResourceExhausted);
@@ -460,15 +480,6 @@ pub(super) fn resource_exhausted_terminal(
     }
 }
 
-pub(super) async fn resource_exhausted_without_body()
--> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        resource_exhausted_terminal(SerializableEntityBodyExecution::Skipped),
-        "failed to encode resource-exhausted tool terminal",
-    )
-    .await
-}
-
 pub(super) async fn resource_exhausted_after_body()
 -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
     encode_tool_terminal(
@@ -505,6 +516,7 @@ impl NativeToolTask {
             stderr: has_stderr,
             caller,
             env_overlay,
+            authority,
             result,
         } = self;
         let (worker, key) = accessor.with_tool(|mut access| {
@@ -644,6 +656,7 @@ impl NativeToolTask {
                 Some(activation),
                 caller,
                 Some(env_overlay),
+                authority,
             )
             .await
             .map_err(|error| {

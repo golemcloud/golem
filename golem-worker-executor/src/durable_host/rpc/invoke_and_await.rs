@@ -36,9 +36,8 @@ use crate::durable_host::durable_session::{StreamSession, strip_streams};
 use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::{InvocationResultWithMetadata, RpcError};
+use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
-use crate::services::rpc::awaited_rpc::read_binding;
-use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
@@ -51,7 +50,9 @@ use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitRes
 use golem_common::model::oplog::payload::denied;
 use golem_common::model::oplog::payload::types::RecordedRpcResult;
 use golem_common::model::oplog::types::SerializableRpcError;
-use golem_common::model::oplog::{AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource};
+use golem_common::model::oplog::{
+    AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource, HostRequest,
+};
 use golem_common::model::{
     AgentFingerprint, InvocationRequestKey, OplogIndex, OwnedAgentId, OwnedInvocationId, ShardId,
     StoredAgentInvocationPayload,
@@ -206,28 +207,34 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
     streaming_origin: Option<StreamInvocationId>,
 ) -> anyhow::Result<CallOutcome> {
     let worker = with_import_access(accessor, |mut access| access.get().public_state.worker());
-    let bound_at = worker
+    let status = worker
         .get_repaired_status()
         .await
-        .map_err(|error| handle.trap(error))?
-        .awaited_rpc
-        .bindings
-        .get(&handle.start_index())
-        .map(|binding| binding.index);
-    let existing = match bound_at {
-        Some(index) => Some((
-            index,
-            read_binding(worker.oplog().as_ref(), index)
-                .await
-                .map_err(|error| handle.trap(error))?,
+        .map_err(|error| handle.trap(error))?;
+    let existing = match status.awaited_rpc.bindings.get(&handle.start_index()) {
+        Some(bound) => Some((
+            bound.index,
+            Box::new(
+                status
+                    .awaited_rpc
+                    .binding(handle.start_index())
+                    .cloned()
+                    .ok_or_else(|| {
+                        handle.trap(anyhow::anyhow!(
+                            "awaited RPC binding is missing from the status"
+                        ))
+                    })?,
+            ),
         )),
         None => None,
     };
-    let request = handle
+    drop(status);
+    let request: HostRequest = handle
         .recorded_request_access(accessor, accessor.getter())
         .await
-        .map_err(|error| handle.trap(error))?;
-    let request_digest = AwaitedRpcBinding::request_digest(&request.into())
+        .map_err(|error| handle.trap(error))?
+        .into();
+    let request_digest = AwaitedRpcBinding::request_digest(&request)
         .map_err(|error| handle.trap(anyhow::anyhow!(error)))?;
     if let Some((_, binding)) = &existing
         && (binding.source.owner != *worker.owned_agent_id()
@@ -284,6 +291,7 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
                 scope_card,
                 streaming_origin,
                 existing,
+                request,
                 request_digest,
             )
             .await?;
@@ -328,6 +336,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
     existing: Option<(OplogIndex, Box<AwaitedRpcBinding>)>,
+    request: HostRequest,
     request_digest: [u8; 32],
 ) -> anyhow::Result<(Result<SchemaValue, InternalRpcError>, Option<StreamSession>)> {
     let auth_ctx = handle.agent_auth_ctx().clone();
@@ -418,10 +427,10 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
             )));
         }
         // From here a drop goes through the state actor, which orders it after a queued binding.
-        // The recorder reads the binding from the history, because the index is not known yet.
+        // The recorder reads the binding from the status, because the index is not known yet.
         handle.set_cancellation_recorder(worker.rpc_cancellation_recorder(None));
         let binding_index = worker
-            .bind_awaited_rpc(binding)
+            .bind_awaited_rpc(binding.clone(), Box::new(request))
             .await
             .map_err(|error| handle.trap(error))?;
         shard_service
@@ -436,7 +445,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
             .get(&shard)
             .ok_or_else(|| handle.trap(anyhow::anyhow!("awaited RPC source lost its shard")))?;
         Some(AwaitedRpcProof {
-            source,
+            binding,
             binding_index,
             source_epoch,
         })

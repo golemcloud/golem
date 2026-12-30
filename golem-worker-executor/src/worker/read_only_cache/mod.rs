@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-worker read-only method result cache.
+//! The key of every cache of read-only results ([`ResultCacheKey`]), and the per-worker cache of
+//! read-only method results. [`crate::worker::tool_result_cache`] caches the results of tools.
+//!
+//! The cache of method results:
 //!
 //! - looked up at `Worker::invoke` and `Worker::invoke_and_await` (covers
 //!   gRPC and wasm-rpc);
@@ -41,14 +44,19 @@
 //!   result is cached only if its miss also ran alone ([`ReadOnlyMisses`]);
 //! - dropped together with the `Worker`.
 
+use golem_common::model::AgentId;
 use golem_common::model::AgentInvocation;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::{CardId, RequestAuthority};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::component_metadata::ComponentMetadata;
-use golem_common::schema::SchemaValue;
+use golem_common::model::entity::EnvOverlay;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::tool::ToolName;
 use golem_common::schema::agent::AgentMethodSchema;
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use std::fmt::Debug;
 use std::hash::Hash;
 use tokio::time::Instant;
@@ -114,20 +122,50 @@ impl PendingReadOnlyInvocation {
     }
 }
 
-/// Identifies an entry in the per-worker read-only result cache.
+/// What a cached result answers: a call to one target, by one caller, with one authority and one
+/// supplied card. Every cache of read-only results uses this key. How long an entry stays fresh is
+/// up to the cache that holds it.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct ResultCacheKey {
+    pub target: CacheTarget,
+    /// The permissions of the request.
+    pub authority: RequestAuthority,
+    /// The card that the caller supplied with the call, never the card that the invocation derives
+    /// from it. It is `None` for every cached call, because a call with a scope card is not cached.
+    pub attached_card: Option<CardId>,
+    /// A digest of the full caller, so a result is never served to another caller.
+    pub caller_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum CacheTarget {
+    Method {
+        agent_id: AgentId,
+        component_revision: ComponentRevision,
+        method_name: String,
+        input_digest: [u8; 32],
+    },
+    Tool {
+        environment_id: EnvironmentId,
+        tool_name: ToolName,
+        /// A digest of the called layer of the tool's middleware chain and of every layer inside
+        /// it, down to the tool.
+        layers_digest: [u8; 32],
+        command_path: Vec<String>,
+        /// Also covers the environment variables that the call adds.
+        input_digest: [u8; 32],
+        /// The agent whose files the tool uses. `None` for a standalone tool, which has no agent.
+        files_of: Option<AgentId>,
+    },
+}
+
+/// Identifies an entry in the per-worker cache of read-only method results.
 ///
-/// `epoch` and `component_revision` are part of the key so mutations and
-/// component updates lazily invalidate cached entries.
-///
-/// `caller_digest` hashes the full caller of the invocation, so a result is never served to
-/// another caller. First-class tools own the rest of the key.
+/// The epoch is part of it, so a mutation lazily invalidates the cached entries.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ReadOnlyCacheKey {
-    pub method_name: String,
-    pub component_revision: ComponentRevision,
+    pub result: ResultCacheKey,
     pub epoch: u64,
-    pub input_digest: [u8; 32],
-    pub caller_digest: [u8; 32],
 }
 
 /// A successfully cached read-only invocation output, plus the optional
@@ -236,23 +274,56 @@ pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// Builds the cache key for a read-only invocation.
-pub fn build_read_only_cache_key(
-    method_name: &str,
-    input: &SchemaValue,
-    caller: &Caller,
-    component_revision: ComponentRevision,
-    epoch: u64,
-) -> ReadOnlyCacheKey {
-    let input_bytes = canonicalize_schema_value(input);
-    let input_digest = digest_bytes(&input_bytes);
-    let caller_digest = caller.digest();
-    ReadOnlyCacheKey {
-        method_name: method_name.to_string(),
-        component_revision,
-        epoch,
-        input_digest,
-        caller_digest,
+impl ResultCacheKey {
+    /// The key of a call to a read-only method.
+    pub fn method(
+        agent_id: AgentId,
+        component_revision: ComponentRevision,
+        method_name: &str,
+        input: &SchemaValue,
+        authority: RequestAuthority,
+        caller: &Caller,
+    ) -> Self {
+        Self {
+            target: CacheTarget::Method {
+                agent_id,
+                component_revision,
+                method_name: method_name.to_string(),
+                input_digest: digest_bytes(&canonicalize_schema_value(input)),
+            },
+            authority,
+            attached_card: None,
+            caller_digest: caller.digest(),
+        }
+    }
+
+    /// The key of a call to a read-only tool command.
+    pub fn tool(
+        environment_id: EnvironmentId,
+        files_of: Option<AgentId>,
+        tool_name: ToolName,
+        layers_digest: [u8; 32],
+        command_path: &[String],
+        input: &TypedSchemaValue,
+        env_overlay: &EnvOverlay,
+        authority: RequestAuthority,
+        caller: &Caller,
+    ) -> Self {
+        let input = desert_rust::serialize_to_byte_vec(&(input.clone(), env_overlay.clone()))
+            .expect("tool input serialization is infallible");
+        Self {
+            target: CacheTarget::Tool {
+                environment_id,
+                tool_name,
+                layers_digest,
+                command_path: command_path.to_vec(),
+                input_digest: digest_bytes(&input),
+                files_of,
+            },
+            authority,
+            attached_card: None,
+            caller_digest: caller.digest(),
+        }
     }
 }
 
@@ -278,6 +349,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             input,
             caller,
             scope_card,
+            authority,
             ..
         } = invocation
         else {
@@ -315,13 +387,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             crate::worker::invocation::decode_method_input(input, agent_type, &method, None)
                 .ok()?;
 
+        let cache_key = match (scope_card, authority) {
+            (None, Some(authority)) if !is_no_cache(&cfg.cache_policy) => {
+                Some(ResultCacheKey::method(
+                    self.owned_agent_id.agent_id,
+                    component_revision,
+                    method_name,
+                    &input,
+                    *authority,
+                    caller,
+                ))
+            }
+            _ => None,
+        };
+
         Some(ReadOnlyContext {
-            method_name: method_name.clone(),
-            input,
-            caller: caller.clone(),
             cfg: cfg.clone(),
             component_revision,
-            cacheable: scope_card.is_none(),
+            cache_key,
         })
     }
     /// Bumps the read-only cache epoch, lazily invalidating all cached entries
@@ -365,7 +448,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 }
 
-/// Inserts `output` into the cache under `epoch`, which must be the value
+/// Inserts `output` into the cache under `key`, whose epoch must be the value
 /// captured at enqueue (see
 /// [`Worker::enqueue_worker_invocation_with_effect`]).
 ///
@@ -384,7 +467,7 @@ pub(in crate::worker) async fn populate_read_only_cache(
     >,
     read_only_cache_epoch: &AtomicU64,
     ro: &ReadOnlyContext,
-    epoch: u64,
+    key: read_only_cache::ReadOnlyCacheKey,
     output: AgentInvocationOutput,
 ) {
     // Stale-populate guard: if a mutating invocation has completed (and bumped
@@ -392,19 +475,12 @@ pub(in crate::worker) async fn populate_read_only_cache(
     // result. It would otherwise sit under the pre-mutation epoch and be
     // unreachable, but storing it would still let a future epoch wrap hit it
     // (defensive).
-    if read_only_cache_epoch.load(Ordering::SeqCst) != epoch
+    if read_only_cache_epoch.load(Ordering::SeqCst) != key.epoch
         || output.component_revision != Some(ro.component_revision)
     {
         return;
     }
 
-    let key = read_only_cache::build_read_only_cache_key(
-        &ro.method_name,
-        &ro.input,
-        &ro.caller,
-        ro.component_revision,
-        epoch,
-    );
     let entry = build_read_only_cache_entry(ro, output, true);
     // First-writer-wins.
     let _ = cache

@@ -433,6 +433,7 @@ async fn invoke_with_non_existing_function(
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     let worker = executor.active_agent(&worker_id).await.unwrap().primary();
     let rejection = worker

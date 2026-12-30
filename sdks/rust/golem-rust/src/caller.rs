@@ -688,6 +688,9 @@ impl CancelSignal {
     /// Whether a cancel request of the running invocation is recorded. A request is recorded
     /// when it arrives, so a loop that never waits sees it too.
     ///
+    /// A task that the invocation left can still ask after the invocation settled. It reads the
+    /// request of its own invocation, if that was recorded before the settlement.
+    ///
     /// Until it first answers `true`, each call asks the host, and each such question is a
     /// durable read that the oplog records. Once it answered `true`, it answers `true` without
     /// asking again.
@@ -717,8 +720,9 @@ impl CancelSignal {
     /// holds it. Other guest tasks of the agent that keep running delay it.
     ///
     /// It never resolves when no request arrives, outside an invocation,
-    /// or when the invocation settles before the request reaches it. Race it with the work it
-    /// should stop, for example with `futures::select`.
+    /// or when the invocation settles before the request reaches it. A task that calls it after
+    /// its invocation settled waits forever; use [`Self::is_requested`] there. Race it with the
+    /// work it should stop, for example with `futures::select`.
     pub async fn cancelled(&self) -> Cancelled {
         invocation_context_host::cancel_requested().await;
         self.requested
@@ -782,25 +786,25 @@ pub struct CancelProbe<'a, T>(pub &'a T);
 
 #[doc(hidden)]
 pub trait CancelledResult {
-    fn is_cancelled_result(self) -> bool;
+    fn is_cancelled_result(&self) -> bool;
 }
 
-impl<T, E: IsCancelled> CancelledResult for &&&CancelProbe<'_, Result<T, E>> {
-    fn is_cancelled_result(self) -> bool {
+impl<T, E: IsCancelled> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+    fn is_cancelled_result(&self) -> bool {
         matches!(self.0, Err(error) if error.is_cancelled())
     }
 }
 
-impl<T, E: From<Cancelled>> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+impl<T, E: From<Cancelled>> CancelledResult for &CancelProbe<'_, Result<T, E>> {
     #[inline]
-    fn is_cancelled_result(self) -> bool {
+    fn is_cancelled_result(&self) -> bool {
         let () = MissingIsCancelled::<E>::REJECTED;
         false
     }
 }
 
-impl<T> CancelledResult for &CancelProbe<'_, T> {
-    fn is_cancelled_result(self) -> bool {
+impl<T> CancelledResult for CancelProbe<'_, T> {
+    fn is_cancelled_result(&self) -> bool {
         false
     }
 }

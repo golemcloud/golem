@@ -35,7 +35,7 @@ Run those dedicated tasks only when their sources or committed WASMs must change
 
 ## TypeScript Caveat and Prerequisites
 
-`build-test-components` depends on `build-sdk-ts`, which skips work if both the SDK `dist` directory and `wasm/agent_guest.wasm` already exist. This does not prove freshness. After TS SDK changes, clean and rebuild the SDK and agent template before the full rebuild.
+`build-test-components` depends on `build-sdk-ts`, which skips work if the SDK `dist` directory, `wasm/agent_guest.wasm`, `wasm/agent_guest.names.json` and `wasm/oplog_processor_guest.names.json` already exist. This does not prove freshness. After TS SDK changes, clean and rebuild the SDK and agent template before the full rebuild.
 
 Required tools follow current CI and scoped SDK instructions: Rust targets, cargo-make, Node/pnpm, WASI SDK, and the configured `wasm-rquickjs-cli` version. Read `sdks/ts/AGENTS.md` and `.github/actions/setup-main-validation/action.yml` rather than copying versions into this skill.
 

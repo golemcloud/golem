@@ -61,7 +61,7 @@ async fn deployed_scala_streams_context() -> TestContext {
         #[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
         pub struct Bundle { pub optional: Option<AgentStream<Item>>, pub siblings: Vec<AgentStream<Item>> }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamProvider {
             fn new(name: String) -> Self;
             fn exchange(&self, input: AgentStream<Item>) -> AgentStream<Item>;
@@ -234,14 +234,14 @@ async fn deployed_scala_streams_context() -> TestContext {
                 Future.successful(Some(Item("cancel", Nil)))
               }
             })
-            val result = provider.cooperativeHold(input, signal = controller.signal)
+            val result = provider.flatMap(_.cooperativeHold(input, signal = controller.signal))
             for {
               _ <- pulled.future
               _ = controller.abort()
               cancelled <- result.map(_ => false).recover {
                 case error if error eq controller.signal.reason => true
               }
-              ready <- provider.status()
+              ready <- provider.flatMap(_.status())
             } yield {
               require(cancelled && ready == "ready")
               "scala-cancel-ok"

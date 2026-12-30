@@ -53,7 +53,7 @@ pub struct SplitResult {
     pub child_reserved: u64,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait QuotaApi {
     fn new(name: String) -> Self;
 

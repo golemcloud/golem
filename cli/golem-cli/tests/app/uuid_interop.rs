@@ -112,7 +112,7 @@ fn write_rust_target(ctx: &TestContext) {
                 pub all: Vec<Uuid>,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustUuidTarget {
                 fn new(key: Uuid, #[agent_config] config: Config<TargetConfig>) -> Self;
                 fn echo(&self, value: Uuid) -> Uuid;
@@ -186,7 +186,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 }};
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustUuidCaller {
                 fn new(name: String) -> Self;
                 async fn run(&self, target: String, key: String) -> String;
@@ -433,24 +433,24 @@ fn write_go(ctx: &TestContext) {
             		ctx.State.touches++
             		return ctx.State.touches
             	}})
-            	caller.Handle(uuids.Run, func(_ *golem.Context[callerState], in uuids.RunIn) string {{
+            	caller.Handle(uuids.Run, func(ctx *golem.Context[callerState], in uuids.RunIn) string {{
             		key := golem.Must(values.ParseUUID(in.Key))
             		var nilUUID values.UUID
             		maxUUID := golem.Must(values.ParseUUID("ffffffff-ffff-ffff-ffff-ffffffffffff"))
             		remote := golem.Must(rust.UpsertRustUUIDTarget(rust.RustUUIDTargetID{{Key: key}}))
             		for _, value := range []values.UUID{{key, nilUUID, maxUUID}} {{
-            			echoed := golem.Must(remote.Echo(value))
+            			echoed := golem.Must(remote.Echo(ctx, value))
             			check(echoed == value, "echo %s returned %s", value, echoed)
             		}}
             		for _, maybe := range []values.Option[values.UUID]{{values.Some(maxUUID), values.None[values.UUID]()}} {{
             			all := []values.UUID{{key, nilUUID, maxUUID}}
-            			back := golem.Must(remote.Nested(rust.UUIDHolder{{Primary: key, Maybe: maybe, All: all}}))
+            			back := golem.Must(remote.Nested(ctx, rust.UUIDHolder{{Primary: key, Maybe: maybe, All: all}}))
             			check(back.Primary == key, "nested primary %s", back.Primary)
             			check(back.Maybe == maybe, "nested maybe")
             			check(slices.Equal(back.All, all), "nested all %v", back.All)
             		}}
-            		check(golem.Must(remote.Identity()) == key, "identity")
-            		return fmt.Sprintf("ok:%d", golem.Must(remote.Touch()))
+            		check(golem.Must(remote.Identity(ctx)) == key, "identity")
+            		return fmt.Sprintf("ok:%d", golem.Must(remote.Touch(ctx)))
             	}})
             }}
         "#},

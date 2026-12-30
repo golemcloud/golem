@@ -1,7 +1,7 @@
 use golem_rust::agentic::{InvocationContext, PrincipalRef};
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Audited {
     fn new(id: String, owner: PrincipalRef) -> Self;
     fn record(&mut self, ctx: InvocationContext, note: String) -> PrincipalRef;

@@ -382,7 +382,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
     });
     assert!(matches!(
         SelectedWork::next(&mut queue, status, &serial_policy(), Occupancy::Idle, false, Timestamp::from(1999)),
-        SelectedWork::Durable(pending) if pending == ready
+        SelectedWork::Durable(pending, _) if pending == ready
     ));
     let status = Arc::new(AgentStatusRecord {
         pending_invocations: vec![future.clone()],
@@ -401,7 +401,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
     ));
     assert!(matches!(
         SelectedWork::next(&mut queue, status, &serial_policy(), Occupancy::Idle, false, deadline),
-        SelectedWork::Durable(pending) if pending == future
+        SelectedWork::Durable(pending, _) if pending == future
     ));
 }
 
@@ -455,7 +455,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
     ));
     assert!(matches!(
         SelectedWork::next(&mut queue, without_update, &overlapping, running, true, Timestamp::from(2000)),
-        SelectedWork::Durable(pending) if pending == call
+        SelectedWork::Durable(pending, _) if pending == call
     ));
 
     let with_update = Arc::new(AgentStatusRecord {

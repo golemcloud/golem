@@ -1,6 +1,6 @@
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait PromiseAgent {
     fn new(name: String) -> Self;
     async fn get_promise(&self) -> PromiseId;
@@ -62,7 +62,7 @@ fn now_millis() -> u64 {
 /// value, because the interesting case is exactly the one where the caller's
 /// connection died with the executor. A caller that got an error learns nothing;
 /// the log outlives the connection and answers anyway.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait PromiseWaiter {
     fn new(name: String) -> Self;
 

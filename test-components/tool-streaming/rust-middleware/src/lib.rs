@@ -1,5 +1,6 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{AgentStream, Secret, spawn_local};
+use golem_rust::golem_agentic::golem::tool::streams::{ByteStreamCloseCause, StreamWriteError};
 use golem_rust::schema::tool::{ErrorCase, ErrorKind};
 use golem_rust::schema::try_into_schema_graph;
 use golem_rust::secrets::GuestSecretHandle;
@@ -277,6 +278,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     presented,
                     expected: Some(expected),
                 })),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<EmptyMiddlewareParameters>().unwrap(),
             },
             invoke_mcp_projection,
@@ -408,6 +410,7 @@ impl
     }
 }
 
+/// Passes the call, its outputs and a cancel request of this layer through to the next layer.
 #[universal_tool_middleware(name = "streaming-universal-pass-through")]
 async fn universal_pass_through(
     _tool_name: String,
@@ -417,12 +420,62 @@ async fn universal_pass_through(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _context: InvocationContext,
+    context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
-    underlying
-        .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
-        .await
+    let mut invocation = underlying.start(command_path, input, stdin).await?;
+    let stdout = forward_output(invocation.stdout.take(), stdout);
+    let stderr = forward_output(invocation.stderr.take(), stderr);
+    let completed = (invocation.get(), stdout, stderr).join();
+    let forward_cancellation = async {
+        context.signal().cancelled().await;
+        invocation.cancel();
+        std::future::pending().await
+    };
+    let (result, stdout, stderr) = (completed, forward_cancellation).race().await;
+    let result = result?;
+    stdout?;
+    stderr?;
+    Ok(InvocationResult {
+        result,
+        stdout: None,
+        stderr: None,
+    })
+}
+
+async fn forward_output(
+    source: Option<InputStream>,
+    target: Option<OutputStream>,
+) -> Result<(), ToolInvokeError<RawCustomToolError>> {
+    match copy_output(source, target).await {
+        // The reader of this layer stopped reading.
+        Err(StreamWriteError::Closed(ByteStreamCloseCause::ConsumerCancelled)) => Ok(()),
+        result => result.map_err(|error| {
+            ToolInvokeError::InvalidResult(format!("failed to forward an output: {error:?}"))
+        }),
+    }
+}
+
+async fn copy_output(
+    source: Option<InputStream>,
+    mut target: Option<OutputStream>,
+) -> Result<(), StreamWriteError> {
+    if let Some(mut source) = source {
+        while let Some(item) = source.next().await {
+            match (item, &mut target) {
+                (Ok(bytes), Some(target)) => target.write(bytes).await?,
+                (Ok(_), None) => {}
+                (Err(_), None) => return Ok(()),
+                (Err(failure), Some(_)) => {
+                    return target.take().expect("matched target").fail(failure).await;
+                }
+            }
+        }
+    }
+    match target {
+        Some(target) => target.finish().await,
+        None => Ok(()),
+    }
 }
 
 /// The provider's agent that records the caller of each call to it, its creation included.
@@ -479,6 +532,109 @@ async fn env_overlay_layer(
         .await
 }
 
+/// A layer that a cached result may skip. It adds its own random number to the result, so equal
+/// results show which layers ran. The file name in the input selects what else it does.
+#[universal_tool_middleware(name = "cache-layer", skip_on_cache_hit = true)]
+async fn cache_layer(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+/// The same layer without the permission to skip it.
+#[universal_tool_middleware(name = "cache-layer-that-always-runs")]
+async fn cache_layer_that_always_runs(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+async fn add_run_number(
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    let SchemaValue::Record { fields } = input.value() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input is a record".into(),
+        ));
+    };
+    let Some(SchemaValue::String(name)) = fields.first() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input names a file".into(),
+        ));
+    };
+    let behavior = name.clone();
+    let run = format!("{:016x}", wasi::random::random::get_random_u64());
+    let string_of =
+        |result: InvocationResult| match result.result.as_ref().map(TypedSchemaValue::value) {
+            Some(SchemaValue::String(inner)) => Ok(inner.clone()),
+            _ => Err(ToolInvokeError::InvalidResult("not a string".into())),
+        };
+    let inner = match behavior.as_str() {
+        "layer-answers" => "answered".to_string(),
+        "layer-shows-two-calls" => {
+            let first = underlying
+                .invoke(command_path.clone(), input.clone(), None)
+                .await?;
+            let second = underlying.invoke(command_path, input, None).await?;
+            format!("{}|{}", string_of(first)?, string_of(second)?)
+        }
+        behavior => {
+            match behavior {
+                "layer-recovers" => {
+                    let failed = underlying
+                        .invoke(vec!["fail".to_string()], input.clone(), None)
+                        .await;
+                    if failed.is_ok() {
+                        return Err(ToolInvokeError::ProtocolError("`fail` must fail".into()));
+                    }
+                }
+                "layer-calls-twice" => {
+                    underlying
+                        .invoke(vec!["read-briefly".to_string()], input.clone(), None)
+                        .await?;
+                }
+                "layer-writes" => std::fs::write("/layer-writes", &run)
+                    .expect("the middleware shares the owner's files"),
+                _ => {}
+            }
+            let result = underlying
+                .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
+                .await?;
+            string_of(result)?
+        }
+    };
+    Ok(InvocationResult {
+        result: Some(
+            format!("{run}[{inner}]")
+                .into_typed_schema_value()
+                .map_err(|error| ToolInvokeError::InvalidResult(error.to_string()))?,
+        ),
+        stdout: None,
+        stderr: None,
+    })
+}
+
 #[universal_tool_middleware(name = "k3-rate-limit-pre-leaf-checkpoint")]
 async fn k3_rate_limit_pre_leaf_checkpoint(
     tool_name: String,
@@ -532,6 +688,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     presented: definition.clone(),
                     expected: Some(definition),
                 })),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<EmptyMiddlewareParameters>().unwrap(),
             },
             invoke_streaming_pass_through,

@@ -45,7 +45,14 @@ import golem.codegen.pipeline.CodegenPipeline
  */
 object GolemPlugin extends AutoPlugin {
 
-  private final case class GuestArtifact(fileName: String)
+  private final case class GuestArtifact(fileName: String) {
+
+    /**
+     * The name table that `wasm-rquickjs decode-names` reads for components
+     * built from this template.
+     */
+    def nameTableFileName: String = fileName.stripSuffix(".wasm") + ".names.json"
+  }
 
   private val AgentGuestArtifact          = GuestArtifact("agent_guest.wasm")
   private val OplogProcessorGuestArtifact = GuestArtifact("oplog_processor_guest.wasm")
@@ -92,12 +99,12 @@ object GolemPlugin extends AutoPlugin {
     }
   }
 
-  private def embeddedGuestWasmBytes(
-    artifact: GuestArtifact,
+  private def embeddedGuestBytes(
+    fileName: String,
     cl: ClassLoader,
     repoRootFallback: File
   ): Array[Byte] = {
-    val resourcePath = s"golem/wasm/${artifact.fileName}"
+    val resourcePath = s"golem/wasm/$fileName"
     Option(cl.getResourceAsStream(resourcePath)) match {
       case Some(in) =>
         val bos = new ByteArrayOutputStream()
@@ -107,7 +114,7 @@ object GolemPlugin extends AutoPlugin {
       case None =>
         // Fallback for monorepo builds, where the plugin source is compiled into the meta-build.
         val candidate =
-          repoRootFallback / "golem" / "sbt" / "src" / "main" / "resources" / "golem" / "wasm" / artifact.fileName
+          repoRootFallback / "golem" / "sbt" / "src" / "main" / "resources" / "golem" / "wasm" / fileName
         if (candidate.exists()) IO.readBytes(candidate)
         else
           sys.error(
@@ -116,13 +123,49 @@ object GolemPlugin extends AutoPlugin {
     }
   }
 
-  private def writeGuestWasm(out: File, bytes: Array[Byte]): Unit = {
+  private def writeGuestFile(out: File, bytes: Array[Byte]): Unit = {
     IO.createDirectory(out.getParentFile)
     val fos = new FileOutputStream(out)
     try fos.write(bytes)
     finally fos.close()
   }
 
+  private def nameTableFile(artifact: GuestArtifact, wasm: File): File =
+    wasm.getParentFile / artifact.nameTableFileName
+
+  /** Writes the guest runtime WASM to `out` and its name table next to it. */
+  private def writeGuestWasm(artifact: GuestArtifact, out: File, cl: ClassLoader, repoRootFallback: File): Unit = {
+    writeGuestFile(out, embeddedGuestBytes(artifact.fileName, cl, repoRootFallback))
+    writeGuestFile(
+      nameTableFile(artifact, out),
+      embeddedGuestBytes(artifact.nameTableFileName, cl, repoRootFallback)
+    )
+  }
+
+  /**
+   * Writes the embedded `fileName` to `out` when `out` is missing or differs
+   * from it. A file that is current keeps its modification time, which the CLI
+   * uses to decide whether to preinitialize.
+   */
+  private def ensureGuestFile(
+    fileName: String,
+    out: File,
+    cl: ClassLoader,
+    repoRootFallback: File,
+    log: sbt.util.Logger
+  ): Unit = {
+    val bytes = embeddedGuestBytes(fileName, cl, repoRootFallback)
+    if (!sameSha256(out, sha256(bytes))) {
+      val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
+      log.info(s"[golem] $fileName is $reason at ${out.getAbsolutePath}; writing embedded copy.")
+      writeGuestFile(out, bytes)
+    }
+  }
+
+  /**
+   * Brings the guest runtime WASM at `out` and its name table next to it up to
+   * date, each on its own.
+   */
   private def ensureGuestWasm(
     artifact: GuestArtifact,
     out: File,
@@ -130,12 +173,8 @@ object GolemPlugin extends AutoPlugin {
     repoRootFallback: File,
     log: sbt.util.Logger
   ): File = {
-    val bytes = embeddedGuestWasmBytes(artifact, cl, repoRootFallback)
-    if (!sameSha256(out, sha256(bytes))) {
-      val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
-      log.info(s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy.")
-      writeGuestWasm(out, bytes)
-    }
+    ensureGuestFile(artifact.fileName, out, cl, repoRootFallback, log)
+    ensureGuestFile(artifact.nameTableFileName, nameTableFile(artifact, out), cl, repoRootFallback, log)
     out
   }
 
@@ -217,31 +256,22 @@ object GolemPlugin extends AutoPlugin {
 
         val repoRootFallback = (LocalRootProject / baseDirectory).value
         val artifact         = guestArtifact.value
-        val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
 
-        writeGuestWasm(out, bytes)
+        writeGuestWasm(artifact, out, getClass.getClassLoader, repoRootFallback)
 
-        log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${out.getAbsolutePath}")
+        log.info(
+          s"[golem] Wrote embedded ${artifact.fileName} and ${artifact.nameTableFileName} to ${out.getParentFile.getAbsolutePath}"
+        )
         out
       },
       golemEnsureAgentGuestWasm := {
-        Def.taskDyn {
-          val out              = golemAgentGuestWasmFile.value
-          val repoRootFallback = (LocalRootProject / baseDirectory).value
-          val artifact         = guestArtifact.value
-          val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
-          val expectedSha      = sha256(bytes)
-
-          if (sameSha256(out, expectedSha)) Def.task(out)
-          else
-            Def.task {
-              val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
-              streams.value.log.info(
-                s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy."
-              )
-              golemWriteAgentGuestWasm.value
-            }
-        }.value
+        ensureGuestWasm(
+          guestArtifact.value,
+          golemAgentGuestWasmFile.value,
+          getClass.getClassLoader,
+          (LocalRootProject / baseDirectory).value,
+          streams.value.log
+        )
       },
       golemPrepare := {
         golemEnsureAgentGuestWasm.value
@@ -257,15 +287,13 @@ object GolemPlugin extends AutoPlugin {
           val log = streams.value.log
 
           agentWasmOpt.foreach { p =>
-            val target   = file(p)
-            val artifact = guestArtifact.value
-            val bytes    =
-              embeddedGuestWasmBytes(artifact, getClass.getClassLoader, (LocalRootProject / baseDirectory).value)
-            val sha = sha256(bytes)
-            if (!sameSha256(target, sha)) {
-              writeGuestWasm(target, bytes)
-              log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${target.getAbsolutePath}")
-            }
+            ensureGuestWasm(
+              guestArtifact.value,
+              file(p),
+              getClass.getClassLoader,
+              (LocalRootProject / baseDirectory).value,
+              log
+            )
           }
 
           Def.task {

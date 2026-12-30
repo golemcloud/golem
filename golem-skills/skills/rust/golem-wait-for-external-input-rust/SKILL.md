@@ -95,7 +95,7 @@ enum Decision {
     Rejected,
 }
 
-#[agent_definition(mount = "/workflows/{name}")]
+#[agent_definition(serial = true, mount = "/workflows/{name}")]
 pub trait WorkflowAgent {
     fn new(name: String) -> Self;
 

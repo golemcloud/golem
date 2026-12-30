@@ -66,7 +66,7 @@ slog.Info("charging", "trace", ctx.TraceID(), "span", ctx.SpanID())
 
 - A custom span is a child of the current context; RPC and HTTP calls made while it is open inherit it.
 - `ctx.Attribute(key, inherited)`, `Attributes`, `AttributeChain`, `AttributeChains` and `Parent` read the span stack; `TraceContextHeaders()` returns the W3C headers as an `http.Header`.
-- `invocation.AllowForwardingTraceContextHeaders(false)` stops adding trace headers to outgoing HTTP requests and returns the previous setting.
+- `invocation.AllowForwardingTraceContextHeaders(false)` stops adding trace headers to the outgoing HTTP requests of the current invocation and returns the previous setting. Each invocation starts with the headers on.
 - A span that is never finished ends when it is garbage collected; natively (in `go test`) the context is empty and spans record nothing.
 
 ### Logs

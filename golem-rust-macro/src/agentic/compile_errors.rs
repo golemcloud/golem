@@ -19,7 +19,7 @@ pub fn mut_self_in_non_serial_agent_error(method: &syn::Signature) -> proc_macro
     syn::Error::new_spanned(
         method.receiver(),
         format!(
-            "method `{}` takes `&mut self`, but the agent sets `serial = false`, so its invocations can overlap and share the agent value. Take `&self` and keep the state the method changes in a `Cell`, a `RefCell` or an async mutex, or remove `serial = false` to run one invocation at a time.",
+            "method `{}` takes `&mut self`, but the agent is not serial, so its invocations can overlap and share the agent value. Take `&self` and keep the state the method changes in a `Cell`, a `RefCell` or an async mutex, or set `serial = true` to run one invocation at a time.",
             method.ident
         ),
     )

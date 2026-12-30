@@ -655,6 +655,7 @@ impl OplogService for MultiLayerOplogService {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -666,7 +667,7 @@ impl OplogService for MultiLayerOplogService {
         if let Some((start, count)) = read.next_range() {
             let entries = self
                 .primary
-                .read_source(owned_agent_id, agent_mode, start, count)
+                .read_source(permit, owned_agent_id, agent_mode, start, count)
                 .await?;
             read.add_source(OplogReadSource::Primary, entries)
                 .map_err(unreadable)?;
@@ -690,6 +691,7 @@ impl OplogService for MultiLayerOplogService {
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -697,7 +699,7 @@ impl OplogService for MultiLayerOplogService {
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let mut result = self
             .primary
-            .read_source(owned_agent_id, agent_mode, idx, n)
+            .read_source(permit, owned_agent_id, agent_mode, idx, n)
             .await?;
         for layer in &self.lower {
             // Each layer holds an older part of the oplog than the layer above it and reads a
@@ -730,7 +732,13 @@ impl OplogService for MultiLayerOplogService {
     ) -> Result<bool, UnreadableOplog> {
         if !self
             .primary
-            .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+            .read_source(
+                &crate::services::oplog::ReadPermit(()),
+                owned_agent_id,
+                agent_mode,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .is_empty()
         {

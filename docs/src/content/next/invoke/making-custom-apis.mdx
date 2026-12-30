@@ -44,7 +44,7 @@ export const Tasks = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/task-agents/{name}")]
+#[agent_definition(serial = true, mount = "/task-agents/{name}")]
 pub trait Tasks {
     fn new(name: String) -> Self;
     // ...
@@ -453,7 +453,7 @@ echo: method({
 ```rust
 // In the actor definition trait; import golem_rust::agentic::UnstructuredBinary.
 #[endpoint(post = "/echo")]
-fn echo(&mut self, file: UnstructuredBinary<String>) -> UnstructuredBinary<String>;
+fn echo(&self, file: UnstructuredBinary<String>) -> UnstructuredBinary<String>;
 ```
 
 `String` implements `AllowedMimeTypes` and accepts any MIME type. Use an enum deriving `AllowedMimeTypes` to restrict accepted values.
@@ -989,7 +989,7 @@ http: [Http.post('/events', {
         max_append_requests_per_second_per_stream = 25,
     )
 )]
-fn events(&mut self, input: AgentStream<u8>) -> AgentStream<u8>;
+fn events(&self, input: AgentStream<u8>) -> AgentStream<u8>;
 ```
 </Tabs.Tab>
 <Tabs.Tab>

@@ -4671,6 +4671,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4701,6 +4702,10 @@
           "additionalProperties": {
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
         },
         "webhooksPrefix": {
           "type": "string"
@@ -4848,6 +4853,7 @@
         "domain",
         "hash",
         "agents",
+        "tools",
         "webhooksPrefix",
         "openapiEndpointPrefix",
         "scheme",
@@ -4876,6 +4882,10 @@
             "$ref": "#/definitions/HttpApiDeploymentAgentOptions"
           }
         },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentToolOptions" }
+        },
         "webhooksPrefix": {
           "type": "string"
         },
@@ -4887,6 +4897,20 @@
         },
         "createdAt": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptions": {
+      "type": "object",
+      "required": ["securityScheme", "include", "exclude", "routes"],
+      "properties": {
+        "securityScheme": { "type": ["string", "null"] },
+        "include": { "type": ["array", "null"], "items": { "type": "string" } },
+        "exclude": { "type": ["array", "null"], "items": { "type": "string" } },
+        "routes": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "object", "additionalProperties": false }
         }
       },
       "additionalProperties": false
@@ -7515,13 +7539,14 @@
     },
     "ToolMiddleware": {
       "type": "object",
-      "required": ["name", "version", "aliases", "doc", "scope", "parameter_schema"],
+      "required": ["name", "version", "aliases", "doc", "scope", "skip_on_cache_hit", "parameter_schema"],
       "properties": {
         "name": { "type": "string" },
         "version": { "type": "string" },
         "aliases": { "type": "array", "items": { "type": "string" } },
         "doc": { "$ref": "#/definitions/ToolDoc" },
         "scope": { "$ref": "#/definitions/ToolMiddlewareScope" },
+        "skip_on_cache_hit": { "type": "boolean" },
         "parameter_schema": { "$ref": "#/definitions/SchemaGraph" }
       },
       "additionalProperties": false
@@ -7712,12 +7737,13 @@
     },
     "CommandAnnotations": {
       "type": "object",
-      "required": ["read_only", "destructive", "idempotent", "open_world"],
+      "required": ["read_only", "destructive", "idempotent", "open_world", "cache_ttl_nanos"],
       "properties": {
         "read_only": { "type": "boolean" },
         "destructive": { "type": "boolean" },
         "idempotent": { "type": "boolean" },
-        "open_world": { "type": "boolean" }
+        "open_world": { "type": "boolean" },
+        "cache_ttl_nanos": { "type": ["integer", "null"], "minimum": 1 }
       },
       "additionalProperties": false
     },
@@ -10073,7 +10099,27 @@
         "agentsChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/HttpApiDeploymentAgentOptionsDiffPayload" }
+        },
+        "toolsChanges": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "enum": ["create", "delete"] },
+              { "$ref": "#/definitions/HttpApiDeploymentToolOptionsDiffPayload" }
+            ]
+          }
         }
+      },
+      "additionalProperties": false
+    },
+    "HttpApiDeploymentToolOptionsDiffPayload": {
+      "type": "object",
+      "required": ["securitySchemeChanged", "includeChanged", "excludeChanged", "routesChanged"],
+      "properties": {
+        "securitySchemeChanged": { "type": "boolean" },
+        "includeChanged": { "type": "boolean" },
+        "excludeChanged": { "type": "boolean" },
+        "routesChanged": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -13052,13 +13098,14 @@
     },
     "QuotaTokenValuePayload": {
       "type": "object",
-      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt"],
+      "required": ["environmentId", "resourceName", "expectedUse", "lastCredit", "lastCreditAt", "transferId"],
       "properties": {
         "environmentId": { "$ref": "#/definitions/EnvironmentId" },
         "resourceName": { "type": "string" },
         "expectedUse": { "type": "integer", "minimum": 0 },
         "lastCredit": { "type": "integer" },
-        "lastCreditAt": { "type": "string" }
+        "lastCreditAt": { "type": "string" },
+        "transferId": { "type": ["string", "null"], "format": "uuid" }
       },
       "additionalProperties": false
     },

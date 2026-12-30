@@ -22,7 +22,7 @@ Start a counter at zero. Each call adds one and returns the result. Where you ke
 
 A web app can check each incoming request in a fresh function. When the request changes shared state, the function calls a method on the actor that owns it.
 
-**Keep the check and the change together.** With the default serial execution, if two callers try to spend the same balance, the actor checks the balance and deducts the amount in one method. The second call sees the updated balance.
+**Keep the check and the change together.** On a serial actor, if two callers try to spend the same balance, the actor checks the balance and deducts the amount in one method. The second call sees the updated balance. Actors are serial by default except in Rust, where you set `serial = true`. On an actor whose invocations overlap, another call can run while the method waits, so do not wait between the check and the change.
 
 The actor can also call a function to do isolated work, such as processing a file. The function gets its own memory. You decide which files it can use. Neither building block requires an AI model.
 
@@ -31,7 +31,7 @@ The actor can also call a function to do isolated work, such as processing a fil
 | What you need | Where it runs |
 | --- | --- |
 | [A database](/next/concepts/state-and-storage#sql-inside-an-actor) | An actor can run SQLite without a separate database server. |
-| [A queue](/next/concepts/agents#one-invocation-at-a-time) | By default, calls wait while an actor is busy. Other actors can work in parallel. |
+| [A queue](/next/concepts/agents#one-invocation-at-a-time) | Calls to a serial actor wait while it is busy. Actors are serial by default except in Rust. Other actors can work in parallel. |
 | [A scheduler](/next/concepts/communication#schedule-a-call) | Golem remembers when to deliver a future call. |
 | [A background worker](/next/concepts/communication#run-a-background-job) | Another actor can finish a job after the client disconnects. |
 | [A workflow](/next/concepts/communication#waiting-for-people-and-external-events) | A durable method can pause until a person or another system replies. |

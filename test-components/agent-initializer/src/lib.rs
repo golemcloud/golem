@@ -26,7 +26,7 @@ fn read_key(key: &str) {
     let _ = golem_rust::bindings::wasi::config::store::get(key);
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Initialized {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u32;
