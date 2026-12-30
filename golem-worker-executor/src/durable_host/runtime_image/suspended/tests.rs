@@ -170,6 +170,40 @@ fn a_tree_holds_the_call_its_children_and_their_results_in_the_order_of_the_ids(
     );
 }
 
+/// The read of the result stream that the call at `query` gave, as the guest's call `ordinal`.
+fn stream_read(ordinal: u64, query: u64) -> OplogEntry {
+    start(
+        HostFunctionName::RdbmsPostgresDbResultStreamGetNext,
+        Some(id(ordinal)),
+        Some(query),
+        None,
+    )
+}
+
+#[test]
+fn a_read_of_a_result_stream_is_a_call_of_the_guest() {
+    let query = || call(HostFunctionName::RdbmsPostgresDbConnectionQueryStream, 0);
+    let only_read = CallTrees {
+        roots: vec![index(5)],
+        entries: vec![index(5)],
+    };
+    assert_eq!(
+        find(
+            [(3, query()), (4, end(3)), (5, stream_read(1, 3))],
+            &[id(1)]
+        )
+        .unwrap(),
+        only_read
+    );
+    // An earlier invocation got the stream.
+    assert_eq!(find([(5, stream_read(1, 1))], &[id(1)]).unwrap(), only_read);
+
+    let error = find([(3, query()), (5, stream_read(1, 3))], &[id(1)]).unwrap_err();
+    assert!(error.contains("at 3 is in flight"), "{error}");
+    let error = find([(5, stream_read(1, 1)), (6, timer(2))], &[id(2)]).unwrap_err();
+    assert!(error.contains("at 5 is in flight"), "{error}");
+}
+
 #[test]
 fn an_open_call_that_no_guest_task_waits_for_is_refused() {
     let error = find([(3, timer(0)), (4, timer(1))], &[id(0)]).unwrap_err();

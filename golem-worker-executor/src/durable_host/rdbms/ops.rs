@@ -15,19 +15,29 @@
 //! The statement operations of connections, transactions and result streams, as asynchronous
 //! guest imports using shared concurrent durability (see [`super::access`]).
 
-use super::access::{Completed, LiveOperation, RdbmsAccessor, RdbmsCall, Repair, Runner};
+use super::access::{Completed, LiveOperation, Name, RdbmsAccessor, RdbmsCall, Repair, Runner};
 use super::serialized::RdbmsRequest;
 use super::*;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, CompletionDelivery, DurableContext, access_invocation_id,
+    AccessClaimOptions, CompletionDelivery, DurableContext, InvocationIdSource,
+    access_invocation_id,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::{DbResultStream, DbTransaction, Rdbms};
-use golem_common::model::oplog::DeniablePair;
+use golem_common::model::oplog::{DeniablePair, DurableInvocationId};
 use std::future::Future;
 
 type DbParams<T> = Result<Vec<<T as RdbmsType>::DbValue>, RdbmsError>;
+
+/// Reads the parameters that the guest passed.
+fn guest_params<T, P>(params: Vec<P>) -> impl FnOnce(&mut ResourceTable) -> DbParams<T>
+where
+    T: RdbmsType + 'static,
+    T::DbValue: FromRdbmsValue<P>,
+{
+    move |table| to_db_values::<T, P>(params, table).map_err(RdbmsError::QueryParameterFailure)
+}
 
 /// The claim options of an operation, with the invocation id of its guest import, taken
 /// before the operation's first await.
@@ -90,18 +100,17 @@ where
     T: RdbmsType + RdbmsDurabilityPairs + 'static,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
-    fn read<U, Ctx, P>(
+    fn read<U, Ctx>(
         accessor: &RdbmsAccessor<U, Ctx>,
         entry: &Resource<RdbmsConnection<T>>,
         verb: &str,
         statement: String,
-        params: Vec<P>,
+        params: impl FnOnce(&mut ResourceTable) -> DbParams<T>,
         incomplete_repair_authorized_by_scope: bool,
     ) -> anyhow::Result<Self>
     where
         U: Send + 'static,
         Ctx: WorkerCtx,
-        T::DbValue: FromRdbmsValue<P>,
     {
         let options = claim_options(accessor, None, incomplete_repair_authorized_by_scope)?;
         with_import_access(accessor, |mut access| {
@@ -110,8 +119,7 @@ where
             let pool_key = connection.pool_key.clone();
             let database_identity = connection.database_identity.clone();
             let initialized = connection.initialized.clone();
-            let params = to_db_values::<T, P>(params, ctx.as_wasi_view().table())
-                .map_err(RdbmsError::QueryParameterFailure);
+            let params = params(ctx.as_wasi_view().table());
             Ok(Self {
                 initialized,
                 options,
@@ -124,6 +132,31 @@ where
                 statement,
                 params,
             })
+        })
+    }
+
+    /// Names the statement in `altered_statements` when an image must not hold it, because its
+    /// recorded request gives other parameters than the guest passed, or none. The caller keeps the
+    /// name until the guest has the result.
+    fn name_if_altered<U, Ctx>(
+        &self,
+        accessor: &RdbmsAccessor<U, Ctx>,
+    ) -> Option<Name<DurableInvocationId>>
+    where
+        U: Send + 'static,
+        Ctx: WorkerCtx,
+    {
+        let InvocationIdSource::Reserved(Some(id)) = self.options.invocation_id else {
+            return None;
+        };
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            let is_altered = ctx.takes_images_in_flight()
+                && !self
+                    .params
+                    .as_ref()
+                    .is_ok_and(|params| RdbmsRequest::<T>::keeps_params(params));
+            is_altered.then(|| ctx.state.altered_statements.add(id))
         })
     }
 
@@ -187,7 +220,9 @@ where
             params,
             ..
         } = self;
-        let connect = params.is_ok().then(|| {
+        // An image takes the statement from the recorded request, which such a failure has not.
+        let in_images = params.is_ok();
+        let connect = in_images.then(|| {
             let service = service.clone();
             let address = pool_key.address.clone();
             Box::pin(async move {
@@ -204,6 +239,7 @@ where
             admission,
             denied: Pair::denied,
             repair: Repair::RunAgain,
+            in_images,
         }
         .run(
             accessor,
@@ -246,8 +282,41 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
     T::DbValue: FromRdbmsValue<P>,
 {
+    let params = guest_params::<T, P>(params);
+    execute(accessor, entry, statement, params).await
+}
+
+/// Runs the recorded `execute` with `request` again, for an image that the guest waited for it at.
+pub(super) async fn db_connection_execute_recorded<U, Ctx, T>(
+    accessor: &RdbmsAccessor<U, Ctx>,
+    entry: Resource<RdbmsConnection<T>>,
+    request: RdbmsRequest<T>,
+) -> anyhow::Result<Result<u64, RdbmsError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    T: RdbmsType + RdbmsDurabilityPairs + 'static,
+    dyn RdbmsService: RdbmsTypeService<T>,
+{
+    let params = request.params;
+    execute(accessor, entry, request.statement, |_| Ok(params)).await
+}
+
+async fn execute<U, Ctx, T>(
+    accessor: &RdbmsAccessor<U, Ctx>,
+    entry: Resource<RdbmsConnection<T>>,
+    statement: String,
+    params: impl FnOnce(&mut ResourceTable) -> DbParams<T>,
+) -> anyhow::Result<Result<u64, RdbmsError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    T: RdbmsType + RdbmsDurabilityPairs + 'static,
+    dyn RdbmsService: RdbmsTypeService<T>,
+{
     let statement =
         ConnectionStatement::read(accessor, &entry, "execute", statement, params, false)?;
+    let _altered = statement.name_if_altered(accessor);
     let completed = statement
         .run::<U, Ctx, T::ConnExecute, _, _>(
             accessor,
@@ -283,7 +352,42 @@ where
     T::DbValue: FromRdbmsValue<P>,
     R: FromRdbmsValue<DbResult<T>>,
 {
+    let params = guest_params::<T, P>(params);
+    query(accessor, entry, statement, params).await
+}
+
+/// Runs the recorded `query` with `request` again, for an image that the guest waited for it at.
+pub(super) async fn db_connection_query_recorded<U, Ctx, T, R>(
+    accessor: &RdbmsAccessor<U, Ctx>,
+    entry: Resource<RdbmsConnection<T>>,
+    request: RdbmsRequest<T>,
+) -> anyhow::Result<Result<R, RdbmsError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    T: RdbmsType + RdbmsDurabilityPairs + 'static,
+    dyn RdbmsService: RdbmsTypeService<T>,
+    R: FromRdbmsValue<DbResult<T>>,
+{
+    let params = request.params;
+    query(accessor, entry, request.statement, |_| Ok(params)).await
+}
+
+async fn query<U, Ctx, T, R>(
+    accessor: &RdbmsAccessor<U, Ctx>,
+    entry: Resource<RdbmsConnection<T>>,
+    statement: String,
+    params: impl FnOnce(&mut ResourceTable) -> DbParams<T>,
+) -> anyhow::Result<Result<R, RdbmsError>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    T: RdbmsType + RdbmsDurabilityPairs + 'static,
+    dyn RdbmsService: RdbmsTypeService<T>,
+    R: FromRdbmsValue<DbResult<T>>,
+{
     let statement = ConnectionStatement::read(accessor, &entry, "query", statement, params, false)?;
+    let _altered = statement.name_if_altered(accessor);
     let completed = statement
         .run::<U, Ctx, T::ConnQuery, _, _>(
             accessor,
@@ -339,6 +443,7 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
     T::DbValue: FromRdbmsValue<P>,
 {
+    let params = guest_params::<T, P>(params);
     let statement =
         ConnectionStatement::read(accessor, &entry, "query-stream", statement, params, true)?;
     let admission = statement.admission().await;
@@ -362,6 +467,7 @@ where
         repair: Repair::Lost(HostResponseGolemRdbmsRequest {
             request: Err(rdbms_stream_lost().into()),
         }),
+        in_images: false,
     }
     .run(
         accessor,
@@ -510,6 +616,7 @@ where
             admission: None,
             denied: |_, _| unreachable!("a result stream read has no permission check"),
             repair: Repair::Lost(lost),
+            in_images: true,
         }
         .run(
             accessor,
@@ -821,6 +928,7 @@ where
             admission: Some(admission),
             denied: Pair::denied,
             repair: Repair::Lost(lost),
+            in_images: false,
         }
         .run(
             accessor,
@@ -970,6 +1078,7 @@ where
         repair: Repair::Lost(HostResponseGolemRdbmsRequest {
             request: Err(rdbms_transaction_lost().into()),
         }),
+        in_images: false,
     }
     .run(
         accessor,
@@ -1034,9 +1143,7 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
 {
     use crate::durable_host::calls::TransactionScopeOwner;
-    use crate::durable_host::concurrent::{
-        InvocationIdSource, resolve_current_observational_owner,
-    };
+    use crate::durable_host::concurrent::resolve_current_observational_owner;
 
     let invocation_id = access_invocation_id(accessor, accessor.getter())?;
     let import_id = match &invocation_id {
@@ -1078,6 +1185,7 @@ where
         admission: Some(admission),
         denied: <T::ConnBeginTransaction as DeniablePair>::denied,
         repair: Repair::RunAgain,
+        in_images: false,
     }
     .run(
         accessor,

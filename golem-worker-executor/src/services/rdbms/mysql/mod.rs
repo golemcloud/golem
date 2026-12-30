@@ -36,6 +36,10 @@ impl RdbmsType for MysqlType {
     type DbColumn = types::DbColumn;
     type DbValue = types::DbValue;
 
+    fn record_keeps(value: &Self::DbValue) -> bool {
+        value.is_kept_by_record()
+    }
+
     fn durability_connection_interface() -> &'static str {
         "rdbms::mysql::db-connection"
     }

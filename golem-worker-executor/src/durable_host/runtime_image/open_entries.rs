@@ -15,6 +15,7 @@
 //! The entries before a runtime image that a start from it still replays: those of the
 //! invocations and the durable calls that were in flight.
 
+use crate::durable_host::rdbms::run_again::reads_result_stream;
 use crate::services::oplog::{Oplog, UnreadableOplog};
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::InvocationId;
@@ -160,11 +161,14 @@ pub(crate) fn check(
             Some(OplogEntry::Start {
                 parent_start_index,
                 invocation_id,
+                function_name,
                 ..
             }) => {
                 let owned = match parent_start_index {
-                    Some(parent) => calls.contains_key(parent),
-                    None => invocation_id.is_some_and(|id| starts.contains(&id.anchor)),
+                    Some(parent) if !reads_result_stream(function_name) => {
+                        calls.contains_key(parent)
+                    }
+                    _ => invocation_id.is_some_and(|id| starts.contains(&id.anchor)),
                 };
                 if !owned {
                     return Err(format!(

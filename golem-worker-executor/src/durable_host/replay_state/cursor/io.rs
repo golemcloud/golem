@@ -80,6 +80,18 @@ impl ReplayCursor {
         Ok(self.oplog.read_exact(idx, n).await?.into_iter().collect())
     }
 
+    /// Whether the oplog holds a `Start` at `index`.
+    pub(in crate::durable_host::replay_state) async fn is_start(
+        &self,
+        index: OplogIndex,
+    ) -> Result<bool, WorkerExecutorError> {
+        let entries = self.read_oplog(index, 1).await?;
+        Ok(matches!(
+            entries.first(),
+            Some((read, OplogEntry::Start { .. })) if *read == index
+        ))
+    }
+
     pub(in crate::durable_host::replay_state) fn hash_log_entry(
         level: LogLevel,
         context: &str,

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::{record_keeps_bits, record_keeps_decimal};
 use bigdecimal::BigDecimal;
 use bit_vec::BitVec;
 use golem_common::model::oplog::payload::types::SerializableDbValue;
@@ -381,6 +382,74 @@ pub enum DbValue {
     Vector(Vec<f32>),
     Halfvec(Vec<half::f16>),
     Sparsevec(SparseVec),
+}
+
+/// Whether both bounds of `range` fulfil `keeps`.
+fn bounds_are_kept<T>(range: &ValuesRange<T>, keeps: impl Fn(&T) -> bool) -> bool {
+    [&range.start, &range.end]
+        .into_iter()
+        .all(|bound| match bound {
+            Bound::Included(value) | Bound::Excluded(value) => keeps(value),
+            Bound::Unbounded => true,
+        })
+}
+
+/// The record has an `f32` for each `f16`, and that conversion makes a signaling NaN a quiet one.
+fn is_signaling(value: &half::f16) -> bool {
+    const QUIET: u16 = 0x0200;
+    value.is_nan() && value.to_bits() & QUIET == 0
+}
+
+impl DbValue {
+    /// See [`RdbmsType::record_keeps`](crate::services::rdbms::RdbmsType::record_keeps).
+    pub(super) fn is_kept_by_record(&self) -> bool {
+        match self {
+            DbValue::Character(_)
+            | DbValue::Int2(_)
+            | DbValue::Int4(_)
+            | DbValue::Int8(_)
+            | DbValue::Float4(_)
+            | DbValue::Float8(_)
+            | DbValue::Boolean(_)
+            | DbValue::Timestamp(_)
+            | DbValue::Timestamptz(_)
+            | DbValue::Date(_)
+            | DbValue::Time(_)
+            | DbValue::Timetz(_)
+            | DbValue::Interval(_)
+            | DbValue::Text(_)
+            | DbValue::Varchar(_)
+            | DbValue::Bpchar(_)
+            | DbValue::Bytea(_)
+            | DbValue::Json(_)
+            | DbValue::Jsonb(_)
+            | DbValue::Jsonpath(_)
+            | DbValue::Xml(_)
+            | DbValue::Uuid(_)
+            | DbValue::Inet(_)
+            | DbValue::Cidr(_)
+            | DbValue::Macaddr(_)
+            | DbValue::Int4range(_)
+            | DbValue::Int8range(_)
+            | DbValue::Tsrange(_)
+            | DbValue::Tstzrange(_)
+            | DbValue::Daterange(_)
+            | DbValue::Money(_)
+            | DbValue::Oid(_)
+            | DbValue::Enumeration(_)
+            | DbValue::Null
+            | DbValue::Vector(_)
+            | DbValue::Sparsevec(_) => true,
+            DbValue::Numeric(v) => record_keeps_decimal(v),
+            DbValue::Numrange(v) => bounds_are_kept(v, record_keeps_decimal),
+            DbValue::Bit(v) | DbValue::Varbit(v) => record_keeps_bits(v),
+            DbValue::Halfvec(v) => !v.iter().any(is_signaling),
+            DbValue::Composite(v) => v.values.iter().all(Self::is_kept_by_record),
+            DbValue::Domain(v) => v.value.is_kept_by_record(),
+            DbValue::Array(v) => v.iter().all(Self::is_kept_by_record),
+            DbValue::Range(v) => bounds_are_kept(&v.value, Self::is_kept_by_record),
+        }
+    }
 }
 
 impl From<DbValue> for SerializableDbValue {

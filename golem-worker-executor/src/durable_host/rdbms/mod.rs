@@ -57,8 +57,11 @@ pub mod mysql;
 mod ops;
 pub mod postgres;
 pub(crate) mod recipe;
+pub(crate) mod run_again;
 pub mod serialized;
 pub mod types;
+
+pub(crate) use access::{AlteredStatements, OperationTasks};
 
 /// Close resident transaction protocols before discarding a trapped Store's resource table.
 /// This uses the guest Drop terminal, including its recorded outcome during replay; it

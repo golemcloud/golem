@@ -18729,6 +18729,197 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_invocation_id() {
     );
 }
 
+/// The `Start` of a call of `function` that uses the resource which the call at `parent` gave.
+fn use_of_resource(function: HostFunctionName, parent: u64, anchor: u64) -> OplogEntry {
+    let mut entry = with_parent(anchored_start(anchor, 0), parent);
+    let OplogEntry::Start { function_name, .. } = &mut entry else {
+        unreachable!();
+    };
+    *function_name = function;
+    entry
+}
+
+const STREAM_READ: HostFunctionName = HostFunctionName::RdbmsPostgresDbResultStreamGetNext;
+
+/// The regions of a start that replaces the history 2 to 7 with a snapshot.
+fn replaced_history(reverted: Option<OplogRegion>) -> DeletedRegions {
+    let mut regions = DeletedRegions::from_regions(reverted);
+    regions.set_override(DeletedRegions::from_regions([OplogRegion::from_range(
+        2..=7,
+    )]));
+    regions
+}
+
+/// The guest call at 3 gives a resource, which a snapshot at 7 keeps, and the invocation at 8 makes
+/// the call `use_of_resource` at 9.
+async fn replay_after_a_snapshot(
+    use_of_resource: OplogEntry,
+    skipped: DeletedRegions,
+    snapshot_end: Option<u64>,
+) -> ReplayState {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        anchored_start(2, 0),
+        end_for(3, 41),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+        OplogEntry::recovery_succeeded(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        use_of_resource,
+        end_for(9, 42),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        skipped,
+        snapshot_end.map(OplogIndex::from_u64),
+    )
+    .await
+    .unwrap()
+}
+
+fn claim_of_resource(function: &HostFunctionName, parent: u64, anchor: u64) -> StartClaim {
+    StartClaim::owned(
+        function,
+        &DurableFunctionType::ReadLocal,
+        OplogIndex::from_u64(parent),
+    )
+    .with_invocation_id(Some(DurableInvocationId::new(
+        OplogIndex::from_u64(anchor),
+        0,
+    )))
+}
+
+/// A use of a result stream or a transaction whose call the snapshot replaces belongs to the invocation
+/// of its own id.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_use_of_a_resource_that_a_snapshot_keeps_belongs_to_its_invocation() {
+    for function in [
+        STREAM_READ,
+        HostFunctionName::RdbmsMysqlDbResultStreamGetColumns,
+        HostFunctionName::RdbmsPostgresDbTransactionExecute,
+        HostFunctionName::RdbmsIgnite2DbTransactionQuery,
+        HostFunctionName::RdbmsPostgresDbTransactionQueryStream,
+    ] {
+        let rs = replay_after_a_snapshot(
+            use_of_resource(function.clone(), 3, 8),
+            replaced_history(None),
+            Some(7),
+        )
+        .await;
+        let anchor = start_open_invocation(&rs).await;
+        assert_eq!(anchor, OplogIndex::from_u64(8));
+        let ReplayStartClaimOutcome::Claimed { handle, .. } = rs
+            .claim_start_or_replay_end(claim_of_resource(&function, 3, 8))
+            .await
+            .unwrap()
+        else {
+            panic!("the call of {function} is claimed");
+        };
+        assert_eq!(handle.start_idx(), OplogIndex::from_u64(9));
+        rs.await_resolution(handle).await.unwrap();
+        assert!(
+            !rs.has_open_calls_of(anchor, other_invocation_id())
+                .await
+                .unwrap(),
+            "the only call of the invocation, of {function}, ended"
+        );
+    }
+}
+
+/// A parent that the snapshot does not vouch for is a divergence for the cursor, and no proof for the
+/// settlement that the calls of the invocation ended.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_use_of_a_resource_that_no_snapshot_keeps_is_a_divergence() {
+    let reverted = || Some(OplogRegion::from_range(3..=5));
+    for (what, function, parent, anchor, skipped, snapshot_end) in [
+        (
+            "a reverted parent without a snapshot",
+            STREAM_READ,
+            3,
+            8,
+            DeletedRegions::from_regions([OplogRegion::from_range(2..=7)]),
+            None,
+        ),
+        (
+            "a parent that was reverted before the snapshot",
+            STREAM_READ,
+            3,
+            8,
+            replaced_history(reverted()),
+            Some(7),
+        ),
+        (
+            "a parent that is no call",
+            STREAM_READ,
+            4,
+            8,
+            replaced_history(None),
+            Some(7),
+        ),
+        (
+            "an id of a replaced invocation",
+            STREAM_READ,
+            3,
+            2,
+            replaced_history(None),
+            Some(7),
+        ),
+        (
+            "a call that uses no resource of its parent",
+            HostFunctionName::MonotonicClockNow,
+            3,
+            8,
+            replaced_history(None),
+            Some(7),
+        ),
+    ] {
+        let rs = replay_after_a_snapshot(
+            use_of_resource(function.clone(), parent, anchor),
+            skipped,
+            snapshot_end,
+        )
+        .await;
+        assert!(
+            rs.has_open_calls_of(OplogIndex::from_u64(8), other_invocation_id())
+                .await
+                .unwrap(),
+            "{what}: the settlement has no proof"
+        );
+        start_open_invocation(&rs).await;
+        assert!(
+            rs.claim_start_or_replay_end(claim_of_resource(&function, parent, anchor))
+                .await
+                .is_err(),
+            "{what}: the claim diverges"
+        );
+    }
+}
+
+/// The guest reads another stream than the recorded one.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_claim_with_another_parent_does_not_take_the_recorded_use_of_a_resource() {
+    let rs = replay_after_a_snapshot(
+        use_of_resource(STREAM_READ, 3, 8),
+        replaced_history(None),
+        Some(7),
+    )
+    .await;
+    start_open_invocation(&rs).await;
+    assert!(
+        rs.claim_start_or_replay_end(claim_of_resource(&STREAM_READ, 6, 8))
+            .await
+            .is_err()
+    );
+}
+
 /// The history of [`a_child_under_a_pruned_parent_resolves_through_its_invocation_id`], with a chunk
 /// `Start` that records the `End` at 4 as its parent. That entry lies inside the closed invocation,
 /// and the recorded prefix holds no `Start` there, so the parent is an orphan, and committing the

@@ -627,6 +627,8 @@ impl PrivateDurableWorkerState {
             open_p3_http_responses: HashMap::new(),
             p3_http_transmissions: Default::default(),
             host_ends: Default::default(),
+            database_operations: Default::default(),
+            altered_statements: Default::default(),
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),
             resolved_names,

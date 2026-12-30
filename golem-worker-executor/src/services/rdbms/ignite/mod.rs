@@ -36,6 +36,10 @@ impl RdbmsType for IgniteType {
     type DbColumn = types::DbColumn;
     type DbValue = types::DbValue;
 
+    fn record_keeps(value: &Self::DbValue) -> bool {
+        value.is_kept_by_record()
+    }
+
     fn durability_connection_interface() -> &'static str {
         "rdbms::ignite2::db-connection"
     }

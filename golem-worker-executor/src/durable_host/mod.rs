@@ -1219,6 +1219,12 @@ struct PrivateDurableWorkerState {
     /// The host's parts of the HTTP streams and futures that the guest holds an end of.
     pub(crate) host_ends: crate::durable_host::p3::http::in_flight::HostEnds,
 
+    /// The running database operations that a runtime image can hold.
+    pub(crate) database_operations: crate::durable_host::rdbms::OperationTasks,
+
+    /// The database statements in flight that must not run again from their recorded request.
+    pub(crate) altered_statements: crate::durable_host::rdbms::AlteredStatements,
+
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
     open_filesystem_output_streams: HashMap<u32, FileOutputStream>,

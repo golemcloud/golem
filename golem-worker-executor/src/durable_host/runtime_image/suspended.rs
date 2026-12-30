@@ -48,6 +48,7 @@ use crate::durable_host::golem::recipe::{record_chain, restore_chain};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
 use crate::durable_host::p3::http::in_flight as http;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
+use crate::durable_host::rdbms::run_again::{self, RecordedOperation, reads_result_stream};
 use crate::durable_host::replay_state::is_custom_invocation_start;
 use crate::durable_host::rpc::WasmRpcEntry;
 use crate::durable_host::websocket::client::WebSocketConnectionEntry;
@@ -95,6 +96,7 @@ enum CallAgain {
     SendRequest(Box<SerializableP3HttpClientSend>),
     ReceiveMessage,
     ReceiveMessageWithTimeout(u64),
+    Database(RecordedOperation),
 }
 
 impl CallAgain {
@@ -135,9 +137,11 @@ impl CallAgain {
                 HostFunctionName::WebsocketClientReceiveWithTimeout,
                 HostRequest::WebsocketReceiveWithTimeout(request),
             ) => Ok(Self::ReceiveMessageWithTimeout(request.timeout_ms)),
-            (function, _) => Err(format!(
-                "the recorded request of {function} cannot run again from an image"
-            )),
+            (function, request) => RecordedOperation::of(function, request)
+                .map(Self::Database)
+                .ok_or_else(|| {
+                    format!("the recorded request of {function} cannot run again from an image")
+                }),
         }
     }
 }
@@ -273,9 +277,10 @@ fn check_entries(
     roots.sort_unstable();
     let recorded = entries.iter().filter_map(|(index, entry)| match entry {
         OplogEntry::Start {
-            parent_start_index: None,
+            parent_start_index,
+            function_name,
             ..
-        } => Some(*index),
+        } if parent_start_index.is_none() || reads_result_stream(function_name) => Some(*index),
         _ => None,
     });
     if !recorded.eq(roots) {
@@ -384,7 +389,7 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
             | HostFunctionName::P3HttpClientSend
             | HostFunctionName::WebsocketClientReceive
             | HostFunctionName::WebsocketClientReceiveWithTimeout
-    )
+    ) || run_again::runs_again(function)
 }
 
 /// Puts the guest tasks of an image into `instance`, whose memories and handle tables are
@@ -648,6 +653,9 @@ fn reissue<Ctx: WorkerCtx>(
                 })
             }))
         }
+        (CallAgain::Database(operation), &[resource]) => {
+            operation.reissue(store, call, before, resource)
+        }
         (_, borrowed) => Err(format!(
             "the call of {function} borrows {} resources",
             borrowed.len()
@@ -789,6 +797,8 @@ pub(crate) struct InFlight {
     http_tasks: usize,
     /// The `Start` of each call that the guest dropped and that the agent has yet to cancel.
     dropped_calls: BTreeSet<OplogIndex>,
+    /// The `Start` of each running database operation that an image can hold.
+    database_operations: BTreeSet<OplogIndex>,
     /// The stream data that the guest has not read, which the image copies.
     unread_bytes: usize,
 }
@@ -810,6 +820,7 @@ impl InFlight {
         let mut in_flight = InFlight {
             http_tasks: ctx.state.host_ends.live_tasks(),
             dropped_calls: ctx.state.dropped_call_events.dropped_calls(),
+            database_operations: ctx.state.database_operations.all(),
             unread_bytes: ctx.state.host_ends.unread_bytes(),
             ..Default::default()
         };
@@ -842,9 +853,10 @@ impl InFlight {
     }
 
     /// The futures that the executor has in the Store for these invocations: the task that
-    /// drives each export call until its return, and the HTTP tasks that an image can hold.
+    /// drives each export call until its return, and the HTTP tasks and database operations that an
+    /// image can hold.
     pub(crate) fn host_futures(&self) -> usize {
-        self.running + self.http_tasks
+        self.running + self.http_tasks + self.database_operations.len()
     }
 
     pub(crate) fn unread_bytes(&self) -> usize {
@@ -1053,6 +1065,29 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         }
         Decline(postponed.reason)
     })?;
+    if let Some(start) = in_flight
+        .database_operations
+        .iter()
+        .find(|start| !trees.roots.contains(start))
+    {
+        return Err(Decline(format!(
+            "the database operation at {start} runs, and the guest does not wait for it"
+        )));
+    }
+    let altered = ctx.state.altered_statements.all();
+    if let Some((start, _)) = trees
+        .roots
+        .iter()
+        .zip(&ids)
+        .find(|(_, id)| altered.contains(id))
+    {
+        if let Some(OplogEntry::Start { function_name, .. }) = entries.get(start) {
+            crate::metrics::workers::record_runtime_image_postponed(function_name);
+        }
+        return Err(Decline(format!(
+            "the oplog does not keep the parameters of the database statement at {start}"
+        )));
+    }
     for start in &trees.roots {
         if let Some(OplogEntry::Start { function_name, .. }) = entries.get(start)
             && *function_name == HostFunctionName::P3HttpClientSend
@@ -1271,7 +1306,8 @@ impl CallTrees {
     /// `is_held` tells whether the guest still has the custom durable invocation at a `Start`, or
     /// the agent has yet to cancel the call there. It need not know a call whose host work still
     /// runs in the Store: that work is a future there, and the capture fails for each future that is
-    /// neither a waiting call of the guest nor declared by [`InFlight::host_futures`]. That says
+    /// neither a waiting call of the guest nor declared by [`InFlight::host_futures`].
+    /// [`add_to_image`] compares the declared database operations with the calls found here. That says
     /// nothing of the recording and cleanup that the executor owns outside the Store, such as an
     /// accepted terminal, the effect prepared for one, or a delivery marker. Those rely on their own
     /// order in the oplog, or on a check of their own, as the queue of dropped calls has one for the
@@ -1309,12 +1345,14 @@ impl CallTrees {
                     ..
                 } => {
                     let member = match parent_start_index {
-                        Some(parent) => match feeding.iter().find(|call| call.start == *parent) {
-                            Some(call) => call.undelivered == Some(*index),
-                            None => members.contains(parent),
-                        },
-                        None if feeding.iter().any(|call| call.start == *index) => true,
-                        None => {
+                        Some(parent) if !reads_result_stream(function_name) => {
+                            match feeding.iter().find(|call| call.start == *parent) {
+                                Some(call) => call.undelivered == Some(*index),
+                                None => members.contains(parent),
+                            }
+                        }
+                        _ if feeding.iter().any(|call| call.start == *index) => true,
+                        _ => {
                             let position = invocation_id
                                 .and_then(|id| ids.iter().position(|call| *call == id));
                             if let Some(position) = position {

@@ -33,7 +33,11 @@
 //! trees, and a recreated entry can take the slot of a child that the initializer dropped. So the
 //! restore first checks that every child of those trees is present, and a dropped one is a miss.
 //!
-//! Lazy column types have the same shape and the same rules.
+//! The record of a value does not keep each of its parts, such as the length of a bit string that does
+//! not fill its last byte ([`RdbmsType::record_keeps`]). A value with such a part declines the capture,
+//! because a full replay gets it from the guest as it was.
+//!
+//! Lazy column types have the same shape and the same rules, and their record keeps all of them.
 
 use super::{
     DbColumnTypeResourceRep, DbColumnTypeWithResourceRep, DbValueResourceRep,
@@ -45,7 +49,8 @@ use crate::durable_host::runtime_image::recipes::{
     CaptureScope, Recipe, Recorded, declined, decode,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
-use crate::services::rdbms::postgres::types as postgres_types;
+use crate::services::rdbms::RdbmsType;
+use crate::services::rdbms::postgres::{PostgresType, types as postgres_types};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use futures::future::BoxFuture;
@@ -259,6 +264,11 @@ fn record_value(
         .get(&Resource::<LazyDbValueEntry>::new_borrow(rep))
         .map_err(|_| Decline(format!("the lazy value names the dropped child {rep}")))?
         .value;
+    if !PostgresType::record_keeps(&value.value) {
+        return Err(Decline(format!(
+            "the record does not keep the lazy value {rep} unchanged"
+        )));
+    }
     let (children, reps) = value_children(&value.resource_rep)?;
     let mut child_records = Vec::with_capacity(reps.len());
     for child in reps {
@@ -578,6 +588,65 @@ mod tests {
             .push_resource(LazyDbValueEntry::new(value))
             .unwrap()
             .rep()
+    }
+
+    /// A lazy bit string of `length` bits.
+    fn bits_value(table: &mut ResourceTable, length: usize) -> u32 {
+        let value = DbValueWithResourceRep::new(
+            postgres_types::DbValue::Varbit(bit_vec::BitVec::from_elem(length, true)),
+            DbValueResourceRep::None,
+        )
+        .unwrap();
+        table
+            .push_resource(LazyDbValueEntry::new(value))
+            .unwrap()
+            .rep()
+    }
+
+    #[test]
+    fn a_value_that_its_record_would_change_declines_the_capture() {
+        let mut table = ResourceTable::new();
+        let record = |table: &ResourceTable, rep| {
+            record_value(table, rep, &mut CaptureScope::new([rep]), &mut Vec::new())
+        };
+        let three = bits_value(&mut table, 3);
+        let error = record(&table, three).err().expect("three bits decline");
+        assert!(error.0.contains("does not keep the lazy value"), "{error}");
+
+        let eight = bits_value(&mut table, 8);
+        let recorded = record(&table, eight).expect("a whole byte is recorded");
+        let restored = recreate_value(&mut table, recorded, &mut std::iter::empty()).unwrap();
+        let restored = table
+            .get(&Resource::<LazyDbValueEntry>::new_borrow(restored))
+            .unwrap();
+        assert_eq!(
+            restored.value.value,
+            postgres_types::DbValue::Varbit(bit_vec::BitVec::from_elem(8, true))
+        );
+    }
+
+    /// The parent names the child `child`, which no handle holds, so the record of the child is inside
+    /// that of the parent.
+    #[test]
+    fn a_child_that_its_record_would_change_declines_the_capture_of_its_parent() {
+        for (length, declines) in [(3, true), (8, false)] {
+            let mut table = ResourceTable::new();
+            let child = bits_value(&mut table, length);
+            let bits = postgres_types::DbValue::Varbit(bit_vec::BitVec::from_elem(length, true));
+            let parent = table
+                .push_resource(LazyDbValueEntry::new(
+                    DbValueWithResourceRep::new(
+                        postgres_types::DbValue::Array(vec![bits]),
+                        DbValueResourceRep::Array(vec![child]),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap()
+                .rep();
+            let mut scope = CaptureScope::new([parent]);
+            let record = record_value(&table, parent, &mut scope, &mut Vec::new());
+            assert_eq!(record.is_err(), declines, "{length} bits");
+        }
     }
 
     fn text_column_type(table: &mut ResourceTable) -> u32 {

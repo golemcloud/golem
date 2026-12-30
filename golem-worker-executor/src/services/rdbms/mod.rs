@@ -24,11 +24,14 @@ use crate::services::rdbms::ignite::IgniteType;
 use crate::services::rdbms::mysql::MysqlType;
 use crate::services::rdbms::postgres::PostgresType;
 use async_trait::async_trait;
+use bigdecimal::BigDecimal;
+use bit_vec::BitVec;
 use golem_common::model::AgentId;
 use golem_common::model::oplog::types::{
     SerializableDbColumn, SerializableDbResult, SerializableDbValue, SerializableRdbmsError,
 };
 use golem_common::model::{RdbmsPoolKey, TransactionId};
+use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use itertools::Itertools;
 use std::collections::{HashMap, HashSet};
@@ -71,9 +74,25 @@ pub trait RdbmsType:
         false
     }
 
+    /// Whether `value` is the same, to the bit, when it is recorded as a [`SerializableDbValue`] and read
+    /// back. Looks only at the parts that the record can change, and copies no text or bytes.
+    fn record_keeps(value: &Self::DbValue) -> bool;
+
     fn durability_connection_interface() -> &'static str;
     fn durability_transaction_interface() -> &'static str;
     fn durability_result_stream_interface() -> &'static str;
+}
+
+/// The record keeps the bytes of a bit string and not its length.
+fn record_keeps_bits(value: &BitVec) -> bool {
+    value.len().is_multiple_of(8)
+}
+
+/// The record keeps the text of a decimal, which does not express each scale.
+fn record_keeps_decimal(value: &BigDecimal) -> bool {
+    serialize(value)
+        .and_then(|bytes| deserialize::<BigDecimal>(&bytes))
+        .is_ok_and(|read| read.as_bigint_and_scale() == value.as_bigint_and_scale())
 }
 
 #[derive(Clone)]

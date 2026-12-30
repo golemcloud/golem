@@ -30,11 +30,14 @@
 
 use golem_common::model::InvocationId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_common::model::regions::DeletedRegions;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::durable_host::attribution::ExportReturned;
+use crate::durable_host::rdbms::run_again::uses_result_of_parent;
 
+use super::ReplayCursor;
 use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_invocation_start};
 
 impl super::ReplayState {
@@ -84,7 +87,20 @@ impl super::ReplayState {
                             owners.commit_invocation_started(index, *invocation_id);
                         }
                         OplogEntry::Start { .. } => {
-                            let Ok(owner) = owners.record_owner(index, &entry, false) else {
+                            let replaced = match owners.unresolved_reference(index, &entry) {
+                                Some(reference) => {
+                                    self.cursor
+                                        .is_replaced_parent(
+                                            &entry,
+                                            reference,
+                                            &skipped,
+                                            snapshot_end,
+                                        )
+                                        .await?
+                                }
+                                None => false,
+                            };
+                            let Ok(owner) = owners.record_owner(index, &entry, replaced) else {
                                 return Ok(true);
                             };
                             if owner.invocation == InvocationOwner::Anchor(anchor) {
@@ -102,6 +118,36 @@ impl super::ReplayState {
             }
         }
         Ok(!found || !open.is_empty())
+    }
+}
+
+impl ReplayCursor {
+    /// Whether `reference` is the `Start` of the call that gave the guest the resource that the call
+    /// `entry` uses, in the history that the loaded snapshot replaces, which ends at
+    /// `replaced_through`. The cursor never commits that parent, and the invocation id of the call
+    /// names its owner. So a guest can read a result stream after a runtime image, although the call
+    /// that gave the stream lies before the image. A revert also takes back the resource, so a parent
+    /// that was reverted is none.
+    pub(super) async fn is_replaced_parent(
+        &self,
+        entry: &OplogEntry,
+        reference: OplogIndex,
+        skipped: &DeletedRegions,
+        replaced_through: Option<OplogIndex>,
+    ) -> Result<bool, WorkerExecutorError> {
+        let names_parent = matches!(
+            entry,
+            OplogEntry::Start {
+                parent_start_index: Some(parent),
+                invocation_id: Some(_),
+                function_name,
+                ..
+            } if *parent == reference && uses_result_of_parent(function_name)
+        );
+        Ok(names_parent
+            && replaced_through.is_some_and(|end| reference <= end)
+            && skipped.is_only_in_override(reference)
+            && self.is_start(reference).await?)
     }
 }
 
@@ -262,7 +308,8 @@ impl OwnerMap {
     /// The owner of the `Start` `entry` at `index`, from its recorded fields and the owners of
     /// the entries committed before it. A parent or observational owner that resolves to no owner
     /// gives way to a resolved invocation id, or with no invocation id to agent-level work, when it
-    /// is `pruned`: a committed `Start` whose owner a close dropped. Any other one, such as a
+    /// is `pruned`: a committed `Start` whose owner a close dropped, or a parent that a loaded
+    /// snapshot replaces ([`ReplayCursor::is_replaced_parent`]). Any other one, such as a
     /// later entry, an entry in a deleted region or an earlier entry that is no `Start`, is an
     /// [`Orphan`].
     pub(super) fn record_owner(

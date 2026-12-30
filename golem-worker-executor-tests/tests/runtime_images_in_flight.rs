@@ -52,6 +52,7 @@ use golem_schema::model::CardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
+use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::invocation_error::InvocationError;
 use golem_test_framework::dsl::invocation_session::{
     InvocationSessionResultExt, SessionOutcome, SessionTerminal,
@@ -76,15 +77,17 @@ use golem_worker_executor_test_utils::{
     WorkerServiceOptions, assert_worker_error, fixed_invocation_limits, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
+use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -7212,4 +7215,792 @@ async fn a_send_postpones_the_image_of_a_receive_on_its_connection(
         format!("{} hello sent timeout", heap_checksum(1))
     );
     Ok(())
+}
+
+/// The functions of the database operations that an image can hold.
+const EXECUTE: &str = "rdbms::postgres::db-connection::execute";
+const QUERY: &str = "rdbms::postgres::db-connection::query";
+const GET_NEXT: &str = "rdbms::postgres::db-result-stream::get-next";
+const GET_COLUMNS: &str = "rdbms::postgres::db-result-stream::get-columns";
+const TRANSACTION_EXECUTE: &str = "rdbms::postgres::db-transaction::execute";
+
+#[test_dep(scope = Shared)]
+async fn postgres() -> DockerPostgresRdb {
+    DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await
+}
+
+/// A table whose only row, with the key 1 and the value 0, the test locks. A statement of the guest
+/// on the row waits until the test releases it.
+struct LockedRow {
+    pool: PgPool,
+    table: String,
+    address: String,
+    lock: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl LockedRow {
+    async fn create(postgres: &DockerPostgresRdb) -> anyhow::Result<Self> {
+        let address = postgres.public_connection_string();
+        let pool = PgPool::connect(&address).await?;
+        let table = format!("locked_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE TABLE {table} (k INT PRIMARY KEY, v INT)"))
+            .execute(&pool)
+            .await?;
+        sqlx::query(&format!("INSERT INTO {table} (k, v) VALUES (1, 0)"))
+            .execute(&pool)
+            .await?;
+        let mut lock = pool.begin().await?;
+        sqlx::query(&format!("SELECT v FROM {table} WHERE k = 1 FOR UPDATE"))
+            .execute(&mut *lock)
+            .await?;
+        Ok(Self {
+            pool,
+            table,
+            address,
+            lock,
+        })
+    }
+
+    /// The parameters of a guest method that uses the row.
+    fn params(&self) -> TypedSchemaValue {
+        data_value!(self.address.clone(), self.table.clone())
+    }
+
+    /// Waits until a statement waits for the row.
+    async fn wait_for_statement(&self) -> anyhow::Result<()> {
+        within(IMAGE_TIMEOUT, "a statement that waits for the row", async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                         WHERE wait_event_type = 'Lock' AND query LIKE $1",
+                )
+                .bind(format!("%{}%", self.table))
+                .fetch_one(&self.pool)
+                .await?;
+                if waiting == 1 {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+
+    async fn release(self) -> anyhow::Result<ReleasedRow> {
+        self.lock.commit().await?;
+        Ok(ReleasedRow {
+            pool: self.pool,
+            table: self.table,
+        })
+    }
+}
+
+/// The row of a [`LockedRow`] after the test released it.
+struct ReleasedRow {
+    pool: PgPool,
+    table: String,
+}
+
+impl ReleasedRow {
+    async fn add(&self, amount: i32) -> anyhow::Result<()> {
+        sqlx::query(&format!("UPDATE {} SET v = v + {amount}", self.table))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn value(&self) -> anyhow::Result<i32> {
+        let statement = format!("SELECT v FROM {} WHERE k = 1", self.table);
+        Ok(sqlx::query_scalar(&statement).fetch_one(&self.pool).await?)
+    }
+}
+
+/// What the test adds to the row before the agent loses the end of the operation, and before a full
+/// replay.
+const CHANGE: i32 = 100;
+
+/// An invocation whose agent loses the end of a database operation. An accepted stop of an agent waits
+/// for a statement that runs, so only the loss of the process leaves the operation without its end. The
+/// tests make the same history with a revert to an entry from when the operation ran.
+struct LostStatement {
+    method: &'static str,
+    /// The function of the operation.
+    function: &'static str,
+    /// What the method gives after the heap, and the value of the row then.
+    first: (&'static str, i32),
+    /// The same after the restart. The row changed by [`CHANGE`] before it.
+    again: (&'static str, i32),
+}
+
+impl LostStatement {
+    /// Runs the method until its end, with a wait for the row that takes until `waited` is ready.
+    /// Then the row changes.
+    async fn run<T>(
+        &self,
+        fixture: &InFlightFixture,
+        postgres: &DockerPostgresRdb,
+        waited: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<(ReleasedRow, T)> {
+        let row = LockedRow::create(postgres).await?;
+        let run = fixture.spawn(self.method, row.params());
+        row.wait_for_statement().await?;
+        let waited = waited.await?;
+        let row = row.release().await?;
+        assert_eq!(
+            run.await??.into_typed::<String>()?,
+            format!("{} {}", heap_checksum(1), self.first.0)
+        );
+        assert_eq!(row.value().await?, self.first.1);
+        row.add(CHANGE).await?;
+        Ok((row, waited))
+    }
+
+    /// Checks that a start from an image of the wait and a full replay complete the operation alike,
+    /// and that a full replay of the completed history sends no statement.
+    async fn assert_continues(
+        self,
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        postgres: &DockerPostgresRdb,
+    ) -> anyhow::Result<()> {
+        let again = [format!("{} {}", heap_checksum(1), self.again.0)];
+        let fixture = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            frequent_images,
+        )
+        .await?;
+        let (row, image) = self
+            .run(
+                &fixture,
+                postgres,
+                fixture.image_in_call_after(OplogIndex::NONE, self.function),
+            )
+            .await?;
+        fixture.revert_to(image).await?;
+        let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+        assert_eq!(fixture.finished().await?, again);
+        assert_kept_image(&mut events, image);
+        assert_eq!(row.value().await?, self.again.1);
+
+        let oplog = fixture.oplog().await?;
+        let start = oplog.starts_of(self.function)[0].oplog_index;
+        assert_eq!(
+            oplog.call(start).ends.len(),
+            2,
+            "the operation at {start} ended before the revert, and again under the same Start after it"
+        );
+
+        row.add(CHANGE).await?;
+        fixture
+            .assert_replay_without_images_gives(frequent_images, &again)
+            .await?;
+        assert_eq!(
+            row.value().await?,
+            self.again.1 + CHANGE,
+            "the full replay sent no statement"
+        );
+
+        let without_image = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            no_image_in_time,
+        )
+        .await?;
+        let recorded = without_image.recorded("the operation", |oplog| {
+            oplog.starts_of(self.function).len() == 1
+        });
+        let (row, oplog) = self.run(&without_image, postgres, recorded).await?;
+        without_image
+            .revert_to(oplog.starts_of(self.function)[0].oplog_index)
+            .await?;
+        assert_eq!(without_image.finished().await?, again);
+        assert_eq!(row.value().await?, self.again.1);
+        assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+        Ok(())
+    }
+
+    /// Checks that a start from an image of the first wait takes the results that the history has after
+    /// the image, through the end of the last operation, and sends no statement.
+    async fn assert_takes_results_after_the_image(
+        self,
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        postgres: &DockerPostgresRdb,
+    ) -> anyhow::Result<()> {
+        let fixture = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            frequent_images,
+        )
+        .await?;
+        let (row, image) = self
+            .run(
+                &fixture,
+                postgres,
+                fixture.image_in_call_after(OplogIndex::NONE, self.function),
+            )
+            .await?;
+        let oplog = fixture.oplog().await?;
+        let ends: Vec<_> = oplog
+            .starts_of(self.function)
+            .iter()
+            .map(|start| oplog.call(start.oplog_index).ends[0].oplog_index)
+            .collect();
+        assert!(
+            ends.iter().all(|end| image < *end),
+            "the image at {image}, the results at {ends:?}"
+        );
+        fixture.revert_to(ends[ends.len() - 1]).await?;
+        let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+        let results = [format!("{} {}", heap_checksum(1), self.first.0)];
+        assert_eq!(fixture.finished().await?, results);
+        assert_kept_image(&mut events, image);
+        let value = self.first.1 + CHANGE;
+        assert_eq!(row.value().await?, value, "the start sent no statement");
+        fixture
+            .assert_replay_without_images_gives(frequent_images, &results)
+            .await?;
+        assert_eq!(
+            row.value().await?,
+            value,
+            "the full replay sent no statement"
+        );
+        Ok(())
+    }
+}
+
+/// Checks that a start restored `image` and that no start gave up an image. A start reports the restore
+/// before it replays the entries after the image, and reports a failure when they do not fit.
+fn assert_kept_image(events: &mut UnboundedReceiver<LogEvent>, image: OplogIndex) {
+    let recoveries = recoveries(events);
+    assert!(
+        recoveries.contains(&(image, None)) && recoveries.iter().all(|(_, error)| error.is_none()),
+        "the start used the image of the wait at {image}: {recoveries:?}"
+    );
+}
+
+/// The `execute` runs its recorded statement again, with the parameters that the guest passed, so the
+/// row changes twice.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_execute_runs_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "update_row",
+        function: EXECUTE,
+        first: ("1", 5),
+        again: ("1", 110),
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// The query runs again and gives the value that the row has then.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_query_runs_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "query_row",
+        function: QUERY,
+        first: ("0", 0),
+        again: ("100", 100),
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// The cursor of the result stream is gone, so the waiting read and the next one report the loss. The
+/// call that gave the stream ended before the image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_read_of_a_result_stream_reports_the_loss_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "stream_row",
+        function: GET_NEXT,
+        first: ("0 end", 0),
+        again: ("resource-lost resource-lost", 100),
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// As above, for a read of the columns, which runs the query of the stream too.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_read_of_the_columns_reports_the_loss_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "stream_columns",
+        function: GET_COLUMNS,
+        first: ("v 0", 0),
+        again: ("resource-lost resource-lost", 100),
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// The result of the statement lies after the image of the wait, so the statement does not run again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_result_after_an_image_of_a_waiting_execute_is_not_requested_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "update_row",
+        function: EXECUTE,
+        first: ("1", 5),
+        again: ("1", 5 + CHANGE),
+    }
+    .assert_takes_results_after_the_image(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// The second read comes after the image, and the call that gave the stream lies before it. The start takes
+/// the results of both reads.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_read_after_an_image_replays_although_the_image_replaces_the_call_that_gave_the_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    LostStatement {
+        method: "stream_row",
+        function: GET_NEXT,
+        first: ("0 end", 0),
+        again: ("0 end", CHANGE),
+    }
+    .assert_takes_results_after_the_image(last_unique_id, deps, host_api_tests, postgres)
+    .await
+}
+
+/// The agent takes no image while a statement of a transaction runs, nor while the transaction is
+/// open. After the commit it does.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_transaction_postpones_the_image_until_its_commit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let row = LockedRow::create(postgres).await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn(
+        "update_row_in_transaction",
+        data_value!(row.address.clone(), row.table.clone(), 2500u64),
+    );
+    row.wait_for_statement().await?;
+    let oplog = fixture
+        .recorded("the statement", |oplog| {
+            oplog.starts_of(TRANSACTION_EXECUTE).len() == 1
+        })
+        .await?;
+    let statement = oplog.starts_of(TRANSACTION_EXECUTE)[0].oplog_index;
+    // The guest waits for the statement only, and the Store has the future of its task too.
+    postponed_after(
+        &mut images,
+        &oplog,
+        statement,
+        "pending host future(s), but the image has 1 call(s)",
+    )
+    .await?;
+    let row = row.release().await?;
+    let timers = |oplog: &[PublicOplogEntryWithIndex]| {
+        oplog
+            .iter()
+            .filter(|entry| is_timer(entry))
+            .map(|entry| entry.oplog_index)
+            .collect::<Vec<_>>()
+    };
+    let oplog = fixture
+        .recorded("the timer in the transaction", |oplog| {
+            !timers(oplog).is_empty()
+        })
+        .await?;
+    postponed_after(
+        &mut images,
+        &oplog,
+        timers(&oplog)[0],
+        "the transaction is open",
+    )
+    .await?;
+
+    let image = fixture.image_in_timer().await?;
+    assert!(
+        timers(&fixture.oplog().await?)[1] < image,
+        "the first image is that of the timer after the commit"
+    );
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert_eq!(
+        run.await??.into_typed::<String>()?,
+        format!("{} 1 committed", heap_checksum(1))
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(row.value().await?, 5, "the committed update ran once");
+    Ok(())
+}
+
+/// The oplog keeps a string of three bits as one of eight. A start from an image would run the statement
+/// again with the eight, so the wait gets no image. After a loss of the end of the statement, the replay
+/// takes the three from the guest.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_statement_whose_parameters_the_oplog_does_not_keep_postpones_the_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let row = LockedRow::create(postgres).await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn("add_one_if_three_bits", row.params());
+    row.wait_for_statement().await?;
+    let oplog = fixture
+        .recorded("the statement", |oplog| oplog.starts_of(EXECUTE).len() == 1)
+        .await?;
+    let statement = oplog.starts_of(EXECUTE)[0].oplog_index;
+    postponed_after(
+        &mut images,
+        &oplog,
+        statement,
+        &format!("does not keep the parameters of the database statement at {statement}"),
+    )
+    .await?;
+    let row = row.release().await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(result, format!("{} 1", heap_checksum(1)));
+    assert_eq!(row.value().await?, 1);
+    let oplog = fixture.oplog().await?;
+    let end = oplog.call(statement).ends[0].oplog_index;
+    assert!(
+        images_in_flight(&oplog)
+            .iter()
+            .all(|image| *image < statement || *image > end),
+        "no image holds the statement"
+    );
+
+    fixture.revert_to(statement).await?;
+    assert_eq!(fixture.finished().await?, [result]);
+    assert_eq!(row.value().await?, 2, "the statement ran again as it was");
+    Ok(())
+}
+
+/// The guest keeps a lazy string of three bits while it waits for an ordinary statement. The record of
+/// the lazy value would have eight, so the wait gets no image, and a full replay gives the three.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_lazy_value_that_its_record_would_change_postpones_the_image_of_another_statement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let row = LockedRow::create(postgres).await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn(
+        "update_row_beside_bits",
+        data_value!(row.address.clone(), row.table.clone(), 3u32),
+    );
+    row.wait_for_statement().await?;
+    let oplog = fixture
+        .recorded("the statement", |oplog| oplog.starts_of(EXECUTE).len() == 1)
+        .await?;
+    let statement = oplog.starts_of(EXECUTE)[0].oplog_index;
+    postponed_after(
+        &mut images,
+        &oplog,
+        statement,
+        "the record does not keep the lazy value",
+    )
+    .await?;
+    let row = row.release().await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(result, format!("{} 1 3", heap_checksum(1)));
+    let oplog = fixture.oplog().await?;
+    let end = oplog.call(statement).ends[0].oplog_index;
+    assert!(
+        images_in_flight(&oplog)
+            .iter()
+            .all(|image| *image < statement || *image > end),
+        "no image holds the lazy value"
+    );
+
+    fixture.revert_to(statement).await?;
+    assert_eq!(fixture.finished().await?, [result]);
+    assert_eq!(row.value().await?, 10, "the statement ran again");
+    Ok(())
+}
+
+/// A lazy string of whole bytes is in the image of the statement, and the guest gets it back.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_lazy_value_of_whole_bytes_continues_from_the_image_of_another_statement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let row = LockedRow::create(postgres).await?;
+    let run = fixture.spawn(
+        "update_row_beside_bits",
+        data_value!(row.address.clone(), row.table.clone(), 16u32),
+    );
+    row.wait_for_statement().await?;
+    let oplog = fixture
+        .recorded("the statement", |oplog| oplog.starts_of(EXECUTE).len() == 1)
+        .await?;
+    let statement = oplog.starts_of(EXECUTE)[0].oplog_index;
+    let image = fixture
+        .image_in_call_after(statement, "db-connection::execute")
+        .await?;
+    let row = row.release().await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(result, format!("{} 1 16", heap_checksum(1)));
+
+    fixture.revert_to(image).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    assert_eq!(fixture.finished().await?, [result]);
+    assert_kept_image(&mut events, image);
+    assert_eq!(row.value().await?, 10, "the statement ran again");
+    Ok(())
+}
+
+/// The transaction ended before the image, so the image holds it. The statement after the image is
+/// recorded with its failure, under the call that began the transaction, which lies before the image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_statement_in_an_ended_transaction_after_an_image_replays(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let address = postgres.public_connection_string();
+    let run = fixture.spawn("use_ended_transaction", data_value!(address, 3000u64));
+    let image = fixture.image_in_timer().await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert!(result.contains("Transaction is closed"), "{result}");
+    let oplog = fixture.oplog().await?;
+    let statement = oplog.starts_of(TRANSACTION_EXECUTE)[0].oplog_index;
+    let end = oplog.call(statement).ends[0].oplog_index;
+    assert!(image < statement, "the statement comes after the image");
+
+    fixture.revert_to(end).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    let results = [result];
+    assert_eq!(fixture.finished().await?, results);
+    assert_kept_image(&mut events, image);
+    fixture
+        .assert_replay_without_images_gives(frequent_images, &results)
+        .await?;
+    Ok(())
+}
+
+/// The guest drops an `execute` whose statement still runs. The agent takes no image of the next wait
+/// until the statement ends. `reason` gives why, for the `Start` of the statement.
+async fn assert_dropped_statement_postpones(
+    fixture: InFlightFixture,
+    postgres: &DockerPostgresRdb,
+    in_operation: bool,
+    reason: fn(OplogIndex) -> String,
+) -> anyhow::Result<()> {
+    let row = LockedRow::create(postgres).await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn(
+        "drop_update",
+        data_value!(
+            row.address.clone(),
+            row.table.clone(),
+            in_operation,
+            3000u64
+        ),
+    );
+    let oplog = fixture
+        .recorded("the timer after the dropped call", |oplog| {
+            oplog.iter().filter(|entry| is_timer(entry)).count() == 2
+        })
+        .await?;
+    let timer = oplog
+        .iter()
+        .rfind(|entry| is_timer(entry))
+        .expect("the timer after the dropped call")
+        .oplog_index;
+    let statement = oplog.starts_of(EXECUTE)[0].oplog_index;
+    postponed_after(&mut images, &oplog, timer, &reason(statement)).await?;
+    let oplog = fixture.oplog().await?;
+    assert!(oplog.call(statement).ends.is_empty(), "the statement runs");
+    assert!(
+        images_in_flight(&oplog).iter().all(|image| *image < timer),
+        "no image was taken after the guest dropped the call"
+    );
+
+    let row = row.release().await?;
+    let image = fixture
+        .image_in_call_after(timer, "monotonic-clock")
+        .await?;
+    assert!(
+        fixture.oplog().await?.call(statement).ends[0].oplog_index < image,
+        "the image came after the end of the statement"
+    );
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} dropped [before#1] [after#1]", heap_checksum(1))
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(row.value().await?, 5, "the statement ran once");
+    fixture.assert_requested_once(&["before", "after"]);
+    fixture
+        .assert_replay_without_images_gives(frequent_images, &[result])
+        .await?;
+    assert_eq!(row.value().await?, 5, "the full replay sent no statement");
+    Ok(())
+}
+
+/// No call of the guest waits for the statement, so its `Start` is an open call of nobody.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_running_statement_that_the_guest_dropped_postpones_the_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    assert_dropped_statement_postpones(fixture, postgres, false, |statement| {
+        format!("at {statement} is in flight")
+    })
+    .await
+}
+
+/// The image does not count the calls of a dropped custom operation as open. The task of the statement is
+/// known, and it still postpones the image.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_running_statement_of_a_dropped_custom_operation_postpones_the_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    assert_dropped_statement_postpones(fixture, postgres, true, |statement| {
+        format!("the database operation at {statement} runs")
+    })
+    .await
 }

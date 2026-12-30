@@ -241,6 +241,16 @@ impl DeletedRegions {
             .map(|(_, region)| region.clone())
     }
 
+    /// Whether the override alone covers the entry at `oplog_index`.
+    pub fn is_only_in_override(&self, oplog_index: OplogIndex) -> bool {
+        self.is_overridden()
+            && self.is_in_deleted_region(oplog_index)
+            && !self.regions[..self.regions.len() - 1]
+                .iter()
+                .flat_map(|regions| regions.values())
+                .any(|region| region.contains(oplog_index))
+    }
+
     pub fn is_in_deleted_region(&self, oplog_index: OplogIndex) -> bool {
         self.regions
             .last()
@@ -295,7 +305,7 @@ mod tests {
     use test_r::test;
 
     use crate::base_model::OplogIndex;
-    use crate::base_model::regions::{DeletedRegionsBuilder, OplogRegion};
+    use crate::base_model::regions::{DeletedRegions, DeletedRegionsBuilder, OplogRegion};
 
     fn oplog_region(start: u64, end: u64) -> OplogRegion {
         OplogRegion {
@@ -316,6 +326,18 @@ mod tests {
             deleted_regions.into_regions().collect::<Vec<_>>(),
             vec![oplog_region(2, 14), oplog_region(20, 22),]
         );
+    }
+
+    #[test]
+    pub fn only_the_override_covers_what_no_deleted_region_has() {
+        let index = OplogIndex::from_u64;
+        let mut regions = DeletedRegions::from_regions([oplog_region(3, 4)]);
+        assert!(!regions.is_only_in_override(index(3)));
+        regions.set_override(DeletedRegions::from_regions([oplog_region(2, 6)]));
+        let only_in_override: Vec<_> = (1..=7)
+            .filter(|entry| regions.is_only_in_override(index(*entry)))
+            .collect();
+        assert_eq!(only_in_override, [2, 5, 6]);
     }
 
     #[test]

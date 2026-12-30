@@ -150,6 +150,33 @@ fn a_call_of_an_invocation_that_is_not_open_is_refused() {
     }
 }
 
+/// The `Start` of the read of a result stream that the call at `parent` gave.
+fn stream_read(anchor: u64, parent: u64) -> OplogEntry {
+    let mut entry = start(anchor, Some(parent));
+    let OplogEntry::Start { function_name, .. } = &mut entry else {
+        unreachable!()
+    };
+    *function_name = HostFunctionName::RdbmsPostgresDbResultStreamGetNext;
+    entry
+}
+
+#[test]
+fn a_read_of_a_result_stream_belongs_to_its_invocation_and_not_to_the_call_that_gave_the_stream() {
+    assert_eq!(
+        check_entries(
+            &[5],
+            [(5, invocation()), (6, stream_read(5, 3)), (7, end(6))]
+        ),
+        Ok(())
+    );
+    // The invocation at 2 is not in the record.
+    let error = check_entries(&[5], [(5, invocation()), (6, stream_read(2, 3))]).unwrap_err();
+    assert!(
+        error.contains("belongs to no open invocation or call"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_result_needs_its_open_call_and_a_call_has_one_result() {
     let error = check_entries(&[2], [(2, invocation()), (4, end(3))]).unwrap_err();

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::record_keeps_decimal;
 use bigdecimal::BigDecimal;
 
 use golem_common::model::oplog::payload::types::SerializableDbValue;
@@ -94,8 +95,10 @@ pub enum DbValue {
     ByteArray(Vec<u8>),
 }
 
+const DAY_MILLISECONDS: i64 = 86_400_000;
+
 fn date_from_milliseconds(milliseconds: i64) -> Result<jiff::civil::Date, jiff::Error> {
-    let days = jiff::Span::new().try_days(milliseconds.div_euclid(86_400_000))?;
+    let days = jiff::Span::new().try_days(milliseconds.div_euclid(DAY_MILLISECONDS))?;
     jiff::civil::date(1970, 1, 1).checked_add(days)
 }
 
@@ -118,6 +121,36 @@ impl DbValue {
             DbValue::Time(_) => "TIME",
             DbValue::Decimal(_) => "DECIMAL",
             DbValue::ByteArray(_) => "BINARY",
+        }
+    }
+
+    /// See [`RdbmsType::record_keeps`](crate::services::rdbms::RdbmsType::record_keeps).
+    pub(super) fn is_kept_by_record(&self) -> bool {
+        match self {
+            DbValue::Null
+            | DbValue::Boolean(_)
+            | DbValue::Byte(_)
+            | DbValue::Short(_)
+            | DbValue::Int(_)
+            | DbValue::Long(_)
+            | DbValue::Float(_)
+            | DbValue::Double(_)
+            | DbValue::String(_)
+            | DbValue::Uuid(_)
+            | DbValue::ByteArray(_) => true,
+            // The record has a character, which a surrogate is not.
+            DbValue::Char(unit) => char::from_u32(u32::from(*unit)).is_some(),
+            // The record has a civil date.
+            DbValue::Date(ms) => {
+                ms.rem_euclid(DAY_MILLISECONDS) == 0 && date_from_milliseconds(*ms).is_ok()
+            }
+            // The record has one instant, whose milliseconds take up all but the last six digits.
+            DbValue::Timestamp(ms, nanos) => {
+                (0..1_000_000).contains(nanos) && jiff::Timestamp::from_millisecond(*ms).is_ok()
+            }
+            // The record has a time of day.
+            DbValue::Time(ms) => (0..DAY_MILLISECONDS).contains(ms),
+            DbValue::Decimal(v) => record_keeps_decimal(v),
         }
     }
 
@@ -337,7 +370,7 @@ impl TryFrom<SerializableDbValue> for DbValue {
             SerializableDbValueNode::Uuid(v) => DbValue::Uuid(v),
             SerializableDbValueNode::Date(v) => {
                 let days = (v - jiff::civil::date(1970, 1, 1)).get_days();
-                DbValue::Date(i64::from(days) * 86_400_000)
+                DbValue::Date(i64::from(days) * DAY_MILLISECONDS)
             }
             SerializableDbValueNode::Timestamp(v) => {
                 let ms = jiff::tz::TimeZone::UTC
