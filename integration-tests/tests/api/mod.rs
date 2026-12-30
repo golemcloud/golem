@@ -35,6 +35,7 @@ mod retry_policies;
 mod revision_reads;
 mod rpc_auth;
 mod security_schemes;
+mod shared_config;
 pub(crate) mod streaming_rpc;
 mod tool_env_overlay;
 

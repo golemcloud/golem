@@ -20,8 +20,8 @@ use super::owner::AgentOwnerPattern;
 use super::{
     AccountTokenVerb, AccountVerb, AgentResourcePattern, AgentVerb, ApplicationVerb,
     CardAlgebraError, CardId, CardVerb, ClassPermissionTarget, EffectiveSurface,
-    EnvironmentAgentSecretVerb, EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb,
-    OplogVerb, PermissionTarget, SystemVerb, ToolVerb,
+    EnvironmentAgentSecretVerb, EnvironmentDomainRegistrationVerb, EnvironmentSharedConfigVerb,
+    EnvironmentVerb, FilesystemVerb, OplogVerb, PermissionTarget, SystemVerb, ToolVerb,
 };
 use crate::base_model::authority::{
     self as decision, Decision, Denial, GrantorCard, Grantors, Operation, OperationPart, Verb,
@@ -186,6 +186,9 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
         (Verb::Secret(verb), Check::EnvironmentAgentSecret(check)) => {
             secret_verb(verb).is_some() && check.verb == secret_verb(verb)
         }
+        (Verb::SharedConfig(verb), Check::EnvironmentSharedConfig(check)) => {
+            check.verb == Some(shared_config_verb(verb))
+        }
         (Verb::Card(verb), Check::Card(check)) => match verb {
             decision::CardVerb::Inspect => check.verb == Some(CardVerb::Inspect),
             decision::CardVerb::Revoke => check.verb == Some(CardVerb::Revoke),
@@ -224,6 +227,18 @@ fn secret_verb(verb: decision::SecretVerb) -> Option<EnvironmentAgentSecretVerb>
         Part::Update => Some(EnvironmentAgentSecretVerb::Update),
         Part::Delete => Some(EnvironmentAgentSecretVerb::Delete),
         _ => None,
+    }
+}
+
+/// Today's shared config verb for a shared config part.
+fn shared_config_verb(verb: decision::SharedConfigVerb) -> EnvironmentSharedConfigVerb {
+    use decision::SharedConfigVerb as Part;
+
+    match verb {
+        Part::View => EnvironmentSharedConfigVerb::View,
+        Part::Create => EnvironmentSharedConfigVerb::Create,
+        Part::Update => EnvironmentSharedConfigVerb::Update,
+        Part::Delete => EnvironmentSharedConfigVerb::Delete,
     }
 }
 

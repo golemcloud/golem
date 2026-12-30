@@ -246,6 +246,10 @@ classes! {
     Protocol("protocol") => ProtocolVerb {
         Publish("publish"),
     },
+    /// Management of the public config values that an environment's agents and tools share.
+    SharedConfig("shared-config") => SharedConfigVerb {
+        View("view"), Create("create"), Update("update"), Delete("delete"),
+    },
 }
 
 impl Display for Class {

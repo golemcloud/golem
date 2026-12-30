@@ -291,9 +291,11 @@ impl ResourcePattern {
             Class::Network => NetworkResourcePattern::parse_resource(text)
                 .map(Self::Network)
                 .map_err(|_| invalid()),
-            Class::Secret | Class::PrincipalSecret => SecretResourcePattern::parse_resource(text)
-                .map(Self::Secret)
-                .map_err(|_| invalid()),
+            Class::Secret | Class::PrincipalSecret | Class::SharedConfig => {
+                SecretResourcePattern::parse_resource(text)
+                    .map(Self::Secret)
+                    .map_err(|_| invalid())
+            }
             Class::Tool => ToolResourcePattern::parse_resource(text)
                 .map(Self::Tool)
                 .map_err(|_| invalid()),

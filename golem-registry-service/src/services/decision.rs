@@ -148,7 +148,7 @@ mod tests {
     use super::{account_target, application_target, environment_target};
     use crate::services::{
         account, agent_secret, application, card, deployment, domain_registration, environment,
-        reports, token,
+        reports, shared_config, token,
     };
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent_secret::CanonicalAgentSecretPath;
@@ -160,13 +160,15 @@ mod tests {
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::card::{
         AccountTokenResourcePattern, AccountTokenVerb, AccountVerb, ApplicationVerb, CardId,
-        CardVerb, EnvironmentAgentSecretVerb, EnvironmentDomainRegistrationVerb, EnvironmentVerb,
-        PermissionTarget, SystemVerb, check_belongs_to_part,
+        CardVerb, EnvironmentAgentSecretVerb, EnvironmentDomainRegistrationVerb,
+        EnvironmentSharedConfigVerb, EnvironmentVerb, PermissionTarget, SystemVerb,
+        check_belongs_to_part,
     };
     use golem_common::model::domain_registration::Domain;
     use golem_common::model::environment::{
         Environment, EnvironmentId, EnvironmentName, EnvironmentRevision,
     };
+    use golem_common::model::shared_config::SharedConfigPath;
     use test_r::test;
 
     fn test_environment() -> Environment {
@@ -392,6 +394,34 @@ mod tests {
                     environment_of(),
                 ),
                 agent_secret::agent_secret_check(owner.clone(), &key, verb),
+            ));
+        }
+
+        // The shared config service decides the operation of each verb in the same way.
+        let path = SharedConfigPath(vec!["limits".to_string(), "maxRetries".to_string()]);
+        for (site, verb) in [
+            ("view a shared config", EnvironmentSharedConfigVerb::View),
+            (
+                "create a shared config",
+                EnvironmentSharedConfigVerb::Create,
+            ),
+            (
+                "update a shared config",
+                EnvironmentSharedConfigVerb::Update,
+            ),
+            (
+                "delete a shared config",
+                EnvironmentSharedConfigVerb::Delete,
+            ),
+        ] {
+            pairs.push((
+                site,
+                single(
+                    shared_config::shared_config_operation(verb),
+                    Resource::Path(path.0.join("/")),
+                    environment_of(),
+                ),
+                shared_config::shared_config_check(owner.clone(), &path, verb),
             ));
         }
         pairs

@@ -42,6 +42,7 @@ pub mod repl;
 pub mod resource_definition;
 pub mod retry_policy;
 pub mod secret;
+pub mod shared_config;
 pub mod template_render;
 pub mod text_format;
 pub mod timeline;

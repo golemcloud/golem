@@ -35,7 +35,7 @@ pub enum Resource {
     Method(String),
     /// A tool command.
     Command(String),
-    /// A path: a file or directory, or a secret path.
+    /// A path: a file or directory, a secret path or a shared config path.
     Path(String),
     /// The destination of an outgoing connection.
     Destination(Destination),

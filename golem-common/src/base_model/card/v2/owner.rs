@@ -304,6 +304,7 @@ impl OwnerPattern {
                 account || environment
             }
             Class::Secret
+            | Class::SharedConfig
             | Class::Quota
             | Class::Kv
             | Class::Blob

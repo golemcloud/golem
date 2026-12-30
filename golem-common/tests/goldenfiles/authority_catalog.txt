@@ -30,6 +30,7 @@ component: view create update delete
 package: publish read de-publish restore deprecate attach-card
 domain: publish
 protocol: publish
+shared-config: view create update delete
 
 # Operations, in encoding order. A part is `class : verb [resource] @ targets`, with the allowed owner kinds in parentheses. After the parts, `linked by` names what the parts must have in common, and `rows` names the operation that decides each row of a listing.
 create-agent: agent : create [none] @ agent
@@ -150,3 +151,7 @@ view-tool: tool : view [none] @ tool
 view-hosted-tool: agent : view [none] @ agent ; tool : view [none] @ tool ; linked by same-environment(0, 1)
 read-agent-output: invocation : read [none] @ agent
 limit-agent-type: agent : limit [none] @ agent-type
+view-shared-config: shared-config : view [path] @ environment
+create-shared-config: shared-config : create [path] @ environment
+update-shared-config: shared-config : update [path] @ environment
+delete-shared-config: shared-config : delete [path] @ environment

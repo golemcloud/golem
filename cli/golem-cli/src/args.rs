@@ -19,6 +19,7 @@ use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent_secret::{
     AgentSecretPath, SecretDestination, SecretDestinationParseError,
 };
+use golem_common::model::shared_config::SharedConfigPath;
 use golem_common::model::split_config_path;
 use jiff::Timestamp;
 
@@ -50,6 +51,10 @@ pub fn parse_agent_config(s: &str) -> anyhow::Result<AgentConfigEntryDto> {
 
 pub fn parse_secret_path(input: &str) -> anyhow::Result<AgentSecretPath> {
     Ok(AgentSecretPath(parse_path(input, false)?))
+}
+
+pub fn parse_shared_config_path(input: &str) -> anyhow::Result<SharedConfigPath> {
+    Ok(SharedConfigPath(parse_path(input, false)?))
 }
 
 pub fn parse_secret_destination(input: &str) -> Result<String, SecretDestinationParseError> {

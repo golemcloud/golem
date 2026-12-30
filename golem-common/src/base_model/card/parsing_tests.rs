@@ -157,6 +157,12 @@ fn environment_agent_secret_key(
     EnvironmentAgentSecretResourcePattern::Key(EnvironmentAgentSecretKeyPathPattern { segments })
 }
 
+fn environment_shared_config_key(
+    segments: Vec<EnvironmentSharedConfigKeySegmentPattern>,
+) -> EnvironmentSharedConfigResourcePattern {
+    EnvironmentSharedConfigResourcePattern::Key(EnvironmentSharedConfigKeyPathPattern { segments })
+}
+
 fn fixed_uuid() -> uuid::Uuid {
     uuid::Uuid::from_u128(0x550e8400e29b41d4a716446655440000)
 }
@@ -881,6 +887,21 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
                 resource: environment_agent_secret_key(vec![
                     EnvironmentAgentSecretKeySegmentPattern::Literal("cart".to_string()),
                     EnvironmentAgentSecretKeySegmentPattern::Star,
+                ]),
+            }),
+        ),
+        (
+            "environment_shared_config",
+            "environment.shared-config(acme/shop/prod) @ acme/shop/prod : update : cart.*",
+            PermissionPattern::EnvironmentSharedConfig(ClassPermissionPattern::<
+                EnvironmentSharedConfigClass,
+            > {
+                verb: Some(EnvironmentSharedConfigVerb::Update),
+                owner: environment_owner("acme", "shop", "prod"),
+                recipient: environment_recipient("acme", "shop", "prod"),
+                resource: environment_shared_config_key(vec![
+                    EnvironmentSharedConfigKeySegmentPattern::Literal("cart".to_string()),
+                    EnvironmentSharedConfigKeySegmentPattern::Star,
                 ]),
             }),
         ),
