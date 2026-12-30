@@ -1707,6 +1707,7 @@ async fn read_after_invocation(
         .input(input)?
         .build()?;
     start.auth_ctx = Some(AuthCtx::System.into());
+    start.attempt_id = Some(Uuid::new_v4().into());
     let created = create_session(
         executor,
         CreateStreamSessionRequest {
