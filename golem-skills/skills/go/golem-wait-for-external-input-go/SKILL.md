@@ -160,7 +160,7 @@ event := golem.PromiseByID[Event](ctx.State.pending).MustAwait()
 
 - The promise payload is typed as `T` via JSON. Use `golem.Promise[[]byte]` as an escape hatch to carry raw, non-JSON bytes through unchanged.
 - Only the **creating** actor may `Await` a promise; awaiting from a different actor traps.
-- Persist `p.ID()` in the actor's state if the promise is created in one invocation and awaited in another — a single actor processes invocations sequentially, so `Request` returns before `Await` runs.
+- Persist `p.ID()` in the actor's state if the promise is created in one invocation and awaited in another. Actors admit concurrent invocations by default, so ensure the promise exists before starting the invocation that awaits it.
 - `Await` returns an error only for a payload that does not decode as `T`; the wait itself is durable and is not retried by the caller.
 - `CompletePromise` returns `false` if the promise was already completed; treat it as the idempotency signal, not a failure.
 

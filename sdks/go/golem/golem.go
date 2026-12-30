@@ -178,6 +178,9 @@ type Spec struct {
 	PromptHint string
 	// Mode defaults to Durable.
 	Mode Mode
+	// Serial admits one invocation at a time. The default allows invocations to
+	// overlap while they wait. Protect shared state across waits with sync.Mutex.
+	Serial bool
 	// HTTP, when set, mounts the agent's methods under an HTTP path prefix so the
 	// platform can route requests to them. The prefix binds the Id fields; see
 	// [Mount] and attach per-method routes with [HTTP].
