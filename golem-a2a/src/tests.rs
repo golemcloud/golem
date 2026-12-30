@@ -328,40 +328,36 @@ fn timestamps_are_utc_and_null_lists_are_empty() {
     assert!(wire::from_value::<SendMessageRequest>(json!({})).is_err());
 }
 
+/// For each A2A error, the JSON-RPC code, the HTTP status and the gRPC status of §5.4, and
+/// the `ErrorInfo` reason of §10.6 and §11.6.
+fn error_mappings() -> Vec<(i32, u16, String, String)> {
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../tests/fixtures/spec-v1.0.1-error-mappings.json"
+    ))
+    .unwrap();
+    let mappings: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row["jsonrpcCode"].as_i64().unwrap() as i32,
+                row["httpStatus"].as_u64().unwrap() as u16,
+                row["grpcStatus"].as_str().unwrap().to_string(),
+                row["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        mappings.iter().map(|(code, ..)| *code).collect::<Vec<_>>(),
+        (-32009..=-32001).rev().collect::<Vec<_>>(),
+        "the fixture has every A2A error of §5.4, in code order"
+    );
+    mappings
+}
+
 #[test]
 fn binding_error_mappings_follow_specification_5_4() {
-    // Literal expected values from §5.4, not upstream's lookup functions.
-    for (code, status, grpc, reason) in [
-        (-32001, 404, "NOT_FOUND", "TASK_NOT_FOUND"),
-        (-32002, 400, "FAILED_PRECONDITION", "TASK_NOT_CANCELABLE"),
-        (
-            -32003,
-            400,
-            "FAILED_PRECONDITION",
-            "PUSH_NOTIFICATION_NOT_SUPPORTED",
-        ),
-        (-32004, 400, "FAILED_PRECONDITION", "UNSUPPORTED_OPERATION"),
-        (
-            -32005,
-            400,
-            "INVALID_ARGUMENT",
-            "CONTENT_TYPE_NOT_SUPPORTED",
-        ),
-        (-32006, 500, "INTERNAL", "INVALID_AGENT_RESPONSE"),
-        (
-            -32007,
-            400,
-            "FAILED_PRECONDITION",
-            "EXTENDED_AGENT_CARD_NOT_CONFIGURED",
-        ),
-        (
-            -32008,
-            400,
-            "FAILED_PRECONDITION",
-            "EXTENSION_SUPPORT_REQUIRED",
-        ),
-        (-32009, 400, "FAILED_PRECONDITION", "VERSION_NOT_SUPPORTED"),
-    ] {
+    // The expected values come from the §5.4 fixture, not from upstream's lookup functions.
+    for (code, status, grpc, reason) in error_mappings() {
         let error = A2AError::new(code, "distinct message");
         let rpc = error.to_jsonrpc_error();
         assert_eq!(rpc.code, code);

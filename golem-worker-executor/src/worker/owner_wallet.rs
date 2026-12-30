@@ -238,6 +238,16 @@ impl Drop for ReplayProjectionCompletion {
 }
 
 impl WalletSnapshot {
+    /// The cards that expired and are not yet removed.
+    pub(crate) fn expired_cards(&self) -> Vec<CardId> {
+        let now = jiff::Timestamp::now();
+        self.cards
+            .iter()
+            .filter(|(_, card)| card.expires_at().is_some_and(|at| at <= now))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Store delivery changes membership independently of the physical version already observed.
     pub(crate) fn apply_delivered_membership(
         &mut self,
@@ -1480,17 +1490,7 @@ impl OwnerWallet {
                 .append_and_commit_wallet(worker.clone(), prepared)
                 .await?;
         }
-        let expired = self
-            .snapshot()
-            .cards
-            .iter()
-            .filter_map(|(id, card)| {
-                card.expires_at()
-                    .filter(|at| *at <= jiff::Timestamp::now())
-                    .map(|_| *id)
-            })
-            .collect::<Vec<_>>();
-        for id in expired {
+        for id in self.snapshot().expired_cards() {
             self.commit(
                 worker,
                 boundary.clone(),

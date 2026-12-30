@@ -413,6 +413,18 @@ describe('internal extended tool model', () => {
     expect(nested.value).toContain('already-exists [usage-error; exit: 2; payload]');
     expect(nested.value).toContain('read-only: false');
     expect(nested.value).toContain('idempotent: true');
+    expect(nested.value).not.toContain('cache-ttl');
+
+    const cached = renderHelp(
+      toolDefinition('cached')
+        .annotations({ readOnly: { cache: { ttlNanos: 30_000_000_000n } } })
+        .body((body) => body.returns(z.string())),
+    );
+    expect(cached).toMatchObject({
+      tag: 'ok',
+      value: expect.stringContaining('read-only: true'),
+    });
+    expect(cached).toMatchObject({ value: expect.stringContaining('cache-ttl: 30000000000ns') });
 
     expect(getExtendedToolDefinition(definition)).toBe(getExtendedToolDefinition(definition));
     expect(getExtendedToolDefinition(definition).projectHelp(['r', 'a'])?.commandPath).toEqual([

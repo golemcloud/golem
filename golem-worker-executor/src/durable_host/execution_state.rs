@@ -501,6 +501,9 @@ pub struct InvocationExecutionState {
     pub invocation_context: InvocationContext,
     /// The span that host calls of the invocation open their spans under.
     pub current_span_id: SpanId,
+    /// Whether the invocation is a client's call of a read-only tool command. The end of such an
+    /// invocation keeps the stored tool results.
+    pub reads_with_tool: bool,
     /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
     /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
     /// so the batch's host calls skip the agent's permission checks. Set only while the
@@ -731,6 +734,7 @@ impl Default for InvocationExecutionState {
             call: CallIdentity::default(),
             invocation_context,
             current_span_id,
+            reads_with_tool: false,
             operator_authorized: false,
             processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
@@ -767,6 +771,8 @@ pub struct Invocations {
     entries: HashMap<InvocationKey, InvocationExecutionState>,
     /// The records of the closed invocations whose work can still run.
     closed: HashMap<InvocationKey, InvocationExecutionState>,
+    /// The closed invocations that left work which can change what tools read.
+    late_writers: HashSet<InvocationKey>,
     /// The authority of the work of every closed invocation: the agent's own. The scope cards of
     /// an invocation end with it, so no scope card is ever installed here, and one authority
     /// serves all closed invocations.
@@ -782,6 +788,7 @@ impl Default for Invocations {
             loop_key: InvocationKey::AgentLevel,
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
             closed: HashMap::new(),
+            late_writers: HashSet::new(),
             closed_authority: InvocationAuthority::default(),
             resource_spans: HashMap::new(),
         }
@@ -856,6 +863,7 @@ impl Invocations {
             entry.authorize_by_operator(false);
             entry.call.strictness = InvocationStrictness::Normal;
             entry.call.read_only_method_name = None;
+            entry.reads_with_tool = false;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -1109,9 +1117,24 @@ impl Invocations {
     }
 
     /// Forgets the records of the closed invocations that `keep` does not keep: those whose work
-    /// all ended, so that nothing can read them anymore.
-    pub fn retain_closed(&mut self, keep: impl Fn(InvocationKey) -> bool) {
+    /// all ended, so that nothing can read them anymore. Returns whether one of them was marked by
+    /// [`Self::mark_late_writer`].
+    pub fn retain_closed(&mut self, keep: impl Fn(InvocationKey) -> bool) -> bool {
         self.closed.retain(|key, _| keep(*key));
+        let late_writers = self.late_writers.len();
+        self.late_writers
+            .retain(|key| self.closed.contains_key(key));
+        self.late_writers.len() < late_writers
+    }
+
+    /// Marks the closed invocation `key`, whose work can still run, unless the invocation is
+    /// read-only or a client's call of a read-only tool command.
+    pub fn mark_late_writer(&mut self, key: InvocationKey) {
+        if self.closed.get(&key).is_some_and(|closed| {
+            closed.call.strictness != InvocationStrictness::ReadOnly && !closed.reads_with_tool
+        }) {
+            self.late_writers.insert(key);
+        }
     }
 
     /// The entry of the invocation the loop runs, or the agent-level entry once it closed.
@@ -1686,6 +1709,7 @@ mod tests {
         let entry = invocations.loop_entry_mut();
         entry.call.strictness = InvocationStrictness::ReadOnly;
         entry.call.read_only_method_name = Some("total".to_string());
+        entry.reads_with_tool = true;
         invocations.close(read_only);
 
         // Reopening the closed invocation keeps its strictness.
@@ -1700,6 +1724,7 @@ mod tests {
         let entry = invocations.get(None);
         assert_eq!(entry.call.strictness, InvocationStrictness::Normal);
         assert_eq!(entry.call.read_only_method_name, None);
+        assert!(!entry.reads_with_tool);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
@@ -1804,6 +1829,30 @@ mod tests {
 
         invocations.retain_closed(|key| key != reader);
         assert!(invocations.closed(reader).is_none());
+    }
+
+    #[test]
+    fn the_end_of_late_work_is_reported_once_and_only_if_its_invocation_could_write() {
+        let mut invocations = Invocations::default();
+        let mut leave_work = |setup: fn(&mut InvocationExecutionState)| {
+            let key = invocation();
+            invocations.begin(key);
+            setup(invocations.loop_entry_mut());
+            invocations.close(key);
+            invocations.mark_late_writer(key);
+            [
+                invocations.retain_closed(|_| true),
+                invocations.retain_closed(|_| false),
+                invocations.retain_closed(|_| false),
+            ]
+        };
+
+        assert_eq!(leave_work(|_| {}), [false, true, false]);
+        assert_eq!(
+            leave_work(|entry| entry.call.strictness = InvocationStrictness::ReadOnly),
+            [false; 3]
+        );
+        assert_eq!(leave_work(|entry| entry.reads_with_tool = true), [false; 3]);
     }
 
     #[test]

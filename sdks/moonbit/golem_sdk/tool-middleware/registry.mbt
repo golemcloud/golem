@@ -17,6 +17,8 @@ pub(all) struct ToolMiddleware {
   aliases : Array[String]
   doc : @toolCommon.Doc
   scope : ToolMiddlewareScope
+  /// Whether a reused tool result may skip this middleware.
+  skip_on_cache_hit : Bool
   parameter_schema : @model.SchemaGraph
 }
 
@@ -56,6 +58,7 @@ fn ToolMiddleware::to_wit(self : ToolMiddleware) -> @toolCommon.ToolMiddleware {
         })
       Universal => @toolCommon.ToolMiddlewareScope::Universal
     },
+    skip_on_cache_hit: self.skip_on_cache_hit,
     parameter_schema: try! @model.schema_graph_to_wit(self.parameter_schema),
   }
 }

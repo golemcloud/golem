@@ -94,21 +94,30 @@ object JsDoc {
 
 @js.native
 sealed trait JsCommandAnnotations extends js.Object {
-  def readOnly: Boolean    = js.native
-  def destructive: Boolean = js.native
-  def idempotent: Boolean  = js.native
-  def openWorld: Boolean   = js.native
+  def readOnly: Boolean                    = js.native
+  def destructive: Boolean                 = js.native
+  def idempotent: Boolean                  = js.native
+  def openWorld: Boolean                   = js.native
+  def cacheTtlNanos: js.UndefOr[js.BigInt] = js.native
 }
 object JsCommandAnnotations {
-  def apply(readOnly: Boolean, destructive: Boolean, idempotent: Boolean, openWorld: Boolean): JsCommandAnnotations =
-    js.Dynamic
+  def apply(
+    readOnly: Boolean,
+    destructive: Boolean,
+    idempotent: Boolean,
+    openWorld: Boolean,
+    cacheTtlNanos: js.UndefOr[js.BigInt]
+  ): JsCommandAnnotations = {
+    val o = js.Dynamic
       .literal(
         "readOnly"    -> readOnly,
         "destructive" -> destructive,
         "idempotent"  -> idempotent,
         "openWorld"   -> openWorld
       )
-      .asInstanceOf[JsCommandAnnotations]
+    cacheTtlNanos.foreach(v => o.updateDynamic("cacheTtlNanos")(v))
+    o.asInstanceOf[JsCommandAnnotations]
+  }
 }
 
 // === Option shapes ===
@@ -708,6 +717,7 @@ sealed trait JsToolMiddleware extends js.Object {
   def aliases: js.Array[String]                           = js.native
   def doc: JsDoc                                          = js.native
   def scope: JsToolMiddlewareScope                        = js.native
+  def skipOnCacheHit: Boolean                             = js.native
   def parameterSchema: golem.host.js.schema.JsSchemaGraph = js.native
 }
 object JsToolMiddleware {
@@ -717,6 +727,7 @@ object JsToolMiddleware {
     aliases: js.Array[String],
     doc: JsDoc,
     scope: JsToolMiddlewareScope,
+    skipOnCacheHit: Boolean,
     parameterSchema: golem.host.js.schema.JsSchemaGraph
   ): JsToolMiddleware =
     js.Dynamic
@@ -726,6 +737,7 @@ object JsToolMiddleware {
         "aliases"         -> aliases,
         "doc"             -> doc,
         "scope"           -> scope,
+        "skipOnCacheHit"  -> skipOnCacheHit,
         "parameterSchema" -> parameterSchema
       )
       .asInstanceOf[JsToolMiddleware]
