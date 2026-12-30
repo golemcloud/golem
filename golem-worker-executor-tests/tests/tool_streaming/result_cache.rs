@@ -525,6 +525,38 @@ async fn nested_calls_reuse_only_successful_results_of_commands_that_declare_a_t
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
+async fn a_write_to_the_private_directory_of_a_tool_keeps_tool_results(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = CacheFixture::start(deps, last_unique_id, provider, caller, &[]).await?;
+
+    let results = fixture
+        .run([
+            "read:note",
+            "write-as-reader:tmp/cache-probe/file",
+            "write-as-reader:tmp/cache-probe/file",
+            "read:note",
+        ])
+        .await?;
+
+    assert_eq!(
+        results[2], results[1],
+        "a call that writes only to its private directory has a reusable result"
+    );
+    assert_eq!(
+        results[3], results[0],
+        "the files of the agent did not change"
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
 async fn a_call_from_a_tool_body_has_its_own_cached_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
