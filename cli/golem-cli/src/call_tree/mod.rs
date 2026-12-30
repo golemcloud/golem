@@ -706,6 +706,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // after the invocation settled. Past the end, it adds only the calls on the path, so that
         // the tree is the tree of the root plus the path.
         let mut ended = false;
+        // The range read reached `last_index`. When the walk also read every entry that it
+        // needed, it read every `End` that the caller recorded.
+        let mut reached_end = false;
         let state = 'read: loop {
             let Ok(page) = self
                 .range_reads
@@ -1022,6 +1025,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 None => scan.limit,
             };
             let remaining = granted.after(&scan);
+            reached_end = page.next.is_none() && !scan.exhausted;
             match page.next {
                 None if scan.exhausted || awaits_settlement || ended => {
                     break 'read CallTreeNodeState::Partial;
@@ -1036,16 +1040,23 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
             }
         };
-        // The caller can lose the `End` of the call to the tool invocation of the path. The walk
-        // then places it at the first call of its command whose `End` it did not read.
-        let first = tool_calls.iter().find_map(|(start, call)| {
-            path.tool_step(
-                agent_id,
-                invocation_id,
-                call.node.operation.as_deref().unwrap_or_default(),
-            )
-            .map(|step| (*start, step))
-        });
+        // The caller can lose the `End` of the call to the tool invocation of the path. When the
+        // walk read every entry that it needed up to the last entry, it places the tool
+        // invocation at the first call of its command whose `End` it did not read. A read that
+        // stopped earlier, or that could not read an entry, can have missed the `End` that names
+        // it, so the walk does not place it, and starts again below the parent.
+        let first = (reached_end && !unread)
+            .then(|| {
+                tool_calls.iter().find_map(|(start, call)| {
+                    path.tool_step(
+                        agent_id,
+                        invocation_id,
+                        call.node.operation.as_deref().unwrap_or_default(),
+                    )
+                    .map(|step| (*start, step))
+                })
+            })
+            .flatten();
         if let Some((start, step)) = first {
             let call = tool_calls.remove(&start).expect("the walk found the call");
             place_tool_call(slots, &mut anchors, &mut held, path, step, call);

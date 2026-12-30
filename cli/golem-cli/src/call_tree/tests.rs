@@ -4014,3 +4014,78 @@ async fn from_root_reads_an_omitted_end_and_skips_a_denied_call_of_the_tool_comm
         }
     }
 }
+
+#[test]
+async fn from_root_does_not_guess_the_call_of_a_tool_on_the_path_from_a_partial_read() {
+    // IA on A schedules the command `run` of the tool `deploy`, which starts X, and then triggers
+    // the same command, which starts the traced Y. A records the `End` of both calls. The first
+    // range read of A charges the 2 entries before its `Start`, so an allowance of 6 reaches the
+    // `End` of the trigger, and an allowance of 3 stops after the `Start` of the schedule. With
+    // `large`, both `End` entries are over the entry limit, so a read of every entry reads
+    // neither of them.
+    for (allowance, large) in [(6, false), (3, false), (1000, true)] {
+        let case = format!("allowance: {allowance}, large: {large}");
+        let a = agent(1);
+        let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+        let x = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x77)));
+        let y = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x78)));
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let schedule = a_oplog.tool_call(Owner::Anchor(started), true, "deploy", &["run"]);
+        let schedule_end = a_oplog.tool_call_end(schedule, &x);
+        let trigger = a_oplog.tool_call(Owner::Anchor(started), false, "deploy", &["run"]);
+        let trigger_end = a_oplog.tool_call_end(trigger, &y);
+        if large {
+            a_oplog.omitted = HashMap::from([
+                (schedule_end, ENTRY_LIMIT + 1),
+                (trigger_end, ENTRY_LIMIT + 1),
+            ]);
+        }
+        a_oplog.settled(ia.uuid());
+        for id in [&x, &y] {
+            a_oplog.started_tool_by(
+                id.uuid(),
+                "deploy",
+                &["run"],
+                Some(ParentInvocation::Invocation(ia.clone())),
+            );
+            a_oplog.settled(id.uuid());
+        }
+        let mut server = FakeServer::new([(a, a_oplog)]);
+        server.scan_entries = allowance;
+        server.max_entry_bytes = ENTRY_LIMIT;
+
+        let tree = server.trace_from_root(&y, 10).await;
+
+        if allowance == 6 {
+            assert_eq!(tree.stopped_at, None, "{case}");
+            let calls: Vec<_> = tree
+                .root
+                .children
+                .iter()
+                .map(|child| (child.call, child.invocation_id.clone(), child.traced))
+                .collect();
+            assert_eq!(
+                calls,
+                vec![
+                    (Some(CallTreeCall::Schedule), Some(x.to_string()), false),
+                    (Some(CallTreeCall::Trigger), Some(y.to_string()), true),
+                ],
+                "{case}"
+            );
+        } else {
+            // The walk did not read the `End` that names Y, so the walk down starts again at Y,
+            // and names IA where it stopped.
+            assert_eq!(
+                tree.stopped_at,
+                Some(CallTreeStop {
+                    agent_id: Some(a),
+                    invocation_id: Some(ia.to_string()),
+                    reason: CallTreeStopReason::Partial,
+                }),
+                "{case}"
+            );
+            assert_eq!(ids(&tree.root), vec![(Some(y.to_string()), true)], "{case}");
+        }
+    }
+}
