@@ -84,9 +84,10 @@ Do not apply REST option/result status or text/binary response lowering to slots
   omitted for empty batches. Control events contain streamNextOffset (string)
   and upToDate (boolean), plus streamClosed: true when closed and up-to-date,
   otherwise streamCursor (string). At the EOF of a cancelled stream, the control
-  event also has streamCancelled: true. A slot DELETE ends an open SSE response
-  without a final control event; the reconnect returns 410. Base64 encoding
-  applies only to data events.
+  event also has streamCancelled: true. When a slot DELETE ends an open SSE
+  response, the response can end with that cancellation control event or close
+  without a final event; a reconnect to the tombstoned slot returns 410. Base64
+  encoding applies only to data events.
 - Manifest stream entries contain name, contentType, nextOffset, closed,
   cancelled and deleted. A closed or deleted stream slot also has terminal:
   finished, failed with its stream-error, or consumer-cancelled. A value slot,

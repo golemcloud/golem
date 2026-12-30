@@ -3307,9 +3307,10 @@ validation and recorded-result precedence. Explicit creation remains a separate 
 A proven lowering rejection before guest entry commits the keyed rejection and settles that
 invocation without tearing down a healthy durable runtime. A failed or fenced rejection commit,
 guest-entered failure, interruption or infrastructure error keeps its recovery path. Lazy HTTP
-appends validate producer headers, body limits, content type, JSON syntax, item count and values
-against the deployed element schema before creating a missing session. After readiness, the retained
-body is also converted against the session's element schema before append.
+appends validate producer headers, body limits, content type, JSON syntax and item count before
+creating a missing session, and values against the deployed element schema once no read finds the
+session. After readiness, the retained body is converted against the session's element schema before
+append, which is the only value check of an append to an existing session.
 
 Read-only cache observations are a resident exception, not durable admission for each follower.
 Establish hits and joins under the existing lifecycle boundary after rechecking the captured

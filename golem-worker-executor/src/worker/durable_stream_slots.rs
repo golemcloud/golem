@@ -152,17 +152,23 @@ pub struct ReadStreamSlotResult {
 pub struct ExportStreamControlRequest {
     pub session: String,
     pub route_scope: String,
-    pub slot: Option<String>,
+    /// The slot to tombstone. Without one, the control cancels the session.
+    pub slot: Option<ExportSlotDelete>,
     pub expected_method: String,
     /// The caller of the route request, recorded as the requester of a cancel that withdraws
     /// the session's queued invocation.
     pub requester: Caller,
-    /// The invocation that the caller's access decision named. A control changes nothing when
-    /// the session names another invocation.
-    pub decided_invocation: Option<InvocationId>,
-    /// Whether the caller's access decision took the slot for an input. A control changes nothing
-    /// when the invocation's pinned schema gives the slot the other direction.
-    pub decided_writable: Option<bool>,
+}
+
+/// The delete of one export slot, with what the caller's access decision named.
+pub struct ExportSlotDelete {
+    pub name: String,
+    /// The invocation that the decision named. The delete changes nothing when the session names
+    /// another invocation.
+    pub decided_invocation: InvocationId,
+    /// Whether the decision took the slot for an input. The delete changes nothing when the
+    /// invocation's pinned schema gives the slot the other direction.
+    pub decided_writable: bool,
 }
 
 /// Stable outcome of an export stream control operation.
@@ -1742,8 +1748,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<ExportStreamControlResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
-        if request.decided_invocation.is_some_and(|decided| {
-            decided
+        if request.slot.as_ref().is_some_and(|slot| {
+            slot.decided_invocation
                 != self.public_stream_session_key(
                     &request.route_scope,
                     &request.session,
@@ -1762,7 +1768,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             || request
                 .slot
                 .as_ref()
-                .is_some_and(|slot| slot.is_empty() || slot.starts_with("__ds"))
+                .is_some_and(|slot| slot.name.is_empty() || slot.name.starts_with("__ds"))
         {
             return Err(WorkerExecutorError::invalid_request(
                 "invalid export stream control target",
@@ -1844,7 +1850,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .with_rpc(self.rpc())
         .with_consumer_journal(self.durable_stream_consumer_journal())
         .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
-        if let Some(name) = request.slot {
+        if let Some(delete) = request.slot {
             let worker = self.clone();
             let session_key = streams.session_key.clone();
             producer
@@ -1866,7 +1872,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     let Some(slot) = worker
                         .resolve_stream_slot_by_key(
                             &session_key.idempotency_key,
-                            &name,
+                            &delete.name,
                             Some(&request.expected_method),
                         )
                         .await
@@ -1874,10 +1880,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     else {
                         return Ok::<_, SessionError>(ExportStreamControlResult::NotFound);
                     };
-                    if request
-                        .decided_writable
-                        .is_some_and(|writable| writable != slot.writable)
-                    {
+                    if delete.decided_writable != slot.writable {
                         return Ok(ExportStreamControlResult::NotFound);
                     }
                     let stream = match slot.source {

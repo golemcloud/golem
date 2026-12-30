@@ -9,9 +9,11 @@
 use async_trait::async_trait;
 
 use crate::Tracing;
+use golem_api_grpc::proto::golem::worker::v1::{WorkerExecutionError, worker_execution_error};
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamMapping, InvocationAccepted, StreamInvocationIdentity,
 };
+use golem_api_grpc::proto::golem::workerexecutor::v1::durable_stream_attachment_control_response::Result as ControlResult;
 use golem_api_grpc::proto::golem::workerexecutor::v1::fork_stream_slot_rejection::Reason;
 use golem_api_grpc::proto::golem::workerexecutor::v1::stream_session_expiry_policy::Kind as ExpiryKind;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -20,8 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ExternalStreamProducer, ForkStreamSlotRequest, ForkStreamSlotResponse, ForkStreamSlotSuccess,
     ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionExpiryPolicy,
     StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
-    append_to_stream_slot_response, create_stream_session_response,
-    durable_stream_attachment_control_response, fork_stream_slot_response,
+    append_to_stream_slot_response, create_stream_session_response, fork_stream_slot_response,
     read_stream_slot_response, stream_slot_item,
 };
 use golem_common::model::InterruptKind;
@@ -2452,8 +2453,9 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_and_direction_appl
     let created = create_session(&executor, slot.create(&executor, &component, None)?).await?;
     wait_session_ready(&executor, &slot).await?;
 
-    let delete = async |decided: Option<golem_schema::proto::golem::common::Uuid>,
-                        writable: bool| {
+    let control = async |name: Option<&str>,
+                         decided: Option<golem_schema::proto::golem::common::Uuid>,
+                         writable: Option<bool>| {
         let response = executor
             .client
             .clone()
@@ -2463,23 +2465,27 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_and_direction_appl
                 auth_ctx: Some(AuthCtx::System.into()),
                 export_control: Some(ExportStreamControl {
                     session: slot.session.clone(),
-                    slot: Some("input".into()),
+                    slot: name.map(Into::into),
                     expected_method: "echo".into(),
                     route_scope: ROUTE_SCOPE.into(),
                     caller: Some(executor.requester().into()),
                     invocation_key: decided,
-                    slot_writable: Some(writable),
+                    slot_writable: writable,
                 }),
                 ..Default::default()
             })
             .await?
             .into_inner();
-        let Some(durable_stream_attachment_control_response::Result::ExportResult(result)) =
-            response.result
-        else {
-            anyhow::bail!("{response:?}");
-        };
-        Ok(ExportStreamControlResult::try_from(result)?)
+        response
+            .result
+            .ok_or_else(|| anyhow::anyhow!("empty control response"))
+    };
+    let delete = async |decided: Option<golem_schema::proto::golem::common::Uuid>,
+                        writable: bool| {
+        match control(Some("input"), decided, Some(writable)).await? {
+            ControlResult::ExportResult(result) => Ok(ExportStreamControlResult::try_from(result)?),
+            other => anyhow::bail!("{other:?}"),
+        }
     };
     let tombstones = async || -> anyhow::Result<usize> {
         Ok(executor
@@ -2498,6 +2504,26 @@ async fn only_a_slot_delete_decided_on_the_session_invocation_and_direction_appl
         delete(created.invocation_key, false).await?,
         ExportStreamControlResult::NotFound
     );
+    // A slot delete that names only a part of its decision would skip a check, and a session
+    // control has no slot for one.
+    for (name, decided, writable) in [
+        (Some("input"), None, Some(true)),
+        (Some("input"), created.invocation_key, None),
+        (Some("input"), None, None),
+        (None, created.invocation_key, None),
+        (None, None, Some(true)),
+    ] {
+        let result = control(name, decided, writable).await?;
+        assert!(
+            matches!(
+                &result,
+                ControlResult::Failure(WorkerExecutionError {
+                    error: Some(worker_execution_error::Error::InvalidRequest(_)),
+                })
+            ),
+            "{name:?} {decided:?} {writable:?}: {result:?}"
+        );
+    }
     assert_eq!(tombstones().await?, 0);
     assert_eq!(
         delete(created.invocation_key, true).await?,

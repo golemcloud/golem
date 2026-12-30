@@ -22,7 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::schema::{SchemaGraph, SchemaType};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_schema::schema::render::from_untrusted_json_value;
-use golem_service_base::custom_api::CallAgentBehaviour;
+use golem_service_base::custom_api::{CallAgentBehaviour, DurableStreamSlot};
 use golem_service_base::model::auth::AuthCtx;
 use http::{HeaderName, HeaderValue, StatusCode};
 use prost::Message;
@@ -83,33 +83,7 @@ impl DurableStreamsHandler {
                 .prepare_append(request, declared_slot, None, allow)
                 .await?
             {
-                Ok(prepared) => {
-                    let field = behaviour
-                        .method_input
-                        .input_schema
-                        .fields()
-                        .iter()
-                        .find(|field| field.name == declared_slot.canonical_name)
-                        .ok_or_else(|| anyhow::anyhow!("compiled input stream field missing"))?;
-                    let mut graph = behaviour.method_input.graph.clone();
-                    let SchemaType::Stream {
-                        inner: Some(element),
-                        ..
-                    } = graph
-                        .resolve_ref(&field.schema)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                    else {
-                        return Err(anyhow::anyhow!(
-                            "compiled input stream element schema missing"
-                        )
-                        .into());
-                    };
-                    graph.root = (**element).clone();
-                    if let Err((path, detail)) = prepared.2.encode(&graph) {
-                        return Ok(problem(StatusCode::BAD_REQUEST, &path, &detail));
-                    }
-                    Some(prepared)
-                }
+                Ok(prepared) => Some(prepared),
                 Err(response) => return Ok(response),
             }
         } else {
@@ -132,6 +106,14 @@ impl DurableStreamsHandler {
                         return Ok(response(StatusCode::BAD_REQUEST));
                     }
                 } else {
+                    // Items that the deployed route refuses must not create a session. An append to
+                    // an existing session is checked only against that session's schema, below.
+                    if let Some((_, _, body)) = &prepared
+                        && let Err((path, detail)) =
+                            body.encode(&input_element_schema(behaviour, declared_slot)?)
+                    {
+                        return Ok(problem(StatusCode::BAD_REQUEST, &path, &detail));
+                    }
                     if !arguments_come_from_url(behaviour) {
                         let path = request
                             .underlying
@@ -235,7 +217,7 @@ impl DurableStreamsHandler {
     async fn prepare_append(
         &self,
         request: &mut RichRequest,
-        declared_slot: &golem_service_base::custom_api::DurableStreamSlot,
+        declared_slot: &DurableStreamSlot,
         metadata: Option<&golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
         allow: &str,
     ) -> Result<
@@ -306,6 +288,32 @@ impl DurableStreamsHandler {
         }
         Ok(Ok((producer, close, body)))
     }
+}
+
+/// The element schema that the deployed route gives an input slot.
+fn input_element_schema(
+    behaviour: &CallAgentBehaviour,
+    slot: &DurableStreamSlot,
+) -> anyhow::Result<SchemaGraph> {
+    let field = behaviour
+        .method_input
+        .input_schema
+        .fields()
+        .iter()
+        .find(|field| field.name == slot.canonical_name)
+        .ok_or_else(|| anyhow::anyhow!("compiled input stream field missing"))?;
+    let mut graph = behaviour.method_input.graph.clone();
+    let SchemaType::Stream {
+        inner: Some(element),
+        ..
+    } = graph
+        .resolve_ref(&field.schema)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    else {
+        anyhow::bail!("compiled input stream element schema missing");
+    };
+    graph.root = (**element).clone();
+    Ok(graph)
 }
 
 fn producer_headers(headers: &http::HeaderMap) -> Result<Option<ExternalStreamProducer>, String> {

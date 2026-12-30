@@ -1304,8 +1304,8 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                         expected_method: "retain_input".into(),
                         route_scope: route.into(),
                         caller: Some(executor.requester().into()),
-                        invocation_key: None,
-                        slot_writable: None,
+                        invocation_key: created.invocation_key,
+                        slot_writable: Some(true),
                     }),
                     ..Default::default()
                 })

@@ -949,10 +949,12 @@ message ExportStreamControl {
   // invocation records it as the requester of the cancel.
   golem.component.Caller caller = 5;
   // The invocation that the caller's access decision named. When the session names another
-  // invocation, the control changes nothing and answers NOT_FOUND.
+  // invocation, the control changes nothing and answers NOT_FOUND. Required with a slot, and
+  // refused without one.
   golem.common.UUID invocation_key = 6;
   // Whether the caller's access decision took the slot for an input. When the invocation's pinned
   // schema gives the slot the other direction, the control changes nothing and answers NOT_FOUND.
+  // Required with a slot, and refused without one.
   optional bool slot_writable = 7;
 }
 

@@ -2341,10 +2341,40 @@ async fn durable_stream_unknown_and_canonical_slot_names_are_not_probed() {
     }
 }
 
-#[test]
-async fn invalid_lazy_appends_do_not_create_sessions() {
+/// A handler whose writable route takes a JSON input stream with the given element schema.
+fn json_input_handler_and_harness(element: SchemaType) -> (RequestHandler, InvocationHarness) {
     use crate::custom_api::route_resolver::tests::test_resolver;
 
+    let harness = invocation_harness();
+    let mut routes = durable_stream_routes().routes;
+    for route in &mut routes {
+        if let RouteBehaviour::CallAgent(call) = &mut route.behavior {
+            call.method_input = compiled_input(InputSchema::parameters([
+                golem_common::schema::NamedField::user_supplied(
+                    "input",
+                    SchemaType::stream(Some(element.clone())),
+                ),
+            ]));
+            for slot in &mut call.durable_streams.as_mut().unwrap().slots {
+                if slot.public_name == "requests" {
+                    slot.content_type = "application/json".into();
+                    slot.representation = DurableStreamRepresentation::Json;
+                }
+            }
+        }
+    }
+    let handler = request_handler_with_worker(
+        test_resolver(routes),
+        Arc::new(InitialAgentFilesService::new(Arc::new(
+            golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
+        ))),
+        harness.worker_service.clone(),
+    );
+    (handler, harness)
+}
+
+#[test]
+async fn invalid_lazy_appends_do_not_create_sessions() {
     let cases = vec![
         (
             vec![("producer-id", "p")],
@@ -2419,32 +2449,8 @@ async fn invalid_lazy_appends_do_not_create_sessions() {
         ),
     ];
     for (headers, content_type, body, expected) in cases {
-        let harness = invocation_harness();
-        let mut routes = durable_stream_routes().routes;
-        for route in &mut routes {
-            if let RouteBehaviour::CallAgent(call) = &mut route.behavior {
-                call.method_input = compiled_input(InputSchema::parameters([
-                    golem_common::schema::NamedField::user_supplied(
-                        "input",
-                        SchemaType::stream(Some(SchemaType::u32())),
-                    ),
-                ]));
-                for slot in &mut call.durable_streams.as_mut().unwrap().slots {
-                    if slot.public_name == "requests" {
-                        slot.content_type = "application/json".into();
-                        slot.representation = DurableStreamRepresentation::Json;
-                    }
-                }
-            }
-        }
-        let handler = request_handler_with_worker(
-            test_resolver(routes),
-            Arc::new(InitialAgentFilesService::new(Arc::new(
-                golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
-            ))),
-            harness.worker_service.clone(),
-        );
-        harness.script_durable_stream_reads(vec![None]);
+        let (handler, harness) = json_input_handler_and_harness(SchemaType::u32());
+        harness.script_durable_stream_reads(vec![None, None]);
         let session =
             golem_common::model::invocation_session_public::new_durable_stream_session_id();
         let mut builder = Request::builder()
@@ -4217,6 +4223,76 @@ async fn an_append_that_finds_a_new_session_goes_to_it() {
         let sessions = harness.native_sessions.lock().unwrap();
         assert_eq!(sessions.appends.len(), appends);
         assert!(sessions.starts.is_empty());
+    }
+}
+
+/// A session keeps the element schema of the component revision that runs it, which can differ
+/// from the deployed route's. An append to a session is checked against the session's schema,
+/// whichever read finds the session. Only an append that would create the session is checked
+/// against the route's schema.
+#[test]
+async fn an_append_to_a_session_is_checked_against_the_schema_of_the_session() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ReadStreamSlotSuccess, TypedStreamSlotItems, append_to_stream_slot_request::Payload,
+    };
+    use prost::Message;
+
+    const ABOVE_U16: u32 = 65_536;
+    let ready = ReadStreamSlotSuccess {
+        element_schema: Some(SchemaGraph::anonymous(SchemaType::u32()).into()),
+        ..resolved_session(None)
+    };
+    let appended = Payload::Values(TypedStreamSlotItems {
+        values: vec![
+            golem_schema::proto::golem::schema::SchemaValue::try_from(
+                golem_common::schema::SchemaValue::U32(ABOVE_U16),
+            )
+            .unwrap()
+            .encode_to_vec(),
+        ],
+    });
+    for (found_by, reads, status, appends) in [
+        (
+            "the slot read",
+            vec![Some(ready.clone())],
+            StatusCode::NO_CONTENT,
+            vec![Some(appended.clone())],
+        ),
+        (
+            "the session read",
+            vec![None, Some(resolved_session(None)), Some(ready)],
+            StatusCode::NO_CONTENT,
+            vec![Some(appended)],
+        ),
+        ("no read", vec![None, None], StatusCode::BAD_REQUEST, vec![]),
+    ] {
+        let (handler, harness) = json_input_handler_and_harness(SchemaType::u16());
+        harness.script_durable_stream_reads(reads);
+        let session =
+            golem_common::model::invocation_session_public::new_durable_stream_session_id();
+        let response = handler
+            .handle_request(
+                durable_stream_request(
+                    http::Method::POST,
+                    &format!("/writable/invocations/{session}/streams/requests"),
+                )
+                .content_type("application/json")
+                .body(ABOVE_U16.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{found_by}");
+        let sessions = harness.native_sessions.lock().unwrap();
+        assert!(sessions.starts.is_empty(), "{found_by}");
+        assert_eq!(
+            sessions
+                .appends
+                .iter()
+                .map(|append| append.payload.clone())
+                .collect::<Vec<_>>(),
+            appends,
+            "{found_by}"
+        );
     }
 }
 

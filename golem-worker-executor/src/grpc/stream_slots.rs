@@ -282,13 +282,31 @@ impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest 
     type Error = WorkerExecutorError;
 
     fn try_from(request: proto::ExportStreamControl) -> Result<Self, Self::Error> {
+        let slot = match (request.slot, request.invocation_key, request.slot_writable) {
+            (None, None, None) => None,
+            (Some(name), Some(decided_invocation), Some(decided_writable)) => {
+                Some(worker::ExportSlotDelete {
+                    name,
+                    decided_invocation: InvocationId(decided_invocation.into()),
+                    decided_writable,
+                })
+            }
+            (Some(_), _, _) => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "a slot control must name the decided invocation and slot direction",
+                ));
+            }
+            (None, _, _) => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "a session control names no decided invocation or slot direction",
+                ));
+            }
+        };
         Ok(Self {
             requester: super::extract_caller(&request.caller)?,
-            decided_invocation: request.invocation_key.map(|key| InvocationId(key.into())),
-            decided_writable: request.slot_writable,
             session: request.session,
             route_scope: request.route_scope,
-            slot: request.slot,
+            slot,
             expected_method: request.expected_method,
         })
     }
