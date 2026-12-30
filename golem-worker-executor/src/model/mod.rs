@@ -1014,6 +1014,13 @@ impl InvocationContext {
         self.span_traces.get(span_id).cloned()
     }
 
+    /// The trace states of the trace in which the span started, without copying them.
+    pub fn span_trace_states(&self, span_id: &SpanId) -> Option<&[String]> {
+        self.span_traces
+            .get(span_id)
+            .map(|(_, trace_states)| trace_states.as_slice())
+    }
+
     /// Removes the span `span_id` and returns it. `None` when the context does not have it.
     pub fn finish_span(&mut self, span_id: &SpanId) -> Option<Arc<InvocationContextSpan>> {
         let span = self.spans.remove(span_id)?;

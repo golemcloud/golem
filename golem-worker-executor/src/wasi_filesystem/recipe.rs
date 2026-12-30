@@ -27,7 +27,9 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
+use crate::durable_host::runtime_image::recipes::{
+    CaptureScope, Copies, Recipe, Recorded, declined, decode, delete,
+};
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
 };
@@ -246,6 +248,28 @@ const DESCRIPTOR_TYPES: [DescriptorType; 8] = [
     DescriptorType::Socket,
 ];
 
+/// The entries and the bytes of the entry names that a directory entry stream still holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectoryEntryStreamSize {
+    entries: usize,
+    names: usize,
+}
+
+impl DirectoryEntryStreamSize {
+    pub(crate) fn of(entries: &[DirectoryEntry]) -> Self {
+        Self {
+            entries: entries.len(),
+            names: entries.iter().map(|entry| entry.name.len()).sum(),
+        }
+    }
+
+    /// Counts that the stream gave `entry` away.
+    pub(crate) fn take(&mut self, entry: &DirectoryEntry) {
+        self.entries = self.entries.saturating_sub(1);
+        self.names = self.names.saturating_sub(entry.name.len());
+    }
+}
+
 struct DirectoryEntryStreamRecipe;
 
 impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
@@ -255,6 +279,22 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<DirectoryEntryStream>()
+    }
+
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let size = ctx.directory_entry_streams().get(&rep).ok_or_else(|| {
+            Decline("the executor does not know what the directory entry stream holds".to_string())
+        })?;
+        (Copies::bytes(size.names)
+            + Copies::slots::<DirectoryEntryRecord>(size.entries)
+            // The list of the entries that the record takes and gives back.
+            + Copies::slots::<<ReaddirIterator as IntoIterator>::Item>(size.entries))
+        .bound()
     }
 
     fn record<'a>(
@@ -310,14 +350,20 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            ctx.table()
+            let size = DirectoryEntryStreamSize::of(&entries);
+            let rep = ctx
+                .table()
                 .push(ReaddirIterator::new(entries.into_iter().map(Ok)))
-                .map(|stream| stream.rep())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?
+                .rep();
+            ctx.directory_entry_streams().insert(rep, size);
+            Ok(rep)
         })
     }
 
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
-        delete::<Ctx, ReaddirIterator>(ctx, rep).map(drop)
+        delete::<Ctx, ReaddirIterator>(ctx, rep)?;
+        ctx.directory_entry_streams().remove(&rep);
+        Ok(())
     }
 }

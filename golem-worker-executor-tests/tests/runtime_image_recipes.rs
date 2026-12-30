@@ -81,6 +81,19 @@ async fn record_table(
         let mut accepted = Vec::new();
         for recipe in recipes {
             if let Ok(recorded) = recipe.record_among(ctx, rep, &mut scope).await {
+                let reserved = recipe.record_bound(ctx, rep, &scope).map_err(|decline| {
+                    WorkerExecutorError::runtime(format!(
+                        "{} records the resource at {rep} but has no record bound: {decline:?}",
+                        recipe.name()
+                    ))
+                })?;
+                if recorded.payload.len() as u64 > reserved {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "the record bound {reserved} of {} is below its payload of {} bytes",
+                        recipe.name(),
+                        recorded.payload.len()
+                    )));
+                }
                 accepted.push(HostResourceRecord {
                     instance: 0,
                     handle: rep,
@@ -88,6 +101,7 @@ async fn record_table(
                     recipe: recipe.name().to_string(),
                     payload: recorded.payload,
                     depends: recorded.depends,
+                    reserved,
                 });
             }
         }
@@ -241,6 +255,7 @@ async fn recreate_and_record(
                     .iter()
                     .map(|rep| captured_of.get(rep).copied().unwrap_or(u32::MAX))
                     .collect(),
+                reserved: record.reserved,
             },
         });
     }

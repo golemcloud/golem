@@ -284,12 +284,13 @@ async fn restore_with<Ctx: WorkerCtx>(
                 )))
             })?;
     }
-    // A recreation decodes its record beside the payload. The resource it makes is then held in
-    // the resource table like any resource of the agent.
+    // A recreation decodes its record beside the payload, which holds no more than the capture
+    // reserved to record it. The resource it makes is then held in the resource table like any
+    // resource of the agent.
     let record_bytes: u64 = last
         .host_resources
         .iter()
-        .map(|record| record.payload.len() as u64)
+        .map(|record| record.reserved)
         .sum();
     let records_grant = admission.try_acquire(record_bytes).await.ok_or_else(|| {
         RestoreFailure::Unavailable(format!(

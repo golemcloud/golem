@@ -776,6 +776,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.open_filesystem_input_streams.insert(rep, stream);
     }
 
+    /// What each P2 directory entry stream still holds, keyed by its resource rep.
+    pub(crate) fn directory_entry_streams(
+        &mut self,
+    ) -> &mut HashMap<u32, crate::wasi_filesystem::recipe::DirectoryEntryStreamSize> {
+        &mut self.state.directory_entry_streams
+    }
+
     pub(crate) fn registered_file_input_stream(&self, rep: u32) -> Option<&FileInputStream> {
         self.state.open_filesystem_input_streams.get(&rep)
     }
@@ -1199,6 +1206,11 @@ struct PrivateDurableWorkerState {
     /// durable consume-body scope turns out to be incomplete after a restart.
     pub(crate) open_p3_http_responses:
         HashMap<u32, crate::durable_host::p3::http::OpenP3HttpResponseState>,
+
+    /// What each P2 directory entry stream still holds, keyed by its resource rep, so that a
+    /// runtime image bounds its record without reading the stream.
+    pub(crate) directory_entry_streams:
+        HashMap<u32, crate::wasi_filesystem::recipe::DirectoryEntryStreamSize>,
 
     /// Transmission wiring and future identities for P3 HTTP bodies. Host transfers preserve
     /// their recorded result while the recipient owns any later guest delivery boundary.

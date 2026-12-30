@@ -188,6 +188,7 @@ fn populated() -> RuntimeImage {
             recipe: "wasi:clocks/monotonic-clock".to_string(),
             payload: vec![1, 2, 3],
             depends: vec![4],
+            reserved: 4096,
         }],
         host_state: changed_host_state(),
         ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])
@@ -626,6 +627,7 @@ fn the_decoded_bound_counts_the_dependencies_of_host_resource_records() {
         recipe: String::new(),
         payload: Vec::new(),
         depends: (0..4096).collect(),
+        reserved: 0,
     }];
     let held = stored.held_bytes().unwrap();
     assert!(held >= without + 4096 * std::mem::size_of::<u32>());

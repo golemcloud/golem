@@ -594,18 +594,27 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let result = match result {
             Ok(mut pending) => async {
                 let recipes = recipes::recipes::<Ctx>();
-                let bound = recipes::record_bound(
-                    store.data().durable_ctx(),
+                pending
+                    .reserve_more(
+                        recipes::bound_scratch(&recipes, &pending.host_handles),
+                        async |bytes| admission.try_acquire(bytes).await,
+                    )
+                    .await?;
+                let bounds = recipes::record_bounds(
+                    store.data_mut().durable_ctx_mut(),
                     &recipes,
                     &pending.host_handles,
                 )?;
                 pending
-                    .reserve_more(bound, async |bytes| admission.try_acquire(bytes).await)
+                    .reserve_more(bounds.iter().sum(), async |bytes| {
+                        admission.try_acquire(bytes).await
+                    })
                     .await?;
                 pending.image.host_resources = recipes::record(
                     store.data_mut().durable_ctx_mut(),
                     &recipes,
                     &pending.host_handles,
+                    &bounds,
                 )
                 .await?;
                 pending.recorded_host_handles();

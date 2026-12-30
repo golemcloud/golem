@@ -81,16 +81,28 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>>;
 
+    /// The executor memory that [`Recipe::record_among`] takes for the resource at `rep` within
+    /// the capture `scope`, before it records it: its copy of the resource's data and the
+    /// record's payload. It reads the resource in place and allocates nothing that grows with it.
+    fn record_bound(
+        &self,
+        _ctx: &mut DurableWorkerCtx<Ctx>,
+        _rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        Copies::default().bound()
+    }
+
+    /// The executor memory that [`Recipe::record_bound`] takes while it reads a resource, which
+    /// the capture reserves before it bounds the records.
+    fn bound_scratch(&self) -> u64 {
+        0
+    }
+
     /// Records the resource at `rep` as [`Recipe::record`] does, within the capture `scope`. A
     /// type whose resources share table entries with each other, such as a value that names child
     /// values, uses the scope to depend on a shared entry that a handle holds, instead of
     /// recording a copy of it, and to claim each entry that it records inside its own record.
-    /// The executor memory that [`Recipe::record`] takes for the resource at `rep`, before it
-    /// records it: its copy of the resource's data and the record's payload.
-    fn record_bound(&self, _ctx: &DurableWorkerCtx<Ctx>, _rep: u32) -> Result<u64, Decline> {
-        Ok(RECORD_ALLOWANCE)
-    }
-
     fn record_among<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
@@ -179,38 +191,179 @@ pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     recipes
 }
 
-/// The executor memory for the fixed fields, names and references of one record, and for the
-/// record of a resource whose recipe copies no other data.
+/// The executor memory for the fixed fields and references of one record, and for the record of
+/// a resource whose recipe copies no other data.
 pub const RECORD_ALLOWANCE: u64 = 4 << 10;
 
-/// The executor memory that [`record`] takes for the records of `handles`, before it records
-/// them. A handle without a recipe declines in [`record`], so it takes nothing here.
-pub fn record_bound<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
-    recipes: &[Box<dyn Recipe<Ctx>>],
-    handles: &[HandleInfo],
-) -> Result<u64, Decline> {
-    let mut bound = (handles.len() * std::mem::size_of::<HostResourceRecord>()) as u64;
-    for info in handles {
-        if let Some(recipe) = recipes
-            .iter()
-            .find(|recipe| recipe.resource_type() == info.ty)
-        {
-            bound += recipe.record_bound(ctx, info.rep)?;
-        }
-    }
-    Ok(bound)
+/// The most bytes of nested values, by their encoded size, that the record of one resource may
+/// copy. The executor cannot count what a decoded tree of values holds exactly, so it reserves
+/// [`TREE_NODE_BYTES`] for each of these bytes; a record that would copy more declines the
+/// capture, and the agent recovers by replay as it does without images.
+pub const RECORD_CAP: usize = 64 << 10;
+
+/// The executor memory that one encoded byte of a nested value takes at most when the value is
+/// copied. Each node of a tree takes at least one encoded byte, its tag or its length, and at most
+/// this much memory: its slot and the allocation that holds it.
+pub const TREE_NODE_BYTES: usize = 128;
+
+/// What the record of one resource copies of its data beyond [`RECORD_ALLOWANCE`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    /// Text and byte data, which a copy holds exactly.
+    bytes: usize,
+    /// The slots of lists, which a copy holds and which encode to less.
+    slots: usize,
+    /// Nested values, by their encoded size.
+    tree: usize,
 }
 
-/// Records each host resource in `handles`, in the order of `handles`.
+impl Copies {
+    /// Text or byte data of `len` bytes.
+    pub fn bytes(len: usize) -> Self {
+        Self {
+            bytes: len,
+            ..Self::default()
+        }
+    }
+
+    /// The slots of a list of `len` entries of `E`.
+    pub fn slots<E>(len: usize) -> Self {
+        Self {
+            slots: len * size_of::<E>(),
+            ..Self::default()
+        }
+    }
+
+    /// A nested value, measured by its encoded size without encoding it.
+    pub fn tree<T: BinarySerializer>(value: &T) -> Result<Self, Decline> {
+        let tree = desert_rust::serialized_size(value)
+            .map_err(|error| Decline(format!("the record cannot be measured: {error}")))?;
+        Ok(Self {
+            tree,
+            ..Self::default()
+        })
+    }
+
+    /// A nested value without an encoding, measured by the length of its `Debug` text, which it
+    /// writes without allocating. The text holds every string and byte of the value, and at least
+    /// one character for each node of it.
+    pub fn debug<T: std::fmt::Debug>(value: &T) -> Self {
+        struct Count(usize);
+        impl std::fmt::Write for Count {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0 += text.len();
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        let _ = std::fmt::write(&mut count, format_args!("{value:?}"));
+        Self {
+            tree: count.0,
+            ..Self::default()
+        }
+    }
+
+    /// The executor memory that recording the resource takes: the copy that the record holds,
+    /// and its payload, whose buffer may grow to twice the encoded size. Declines when the
+    /// nested values are larger than [`RECORD_CAP`].
+    pub fn bound(self) -> Result<u64, Decline> {
+        if self.tree > RECORD_CAP {
+            return Err(Decline(format!(
+                "the record copies {} encoded bytes of nested values, more than the {RECORD_CAP} \
+                 that one record may copy",
+                self.tree
+            )));
+        }
+        let copy = self.bytes + self.slots + self.tree * TREE_NODE_BYTES;
+        let payload = 2 * (self.bytes + self.slots + self.tree);
+        Ok(RECORD_ALLOWANCE + (copy + payload) as u64)
+    }
+}
+
+impl std::ops::Add for Copies {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            slots: self.slots + other.slots,
+            tree: self.tree + other.tree,
+        }
+    }
+}
+
+/// The executor memory that bounding and recording one handle takes besides its record: its bound
+/// in the list that [`record_bounds`] gives, and its entries in the held and the claimed sets of
+/// the capture scope, whose tables may have two slots of a key and its control byte for each
+/// entry. A capture reserves this for each handle before it bounds the records.
+pub const HANDLE_SCRATCH_BYTES: usize = size_of::<u64>() + 2 * 2 * (size_of::<u32>() + 1);
+
+/// The executor memory that [`record_bounds`] and [`record`] take for `handles` besides the
+/// records: [`HANDLE_SCRATCH_BYTES`] for each handle, and the largest [`Recipe::bound_scratch`]
+/// of their recipes, because the records are bounded one at a time.
+pub fn bound_scratch<Ctx: WorkerCtx>(
+    recipes: &[Box<dyn Recipe<Ctx>>],
+    handles: &[HandleInfo],
+) -> u64 {
+    let workspace = handles
+        .iter()
+        .filter_map(|info| {
+            recipes
+                .iter()
+                .find(|recipe| recipe.resource_type() == info.ty)
+        })
+        .map(|recipe| recipe.bound_scratch())
+        .max()
+        .unwrap_or(0);
+    (handles.len() * HANDLE_SCRATCH_BYTES) as u64 + workspace
+}
+
+/// The executor memory that [`record`] takes for the record of each handle of `handles`, before
+/// it records them, in the order of `handles`. A handle without a recipe declines in
+/// [`record`], so it takes nothing here.
+pub fn record_bounds<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    recipes: &[Box<dyn Recipe<Ctx>>],
+    handles: &[HandleInfo],
+) -> Result<Vec<u64>, Decline> {
+    let scope = CaptureScope::new(handles.iter().map(|info| info.rep));
+    handles
+        .iter()
+        .map(|info| {
+            let recipe = recipes
+                .iter()
+                .find(|recipe| recipe.resource_type() == info.ty);
+            Ok(size_of::<HostResourceRecord>() as u64
+                + match recipe {
+                    Some(recipe) => {
+                        recipe
+                            .record_bound(ctx, info.rep, &scope)
+                            .map_err(|decline| {
+                                Decline(format!(
+                                    "handle {} of instance {} cannot be recorded by {}: {decline}",
+                                    info.index,
+                                    info.instance,
+                                    recipe.name()
+                                ))
+                            })?
+                    }
+                    None => 0,
+                })
+        })
+        .collect()
+}
+
+/// Records each host resource in `handles`, in the order of `handles`. `bounds` are the
+/// [`record_bounds`] of `handles`, which each record keeps for its restore.
 pub async fn record<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     recipes: &[Box<dyn Recipe<Ctx>>],
     handles: &[HandleInfo],
+    bounds: &[u64],
 ) -> Result<Vec<HostResourceRecord>, Decline> {
     let mut scope = CaptureScope::new(handles.iter().map(|info| info.rep));
     let mut records = Vec::with_capacity(handles.len());
-    for info in handles {
+    for (info, &reserved) in handles.iter().zip(bounds) {
         let recipe = recipes
             .iter()
             .find(|recipe| recipe.resource_type() == info.ty)
@@ -238,6 +391,7 @@ pub async fn record<Ctx: WorkerCtx>(
             recipe: recipe.name().to_string(),
             payload: recorded.payload,
             depends: recorded.depends,
+            reserved,
         });
     }
     Ok(records)
@@ -607,9 +761,9 @@ pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
 /// the record is the data that replay rebuilds the resource from.
 pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
     pub name: &'static str,
-    /// The bytes of the resource's data, such as a value body, that the record copies beyond
-    /// [`RECORD_ALLOWANCE`].
-    pub copies: fn(&T) -> usize,
+    /// What the record copies of the resource's data, such as a value body, a name or a span
+    /// chain of the agent's invocation context.
+    pub copies: fn(&DurableWorkerCtx<Ctx>, &T) -> Result<Copies, Decline>,
     pub record: fn(&DurableWorkerCtx<Ctx>, &T) -> Result<R, Decline>,
     pub recreate: fn(&mut DurableWorkerCtx<Ctx>, R) -> Result<T, String>,
 }
@@ -628,13 +782,18 @@ where
         ResourceType::host::<T>()
     }
 
-    fn record_bound(&self, ctx: &DurableWorkerCtx<Ctx>, rep: u32) -> Result<u64, Decline> {
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let ctx = &*ctx;
         let table = ctx.table.lock().map_err(declined)?;
         let resource = table
             .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
             .map_err(declined)?;
-        // The record holds one copy of the data, and its payload a second.
-        Ok(RECORD_ALLOWANCE + 2 * (self.copies)(resource) as u64)
+        (self.copies)(ctx, resource)?.bound()
     }
 
     fn record<'a>(
@@ -676,8 +835,11 @@ where
 
 /// The [`Plain::copies`] of a resource whose record copies no data beyond
 /// [`RECORD_ALLOWANCE`].
-pub(crate) fn fixed<T>(_: &T) -> usize {
-    0
+pub(crate) fn fixed<Ctx: WorkerCtx, T>(
+    _: &DurableWorkerCtx<Ctx>,
+    _: &T,
+) -> Result<Copies, Decline> {
+    Ok(Copies::default())
 }
 
 pub(crate) fn encode<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, Decline> {

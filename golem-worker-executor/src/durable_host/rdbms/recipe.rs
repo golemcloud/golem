@@ -34,7 +34,7 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Plain, Recipe, Recorded, declined, decode, delete, fixed,
+    CaptureScope, Copies, Plain, Recipe, Recorded, declined, decode, delete,
 };
 use crate::services::rdbms::RdbmsType;
 use crate::workerctx::WorkerCtx;
@@ -85,6 +85,23 @@ where
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<RdbmsTransactionEntry<T>>()
+    }
+
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let table = ctx.table();
+        let entry = table
+            .get(&Resource::<RdbmsTransactionEntry<T>>::new_borrow(rep))
+            .map_err(declined)?;
+        let transaction = match &entry.state {
+            RdbmsTransactionState::Closed(transaction_id) => Copies::tree(transaction_id)?,
+            _ => Copies::default(),
+        };
+        (Copies::bytes(entry.pool_key.address.as_str().len()) + transaction).bound()
     }
 
     fn record<'a>(
@@ -174,20 +191,32 @@ where
         ResourceType::host::<RdbmsResultStreamEntry<T>>()
     }
 
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let table = ctx.table();
+        let entry = table
+            .get(&Resource::<RdbmsResultStreamEntry<T>>::new_borrow(rep))
+            .map_err(declined)?;
+        // The statement and the parameters, which the record converts to their serializable form.
+        Copies::debug(&entry.request).bound()
+    }
+
     fn record<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            let entry = ctx
-                .table()
+            let table = ctx.table();
+            let entry = table
                 .get(&Resource::<RdbmsResultStreamEntry<T>>::new_borrow(rep))
-                .map_err(declined)?
-                .clone();
+                .map_err(declined)?;
             let transaction = entry.transaction.as_ref().map(|transaction| {
-                let held = ctx
-                    .table()
+                let held = table
                     .get(&Resource::<RdbmsTransactionEntry<T>>::new_borrow(
                         transaction.rep,
                     ))
@@ -196,7 +225,7 @@ where
             });
             Recorded::depending_on(
                 &ResultStreamRecord {
-                    request: entry.request.into(),
+                    request: entry.request.clone().into(),
                     begin_index: entry.begin_index,
                     transaction: transaction.map(|(_, begin_index, held)| {
                         StreamTransactionRecord { begin_index, held }
@@ -260,7 +289,7 @@ where
 {
     recipes.push(Box::new(Plain::<Ctx, RdbmsConnection<T>, RdbmsPoolKey> {
         name: T::durability_connection_interface(),
-        copies: fixed,
+        copies: |_, connection| Ok(Copies::bytes(connection.pool_key.address.as_str().len())),
         record: |_, connection| Ok(connection.pool_key.clone()),
         recreate: |_, pool_key| Ok(RdbmsConnection::new(pool_key)),
     }));

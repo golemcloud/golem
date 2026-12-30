@@ -42,7 +42,7 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Recipe, Recorded, declined, decode,
+    CaptureScope, Copies, RECORD_CAP, Recipe, Recorded, declined, decode,
 };
 use crate::services::rdbms::postgres::types as postgres_types;
 use crate::workerctx::WorkerCtx;
@@ -248,6 +248,116 @@ fn lazy_column_type_children(entry: &LazyDbColumnTypeEntry) -> Result<Vec<u32>, 
     Ok(column_type_children(&entry.value.resource_rep)?.1)
 }
 
+/// The children of a lazy entry, borrowed from its representation.
+struct ChildReps<'a> {
+    list: &'a [u32],
+    range: [Option<u32>; 2],
+}
+
+impl ChildReps<'_> {
+    fn of(list: &[u32]) -> ChildReps<'_> {
+        ChildReps {
+            list,
+            range: [None, None],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.list.len() + self.range.iter().flatten().count()
+    }
+
+    fn get(&self, index: usize) -> Option<u32> {
+        match self.list.get(index) {
+            Some(rep) => Some(*rep),
+            None => self
+                .range
+                .iter()
+                .flatten()
+                .nth(index - self.list.len())
+                .copied(),
+        }
+    }
+}
+
+fn lazy_value_child_reps(entry: &LazyDbValueEntry) -> ChildReps<'_> {
+    match &entry.value.resource_rep {
+        DbValueResourceRep::None => ChildReps::of(&[]),
+        DbValueResourceRep::Domain(child) => ChildReps::of(std::slice::from_ref(child)),
+        DbValueResourceRep::Array(children) | DbValueResourceRep::Composite(children) => {
+            ChildReps::of(children)
+        }
+        DbValueResourceRep::Range((start, end)) => ChildReps {
+            list: &[],
+            range: [*start, *end],
+        },
+    }
+}
+
+fn lazy_column_type_child_reps(entry: &LazyDbColumnTypeEntry) -> ChildReps<'_> {
+    match &entry.value.resource_rep {
+        DbColumnTypeResourceRep::None => ChildReps::of(&[]),
+        DbColumnTypeResourceRep::Domain(child)
+        | DbColumnTypeResourceRep::Array(child)
+        | DbColumnTypeResourceRep::Range(child) => ChildReps::of(std::slice::from_ref(child)),
+        DbColumnTypeResourceRep::Composite(children) => ChildReps::of(children),
+    }
+}
+
+/// The executor memory that one [`tree_copies`] walk takes at most besides the tree: its stack and
+/// its set of seen entries, for `RECORD_CAP` + 1 entries. A growing list or table may hold its old
+/// and its new buffer at once, and up to twice the entries that it holds.
+const TREE_WALK_SCRATCH: u64 = ((RECORD_CAP + 1)
+    * (3 * size_of::<(ChildReps<'static>, usize)>() + 4 * (size_of::<u32>() + 1)))
+    as u64;
+
+/// What recording the tree at `rep` within `scope` copies at most: the value and the child list
+/// of each entry that it reaches. A child that a handle of the scope holds counts only its slot,
+/// because the record depends on it instead of holding it. A child that is gone declines, as the
+/// record does.
+///
+/// The walk borrows the child lists and declines as soon as the nested values pass
+/// `RECORD_CAP`. Each entry that the walk sees counts at least one byte of nested values, so the
+/// stack and the set of the entries that the walk saw hold no more than `RECORD_CAP` + 1 entries,
+/// which [`TREE_WALK_SCRATCH`] bounds.
+fn tree_copies<T: Send + 'static>(
+    table: &ResourceTable,
+    rep: u32,
+    scope: &CaptureScope,
+    value: fn(&T) -> Copies,
+    children: for<'a> fn(&'a T) -> ChildReps<'a>,
+) -> Result<Copies, Decline> {
+    let mut copies = Copies::default();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<(ChildReps<'_>, usize)> = Vec::new();
+    let mut next = Some(rep);
+    loop {
+        if let Some(rep) = next.take()
+            && seen.insert(rep)
+        {
+            let entry = table
+                .get(&Resource::<T>::new_borrow(rep))
+                .map_err(|_| Decline(format!("the lazy value names the dropped child {rep}")))?;
+            let reps = children(entry);
+            copies = copies + value(entry) + Copies::slots::<ValueChild>(reps.len());
+            copies.bound()?;
+            stack.push((reps, 0));
+        }
+        let Some((reps, index)) = stack.last_mut() else {
+            break;
+        };
+        match reps.get(*index) {
+            Some(child) => {
+                *index += 1;
+                next = (!scope.holds(child)).then_some(child);
+            }
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    Ok(copies)
+}
+
 fn record_value(
     table: &ResourceTable,
     rep: u32,
@@ -422,6 +532,27 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyValueRecipe {
         ResourceType::host::<LazyDbValueEntry>()
     }
 
+    fn bound_scratch(&self) -> u64 {
+        TREE_WALK_SCRATCH
+    }
+
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let table = ctx.table();
+        tree_copies(
+            table,
+            rep,
+            scope,
+            |entry: &LazyDbValueEntry| Copies::debug(&entry.value.value),
+            lazy_value_child_reps,
+        )?
+        .bound()
+    }
+
     /// Records the value as if no other handle held a child of it.
     fn record<'a>(
         &'a self,
@@ -492,6 +623,27 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyColumnTypeRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<LazyDbColumnTypeEntry>()
+    }
+
+    fn bound_scratch(&self) -> u64 {
+        TREE_WALK_SCRATCH
+    }
+
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let table = ctx.table();
+        tree_copies(
+            table,
+            rep,
+            scope,
+            |entry: &LazyDbColumnTypeEntry| Copies::debug(&entry.value.value),
+            lazy_column_type_child_reps,
+        )?
+        .bound()
     }
 
     /// Records the column type as if no other handle held a child of it.
@@ -583,6 +735,125 @@ mod tests {
         )
         .unwrap();
         table.push(LazyDbColumnTypeEntry::new(value)).unwrap().rep()
+    }
+
+    fn text_array(table: &mut ResourceTable, children: Vec<u32>) -> u32 {
+        let value = DbValueWithResourceRep::new(
+            postgres_types::DbValue::Array(Vec::new()),
+            DbValueResourceRep::Array(children),
+        )
+        .unwrap();
+        table.push(LazyDbValueEntry::new(value)).unwrap().rep()
+    }
+
+    fn value_copies(entry: &LazyDbValueEntry) -> Copies {
+        Copies::debug(&entry.value.value)
+    }
+
+    #[test]
+    fn a_tree_counts_a_shared_child_once() {
+        let mut table = ResourceTable::new();
+        let child = text_value(&mut table, "shared");
+        let parent = text_array(&mut table, vec![child, child]);
+        let entry = |rep| {
+            table
+                .get(&Resource::<LazyDbValueEntry>::new_borrow(rep))
+                .unwrap()
+        };
+        let expected = value_copies(entry(parent))
+            + Copies::slots::<ValueChild>(2)
+            + value_copies(entry(child));
+        assert_eq!(
+            tree_copies(
+                &table,
+                parent,
+                &CaptureScope::new([parent]),
+                value_copies,
+                lazy_value_child_reps
+            ),
+            Ok(expected)
+        );
+    }
+
+    /// The guest holds a lazy array and the handle of its one 40 KiB element. The array value
+    /// holds the element's value too, as a query result does, so the array alone fits the cap
+    /// but the array with its element inline does not. With the element held, the record of the
+    /// array depends on it and the element has its own record.
+    #[test]
+    fn a_child_that_a_handle_holds_counts_only_its_slot() {
+        let mut table = ResourceTable::new();
+        let text = "x".repeat(40 << 10);
+        let child = text_value(&mut table, &text);
+        let value = DbValueWithResourceRep::new(
+            postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(text)]),
+            DbValueResourceRep::Array(vec![child]),
+        )
+        .unwrap();
+        let parent = table.push(LazyDbValueEntry::new(value)).unwrap().rep();
+
+        let held = tree_copies(
+            &table,
+            parent,
+            &CaptureScope::new([parent, child]),
+            value_copies,
+            lazy_value_child_reps,
+        );
+        assert!(
+            held.and_then(Copies::bound).is_ok(),
+            "the array with a held element fits the cap"
+        );
+        let inline = tree_copies(
+            &table,
+            parent,
+            &CaptureScope::new([parent]),
+            value_copies,
+            lazy_value_child_reps,
+        );
+        assert!(
+            inline.is_err(),
+            "the array with its element inline copies both 40 KiB texts, more than the cap"
+        );
+    }
+
+    #[test]
+    fn a_tree_that_names_a_missing_child_declines() {
+        let mut table = ResourceTable::new();
+        let child = text_value(&mut table, "dropped");
+        let parent = text_array(&mut table, vec![child]);
+        table
+            .delete(Resource::<LazyDbValueEntry>::new_own(child))
+            .unwrap();
+        assert_eq!(
+            tree_copies(
+                &table,
+                parent,
+                &CaptureScope::new([parent]),
+                value_copies,
+                lazy_value_child_reps
+            ),
+            Err(Decline(format!(
+                "the lazy value names the dropped child {child}"
+            )))
+        );
+    }
+
+    #[test]
+    fn a_wide_tree_over_the_cap_declines() {
+        let mut table = ResourceTable::new();
+        let children = (0..RECORD_CAP / 8)
+            .map(|index| text_value(&mut table, &format!("{index:08}")))
+            .collect();
+        let parent = text_array(&mut table, children);
+        assert!(
+            tree_copies(
+                &table,
+                parent,
+                &CaptureScope::new([parent]),
+                value_copies,
+                lazy_value_child_reps
+            )
+            .is_err()
+        );
     }
 
     /// A lazy array of one text child, which the guest dropped after `get`, and a new entry

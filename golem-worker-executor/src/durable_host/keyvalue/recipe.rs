@@ -30,7 +30,7 @@ use super::caching::{
 use super::error::ErrorEntry;
 use super::types::{BucketEntry, CacheFillState, IncomingValueEntry, OutgoingValueEntry};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
+use crate::durable_host::runtime_image::recipes::{Copies, Plain, Recipe};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::environment::EnvironmentId;
@@ -58,9 +58,9 @@ fn body(body: &Arc<RwLock<Vec<u8>>>) -> Result<Vec<u8>, Decline> {
         .map_err(|_| Decline("a key-value body lock is poisoned".to_string()))
 }
 
-/// The length of `body`. A poisoned lock counts nothing, because the record then declines.
-fn body_len(body: &Arc<RwLock<Vec<u8>>>) -> usize {
-    body.read().map(|body| body.len()).unwrap_or(0)
+/// The bytes of `body`. A poisoned lock counts nothing, because the record then declines.
+fn body_copies(body: &Arc<RwLock<Vec<u8>>>) -> Copies {
+    Copies::bytes(body.read().map(|body| body.len()).unwrap_or(0))
 }
 
 #[derive(BinaryCodec)]
@@ -99,19 +99,19 @@ struct OutgoingValueRecord {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, BucketEntry, String> {
         name: "wasi:keyvalue/bucket",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.name.len())),
         record: |_, entry| Ok(entry.name.clone()),
         recreate: |_, name| Ok(BucketEntry::new(name)),
     }));
     recipes.push(Box::new(Plain::<Ctx, ErrorEntry, String> {
         name: "wasi:keyvalue/error",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.trace.len())),
         record: |_, entry| Ok(entry.trace.clone()),
         recreate: |_, trace| Ok(ErrorEntry::new(trace)),
     }));
     recipes.push(Box::new(Plain::<Ctx, IncomingValueEntry, Vec<u8>> {
         name: "wasi:keyvalue/incoming-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| Ok(body_copies(&entry.body)),
         record: |_, entry| body(&entry.body),
         recreate: |_, body| Ok(IncomingValueEntry::new(body)),
     }));
@@ -121,7 +121,10 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         OutgoingValueRecord,
     > {
         name: "wasi:keyvalue/outgoing-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| {
+            let key = entry.cache_fill.as_ref().map_or(0, |fill| fill.key.len());
+            Ok(body_copies(&entry.body) + Copies::bytes(key))
+        },
         record: |_, entry| {
             let fill = match &entry.cache_fill {
                 None => None,
@@ -161,7 +164,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         CacheKeyRecord,
     > {
         name: "wasi:keyvalue/cache.future-get-result",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.key.len())),
         record: |_, entry| {
             settled(&entry.handle)?;
             Ok(CacheKeyRecord {
@@ -184,7 +187,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         CacheKeyRecord,
     > {
         name: "wasi:keyvalue/cache.future-exists-result",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.key.len())),
         record: |_, entry| {
             settled(&entry.handle)?;
             Ok(CacheKeyRecord {
@@ -207,7 +210,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         CacheKeyRecord,
     > {
         name: "wasi:keyvalue/cache.future-get-or-set-result",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.key.len())),
         record: |_, entry| {
             settled(&entry.handle)?;
             Ok(CacheKeyRecord {
@@ -231,9 +234,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         CacheResultRecord,
     > {
         name: "wasi:keyvalue/cache.future-result",
-        copies: |entry| match &entry.operation {
-            CacheFutureResultOperation::Set { value, .. } => value.len(),
-            CacheFutureResultOperation::Delete { .. } => 0,
+        copies: |_, entry| {
+            Ok(match &entry.operation {
+                CacheFutureResultOperation::Set { key, value, .. } => {
+                    Copies::bytes(key.len() + value.len())
+                }
+                CacheFutureResultOperation::Delete { key, .. } => Copies::bytes(key.len()),
+            })
         },
         record: |_, entry| match &entry.operation {
             CacheFutureResultOperation::Set {
@@ -286,7 +293,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, CacheVacancyEntry, VacancyRecord> {
         name: "wasi:keyvalue/cache.vacancy",
-        copies: fixed,
+        copies: |_, entry| Ok(Copies::bytes(entry.key.len())),
         record: |_, entry| {
             Ok(VacancyRecord {
                 environment_id: entry.environment_id,
