@@ -203,6 +203,9 @@ impl<P: DropPolicy> Drop for CallGuard<P> {
             let _ = replay_drop.send(context.call);
             return;
         }
+        if matches!(self.cleanup, Cleanup::Replay { .. }) {
+            P::unfinished_replay_drop(&context.call, context.sink.as_ref());
+        }
         match self.cleanup {
             Cleanup::Recorded => {
                 if let Some(span) = &mut context.call.span_finished {

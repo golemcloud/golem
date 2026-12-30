@@ -75,6 +75,9 @@ pub trait DropPolicy: Send + 'static {
 
     fn unfinished_drop(call: DroppedCall, sink: Option<&UnboundedSender<DropEvent>>);
 
+    /// The guest dropped the call while it replayed. Its history says how the call ended.
+    fn unfinished_replay_drop(_call: &DroppedCall, _sink: Option<&UnboundedSender<DropEvent>>) {}
+
     fn production_drop_sink(
         sink: Option<UnboundedSender<DropEvent>>,
     ) -> Option<UnboundedSender<DropEvent>> {

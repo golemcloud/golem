@@ -759,7 +759,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Whether settlement needs no dropped-call, replay or producer-disposal work. In a stopped
     /// Store these obligations must be left to reconstruction, never driven to establish proof.
-    pub fn stopped_settlement_ready(&self) -> bool {
+    pub fn stopped_settlement_ready(&mut self) -> bool {
         self.state.is_live()
             && matches!(self.state.store_replay_state, StoreReplayState::Primary)
             && !self.has_open_custom_durability_state(self.invocation_key())

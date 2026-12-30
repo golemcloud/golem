@@ -15,7 +15,7 @@
 use crate::wasi_oplog::sockets as wire;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use crate::durable_host::attribution::with_import_access;
@@ -65,6 +65,7 @@ use wasmtime_wasi::p3::bindings::sockets::types;
 use wasmtime_wasi::p3::sockets::{SocketError, SocketResult};
 use wasmtime_wasi::sockets::{TcpSendStream, TcpSocket, WasiSockets, WasiSocketsView};
 
+use super::in_flight::OpenTcpStream;
 use super::serialize_socket_error;
 
 fn tcp_entry<Ctx: WorkerCtx>(
@@ -185,7 +186,7 @@ impl<D> FutureConsumer<D> for TcpSocketResultConsumer {
 }
 
 /// The durable receive task's reply to a single guest stream demand.
-enum TcpReceiveReply {
+pub(crate) enum TcpReceiveReply {
     /// One non-empty chunk, already persisted as a `receive-chunk` child before
     /// being handed back for delivery to the guest.
     Data(Bytes),
@@ -203,11 +204,11 @@ enum TcpReceiveReply {
 
 /// A demand from the receive stream producer to the durable task for the next
 /// chunk, carrying the channel the task replies on.
-type TcpReceiveDemand = oneshot::Sender<TcpReceiveReply>;
+pub(crate) type TcpReceiveDemand = oneshot::Sender<TcpReceiveReply>;
 
 /// Resolution delivered to the guest-facing send- or receive-result future once
 /// the stream closes (or the durable task fails before recording the terminal).
-enum TcpStreamResolution {
+pub(crate) enum TcpStreamResolution {
     /// The stream terminal: a clean close or a socket `ErrorCode`.
     Outcome(Result<(), types::ErrorCode>),
     /// A durability failure: the result future traps with this message, tagged
@@ -221,8 +222,11 @@ enum TcpStreamResolution {
 /// Resolves the guest-facing send- or receive-result future. A durability failure traps
 /// (carrying the failing call scope's trap context) rather than resolving to a
 /// normal error that would mask it.
-async fn wait_tcp_stream_result(
+///
+/// The future keeps `_open` for an image after the durable task has ended.
+pub(crate) async fn wait_tcp_stream_result(
     result_rx: oneshot::Receiver<TcpStreamResolution>,
+    _open: Arc<OpenTcpStream>,
 ) -> wasmtime::Result<Result<(), types::ErrorCode>> {
     match result_rx.await {
         Ok(TcpStreamResolution::Outcome(result)) => Ok(result),
@@ -246,23 +250,24 @@ async fn wait_tcp_stream_result(
 /// identical to the P3 HTTP `consume-body` body stream: when the guest needs
 /// more bytes the producer sends a demand and parks; the task reads (live) or
 /// replays (on replay) exactly one chunk, persists/claims it as a child durable
-/// call, and replies with the bytes. The whole chunk is handed to the runtime's
-/// buffer (`Destination::set_buffer`), which delivers it across however many
-/// guest reads and only calls `poll_produce` again once it is fully drained — so
-/// exactly one child chunk is produced per real demand, identically live and on
-/// replay.
-struct DurableTcpReceiveProducer {
+/// call, and replies with the bytes. [`OpenTcpStream`] keeps the chunk across however
+/// many guest reads take it, and the producer sends no new demand before the guest
+/// has all of it — so exactly one child chunk is produced per real demand,
+/// identically live and on replay.
+pub(crate) struct DurableTcpReceiveProducer {
     demand_tx: mpsc::Sender<TcpReceiveDemand>,
     pending: Option<oneshot::Receiver<TcpReceiveReply>>,
     finished: bool,
+    open: Arc<OpenTcpStream>,
 }
 
 impl DurableTcpReceiveProducer {
-    fn new(demand_tx: mpsc::Sender<TcpReceiveDemand>) -> Self {
+    pub(super) fn new(demand_tx: mpsc::Sender<TcpReceiveDemand>, open: Arc<OpenTcpStream>) -> Self {
         Self {
             demand_tx,
             pending: None,
             finished: false,
+            open,
         }
     }
 }
@@ -283,6 +288,11 @@ impl<D> StreamProducer<D> for DurableTcpReceiveProducer {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             }
 
+            if let Some(bytes) = self.open.take_buffered(dst.remaining(&mut store)) {
+                dst.set_buffer(bytes);
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+
             if let Some(rx) = self.pending.as_mut() {
                 match Pin::new(rx).poll(cx) {
                     Poll::Pending => {
@@ -297,15 +307,13 @@ impl<D> StreamProducer<D> for DurableTcpReceiveProducer {
                     }
                     Poll::Ready(Ok(TcpReceiveReply::Data(bytes))) => {
                         self.pending = None;
-                        if bytes.is_empty() {
-                            continue;
-                        }
-                        dst.set_buffer(bytes);
-                        return Poll::Ready(Ok(StreamResult::Completed));
+                        self.open.received(bytes);
+                        continue;
                     }
                     Poll::Ready(Ok(TcpReceiveReply::End { ack })) => {
                         self.pending = None;
                         self.finished = true;
+                        self.open.ending();
                         // Acknowledge the terminal *before* reporting EOF so the
                         // task only resolves the result after this stream observes
                         // the terminal. A dropped `ack` receiver just means the task
@@ -471,7 +479,7 @@ impl<D> StreamConsumer<D> for TcpReceiveForwardConsumer {
 const TCP_SEND_CHUNK_LIMIT: usize = 64 * 1024;
 
 /// The durable send task's reply to one guest write.
-enum TcpSendReply {
+pub(crate) enum TcpSendReply {
     /// The native sink accepted this many bytes of the write, recorded as a `send-chunk` child.
     Accepted(u64),
     /// The send failed or the connection is lost: the write is not accepted and the guest
@@ -486,9 +494,9 @@ enum TcpSendReply {
 }
 
 /// One guest write handed from the guest-facing consumer to the durable send task.
-struct TcpSendDemand {
+pub(crate) struct TcpSendDemand {
     bytes: Bytes,
-    reply: oneshot::Sender<TcpSendReply>,
+    pub(super) reply: oneshot::Sender<TcpSendReply>,
     /// Resolves when the guest cancels the write or drops its writer. A live write that has
     /// not taken a byte by then stops and is recorded as accepting none.
     cancel: oneshot::Receiver<()>,
@@ -510,18 +518,20 @@ struct PendingTcpSendWrite {
 /// and on replay. A guest cancel asks the task to stop the native write; the write still
 /// completes only with its recorded count, and reports `Cancelled` when that count is zero.
 /// Dropping the consumer (the guest closing its writer) ends the demand stream.
-struct DurableTcpSendConsumer {
+pub(crate) struct DurableTcpSendConsumer {
     demand_tx: mpsc::Sender<TcpSendDemand>,
     pending: Option<PendingTcpSendWrite>,
     finished: bool,
+    open: Arc<OpenTcpStream>,
 }
 
 impl DurableTcpSendConsumer {
-    fn new(demand_tx: mpsc::Sender<TcpSendDemand>) -> Self {
+    pub(super) fn new(demand_tx: mpsc::Sender<TcpSendDemand>, open: Arc<OpenTcpStream>) -> Self {
         Self {
             demand_tx,
             pending: None,
             finished: false,
+            open,
         }
     }
 }
@@ -555,6 +565,7 @@ impl<D> StreamConsumer<D> for DurableTcpSendConsumer {
                 self.pending = None;
                 return match reply {
                     Ok(TcpSendReply::Accepted(0)) if cancelled => {
+                        self.open.settled();
                         Poll::Ready(Ok(StreamResult::Cancelled))
                     }
                     Ok(TcpSendReply::Accepted(0)) => {
@@ -573,8 +584,10 @@ impl<D> StreamConsumer<D> for DurableTcpSendConsumer {
                             ))));
                         }
                         src.mark_read(count);
+                        self.open.settled();
                         Poll::Ready(Ok(StreamResult::Completed))
                     }
+                    // The task moves the call to its end itself, and may have done so already.
                     Ok(TcpSendReply::Rejected) => {
                         self.finished = true;
                         Poll::Ready(Ok(StreamResult::Dropped))
@@ -1116,7 +1129,7 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
     }
 }
 
-struct TcpSocketSendTask<Ctx> {
+pub(super) struct TcpSocketSendTask<Ctx> {
     /// The native send stream, taken by the `send` import when its Store was live.
     sink: Option<TcpSendSink>,
     demand_rx: mpsc::Receiver<TcpSendDemand>,
@@ -1125,17 +1138,19 @@ struct TcpSocketSendTask<Ctx> {
     /// The invocation id of the `send` guest import that spawned the task.
     invocation_id: InvocationIdSource,
     activity: TailActivity,
+    open: Arc<OpenTcpStream>,
     _phantom: PhantomData<fn() -> Ctx>,
 }
 
 impl<Ctx> TcpSocketSendTask<Ctx> {
-    fn new(
+    pub(super) fn new(
         sink: Option<TcpSendSink>,
         demand_rx: mpsc::Receiver<TcpSendDemand>,
         result_tx: oneshot::Sender<TcpStreamResolution>,
         observational_owner: Option<OplogIndex>,
         invocation_id: InvocationIdSource,
         activity: TailActivity,
+        open: Arc<OpenTcpStream>,
     ) -> Self {
         Self {
             sink,
@@ -1144,6 +1159,7 @@ impl<Ctx> TcpSocketSendTask<Ctx> {
             observational_owner,
             invocation_id,
             activity,
+            open,
             _phantom: PhantomData,
         }
     }
@@ -1153,26 +1169,17 @@ impl<Ctx> TcpSocketSendTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    async fn run<U: Send + 'static>(
+    pub(super) async fn run<U: Send + 'static>(
         self,
         accessor: &Accessor<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {
-        run_tcp_socket_send::<Ctx, U>(
-            accessor,
-            self.sink,
-            self.demand_rx,
-            self.result_tx,
-            self.observational_owner,
-            self.invocation_id,
-            self.activity,
-        )
-        .await
+        run_tcp_socket_send::<Ctx, U>(accessor, self).await
     }
 }
 
 /// The native socket's send stream, owned by a send that started live in this Store. An
 /// `Err` keeps the error of a native stream that could not be taken; every write reports it.
-struct TcpSendSink(Result<TcpSendStream, types::ErrorCode>);
+pub(super) struct TcpSendSink(Result<TcpSendStream, types::ErrorCode>);
 
 impl TcpSendSink {
     /// Takes the native send stream of `socket`. The native stream owns the connection from
@@ -1223,17 +1230,22 @@ impl TcpSendSink {
 /// after every child terminal.
 async fn run_tcp_socket_send<Ctx, U>(
     accessor: &Accessor<U, DurableP3<Ctx>>,
-    sink: Option<TcpSendSink>,
-    demand_rx: mpsc::Receiver<TcpSendDemand>,
-    result_tx: oneshot::Sender<TcpStreamResolution>,
-    observational_owner: Option<OplogIndex>,
-    invocation_id: InvocationIdSource,
-    activity: TailActivity,
+    task: TcpSocketSendTask<Ctx>,
 ) -> wasmtime::Result<()>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
 {
+    let TcpSocketSendTask {
+        sink,
+        demand_rx,
+        result_tx,
+        observational_owner,
+        invocation_id,
+        activity,
+        open,
+        _phantom,
+    } = task;
     let mut stream = match DurableDemandStream::<
         P3SocketsTypesTcpSocketSend,
         P3SocketsTypesTcpSocketSendChunk,
@@ -1262,6 +1274,8 @@ where
             );
         }
     };
+
+    open.opened(stream.start_index());
 
     // The parent `Start` is committed by `start`, before the native sink can see a byte. A
     // Store moves from replay to live only once, so a sink taken by the import belongs to a
@@ -1310,6 +1324,7 @@ where
             }
         };
 
+        open.handling(stream.last_child());
         let (result, delivery) = match item {
             DurableDemandItem::Replayed { response, delivery } => {
                 (deserialize_tcp_send_chunk(response.result), delivery)
@@ -1398,6 +1413,7 @@ where
         }
     }
 
+    open.ending();
     // The guest closed its writer, or a write failed: shut the native send stream down.
     if let Some(live) = sink.take() {
         terminal = live.close();
@@ -1424,6 +1440,7 @@ where
         }
     };
 
+    open.ended();
     let _ = result_tx.send(TcpStreamResolution::Outcome(outcome));
     Ok(())
 }
@@ -1435,7 +1452,7 @@ fn deserialize_tcp_send_chunk(
 }
 
 /// The native socket's receive stream, owned by a receive that started live in this Store.
-struct TcpReceiveSource {
+pub(super) struct TcpReceiveSource {
     bytes: mpsc::Receiver<Vec<u8>>,
     permits: mpsc::Sender<()>,
     result: Option<oneshot::Receiver<Result<(), types::ErrorCode>>>,
@@ -1449,18 +1466,25 @@ impl TcpReceiveSource {
     async fn take<Ctx, U>(
         accessor: &Accessor<U, DurableP3<Ctx>>,
         socket: Resource<TcpSocket>,
+        open: &Arc<OpenTcpStream>,
     ) -> wasmtime::Result<Self>
     where
         Ctx: WorkerCtx,
         U: Send + 'static,
     {
         let sockets = accessor.with_getter::<WasiSockets>(wasi_sockets_view::<Ctx, U>);
-        let (socket_stream, result_future) =
+        let (mut socket_stream, mut result_future) =
             <WasiSockets as types::HostTcpSocketWithStore<U>>::receive(&sockets, socket).await?;
         let (chunk_tx, bytes) = mpsc::channel::<Vec<u8>>(1);
         let (permits, permit_rx) = mpsc::channel::<()>(1);
         let (result_tx, result) = oneshot::channel();
         accessor.with(|mut store| -> wasmtime::Result<()> {
+            let relay = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .state
+                .host_ends
+                .tcp_relay(open);
+            socket_stream.set_host_end_id(&mut store, relay)?;
+            result_future.set_host_end_id(&mut store, relay)?;
             // These pipes forward only after the receive task grants a permit, which a guest read
             // demands, so they do not keep the agent busy: a read in flight does, through the
             // task's own activity. Otherwise a receive stream kept open with a silent peer would
@@ -1484,7 +1508,7 @@ impl TcpReceiveSource {
     }
 }
 
-struct TcpSocketReceiveTask<Ctx> {
+pub(super) struct TcpSocketReceiveTask<Ctx> {
     source: Option<TcpReceiveSource>,
     demand_rx: mpsc::Receiver<TcpReceiveDemand>,
     result_tx: oneshot::Sender<TcpStreamResolution>,
@@ -1492,17 +1516,19 @@ struct TcpSocketReceiveTask<Ctx> {
     /// The invocation id of the `receive` guest import that spawned the task.
     invocation_id: InvocationIdSource,
     activity: TailActivity,
+    open: Arc<OpenTcpStream>,
     _phantom: PhantomData<fn() -> Ctx>,
 }
 
 impl<Ctx> TcpSocketReceiveTask<Ctx> {
-    fn new(
+    pub(super) fn new(
         source: Option<TcpReceiveSource>,
         demand_rx: mpsc::Receiver<TcpReceiveDemand>,
         result_tx: oneshot::Sender<TcpStreamResolution>,
         observational_owner: Option<OplogIndex>,
         invocation_id: InvocationIdSource,
         activity: TailActivity,
+        open: Arc<OpenTcpStream>,
     ) -> Self {
         Self {
             source,
@@ -1511,6 +1537,7 @@ impl<Ctx> TcpSocketReceiveTask<Ctx> {
             observational_owner,
             invocation_id,
             activity,
+            open,
             _phantom: PhantomData,
         }
     }
@@ -1520,7 +1547,7 @@ impl<Ctx> TcpSocketReceiveTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    async fn run<U: Send + 'static>(
+    pub(super) async fn run<U: Send + 'static>(
         self,
         accessor: &Accessor<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {
@@ -1530,19 +1557,7 @@ where
                 .worker()
                 .release_scope()
         });
-        observe_tcp_receive_driver(
-            scope,
-            run_tcp_socket_receive::<Ctx, U>(
-                accessor,
-                self.source,
-                self.demand_rx,
-                self.result_tx,
-                self.observational_owner,
-                self.invocation_id,
-                self.activity,
-            ),
-        )
-        .await
+        observe_tcp_receive_driver(scope, run_tcp_socket_receive::<Ctx, U>(accessor, self)).await
     }
 }
 
@@ -1601,17 +1616,22 @@ fn fail_tcp_stream_task(
 /// in the same order — no whole-stream buffering, bounded memory.
 async fn run_tcp_socket_receive<Ctx, U>(
     accessor: &Accessor<U, DurableP3<Ctx>>,
-    source: Option<TcpReceiveSource>,
-    demand_rx: mpsc::Receiver<TcpReceiveDemand>,
-    result_tx: oneshot::Sender<TcpStreamResolution>,
-    observational_owner: Option<OplogIndex>,
-    invocation_id: InvocationIdSource,
-    activity: TailActivity,
+    task: TcpSocketReceiveTask<Ctx>,
 ) -> wasmtime::Result<()>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
 {
+    let TcpSocketReceiveTask {
+        source,
+        demand_rx,
+        result_tx,
+        observational_owner,
+        invocation_id,
+        activity,
+        open,
+        _phantom,
+    } = task;
     // Open the parent call. The demand stream owns it until every requested child has
     // reached its delivery boundary, so the parent terminal is necessarily written last.
     let mut stream = match DurableDemandStream::<
@@ -1642,6 +1662,8 @@ where
             );
         }
     };
+
+    open.opened(stream.start_index());
 
     // The parent `Start` is committed by `start`, before the source forwards a byte. A Store
     // moves from replay to live only once, so a source taken by the import belongs to a parent
@@ -1697,6 +1719,7 @@ where
             }
         };
 
+        open.handling(stream.last_child());
         // Produce the next item: replay the recorded child (replay) or read the
         // upstream socket and persist it (live).
         let (produced, delivery) = match item {
@@ -1861,6 +1884,7 @@ where
         }
     }
 
+    open.ending();
     // The parent terminal is persisted only after all child terminals and delivery boundaries.
     let parent_trap_context = stream.trap_context();
     let outcome = match stream
@@ -1883,6 +1907,7 @@ where
         }
     };
 
+    open.ended();
     let _ = result_tx.send(TcpStreamResolution::Outcome(outcome));
     Ok(())
 }
@@ -2235,14 +2260,25 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                 };
                 let (demand_tx, demand_rx) = demand_channel();
                 let (result_tx, result_rx) = oneshot::channel();
+                let open = OpenTcpStream::new(TcpSocketStreamDirection::Send);
                 // The host owns the reader of the guest stream; the durable task appends the
                 // `send` `Start` only after both guest-facing handles exist.
                 let future = with_import_access(accessor, |mut store| {
-                    let future = FutureReader::new(&mut store, wait_tcp_stream_result(result_rx))?;
-                    data.pipe(&mut store, DurableTcpSendConsumer::new(demand_tx))?;
-                    let activity = durable_worker_ctx::<Ctx, U>(store.data_mut())
-                        .tail_work_tracker()
-                        .activity();
+                    let ctx = durable_worker_ctx::<Ctx, U>(store.data_mut());
+                    open.belongs_to(ctx.attributed_invocation());
+                    let (stream_id, result_id) = ctx.state.host_ends.tcp_stream(&open);
+                    let live = (ctx.state.host_ends.task(), open.task());
+                    let activity = ctx.tail_work_tracker().activity();
+                    let mut future = FutureReader::new(
+                        &mut store,
+                        wait_tcp_stream_result(result_rx, open.clone()),
+                    )?;
+                    future.set_host_end_id(&mut store, result_id)?;
+                    data.set_host_end_id(&mut store, stream_id)?;
+                    data.pipe(
+                        &mut store,
+                        DurableTcpSendConsumer::new(demand_tx, open.clone()),
+                    )?;
                     let task = TcpSocketSendTask::<Ctx>::new(
                         sink,
                         demand_rx,
@@ -2250,11 +2286,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                         observational_owner,
                         invocation_id,
                         activity,
+                        open,
                     );
                     let captured = durable_worker_ctx::<Ctx, U>(store.data_mut())
                         .attribution
                         .capture();
-                    store.spawn(async move |store| captured.run(task.run(store)).await)?;
+                    store.spawn(async move |store| {
+                        let _live = live;
+                        captured.run(task.run(store)).await
+                    })?;
                     wasmtime::error::Ok(future)
                 })?;
                 wasmtime::error::Ok(future)
@@ -2302,8 +2342,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                 // the task has committed the `receive` `Start`.
                 let live = accessor
                     .with(|mut store| durable_worker_ctx::<Ctx, U>(store.data_mut()).is_live());
+                let open = OpenTcpStream::new(TcpSocketStreamDirection::Receive);
                 let source = if live {
-                    Some(TcpReceiveSource::take::<Ctx, U>(accessor, socket).await?)
+                    Some(TcpReceiveSource::take::<Ctx, U>(accessor, socket, &open).await?)
                 } else {
                     None
                 };
@@ -2317,19 +2358,27 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                 // until this host call returns, so spawning first would risk committing a
                 // `Start` with no terminal if a later handle construction fails.
                 let handles = with_import_access(accessor, |mut store| {
-                    let mut stream =
-                        StreamReader::new(&mut store, DurableTcpReceiveProducer::new(demand_tx))?;
-                    let future =
-                        match FutureReader::new(&mut store, wait_tcp_stream_result(result_rx)) {
-                            Ok(future) => future,
-                            Err(error) => {
-                                let _ = stream.close(store.as_context_mut());
-                                return Err(error);
-                            }
-                        };
-                    let activity = durable_worker_ctx::<Ctx, U>(store.data_mut())
-                        .tail_work_tracker()
-                        .activity();
+                    let ctx = durable_worker_ctx::<Ctx, U>(store.data_mut());
+                    open.belongs_to(ctx.attributed_invocation());
+                    let (stream_id, result_id) = ctx.state.host_ends.tcp_stream(&open);
+                    let live = (ctx.state.host_ends.task(), open.task());
+                    let activity = ctx.tail_work_tracker().activity();
+                    let mut stream = StreamReader::new(
+                        &mut store,
+                        DurableTcpReceiveProducer::new(demand_tx, open.clone()),
+                    )?;
+                    let mut future = match FutureReader::new(
+                        &mut store,
+                        wait_tcp_stream_result(result_rx, open.clone()),
+                    ) {
+                        Ok(future) => future,
+                        Err(error) => {
+                            let _ = stream.close(store.as_context_mut());
+                            return Err(error);
+                        }
+                    };
+                    stream.set_host_end_id(&mut store, stream_id)?;
+                    future.set_host_end_id(&mut store, result_id)?;
                     let task = TcpSocketReceiveTask::<Ctx>::new(
                         source,
                         demand_rx,
@@ -2337,11 +2386,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                         observational_owner,
                         invocation_id,
                         activity,
+                        open,
                     );
                     let captured = durable_worker_ctx::<Ctx, U>(store.data_mut())
                         .attribution
                         .capture();
-                    store.spawn(async move |store| captured.run(task.run(store)).await)?;
+                    store.spawn(async move |store| {
+                        let _live = live;
+                        captured.run(task.run(store)).await
+                    })?;
                     Ok((stream, future))
                 })?;
                 wasmtime::error::Ok(handles)

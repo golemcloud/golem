@@ -108,6 +108,19 @@ impl DropPolicy for LeaveIncompleteOnDrop {
             start_idx = %call.start_idx(),
             "durable call dropped unfinished; leaving committed Start incomplete for replay"
         );
+        if let Some(sink) = sink {
+            let _ = sink.send(DropEvent::LeftIncomplete {
+                start: call.start_idx(),
+            });
+        }
+    }
+
+    fn unfinished_replay_drop(call: &DroppedCall, sink: Option<&UnboundedSender<DropEvent>>) {
+        if let Some(sink) = sink.filter(|_| !call.entity_admission) {
+            let _ = sink.send(DropEvent::LeftIncomplete {
+                start: call.start_idx(),
+            });
+        }
     }
 }
 

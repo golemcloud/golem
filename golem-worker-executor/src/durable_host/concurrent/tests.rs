@@ -1851,10 +1851,14 @@ fn span_observer_does_not_change_the_unfinished_call_policy() {
         drop(handle);
         let closes = cancellable && !teardown;
         assert_eq!(observer.closes.load(Ordering::Acquire), usize::from(closes));
-        let event = rx.try_recv();
-        assert_eq!(event.is_ok(), closes);
-        if let Ok(event) = event {
-            assert!(matches!(event, DropEvent::UnfinishedCancellable { .. }));
+        match rx.try_recv() {
+            Ok(DropEvent::UnfinishedCancellable { .. }) => assert!(closes),
+            Ok(DropEvent::LeftIncomplete { start }) => {
+                assert!(!cancellable && !teardown);
+                assert_eq!(start, idx(12));
+            }
+            Ok(event) => panic!("unexpected event {event:?}"),
+            Err(_) => assert!(teardown, "each drop by the guest is known"),
         }
     }
     check::<Cancellable>(true, false);

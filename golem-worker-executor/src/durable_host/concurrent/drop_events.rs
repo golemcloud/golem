@@ -283,6 +283,9 @@ pub enum DropEvent {
     /// A `Cancellable` handle was dropped unfinished; the next drain records `Cancelled` from this
     /// call-owned snapshot and closes the matching durable-function scope.
     UnfinishedCancellable { call: DroppedCall },
+    /// The guest dropped a `LeaveIncompleteOnDrop` call, live or in replay, whose `Start` stays
+    /// without a terminal. No drain sees this event: [`DropEventQueue`] keeps the `Start`.
+    LeftIncomplete { start: OplogIndex },
     /// A `NotCancellable` handle was dropped unfinished; this is a programming error.
     UnfinishedNotCancellable { call: DroppedCall },
     /// A terminal append was handed to an owned task; wait for it before closing the call's
@@ -350,12 +353,36 @@ pub enum DropEvent {
     },
 }
 
+/// The calls that the guest dropped, and that stay without a terminal because their session, which
+/// alone could end them, is gone.
+#[derive(Clone, Default)]
+pub(in crate::durable_host) struct LeftIncomplete {
+    /// The `Start` of each call that the guest dropped in this Store.
+    dropped: BTreeSet<OplogIndex>,
+    /// The record of the image that this Store started from, and the open calls that it names.
+    image: Option<(OplogIndex, Vec<OplogIndex>)>,
+}
+
+impl LeftIncomplete {
+    /// Whether the guest dropped the call at `start`, which has no terminal. An image is taken only
+    /// when it names each open call that the guest did not drop, so a call before the image that it
+    /// does not name was dropped.
+    pub fn contains(&self, start: OplogIndex) -> bool {
+        self.dropped.contains(&start)
+            || self
+                .image
+                .as_ref()
+                .is_some_and(|(record, held)| start < *record && !held.contains(&start))
+    }
+}
+
 /// The deferred work of an agent, in the order in which it was enqueued.
 pub(in crate::durable_host) struct DropEventQueue {
     sender: UnboundedSender<DropEvent>,
     receiver: tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
     /// The events that a look at the queue took from the receiver. They come first.
     backlog: VecDeque<DropEvent>,
+    left_incomplete: LeftIncomplete,
 }
 
 impl DropEventQueue {
@@ -365,6 +392,7 @@ impl DropEventQueue {
             sender,
             receiver,
             backlog: VecDeque::new(),
+            left_incomplete: LeftIncomplete::default(),
         }
     }
 
@@ -372,30 +400,58 @@ impl DropEventQueue {
         self.sender.clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.backlog.is_empty() && self.receiver.is_empty()
+    /// Moves the sent events to the backlog, and keeps the calls that need no work.
+    fn receive(&mut self) {
+        while let Ok(event) = self.receiver.try_recv() {
+            match event {
+                DropEvent::LeftIncomplete { start } => {
+                    self.left_incomplete.dropped.insert(start);
+                }
+                event => self.backlog.push_back(event),
+            }
+        }
+    }
+
+    /// Whether no work is deferred.
+    pub fn is_empty(&mut self) -> bool {
+        self.receive();
+        self.backlog.is_empty()
     }
 
     pub fn take_all(&mut self) -> Vec<DropEvent> {
-        let mut events: Vec<_> = self.backlog.drain(..).collect();
-        while let Ok(event) = self.receiver.try_recv() {
-            events.push(event);
-        }
-        events
+        self.receive();
+        self.backlog.drain(..).collect()
     }
 
     pub fn take_next(&mut self) -> Option<DropEvent> {
-        self.backlog
-            .pop_front()
-            .or_else(|| self.receiver.try_recv().ok())
+        self.receive();
+        self.backlog.pop_front()
     }
 
     /// The queued events, which stay in the queue.
     pub fn queued(&mut self) -> impl Iterator<Item = &DropEvent> {
-        while let Ok(event) = self.receiver.try_recv() {
-            self.backlog.push_back(event);
-        }
+        self.receive();
         self.backlog.iter()
+    }
+
+    /// The calls that the guest dropped and that nothing will end.
+    pub fn left_incomplete(&mut self) -> &LeftIncomplete {
+        self.receive();
+        &self.left_incomplete
+    }
+
+    /// Forgets the calls before `first` that stay without a terminal, or all of them.
+    pub fn forget_left_incomplete(&mut self, first: Option<OplogIndex>) {
+        let dropped = &mut self.left_incomplete.dropped;
+        *dropped = match first {
+            Some(first) => dropped.split_off(&first),
+            None => BTreeSet::new(),
+        };
+    }
+
+    /// The Store starts from the image of the record at `record`, whose open calls are `held`.
+    pub fn started_from(&mut self, record: OplogIndex, held: Vec<OplogIndex>) {
+        self.left_incomplete.image = Some((record, held));
     }
 
     /// Whether the guest dropped a durable stream whose source the agent has yet to cancel. Only
@@ -565,6 +621,7 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
                 .await
                 .map_err(|err| TerminalCallError::new(err, context))?;
         }
+        DropEvent::LeftIncomplete { .. } => {}
         DropEvent::UnfinishedNotCancellable { call } => {
             return Err(TerminalCallError::new(
                 WorkerExecutorError::runtime(format!(
@@ -869,6 +926,7 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                     }
                 }
             }
+            DropEvent::LeftIncomplete { .. } => {}
             DropEvent::UnfinishedNotCancellable { call } => {
                 let context = call.trap_context();
                 let start_idx = call.start_idx();

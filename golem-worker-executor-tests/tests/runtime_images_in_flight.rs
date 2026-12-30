@@ -89,6 +89,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod tcp;
+
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
@@ -7136,6 +7138,196 @@ async fn the_retries_of_a_postponed_image_do_not_put_off_the_suspension(
         1,
         "the invocation ran once"
     );
+    Ok(())
+}
+
+/// The functions of the dropped receives of a `drop_receives`, and its timer after them.
+struct DroppedReceives {
+    receives: [OplogIndex; 2],
+    timer: OplogIndex,
+}
+
+impl InFlightFixture {
+    /// Waits until a `drop_receives` waits for the timer after both dropped receives.
+    async fn dropped_receives(&self) -> anyhow::Result<DroppedReceives> {
+        let oplog = self
+            .recorded("the timer after the dropped receives", |oplog| {
+                oplog.iter().filter(|entry| is_timer(entry)).count() == 3
+            })
+            .await?;
+        Ok(DroppedReceives {
+            receives: [
+                oplog.starts_of(RECEIVE)[1].oplog_index,
+                oplog.starts_of(TIMED_RECEIVE)[0].oplog_index,
+            ],
+            timer: oplog
+                .iter()
+                .rfind(|entry| is_timer(entry))
+                .expect("the timer after the dropped receives")
+                .oplog_index,
+        })
+    }
+}
+
+/// Two receives lose a race against a timer, outside of a custom durable operation. Neither gets a
+/// terminal. The image of the wait after them does not name them. A start from it, a full replay
+/// of the same history, and a run that has no image all give the same result.
+#[test]
+#[timeout("240s")]
+#[tracing::instrument]
+async fn a_wait_after_dropped_receives_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let expected = format!(
+        "{} hello dropped dropped [before#1] [after#1] session-lost",
+        heap_checksum(1)
+    );
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::SendThenDrain("hello")).await;
+    let run = fixture.spawn("drop_receives", data_value!(peer.url(), 2000u64));
+    let DroppedReceives { receives, timer } = fixture.dropped_receives().await?;
+    let image = fixture
+        .image_in_call_after(timer, "monotonic-clock")
+        .await?;
+    let oplog = fixture.oplog().await?;
+    let named = &open_entries(&oplog[position_of(&oplog, image)])
+        .expect("an image")
+        .calls;
+    assert_eq!(
+        named.first(),
+        Some(&timer),
+        "the image names the timer and the calls that it made"
+    );
+    assert_eq!(
+        open_calls_before(&oplog, image)
+            .into_iter()
+            .map(|(start, _)| start)
+            .collect::<Vec<_>>(),
+        [receives[0], receives[1], timer],
+        "the dropped receives stay without a terminal"
+    );
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert_eq!(run.await??.into_typed::<String>()?, expected);
+    let restored = first_recovery(&mut events).await?;
+    assert!(
+        restored >= image,
+        "the start after the crash used an image of the wait"
+    );
+    fixture.assert_requested_once(&["before", "after"]);
+    let oplog = fixture.oplog().await?;
+    let last_timer = oplog
+        .iter()
+        .rfind(|entry| is_timer(entry))
+        .expect("the timer after the last receive")
+        .oplog_index;
+    assert!(last_timer > restored);
+    assert!(
+        oplog
+            .iter()
+            .filter(|entry| entry.oplog_index > last_timer)
+            .filter_map(open_entries)
+            .any(|open| open.calls.first() == Some(&last_timer)),
+        "a later wait of the start from the image gets an image, without the dropped receives"
+    );
+    receives
+        .into_iter()
+        .fold(OplogShape::of(&fixture.oplog().await?), |shape, start| {
+            shape.left_incomplete_on_drop(start)
+        })
+        .assert_settled();
+    let fixture = fixture
+        .assert_replay_without_images_gives(frequent_images, std::slice::from_ref(&expected))
+        .await?;
+    fixture.assert_requested_once(&["before", "after"]);
+    assert_eq!(peer.accepted(), 1);
+
+    let without_image = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::SendThenDrain("hello")).await;
+    let run = without_image.spawn("drop_receives", data_value!(peer.url(), 2000u64));
+    without_image.dropped_receives().await?;
+    without_image
+        .executor
+        .simulated_crash(&without_image.worker_id)
+        .await?;
+    assert_eq!(run.await??.into_typed::<String>()?, expected);
+    assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+    without_image.assert_requested_once(&["before", "after"]);
+    assert_eq!(peer.accepted(), 1);
+    Ok(())
+}
+
+/// The guest drops the receives again in a full replay. The agent knows that too, so the wait after
+/// them gets an image in the start that replayed them.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_after_dropped_receives_that_replay_repeats_gets_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::SendThenDrain("hello")).await;
+    let run = fixture.spawn("drop_receives", data_value!(peer.url(), 5000u64));
+    let DroppedReceives { timer, .. } = fixture.dropped_receives().await?;
+    assert_eq!(images_in_flight(&fixture.oplog().await?), []);
+    run.abort();
+    fixture.settings.configure = frequent_images;
+    fixture.executor = fixture
+        .executor
+        .restart_with(Teardown::Release, fixture.settings.overrides())
+        .await?;
+    let image = fixture
+        .image_in_call_after(timer, "monotonic-clock")
+        .await?;
+    let oplog = fixture.oplog().await?;
+    assert_eq!(
+        open_entries(&oplog[position_of(&oplog, image)])
+            .expect("an image")
+            .calls
+            .first(),
+        Some(&timer),
+        "the image names the timer that the replay claimed again, and not the receives"
+    );
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let finished = fixture.finished().await?;
+    assert_eq!(
+        finished,
+        [format!(
+            "{} hello dropped dropped [before#1] [after#1] session-lost",
+            heap_checksum(1)
+        )]
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    fixture.assert_requested_once(&["before", "after"]);
     Ok(())
 }
 

@@ -371,6 +371,9 @@ async fn restore_with<Ctx: WorkerCtx>(
     let ctx = context.data_mut().durable_ctx_mut();
     recipes::discard_displaced(ctx, &recipes, restored.dropped).map_err(RestoreFailure::Broken)?;
     restore_host_state(ctx, &last.host_state);
+    ctx.state
+        .dropped_call_events
+        .started_from(index, open.calls);
     Ok(RestoreTimes {
         read,
         read_parts,

@@ -20,6 +20,9 @@
 //! the guest's ends, and the task starts when replay begins the invocation that opened the body.
 //! It claims its recorded `Start`, and continues the body after the bytes that the guest has.
 //!
+//! A TCP stream has such a task too (`p3::sockets::in_flight`). This registry counts it with the HTTP
+//! tasks, and gives its ends their identifiers.
+//!
 //! The state of the durable streams that the guest reads or writes is in
 //! `durable_session::input_image` and `durable_session::output_image`. This registry only gives their
 //! ends identifiers.
@@ -38,10 +41,14 @@ use crate::durable_host::durable_session::{
     restore_results,
 };
 use crate::durable_host::golem::agent_invocation_context::restored_cancel_requested;
+use crate::durable_host::p3::sockets::in_flight::{
+    OpenTcpStream, RestoredTcpStream, RestoredTcpTask, TcpGuestEnd,
+};
+use crate::durable_host::p3::sockets::tcp::wait_tcp_stream_result;
 use crate::durable_host::p3::{DurableP3, durable_p3_view, durable_worker_ctx};
 use crate::durable_host::runtime_image::codec::{
     Decline, GuestTaskImage, GuestTasks, HostEndRecord, HostEndState, HostPart, ResponseBodyImage,
-    StoreImage, StreamInputImage, TransmissionImage,
+    StoreImage, StreamInputImage, TcpStreamImage, TransmissionImage,
 };
 use crate::durable_host::runtime_image::suspended::{FeedingCall, task_context};
 use crate::workerctx::WorkerCtx;
@@ -56,7 +63,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, FutureConsumer, Resource, Source};
-use wasmtime::snapshot::{HostEnd, HostEndImage};
+use wasmtime::snapshot::{HostEnd, HostEndImage, SuspendedLocals};
 use wasmtime::{AsContextMut, StoreContextMut};
 use wasmtime_wasi_http::p3::bindings::http::client;
 use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Response};
@@ -67,7 +74,10 @@ pub(super) const BODY_RESULT_ID: u64 = 0;
 
 /// The identifier of every future between the HTTP machinery of Wasmtime and the host's own
 /// transmission task. The host has both ends of these.
-pub(crate) const RAW_TRANSMISSION_ID: u64 = u64::MAX;
+pub(super) const RAW_TRANSMISSION_ID: u64 = u64::MAX;
+
+/// What a TCP receive has between its socket and its durable task: a stream and a result future.
+const TCP_RELAY_PAIRS: usize = 2;
 
 /// The host's parts of the streams and futures that the guest holds an end of, and the HTTP sends
 /// that have no response yet.
@@ -76,7 +86,7 @@ pub(crate) struct HostEnds {
     last_id: u64,
     parts: HashMap<u64, OpenPart>,
     tasks: Arc<AtomicUsize>,
-    /// The restored HTTP tasks, by the invocation that starts them.
+    /// The restored HTTP and TCP tasks, by the invocation that starts them.
     restored: BTreeMap<OplogIndex, Vec<RestoredTask>>,
     /// The wiring of the restored transmission futures of sends that run again, by the `Start`
     /// of the send.
@@ -93,6 +103,7 @@ pub(crate) struct HostEnds {
 enum RestoredTask {
     Body(BodyTask),
     Transmission(TransmissionWiring, DurableInvocationId),
+    Tcp(RestoredTcpTask),
 }
 
 /// A request that an image sends again.
@@ -127,6 +138,11 @@ enum OpenPart {
     InputOutcome(Weak<OpenInput>),
     OutputStream(Weak<OpenOutput>),
     OutputOutcome(Weak<OpenOutput>),
+    TcpStream(Weak<OpenTcpStream>),
+    TcpResult(Weak<OpenTcpStream>),
+    /// The streams and futures between the socket of a receive and its durable task. The host has
+    /// both ends of these.
+    TcpRelay(Weak<OpenTcpStream>),
 }
 
 impl OpenPart {
@@ -136,6 +152,9 @@ impl OpenPart {
             Self::CancelRequested(invocation) => invocation.strong_count() > 0,
             Self::InputStream(input) | Self::InputOutcome(input) => input.strong_count() > 0,
             Self::OutputStream(output) | Self::OutputOutcome(output) => output.strong_count() > 0,
+            Self::TcpStream(stream) | Self::TcpResult(stream) | Self::TcpRelay(stream) => {
+                stream.strong_count() > 0
+            }
             Self::Transmission(transmission) => transmission
                 .upgrade()
                 .is_some_and(|transmission| transmission.has_reader()),
@@ -144,7 +163,7 @@ impl OpenPart {
 }
 
 /// Counts a task of the Store until it is dropped.
-pub(super) struct LiveTask(Arc<AtomicUsize>);
+pub(crate) struct LiveTask(Arc<AtomicUsize>);
 
 impl Drop for LiveTask {
     fn drop(&mut self) {
@@ -196,6 +215,55 @@ impl HostEnds {
         self.add(OpenPart::OutputOutcome(Arc::downgrade(output)))
     }
 
+    /// The identifiers of the stream and of the result future of `stream`.
+    pub(crate) fn tcp_stream(&mut self, stream: &Arc<OpenTcpStream>) -> (u64, u64) {
+        (
+            self.add(OpenPart::TcpStream(Arc::downgrade(stream))),
+            self.add(OpenPart::TcpResult(Arc::downgrade(stream))),
+        )
+    }
+
+    /// The identifier of what is between the socket of `stream` and its durable task.
+    pub(crate) fn tcp_relay(&mut self, stream: &Arc<OpenTcpStream>) -> u64 {
+        self.add(OpenPart::TcpRelay(Arc::downgrade(stream)))
+    }
+
+    /// Whether the guest holds, at one of `ids`, the end of `stream` itself.
+    fn holds_tcp_stream(
+        &self,
+        mut ids: impl Iterator<Item = u64>,
+        stream: &Arc<OpenTcpStream>,
+    ) -> bool {
+        ids.any(|id| {
+            matches!(self.parts.get(&id), Some(OpenPart::TcpStream(open))
+                if open.as_ptr() == Arc::as_ptr(stream))
+        })
+    }
+
+    /// Declines unless each of `pairs`, the streams and futures that have both ends in the host, is
+    /// known: the raw one of a transmission, or the relay of one of the recorded TCP streams
+    /// `streams`. The guest holds the transmission future that such a raw one decides, which
+    /// [`record`] checks, or nobody waits for its result.
+    pub(crate) fn check_pairs(
+        &self,
+        pairs: &[u64],
+        streams: &HashMap<*const OpenTcpStream, u32>,
+    ) -> Result<(), Decline> {
+        let mut relays = HashMap::new();
+        for id in pairs.iter().filter(|id| **id != RAW_TRANSMISSION_ID) {
+            let is_held = matches!(self.parts.get(id), Some(OpenPart::TcpRelay(stream))
+                if streams.contains_key(&stream.as_ptr()));
+            let count = relays.entry(*id).or_insert(0);
+            *count += 1;
+            if !is_held || *count > TCP_RELAY_PAIRS {
+                return Err(Decline(
+                    "the host holds both ends of a stream or future".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the restored result of the invocation that started at `start`.
     pub(crate) fn take_restored_result(&mut self, start: OplogIndex) -> Option<RestoredResult> {
         self.restored_results.remove(&start)
@@ -207,7 +275,7 @@ impl HostEnds {
     }
 
     /// Counts a task that is about to be spawned in the Store.
-    pub(super) fn task(&self) -> LiveTask {
+    pub(crate) fn task(&self) -> LiveTask {
         self.tasks.fetch_add(1, Ordering::AcqRel);
         LiveTask(self.tasks.clone())
     }
@@ -256,8 +324,8 @@ impl HostEnds {
         self.sent_again.remove(&rep)
     }
 
-    /// A bound of the bytes that the guest has not read of the open streams. A body counts once for
-    /// each end that the guest can hold.
+    /// A bound of the bytes that the guest has not read of the open streams. An HTTP body counts
+    /// once for each end that the guest can hold.
     pub(crate) fn unread_bytes(&self) -> usize {
         self.parts
             .values()
@@ -265,12 +333,15 @@ impl HostEnds {
                 OpenPart::BodyStream(body) | OpenPart::BodyTrailers(body) => {
                     body.upgrade().map_or(0, |body| body.unread_bytes())
                 }
+                OpenPart::TcpStream(stream) => {
+                    stream.upgrade().map_or(0, |stream| stream.unread_bytes())
+                }
                 _ => 0,
             })
             .sum()
     }
 
-    /// The HTTP tasks in the Store.
+    /// The HTTP and TCP tasks in the Store.
     pub(crate) fn live_tasks(&self) -> usize {
         self.tasks.load(Ordering::Acquire)
     }
@@ -284,18 +355,19 @@ pub(crate) struct OpenHostEnds {
     pub(crate) bodies: Vec<ResponseBodyImage>,
     pub(crate) transmissions: Vec<TransmissionImage>,
     pub(crate) inputs: Vec<StreamInputImage>,
-    /// The durable calls of the bodies and transmissions.
+    pub(crate) tcp_streams: Vec<TcpStreamImage>,
+    /// The durable calls of the bodies, transmissions and TCP streams.
     pub(crate) feeding: Vec<FeedingCall>,
 }
 
-/// Records the host's parts of the guest's `ends`, whose identifiers are `ids`. Declines when one
-/// of them, or a live HTTP task, cannot be in an image. `outputs` are the streams in the results of
-/// the invocations that returned, and `start_of` gives the `AgentInvocationStarted` of an
-/// invocation in flight.
+/// Records the host's parts of the guest's `ends`, whose identifiers are in `locals`. Declines when
+/// one of them, a live HTTP or TCP task, or a stream that the host has for itself cannot be in an
+/// image. `outputs` are the streams in the results of the invocations that returned, and `start_of`
+/// gives the `AgentInvocationStarted` of an invocation in flight.
 pub(crate) fn record<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     ends: &[HostEndImage],
-    ids: &[Option<u64>],
+    locals: &SuspendedLocals,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     outputs: &[Arc<OpenOutput>],
     start_of: impl Fn(Option<InvocationKey>) -> Option<OplogIndex>,
@@ -305,8 +377,15 @@ pub(crate) fn record<Ctx: WorkerCtx>(
     let mut open = OpenHostEnds::default();
     let mut positions = HashMap::new();
     let mut input_positions = HashMap::new();
+    let mut tcp_positions = HashMap::new();
     let mut tasks = 0;
-    for (end, id) in ends.iter().zip(ids) {
+    let open_ends = || {
+        ends.iter()
+            .zip(&locals.host_ends)
+            .filter(|(end, _)| !end.state.is_done())
+            .filter_map(|(_, id)| *id)
+    };
+    for (end, id) in ends.iter().zip(&locals.host_ends) {
         if end.state.is_done() {
             open.parts.push(None);
             continue;
@@ -367,6 +446,34 @@ pub(crate) fn record<Ctx: WorkerCtx>(
                 }));
                 continue;
             }
+            OpenPart::TcpStream(stream) | OpenPart::TcpResult(stream) => {
+                let stream = stream
+                    .upgrade()
+                    .ok_or_else(|| Decline("a TCP stream is gone".to_string()))?;
+                let position = match tcp_positions.get(&Arc::as_ptr(&stream)) {
+                    Some(position) => *position,
+                    None => {
+                        let holds_stream = http.holds_tcp_stream(open_ends(), &stream);
+                        let (image, feeding) = stream.record(entries, &start_of, holds_stream)?;
+                        let position = open.tcp_streams.len() as u32;
+                        open.tcp_streams.push(image);
+                        open.feeding.push(feeding);
+                        tcp_positions.insert(Arc::as_ptr(&stream), position);
+                        tasks += usize::from(stream.has_task());
+                        position
+                    }
+                };
+                open.parts.push(Some(match part {
+                    OpenPart::TcpStream(_) => HostPart::TcpStream(position),
+                    _ => HostPart::TcpResult(position),
+                }));
+                continue;
+            }
+            OpenPart::TcpRelay(_) => {
+                return Err(Decline(
+                    "the guest holds a stream of the host itself".to_string(),
+                ));
+            }
             OpenPart::Transmission(transmission) => {
                 let transmission = transmission
                     .upgrade()
@@ -403,10 +510,11 @@ pub(crate) fn record<Ctx: WorkerCtx>(
     }
     if http.live_tasks() != tasks {
         return Err(Decline(format!(
-            "{} HTTP tasks run, and {tasks} of them are for what the guest holds",
+            "{} HTTP and TCP tasks run, and {tasks} of them are for what the guest holds",
             http.live_tasks()
         )));
     }
+    http.check_pairs(&locals.host_pairs, &tcp_positions)?;
     // Without the stream the task is about to end the body, and a new task cannot know how.
     for (position, body) in open.bodies.iter().enumerate() {
         if body.send.is_some()
@@ -445,6 +553,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         transmissions,
         inputs,
         outputs,
+        tcp_streams,
         ..
     } = saved;
     let hook = store.data().p3_http_body_producer_hook();
@@ -456,6 +565,13 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut transmissions = transmissions.iter().map(Some).collect::<Vec<_>>();
+    let mut restored_tcp = tcp_streams
+        .iter()
+        .map(|stream| {
+            let activity = store.data().durable_ctx().tail_work_tracker().activity();
+            RestoredTcpStream::new(stream, activity)
+        })
+        .collect::<Vec<_>>();
     let mut inputs = inputs
         .iter()
         .zip(reopened.inputs)
@@ -577,6 +693,37 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
                     )
                 }
             }
+            Some(part @ (HostPart::TcpStream(position) | HostPart::TcpResult(position))) => {
+                let stream = restored_tcp
+                    .get_mut(position as usize)
+                    .ok_or_else(|| format!("no TCP stream {position} for an end of the image"))?;
+                let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
+                let (stream_id, result_id) = ends.tcp_stream(&stream.open);
+                let twice = || format!("two ends of the image use the TCP stream {position}");
+                if matches!(part, HostPart::TcpResult(_)) {
+                    let result = stream.result.take().ok_or_else(twice)?;
+                    image.produce_future(
+                        store.as_context_mut(),
+                        wait_tcp_stream_result(result, stream.open.clone()),
+                        move |store, reader| reader.set_host_end_id(store, result_id),
+                    )
+                } else {
+                    match stream.stream.take().ok_or_else(twice)? {
+                        TcpGuestEnd::Receive(producer) => image.produce_stream(
+                            store.as_context_mut(),
+                            producer,
+                            move |store, reader| reader.set_host_end_id(store, stream_id),
+                        ),
+                        TcpGuestEnd::Send(consumer) => image.consume_stream::<Ctx, u8>(
+                            store.as_context_mut(),
+                            move |mut store, mut reader| {
+                                reader.set_host_end_id(store.as_context_mut(), stream_id)?;
+                                reader.pipe(store, consumer)
+                            },
+                        ),
+                    }
+                }
+            }
             Some(HostPart::BodyResult) => image.consume_future::<Ctx, Result<(), ErrorCode>>(
                 store.as_context_mut(),
                 |mut store, mut reader| {
@@ -601,6 +748,12 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             .entry(image.invocation)
             .or_default()
             .push(RestoredTask::Body(body.into_task()));
+    }
+    for (stream, image) in restored_tcp.into_iter().zip(tcp_streams) {
+        ends.restored
+            .entry(image.invocation)
+            .or_default()
+            .push(RestoredTask::Tcp(stream.into_task()));
     }
     Ok(host_ends)
 }
@@ -688,6 +841,14 @@ pub(crate) fn start_tasks<Ctx: WorkerCtx>(
             RestoredTask::Body(task) => {
                 let live = (ctx.state.host_ends.task(), task.presence());
                 let task = task.start::<Ctx>(ctx).map_err(wasmtime::Error::msg)?;
+                store.as_context_mut().spawn(async move |accessor| {
+                    let _live = live;
+                    let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);
+                    captured.run(task.run(&accessor)).await
+                })?;
+            }
+            RestoredTask::Tcp(task) => {
+                let live = (ctx.state.host_ends.task(), task.begin(key));
                 store.as_context_mut().spawn(async move |accessor| {
                     let _live = live;
                     let accessor = accessor.with_getter::<DurableP3<Ctx>>(durable_p3_view::<Ctx>);

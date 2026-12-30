@@ -2053,16 +2053,18 @@ impl InFlightInvocation {
             .durable_ctx_mut()
             .focus_invocation(self.0.call.key);
         let result = async {
-            let ready = |store: &StoreContextMut<'_, Ctx>| {
-                let ctx = store.data().durable_ctx();
-                matches!(
+            let ready = |store: &mut StoreContextMut<'_, Ctx>| {
+                let stops = matches!(
                     store.data().check_interrupt(),
                     Some(
                         InterruptKind::Interrupt(_)
                             | InterruptKind::Restart
                             | InterruptKind::Suspend(_)
                     )
-                ) && ctx.is_interrupting()
+                );
+                let ctx = store.data_mut().durable_ctx_mut();
+                stops
+                    && ctx.is_interrupting()
                     && ctx.stopped_settlement_ready()
                     && ctx.stopped_settlement_failure().is_none()
                     && self.own_work_ended(&ctx.attribution)

@@ -80,6 +80,7 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
             invocations: vec![],
             bodies: vec![],
             transmissions: vec![],
+            tcp_streams: vec![],
             inputs: vec![],
             outputs: vec![],
         }],
@@ -401,6 +402,13 @@ fn populated() -> RuntimeImage {
             last: Some(StreamOffset::new(OplogIndex::from_u64(25), 1)),
             ended: false,
             outcome_given: false,
+        }],
+        tcp_streams: vec![TcpStreamImage {
+            invocation: OplogIndex::from_u64(20),
+            start: OplogIndex::from_u64(27),
+            id: DurableInvocationId::new(OplogIndex::from_u64(20), 6),
+            direction: TcpSocketStreamDirection::Receive,
+            buffered: vec![4, 5],
         }],
     };
     RuntimeImage {
@@ -901,7 +909,11 @@ fn the_held_bytes_count_the_unread_stream_data_once() {
     let mut image = populated();
     let before = image.held_bytes().unwrap();
     image.store_mut().bodies[0].buffered = pattern(MORE, 1);
-    let more = image.held_bytes().unwrap() - before;
-    // The length of the data takes a few bytes too.
-    assert!((MORE - 16..MORE + 16).contains(&more), "{more}");
+    let with_body = image.held_bytes().unwrap();
+    image.store_mut().tcp_streams[0].buffered = pattern(MORE, 1);
+    let with_both = image.held_bytes().unwrap();
+    for more in [with_body - before, with_both - with_body] {
+        // The length of the data takes a few bytes too.
+        assert!((MORE - 16..MORE + 16).contains(&more), "{more}");
+    }
 }

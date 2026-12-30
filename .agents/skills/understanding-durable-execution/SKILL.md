@@ -4046,6 +4046,14 @@ queue of dropped calls (`DropEventQueue`). A begin that the guest dropped postpo
 its entries are recorded, and for as long as it is queued when the recording failed, because only the
 queue knows of that failure. An open custom durable invocation postpones every image.
 
+A receive of a websocket that loses a race has no terminal either (`LeaveIncompleteOnDrop`), and a
+full replay claims its `Start` and drops it again. Its session tells the `DropEventQueue` of the drop,
+live and in replay, and `CallTrees::find` then does not count the `Start` as open (`LeftIncomplete`). It
+needs that proof: a receive whose drop is not known postpones the image. A start from an image did
+not see the drops before it, but the image names each open call that the guest had not dropped, so a
+receive before it that it does not name was dropped. This holds for the two receives only
+(`ends_with_its_drop`), because they run in the call of the guest and leave no host work.
+
 A Store task runs each database operation, also after the guest dropped it. The capture knows the
 tasks of the operations that can run again (`OperationTasks` in `rdbms/access.rs`), and declines when
 the guest does not wait for one of them. The task of any other operation (`query-stream` and all that
@@ -4136,6 +4144,17 @@ begins the invocation that owned it (`start_tasks` in `InvocationCall::begin`):
   `RestoredResult::start` starts the drains, which compare an item that the history already has with
   the one that the guest writes again. When the history has the terminal, for example because the
   reader dropped the stream, the restored end takes no more items.
+- A `send` or `receive` stream of a P3 TCP socket, and the future of its result, keep the `Start` of
+  the call and the bytes of the last chunk that the guest has not read (`p3/sockets/in_flight.rs`).
+  The record names the `Start` and at most the one chunk whose result the guest does not have. The
+  connection is lost, as after any reconstruction. The restarted task has no socket: it gives the
+  chunks that were recorded after the image, ends a chunk without a terminal as the loss, and
+  records `connection-broken` as the result of a call that has none. It writes nothing to the peer.
+  The streams between the socket and the task have both ends in the host. They carry the identifier
+  of their receive, and any other such stream postpones the image. So does a TCP stream that is being
+  closed, that belongs to a custom durable invocation, or whose invocation ended, and so do `connect`
+  and a stream that the guest gives to another host function. P2 TCP waits hold the Store on a native
+  stack, so no capture runs in them.
 
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 

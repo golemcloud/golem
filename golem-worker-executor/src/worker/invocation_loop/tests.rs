@@ -72,7 +72,7 @@ use golem_common::model::AgentInvocationKind;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::AgentError;
-use golem_common::model::{OplogIndex, Timestamp};
+use golem_common::model::{OplogIndex, PendingInvocationRef, Timestamp};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -779,6 +779,45 @@ async fn delayed_retry_coalesces_only_the_captured_work_prefix() {
     apply_delayed_retry_commands_after_unload(captured);
     assert!(deferred_wakeups.is_empty());
     assert!(limit_result.await.unwrap().is_ok());
+}
+
+/// The busy period took the command of the due invocation from the queue, so no other command wakes
+/// the loop.
+#[test]
+fn a_yield_to_a_due_invocation_leaves_one_wakeup() {
+    let now = Timestamp::from(1_000_000);
+    let pending = |not_before| PendingInvocationRef {
+        timestamp: Timestamp::from(0),
+        not_before,
+        oplog_index: OplogIndex::from_u64(47),
+        idempotency_key: None,
+        manual_update_target_revision: None,
+        operation: None,
+        ancestors_here: Default::default(),
+        caller_waits: true,
+    };
+    let mut deferred = VecDeque::new();
+
+    let later = [pending(Some(Timestamp::from(2_000_000)))];
+    assert!(!InvocationLoop::<Context>::yields_to_due_work(
+        &mut deferred,
+        &later,
+        now
+    ));
+    assert!(deferred.is_empty(), "no work is due");
+
+    let due = [pending(None)];
+    for _ in 0..2 {
+        assert!(InvocationLoop::<Context>::yields_to_due_work(
+            &mut deferred,
+            &due,
+            now
+        ));
+        assert!(
+            matches!(deferred.make_contiguous(), [WorkerCommand::WorkAvailable]),
+            "one wakeup starts the due invocation"
+        );
+    }
 }
 
 #[test]
