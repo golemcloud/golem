@@ -52,6 +52,7 @@ pub(super) fn calculate_pending_invocations(
     agent_id: Option<&AgentId>,
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
+    order: DeadlineOrder,
 ) -> PendingInvocations {
     // A fold of a long region, such as a status computed from the whole oplog, can push a
     // backlog of schedules in descending order of their deadlines. A batch appends them, and the
@@ -67,12 +68,24 @@ pub(super) fn calculate_pending_invocations(
         )
     });
     let mut result = initial;
-    if schedules.nth(1).is_some() {
+    if order == DeadlineOrder::Deferred || schedules.nth(1).is_some() {
         result.batch(|batch| fold_pending_invocations(batch, agent_id, steps, entries));
     } else {
         fold_pending_invocations(&mut result, agent_id, steps, entries);
     }
     result
+}
+
+/// How a fold adds the deadlines of the schedules that it pushes to the pending invocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeadlineOrder {
+    /// A fold of one region, such as a commit: it inserts a single schedule in order, and appends
+    /// two or more unordered for its caller to order after the fold.
+    PerRegion,
+    /// A fold of one chunk of many, such as a reconstruction that reads the oplog in chunks: it
+    /// appends every schedule unordered, also a chunk's only one, and the caller orders the
+    /// deadlines once after its last chunk.
+    Deferred,
 }
 
 /// The pending list that [`fold_pending_invocations`] changes.

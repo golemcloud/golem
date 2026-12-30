@@ -1921,9 +1921,9 @@ fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
         &retry,
     )
     .unwrap();
-    // Chunks fold the way a reconstruction reads the oplog: each chunk with two schedules
-    // appends their deadlines unordered, and only the reconstruction orders them, after its
-    // last chunk. The status answers the same before and after that.
+    // Chunks fold the way a reconstruction reads the oplog: each chunk appends the deadlines of
+    // its schedules unordered, also a chunk's only one, and only the reconstruction orders them,
+    // after its last chunk. The status answers the same before and after that.
     let in_chunks = |size: usize| {
         let entries = entries.clone().into_iter().collect::<Vec<_>>();
         entries
@@ -1935,12 +1935,24 @@ fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
                     chunk.iter().cloned().collect(),
                     &retry,
                     true,
+                    super::DeadlineOrder::Deferred,
                 )
                 .unwrap()
                 .unwrap()
             })
     };
     let mut folds = (1..=4).map(in_chunks).collect::<Vec<_>>();
+    for (status, size) in folds.iter().zip(1..) {
+        assert!(
+            !status.pending_invocations.deadlines_in_order(),
+            "chunks of {size} entry leave the descending deadlines to the reconstruction's sort, \
+             not to an ordered insertion each"
+        );
+    }
+    assert!(
+        at_once.pending_invocations.deadlines_in_order(),
+        "a commit orders the deadlines after its fold"
+    );
     folds.extend(folds.clone().into_iter().map(|mut status| {
         status.pending_invocations.order_deadlines();
         status
@@ -11911,6 +11923,7 @@ fn regions_without_updates(deleted: DeletedRegions) -> super::FoldedRegions<'sta
         skipped: DeletedRegions::new(),
         steps: &NO_STEPS,
         promoted: None,
+        order: super::DeadlineOrder::PerRegion,
     }
 }
 
@@ -15102,6 +15115,7 @@ mod status_baseline {
                             unreplayed: skipped.clone(),
                             steps: &BTreeMap::new(),
                             promoted: None,
+                            order: super::super::DeadlineOrder::PerRegion,
                         },
                         VecDeque::new(),
                     )

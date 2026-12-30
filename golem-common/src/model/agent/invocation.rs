@@ -1570,6 +1570,12 @@ impl PendingInvocations {
         self.summary.deadlines.order();
     }
 
+    /// Whether the deadlines are in order: no batch left them unordered since the last
+    /// [`Self::order_deadlines`].
+    pub fn deadlines_in_order(&self) -> bool {
+        !self.summary.deadlines.unordered
+    }
+
     /// The pending invocation `key`.
     pub fn get(&self, key: &InvocationId) -> Option<&PendingInvocationRef> {
         self.list

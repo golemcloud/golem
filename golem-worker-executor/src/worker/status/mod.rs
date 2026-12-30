@@ -44,7 +44,7 @@ use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
 pub(crate) use fields::calculate_pending_card_events;
-use fields::calculate_pending_invocations;
+use fields::{DeadlineOrder, calculate_pending_invocations};
 use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
@@ -188,6 +188,7 @@ pub fn update_status_with_new_entries(
         new_entries,
         default_retry_policy,
         true,
+        DeadlineOrder::PerRegion,
     )?;
     if let Some(status) = &mut status {
         status.pending_invocations.order_deadlines();
@@ -195,15 +196,16 @@ pub fn update_status_with_new_entries(
     Ok(status)
 }
 
-/// Folds like [`update_status_with_new_entries`], but leaves the deadlines of the pending
-/// invocations as the fold's batch left them, so that a fold of many chunks in turn orders them
-/// once, after its last chunk.
+/// Folds like [`update_status_with_new_entries`], but adds the deadlines of the pending
+/// invocations as `order` says and leaves them as the fold left them, so that a fold of many
+/// chunks in turn orders them once, after its last chunk.
 fn update_status_with_new_entries_internal(
     agent_mode: AgentMode,
     mut last_known: AgentStatusRecord,
     new_entries: BTreeMap<OplogIndex, OplogEntry>,
     default_retry_policy: &RetryConfig,
     validate_baseline: bool,
+    order: DeadlineOrder,
 ) -> Result<Option<AgentStatusRecord>, String> {
     let pending_updates = std::mem::take(&mut last_known.pending_updates);
     let RegionFold {
@@ -232,6 +234,7 @@ fn update_status_with_new_entries_internal(
             unreplayed,
             steps: &steps,
             promoted: None,
+            order,
         },
         pending_updates,
     )?;
@@ -329,6 +332,8 @@ struct FoldedRegions<'a> {
     unreplayed: DeletedRegions,
     steps: &'a BTreeMap<OplogIndex, UpdateStep>,
     promoted: Option<OplogIndex>,
+    /// How the fold adds the deadlines of the schedules it pushes.
+    order: DeadlineOrder,
 }
 
 /// The status after `new_entries`, with the regions and the update steps of `regions`, which a
@@ -349,6 +354,7 @@ fn update_status_with_precomputed_regions(
         unreplayed,
         steps,
         promoted,
+        order,
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
@@ -410,6 +416,7 @@ fn update_status_with_precomputed_regions(
         agent_id.as_ref(),
         steps,
         &new_entries,
+        order,
     );
     let pending_card_events =
         calculate_pending_card_events(last_known.pending_card_events, &new_entries);

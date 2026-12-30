@@ -499,6 +499,7 @@ where
                 entries,
                 &this.config().retry,
                 true,
+                DeadlineOrder::Deferred,
             )
             .map_err(StatusError::from)
         }
@@ -608,6 +609,7 @@ where
                 unreplayed: regions.unreplayed.clone(),
                 steps: &regions.steps,
                 promoted,
+                order: DeadlineOrder::Deferred,
             },
             pending_updates,
         )?;
