@@ -37,7 +37,7 @@ use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::plugin_registration::PluginRegistrationId;
-use golem_common::model::{AgentStatus, OplogIndex};
+use golem_common::model::{AgentStatus, InterruptKind, OplogIndex, Timestamp};
 use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
 use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
@@ -49,6 +49,7 @@ use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::UsesAllDeps;
+use golem_worker_executor::services::events::{Event, EventsSubscription};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
@@ -989,30 +990,19 @@ fn indexed_stream_session_records(
         .collect()
 }
 
-/// A revert to the `ConsumerCancelIntent` that the delete of a finished stream session wrote
-/// leaves the agent `Idle` with a pending stream cancellation. The revert starts the agent, as
-/// shard recovery does, so the agent applies the cancellation without another request.
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
-async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let agent = executor
-        .start_agent(
-            &component.id,
-            agent_key!("DurableStreamAgent", "revert-pending-cancellation"),
-        )
-        .await?;
+/// A `json` stream session of a `DurableStreamAgent` whose invocation finished.
+struct FinishedStreamSession {
+    session: String,
+    route_scope: String,
+}
+
+/// Opens a `json` stream session on `agent` and waits until its invocation finished and the
+/// agent is `Idle`.
+async fn open_finished_stream_session(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: &golem_common::model::OwnedAgentId,
+) -> anyhow::Result<FinishedStreamSession> {
     let session = uuid::Uuid::new_v4().to_string();
     let route_scope = durable_stream_route_scope("environment", "1", "route");
     let created = executor
@@ -1026,7 +1016,7 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
             }),
             invocation: Some(InvocationStart {
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
-                    &agent,
+                    agent,
                 )),
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
@@ -1056,7 +1046,7 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
     );
     executor
         .wait_for_oplog(
-            &agent,
+            agent,
             SETTLE_TIMEOUT,
             "the stream invocation to finish",
             |oplog| {
@@ -1068,11 +1058,22 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
         )
         .await?;
     executor
-        .wait_for_status(&agent, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .wait_for_status(agent, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
+    Ok(FinishedStreamSession {
+        session,
+        route_scope,
+    })
+}
 
-    // The delete of the finished session journals a cancellation intent for its stream and then
-    // applies it.
+/// Deletes `stream`. The delete journals a cancellation intent for its stream and applies it in a
+/// later entry before it returns. Gives the oplog index of the intent.
+async fn delete_stream_session(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: &golem_common::model::OwnedAgentId,
+    stream: FinishedStreamSession,
+) -> anyhow::Result<OplogIndex> {
     let deleted = executor
         .client
         .clone()
@@ -1081,10 +1082,10 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
             producer_environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             export_control: Some(ExportStreamControl {
-                session,
+                session: stream.session,
                 slot: None,
                 expected_method: STREAM_METHOD.into(),
-                route_scope,
+                route_scope: stream.route_scope,
                 caller: Some(executor.requester().into()),
             }),
             ..Default::default()
@@ -1099,7 +1100,7 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
         "{deleted:?}"
     );
     let records =
-        indexed_stream_session_records(&executor.get_oplog(&agent, OplogIndex::INITIAL).await?);
+        indexed_stream_session_records(&executor.get_oplog(agent, OplogIndex::INITIAL).await?);
     let intent = records
         .iter()
         .find(|(_, record)| matches!(record, StreamSessionRecord::ConsumerCancelIntent(_)))
@@ -1110,22 +1111,28 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
             && matches!(record, StreamSessionRecord::ConsumerCancelApplied(_))),
         "the session delete applies its intent in a later entry"
     );
+    Ok(intent)
+}
 
-    // The cut keeps the intent and drops its application.
+/// Reverts `agent` to `intent` and waits until a `ConsumerCancelApplied` follows the `Revert`.
+/// The oplog read does not load the agent, so only the executor's own work after the revert can
+/// apply the intent again. Gives the oplog after the application.
+async fn revert_to_the_intent_and_wait_for_its_application(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    agent: &golem_common::model::OwnedAgentId,
+    intent: OplogIndex,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
     executor
         .revert(
-            &agent,
+            agent,
             RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
                 last_oplog_index: intent,
             }),
         )
         .await?;
-
-    // The oplog read does not load the agent, so only the start after the revert applies the
-    // intent again.
     executor
         .wait_for_oplog(
-            &agent,
+            agent,
             SETTLE_TIMEOUT,
             "the cancellation to be applied again after the revert",
             |oplog| {
@@ -1144,7 +1151,147 @@ async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
             },
         )
         .await?;
+    executor.get_oplog(agent, OplogIndex::INITIAL).await
+}
+
+/// A revert to the `ConsumerCancelIntent` that the delete of a finished stream session wrote
+/// leaves the agent `Idle` with a pending stream cancellation. The revert starts the agent, as
+/// shard recovery does, so the agent applies the cancellation without another request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_a_pending_stream_cancellation_starts_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "revert-pending-cancellation"),
+        )
+        .await?;
+    let stream = open_finished_stream_session(&executor, &component, &agent).await?;
+    let intent = delete_stream_session(&executor, &component, &agent, stream).await?;
+
+    // The cut keeps the intent and drops its application.
+    revert_to_the_intent_and_wait_for_its_application(&executor, &agent, intent).await?;
     Ok(())
+}
+
+/// A revert to the `ConsumerCancelIntent` that the delete of a finished stream session wrote after
+/// the agent suspended leaves the agent `Suspended` with a pending stream cancellation. The revert
+/// loads the agent for its stream maintenance, as shard recovery does, so the cancellation is
+/// applied without another request. The application wakes the agent as the delete did, and the
+/// agent stays `Suspended`.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_a_suspended_agent_with_a_pending_stream_cancellation_applies_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "revert-suspended-cancellation"),
+        )
+        .await?;
+    let stream = open_finished_stream_session(&executor, &component, &agent).await?;
+    // The bus is the executor's, so it also reports the loads of later generations.
+    let event_bus = executor.event_bus(&agent.agent_id).await?;
+    executor
+        .interrupt_loaded_worker(
+            &agent.agent_id,
+            InterruptKind::Suspend(Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&agent, AgentStatus::Suspended, SETTLE_TIMEOUT)
+        .await?;
+    within(SETTLE_TIMEOUT, "the suspended agent to unload", async {
+        while executor.worker_is_loaded(&agent).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let mut events = event_bus.subscribe();
+    let intent = delete_stream_session(&executor, &component, &agent, stream).await?;
+    // The delete applies the intent, and the stream input wake of the application loads the
+    // agent. The revert follows that load, so the load after the revert is the successor's.
+    wait_for_a_successful_load(&mut events, &agent, "the load after the delete").await?;
+    let suspended = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+    assert!(
+        suspended.iter().any(|entry| entry.oplog_index < intent
+            && matches!(entry.entry, PublicOplogEntry::Suspend(_))),
+        "the agent suspended before the delete journaled its intent"
+    );
+
+    // The cut keeps the suspension and the intent, and drops the application of the intent.
+    revert_to_the_intent_and_wait_for_its_application(&executor, &agent, intent).await?;
+    // A start commits its `Resumed` or `ResumeRequested` before the load that it reports.
+    wait_for_a_successful_load(&mut events, &agent, "the load of the successor").await?;
+
+    // The stream maintenance applied the intent, and the load that its wake started wrote no
+    // other entry.
+    let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+    let revert = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+        .map(|entry| entry.oplog_index)
+        .context("the oplog has the revert")?;
+    let after_revert: Vec<_> = oplog
+        .iter()
+        .filter(|entry| entry.oplog_index > revert)
+        .map(|entry| &entry.entry)
+        .collect();
+    assert!(
+        after_revert
+            .iter()
+            .all(|entry| matches!(entry, PublicOplogEntry::StreamSession(_))),
+        "only the stream maintenance wrote after the revert: {after_revert:?}"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&agent).await?.status,
+        AgentStatus::Suspended,
+        "the revert did not resume the suspended guest"
+    );
+    Ok(())
+}
+
+/// Waits for the next `WorkerLoaded` of `agent` and fails unless the load succeeded.
+async fn wait_for_a_successful_load(
+    events: &mut EventsSubscription,
+    agent: &golem_common::model::OwnedAgentId,
+    description: &str,
+) -> anyhow::Result<()> {
+    let result = within(
+        SETTLE_TIMEOUT,
+        description,
+        events.wait_for(|event| match event {
+            Event::WorkerLoaded {
+                agent_id, result, ..
+            } if agent_id == &agent.agent_id => Some(result.clone()),
+            _ => None,
+        }),
+    )
+    .await??;
+    result.with_context(|| format!("{description} failed"))
 }
 
 /// Starts `await_promise` on `promise` and queues `inc_by(10)` behind it, and returns the
