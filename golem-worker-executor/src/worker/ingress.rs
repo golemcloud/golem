@@ -1849,7 +1849,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             | golem_common::model::InvocationOperation::Tool(_)
                     )
                 })
-                .map(|operation| (invocation.ancestors().on(&self.owned_agent_id.agent_id), operation));
+                .map(|operation| {
+                    (
+                        invocation.ancestors().on(&self.owned_agent_id.agent_id),
+                        operation,
+                    )
+                });
             // Advisory: refuses a request to a full agent before its payload is uploaded, so
             // retries against a full agent upload nothing. The append job decides, so the
             // published status is enough here, and reading it adds no wait for the state actor.

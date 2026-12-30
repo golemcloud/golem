@@ -1057,9 +1057,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) fn refuse_reentrant_awaits(
         &self,
         invocation: &InvocationId,
-        reenters: impl Fn(
-            &golem_common::base_model::LocalAncestors,
-        ) -> bool,
+        reenters: impl Fn(&golem_common::base_model::LocalAncestors) -> bool,
     ) {
         self.awaited_invocations
             .refuse_reentrant(invocation, reenters);

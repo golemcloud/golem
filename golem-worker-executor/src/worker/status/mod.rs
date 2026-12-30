@@ -44,7 +44,6 @@ use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
 pub(crate) use fields::calculate_pending_card_events;
-use fields::{DeadlineOrder, calculate_pending_invocations};
 use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
@@ -53,6 +52,7 @@ use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
+use fields::{DeadlineOrder, calculate_pending_invocations};
 pub(crate) use fields::{
     InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
     fold_invocation_result_entries,

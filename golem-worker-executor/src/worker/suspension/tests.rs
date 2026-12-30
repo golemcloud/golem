@@ -426,7 +426,10 @@ fn only_the_transfer_that_waits_for_a_cancel_request_is_passive() {
     // the agent and whether the owner is idle.
     let occupied_and_idle = |transfers: usize| {
         let settled = InvocationId::new();
-        let ancestors: golem_common::base_model::LocalAncestors = [AncestorInvocation::Invocation(settled)].into_iter().collect();
+        let ancestors: golem_common::base_model::LocalAncestors =
+            [AncestorInvocation::Invocation(settled)]
+                .into_iter()
+                .collect();
         let resident = crate::worker::ResidentWork::default();
         let attribution = InvocationAttribution::default();
         let runtime = RuntimeStore::with_guest_imports(
