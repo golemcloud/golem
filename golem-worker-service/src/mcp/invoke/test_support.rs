@@ -510,6 +510,9 @@ pub(crate) enum ScriptedSession {
     /// Accepted, then a transport error. The invocation runs on, and finishes after its next
     /// status read.
     Breaks,
+    /// Accepted, then `Finished` with a failure while the invocation still runs, as after an
+    /// operator interrupt. The invocation finishes after its second status read.
+    FinishesWithFailure,
     /// Rejected before acceptance with `reason`. An `AttemptConflict` names a key that a racing
     /// send admitted, so the scripted invocation joins the table when it is not known.
     Rejects(golem_api_grpc::proto::golem::worker::InvocationRejectionReason),
@@ -1387,6 +1390,23 @@ impl WorkerClient for RecordingWorkerClient {
                         Box::pin(futures::StreamExt::chain(
                             accepted,
                             futures::stream::once(async move { revoked }),
+                        ))
+                    }
+                    ScriptedSession::FinishesWithFailure => {
+                        table.settling.push((finished, 2));
+                        let failed = respond(invocation_response::Response::Finished(
+                            InvocationSessionCompletion {
+                                outcome: Some(invocation_session_completion::Outcome::Failure(
+                                    golem_api_grpc::proto::golem::worker::InvocationFailure {
+                                        message: "the agent was interrupted".into(),
+                                        ..Default::default()
+                                    },
+                                )),
+                            },
+                        ));
+                        Box::pin(futures::StreamExt::chain(
+                            accepted,
+                            futures::stream::once(async move { failed }),
                         ))
                     }
                     ScriptedSession::Breaks => {

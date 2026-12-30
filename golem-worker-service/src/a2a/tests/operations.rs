@@ -1032,6 +1032,34 @@ async fn a_blocking_send_whose_session_breaks_after_acceptance_answers_the_finis
     assert_eq!(artifacts(&task).len(), 1);
 }
 
+#[test]
+async fn a_blocking_send_whose_session_finishes_with_a_failure_answers_the_terminal_task() {
+    let fixture = fixture(standard_multimodal_schema_type(), false).await;
+    let context = fixture.agent(1);
+    fixture.session(
+        with_result(invocation(1, State::Completed, 200), multimodal(&["done"])),
+        ScriptedSession::FinishesWithFailure,
+    );
+
+    let task = fixture
+        .send(
+            &signed_in(),
+            message("m-1", Some(context), vec![Part::text("hi")]),
+            false,
+            None,
+        )
+        .await
+        .expect("a failed session after acceptance keeps the task");
+
+    assert_eq!(task.id, task_of(context, 1));
+    assert_eq!(
+        task.status.state,
+        TaskState::Completed,
+        "the end of the session is not the end of the task, so a blocking send waits for it"
+    );
+    assert_eq!(artifacts(&task).len(), 1);
+}
+
 /// The task that `message_id` keys for `caller` on `context`, as the executor derives it, in
 /// `state` with the result `["done"]`, or with no result when it failed.
 fn keyed(

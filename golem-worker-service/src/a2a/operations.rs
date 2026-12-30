@@ -79,15 +79,13 @@ use std::sync::Arc;
 use tracing::{error, warn};
 
 /// The first and the longest pause between two status reads of a blocking send that waits for
-/// a task that another call started.
+/// its task to be terminal.
 const SETTLE_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 const SETTLE_LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How a send reached its task.
 enum StartedTask {
-    /// Started by this call, and finished as its session reported.
-    Finished(OwnedInvocationId),
-    /// Started by this call, or by a repeated attempt of it, and not known to be finished.
+    /// Started by this call, or by a repeated attempt of it.
     Accepted(OwnedInvocationId),
     /// Admitted under the key of the message before this call.
     Existing(OwnedInvocationId),
@@ -96,7 +94,7 @@ enum StartedTask {
 impl StartedTask {
     fn task(&self) -> &OwnedInvocationId {
         match self {
-            Self::Finished(task) | Self::Accepted(task) | Self::Existing(task) => task,
+            Self::Accepted(task) | Self::Existing(task) => task,
         }
     }
 }
@@ -432,7 +430,7 @@ impl A2aOperations {
             .await?;
         }
         // The request named no task, and the task that it started or retried exists.
-        let invocation = if return_immediately || matches!(started, StartedTask::Finished(_)) {
+        let invocation = if return_immediately {
             self.invocation(served, &task, &task.to_string()).await
         } else {
             self.settled(served, &task).await
@@ -531,8 +529,8 @@ impl A2aOperations {
     /// Starts the handler with `parts` as its one standard multimodal parameter through the
     /// invocation-session path, so that its stream output is readable by the invocation. A
     /// `return_immediately` call ends at acceptance; a blocking call ends when its session
-    /// reports the task finished, or when the session ends after acceptance. Losing the session
-    /// never cancels the invocation.
+    /// finishes or ends after acceptance, and its caller then waits until the task is terminal.
+    /// Losing the session never cancels the invocation.
     ///
     /// The request stream stays open until this call returns, because the executor ends a
     /// session whose request stream ends. Each call is a new attempt. A caller with a scope keys
@@ -626,8 +624,10 @@ impl A2aOperations {
                             .await?,
                     ));
                 }
+                // The end of the session is not the end of the task: a failed session, as after
+                // an interrupt, can finish while the invocation still runs or resumes.
                 Some(invocation_response::Response::Finished(_)) => {
-                    return task.map(StartedTask::Finished).ok_or_else(|| {
+                    return task.map(StartedTask::Accepted).ok_or_else(|| {
                         A2aFailure::internal("the invocation finished before it was accepted")
                     });
                 }
@@ -641,11 +641,11 @@ impl A2aOperations {
             .ok_or_else(|| A2aFailure::internal("the invocation ended before it was accepted"))
     }
 
-    /// The invocation of `task` once it is terminal. Only the session of the call that started
-    /// an invocation reports when it finishes, and the executor answers an invocation handle
-    /// only for an agent or a tool, so this reads the folded status of `task` until it is
-    /// terminal. The wait has no deadline of its own, as an A2A exchange has none; it ends with
-    /// the call.
+    /// The invocation of `task` once it is terminal, which every blocking send answers. A
+    /// session can finish before its task, and the executor answers an invocation handle only
+    /// for an agent or a tool, so this reads the folded status of `task` until it is terminal;
+    /// a task that is already terminal takes one read. The wait has no deadline of its own, as
+    /// an A2A exchange has none; it ends with the call.
     async fn settled(
         &self,
         served: &A2aExport,
