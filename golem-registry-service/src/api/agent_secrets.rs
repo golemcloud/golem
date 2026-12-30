@@ -28,6 +28,7 @@ use golem_common::model::external_agent_secret::{
     AgentSecretCreation, AgentSecretDto, AgentSecretUpdate,
 };
 use golem_service_base::api_tags::ApiTags;
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::GolemSecurityScheme;
 use golem_service_support::recorded_http_api_request;
@@ -101,6 +102,11 @@ impl AgentSecretsApi {
         }
     }
 
+    async fn dto(&self, secret: AgentSecret) -> ApiResult<AgentSecretDto> {
+        let secret = self.oauth_secret_service.for_operator(secret).await?;
+        Ok(DomainAgentSecretDto::from(secret).into())
+    }
+
     /// Create a new agent secret
     #[oai(
         path = "/envs/:environment_id/agent-secrets",
@@ -141,8 +147,7 @@ impl AgentSecretsApi {
             .create(environment_id, payload.into(), destinations, &auth)
             .await?;
 
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// List all agent secrets of the environment
@@ -182,12 +187,11 @@ impl AgentSecretsApi {
             .list_in_environment(environment_id, &auth)
             .await?;
 
-        let converted = result
-            .into_iter()
-            .map(|value| AgentSecretDto::from(DomainAgentSecretDto::from(value)))
-            .collect();
-
-        Ok(Json(Page { values: converted }))
+        let mut values = Vec::with_capacity(result.len());
+        for secret in result {
+            values.push(self.dto(secret).await?);
+        }
+        Ok(Json(Page { values }))
     }
 
     /// Get an agent secret in an environment by its path segments.
@@ -222,8 +226,7 @@ impl AgentSecretsApi {
             .get_in_environment(environment_id, path, &auth)
             .await?;
 
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Get agent secret by id.
@@ -261,8 +264,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .get(agent_secret_id, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Update agent secret
@@ -307,8 +309,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .update(agent_secret_id, data.into(), destinations, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Delete agent secret
@@ -348,8 +349,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .delete(agent_secret_id, current_revision, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Start the OAuth consent of an OAuth-backed agent secret.
@@ -442,8 +442,7 @@ impl AgentSecretsApi {
             .oauth_secret_service
             .complete(agent_secret_id, callback, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// End the OAuth grant of an OAuth-backed agent secret.
@@ -483,8 +482,7 @@ impl AgentSecretsApi {
             .oauth_secret_service
             .disconnect(agent_secret_id, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 }
 

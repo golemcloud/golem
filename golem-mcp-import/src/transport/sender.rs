@@ -121,7 +121,10 @@ impl HttpClient {
     /// meantime would lose the request and leave its result unknown. A server that does not
     /// accept a connection within `connect_timeout`, including the DNS lookup, is `Unreachable`.
     /// Without this limit, only the limit of the whole operation ends the attempt, and its result
-    /// is unknown. A server at an address that `allows` refuses is `Denied`.
+    /// is unknown. A server at an address that `allows` refuses is `Denied`. The policy must
+    /// admit the request within `connect_timeout` from the start of the DNS lookup, or the
+    /// request is `NotSent`. An attempt that does not connect thus ends within twice the
+    /// `connect_timeout`.
     pub fn with_new_connections(
         connect_timeout: Duration,
         allows: AddressCheck,
@@ -163,11 +166,23 @@ impl<P: HttpPolicy> HttpSend for HttpSender<P> {
         let target = request.uri().clone();
         let request = reqwest::Request::try_from(request)
             .map_err(|_| TransportError::InvalidInput("invalid HTTP request".into()))?;
+        let admit = self.policy.admit(&target);
         let client = match &self.client.0 {
-            Connections::Pooled(client) => client.clone(),
-            Connections::New(connections) => connections.client(request.url()).await?,
+            Connections::Pooled(client) => {
+                admit.await?;
+                client.clone()
+            }
+            Connections::New(connections) => {
+                let started = tokio::time::Instant::now();
+                let client = connections.client(request.url()).await?;
+                // Without its own limit, a slow admission could use up the time of the whole
+                // operation, and the caller could not tell that nothing was sent.
+                tokio::time::timeout_at(started + connections.connect_timeout, admit)
+                    .await
+                    .map_err(|_| TransportError::NotSent("its admission timed out".into()))??;
+                client
+            }
         };
-        self.policy.admit(&target).await?;
         let response = client.execute(request).await.map_err(|error| {
             if error.is_connect() {
                 TransportError::Unreachable

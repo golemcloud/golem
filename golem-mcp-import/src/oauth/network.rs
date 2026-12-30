@@ -272,7 +272,8 @@ where
         Box::pin(async move {
             let result = tokio::time::timeout(self.limits.timeout, async {
                 if request.body().len() > self.limits.request_bytes {
-                    return Err(TransportError::Limit("OAuth request bytes".into()).into());
+                    let reason = "the OAuth request bytes limit is exceeded";
+                    return Err(TransportError::NotSent(reason.into()).into());
                 }
                 request.headers_mut().insert(
                     header::ACCEPT_ENCODING,

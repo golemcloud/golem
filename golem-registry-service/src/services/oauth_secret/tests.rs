@@ -611,12 +611,24 @@ async fn ambiguous_exchange_and_refresh_are_not_repeated() {
     // A resend may still use the token that its request recorded.
     let resent = fixture.read_fixed(before, AgentSecretReadMode::Live).await;
     assert_eq!(token(resent), (before, "access-0".into()));
+
+    // The server received the request but did not answer in time.
+    let fixture = Fixture::expired().await;
+    let (silent, _entered, _resume) = blocked_server(tokens("access-1", "refresh-1"));
+    refusal(fixture.read(&silent).await);
+    refusal(fixture.read(&silent).await);
+    assert_eq!(request_count(&silent).await, 1);
+    assert_eq!(
+        fixture.status().await,
+        OAuthSecretStatus::ReauthorizationRequired
+    );
 }
 
 #[test]
 async fn refresh_refused_before_it_is_sent_keeps_the_refresh_token() {
     let refusals = [
         OAuthSecretError::Transport(TransportError::Denied),
+        OAuthSecretError::Transport(TransportError::NotSent("admission".into())),
         OAuthSecretError::Transport(TransportError::Unreachable),
         OAuthSecretError::AccountUsage(AccountUsageError::LimitExceeded(LimitExceededError {
             limit_name: "http calls".into(),
@@ -637,6 +649,19 @@ async fn refresh_refused_before_it_is_sent_keeps_the_refresh_token() {
         assert_eq!(token(fixture.read(&provider).await).1, "access-1");
         assert_eq!(form(&provider, 0).await["refresh_token"], "refresh-0");
     }
+
+    // The refresh token fits into the consent response, but not into a request.
+    let fixture = Fixture::new().await;
+    let long = "r".repeat(fixture.service.limits.request_bytes);
+    fixture.consent("access-0", &long).await;
+    fixture.expire().await;
+    let provider = server([tokens("access-1", "refresh-1")]);
+    assert_eq!(
+        refusal(fixture.read(&provider).await),
+        OAuthSecretRefusal::TokenEndpoint
+    );
+    assert_eq!(request_count(&provider).await, 0);
+    assert_eq!(fixture.status().await, OAuthSecretStatus::Granted);
 
     // Too little time is left to tell a failed connection from a lost response.
     let fixture = Fixture::expired().await;
@@ -901,6 +926,12 @@ async fn abandoned_refresh_is_not_repeated_and_new_consent_recovers() {
         .await
         .unwrap();
     assert!(claim.is_some());
+    let shown = async || {
+        let secret = fixture.secret(fixture.id).await;
+        let secret = fixture.service.for_operator(secret).await.unwrap();
+        secret.oauth.unwrap().status
+    };
+    assert_eq!(shown().await, OAuthSecretStatus::Refreshing);
     let idle = server([]);
     // The holder of a recent claim may still save, so a read waits for its whole deadline.
     let started = Instant::now();
@@ -921,6 +952,7 @@ async fn abandoned_refresh_is_not_repeated_and_new_consent_recovers() {
     );
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(request_count(&idle).await, 0);
+    assert_eq!(shown().await, OAuthSecretStatus::ReauthorizationRequired);
     assert_eq!(fixture.status().await, OAuthSecretStatus::Refreshing);
 
     fixture.consent("access-1", "refresh-1").await;
@@ -1102,11 +1134,9 @@ async fn each_refresh_uses_the_latest_refresh_token_and_keeps_it_out_of_revision
         json!({"access_token": "access-2", "token_type": "Bearer", "expires_in": 3600});
     let without_expiry =
         json!({"access_token": "access-3", "refresh_token": "refresh-3", "token_type": "Bearer"});
-    let provider = server([
-        tokens("access-1", "refresh-1"),
-        without_refresh_token,
-        without_expiry,
-    ]);
+    let mut narrower = tokens("access-1", "refresh-1");
+    narrower["scope"] = "narrower".into();
+    let provider = server([narrower, without_refresh_token, without_expiry]);
     let mut revision = first;
     for access in ["access-1", "access-2", "access-3"] {
         revision = revision.next().unwrap();
@@ -1120,6 +1150,11 @@ async fn each_refresh_uses_the_latest_refresh_token_and_keeps_it_out_of_revision
         assert_eq!(form["refresh_token"], *refresh);
         assert_eq!(form["resource"], RESOURCE);
     }
+    // The responses without scopes keep the scopes of the first one.
+    let generation = fixture.state().await.generation;
+    let repo = &fixture.service.oauth_repo;
+    let claim = repo.claim_refresh(fixture.id.0, generation, SqlDateTime::now());
+    assert_eq!(claim.await.unwrap().unwrap().grant.scopes, ["narrower"]);
     let payloads = fixture.revision_payloads().await;
     let contains = |text: &str| {
         let text = text.as_bytes();

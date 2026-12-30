@@ -97,6 +97,7 @@ struct Policy {
     charges: usize,
     deny_after: usize,
     quota: usize,
+    delay: Duration,
 }
 
 impl Policy {
@@ -107,6 +108,7 @@ impl Policy {
             charges: 0,
             deny_after: usize::MAX,
             quota: usize::MAX,
+            delay: Duration::ZERO,
         }
     }
 }
@@ -115,6 +117,7 @@ impl HttpPolicy for Policy {
     type Error = TestError;
 
     async fn admit(&mut self, target: &Uri) -> Result<(), Self::Error> {
+        tokio::time::sleep(self.delay).await;
         self.checks += 1;
         if self.checks > self.deny_after || target != &self.target {
             return Err(TransportError::Denied.into());
@@ -386,6 +389,27 @@ async fn refused_address_gets_no_connection_and_costs_nothing() {
         );
         assert_eq!(sender.policy.charges, 0, "{host}");
     }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+#[timeout("10s")]
+async fn slow_admission_is_not_an_unknown_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let http =
+        HttpClient::with_new_connections(Duration::from_millis(200), Arc::new(|_| true), None);
+    let mut sender = http.sender(Policy::new(&url));
+    sender.policy.delay = Duration::from_secs(60);
+    let request = Request::post(&url).body(Bytes::new()).unwrap();
+    assert!(matches!(
+        sender.send(request).await.err(),
+        Some(TestError::Transport(TransportError::NotSent(_)))
+    ));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await

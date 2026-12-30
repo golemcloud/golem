@@ -95,6 +95,7 @@ fn describe(error: &TransportError) -> String {
         TransportError::Denied => {
             "the address of the authorization server is not allowed".to_string()
         }
+        TransportError::NotSent(reason) => format!("it was not sent, because {reason}"),
         TransportError::Unreachable => "the authorization server cannot be reached".to_string(),
         TransportError::Network => {
             "the connection to the authorization server was lost".to_string()
@@ -543,6 +544,21 @@ impl OAuthSecretService {
         .boxed()
     }
 
+    /// Shows an operator that only a new consent helps after a crash during a refresh. The stored
+    /// state does not change, because the holder of the claim may still save its result.
+    pub async fn for_operator(
+        &self,
+        mut secret: AgentSecret,
+    ) -> Result<AgentSecret, OAuthSecretError> {
+        if let Some(oauth) = &mut secret.oauth
+            && oauth.status == OAuthSecretStatus::Refreshing
+            && self.is_abandoned(secret.id).await?
+        {
+            oauth.status = OAuthSecretStatus::ReauthorizationRequired;
+        }
+        Ok(secret)
+    }
+
     /// Whether a crash left the refresh claim behind. The server may have consumed the refresh
     /// token, so nobody may take the claim over.
     async fn is_abandoned(&self, id: AgentSecretId) -> Result<bool, OAuthSecretError> {
@@ -598,8 +614,9 @@ impl OAuthSecretService {
             .and_then(|client| {
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 // Otherwise this limit could end a connection attempt, and it would be unknown
-                // whether the server received the refresh token. The second half is for the
-                // work between the DNS lookup and the connection, such as the usage record.
+                // whether the server received the refresh token. The sender needs at most twice
+                // the connect timeout to connect: once to resolve the server and admit the
+                // request, and once for the connection.
                 if timeout <= 2 * self.connect_timeout() {
                     return Err(TransportError::Timeout.into());
                 }
@@ -641,7 +658,9 @@ impl OAuthSecretService {
             Err(
                 error @ (OAuthSecretError::AccountUsage(_)
                 | OAuthSecretError::Transport(
-                    TransportError::Denied | TransportError::Unreachable,
+                    TransportError::Denied
+                    | TransportError::NotSent(_)
+                    | TransportError::Unreachable,
                 )),
             ) => {
                 self.restore(id, generation).await?;

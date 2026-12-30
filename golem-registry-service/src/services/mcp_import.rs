@@ -949,7 +949,8 @@ impl McpImportResolverError {
             Self::OAuth(error) => matches!(
                 error.as_ref(),
                 McpOAuthError::Transport(
-                    TransportError::Unreachable
+                    TransportError::NotSent(_)
+                        | TransportError::Unreachable
                         | TransportError::Network
                         | TransportError::Timeout
                         | TransportError::HttpStatus(_)

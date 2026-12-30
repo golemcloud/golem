@@ -635,7 +635,7 @@ async fn token_response_limits_include_streamed_bytes_and_normalize_headers() {
                 }
             )
             .await,
-        Err(TransportError::Limit(_))
+        Err(TransportError::NotSent(_))
     ));
     assert!(provider.requests.is_empty());
 }
