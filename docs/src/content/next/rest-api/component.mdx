@@ -2662,7 +2662,8 @@ The request body is encoded as multipart/form-data containing metadata and the W
                 "read_only": true,
                 "destructive": true,
                 "idempotent": true,
-                "open_world": true
+                "open_world": true,
+                "cache_ttl_nanos": 0
               },
               "prompt_hint": "string"
             }
@@ -3230,7 +3231,8 @@ The request body is encoded as multipart/form-data containing metadata and the W
                       "read_only": true,
                       "destructive": true,
                       "idempotent": true,
-                      "open_world": true
+                      "open_world": true,
+                      "cache_ttl_nanos": 0
                     },
                     "prompt_hint": "string"
                   }
@@ -3653,7 +3655,8 @@ The request body is encoded as multipart/form-data containing metadata and the W
                       "read_only": true,
                       "destructive": true,
                       "idempotent": true,
-                      "open_world": true
+                      "open_world": true,
+                      "cache_ttl_nanos": 0
                     },
                     "prompt_hint": "string"
                   }
@@ -3709,6 +3712,7 @@ The request body is encoded as multipart/form-data containing metadata and the W
           }
         }
       },
+      "skip_on_cache_hit": true,
       "parameter_schema": {
         "defs": [
           {

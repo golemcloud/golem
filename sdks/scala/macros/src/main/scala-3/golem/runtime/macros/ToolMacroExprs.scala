@@ -124,7 +124,8 @@ private[macros] object ToolMacroExprs {
           ${ Expr(a.readOnly) },
           ${ Expr(a.destructive) },
           ${ Expr(a.idempotent) },
-          ${ Expr(a.openWorld) }
+          ${ Expr(a.openWorld) },
+          ${ Expr(a.cacheTtlNanos) }
         )
       }
   }

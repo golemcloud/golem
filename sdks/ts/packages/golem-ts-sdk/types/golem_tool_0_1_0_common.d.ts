@@ -118,7 +118,7 @@ declare module 'golem:tool/common@0.1.0' {
   };
   /**
    * Behavioral hints surfaced to MCP and other LLM-facing
-   * surfaces. All four follow the MCP convention. When absent
+   * surfaces. The four flags follow the MCP convention. When absent
    * the surface treats them as untrusted defaults
    * (`destructive: true`, `open-world: true`, `read-only: false`,
    * `idempotent: false`), per MCP guidance.
@@ -135,6 +135,12 @@ declare module 'golem:tool/common@0.1.0' {
      * (network calls, external APIs, the open world).
      */
     openWorld: boolean;
+    /**
+     * How long, in nanoseconds, the host may reuse a successful
+     * result for the same call. Absent means that every call runs.
+     * It needs `read-only` and must not be zero.
+     */
+    cacheTtlNanos?: bigint;
   };
   /**
    * Resolution policy for a repeated key in a `repeatable-map` option.
@@ -456,6 +462,13 @@ declare module 'golem:tool/common@0.1.0' {
     aliases: string[];
     doc: Doc;
     scope: ToolMiddlewareScope;
+    /**
+     * Whether a reused tool result may skip this middleware. It is
+     * skipped only if every middleware inside it also allows it. The
+     * host trusts this declaration: a middleware that allows it and
+     * has effects of its own misses the calls that reuse a result.
+     */
+    skipOnCacheHit: boolean;
     /** Schema of the static configuration supplied for each installation. */
     parameterSchema: SchemaGraph;
   };

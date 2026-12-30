@@ -117,6 +117,7 @@ pub(all) struct ToolCommandInfo {
   destructive : Bool?
   idempotent : Bool?
   open_world : Bool?
+  cache_ttl_nanos : UInt64?
   params : Array[(String, ToolParamType)]
   args : Array[ToolArgInfo]
   success_type : ParamType?
@@ -1232,6 +1233,7 @@ fn parse_command(
   let destructive : Ref[Bool?] = Ref(None)
   let idempotent : Ref[Bool?] = Ref(None)
   let open_world : Ref[Bool?] = Ref(None)
+  let cache_ttl_nanos : Ref[UInt64?] = Ref(None)
   let mut result : ToolResultInfo? = None
   let mut command_seen = false
   for attr in decl.attrs {
@@ -1283,6 +1285,24 @@ fn parse_command(
             Some((Some("alias" | "tool_alias" | "function_alias"), v)) =>
               aliases.push(v)
             Some((Some("subtree"), v)) => set_once(subtree, v, "subtree")
+            Some((Some("ttl"), v)) =>
+              match parse_uint64_str(v) {
+                Some(0) =>
+                  tool_fail(
+                    "#derive.command ttl on " +
+                    owner +
+                    " must not be zero; leave it out to run every call",
+                  )
+                Some(nanos) => set_once(cache_ttl_nanos, nanos, "ttl")
+                None =>
+                  tool_fail(
+                    "Invalid #derive.command ttl value '" +
+                    v +
+                    "' on " +
+                    owner +
+                    ": must be a positive integer of nanoseconds that fits UInt64",
+                  )
+              }
             _ =>
               match prop_bool(p) {
                 Some(("read_only", v)) => set_once(read_only, v, "read_only")
@@ -1375,6 +1395,13 @@ fn parse_command(
       Some((Some("derive"), n)) if n == "endpoint" || n == "read_only" => ()
       _ => ()
     }
+  }
+  if cache_ttl_nanos.val is Some(_) && read_only.val != Some(true) {
+    tool_fail(
+      "#derive.command ttl on " +
+      owner +
+      " needs read_only=true: only the result of a read-only command can be reused",
+    )
   }
   for arg in args {
     if !params.any(p => p.0 == arg.source_param) {
@@ -1505,6 +1532,7 @@ fn parse_command(
     destructive: destructive.val,
     idempotent: idempotent.val,
     open_world: open_world.val,
+    cache_ttl_nanos: cache_ttl_nanos.val,
     params,
     args,
     success_type,

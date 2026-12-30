@@ -193,7 +193,12 @@ export const artifactDefinition = toolDefinition('artifact')
         status
           .aliases('show')
           .doc(doc('Inspect render status'))
-          .annotations({ readOnly: true, destructive: false, idempotent: true, openWorld: false })
+          .annotations({
+            readOnly: { cache: { ttlNanos: 30_000_000_000n } },
+            destructive: false,
+            idempotent: true,
+            openWorld: false,
+          })
           .body((body) =>
             body
               .positional('artifact-id', s.u64(), {

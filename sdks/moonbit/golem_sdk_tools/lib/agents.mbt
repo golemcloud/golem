@@ -598,6 +598,9 @@ fn parse_uint64_str(s : String) -> UInt64? {
   for ch in s.iter() {
     if ch >= '0' && ch <= '9' {
       let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      if result > (0xFFFFFFFFFFFFFFFFUL - digit) / 10 {
+        return None
+      }
       result = result * 10 + digit
     } else {
       return None

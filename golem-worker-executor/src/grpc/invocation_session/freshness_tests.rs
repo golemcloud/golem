@@ -720,6 +720,7 @@ fn builder_fixture_for(
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     (request, metadata, invocation)
 }

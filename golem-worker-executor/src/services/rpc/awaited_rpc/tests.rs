@@ -116,6 +116,7 @@ fn binding_and_request(streaming: bool) -> (Box<AwaitedRpcBinding>, HostRequest)
         caller: Caller::anonymous(),
         scope_card: None,
         ancestors: Default::default(),
+        authority: None,
     };
     let binding = Box::new(AwaitedRpcBinding {
         source: AwaitedRpcSource {
