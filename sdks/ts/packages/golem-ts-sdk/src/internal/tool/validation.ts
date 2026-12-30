@@ -245,6 +245,37 @@ function validateBody(
       codecs.push(errorCase.payloadCodec);
     }
   });
+
+  if (body.annotations) validateCacheTtl(body.annotations, commandPath);
+}
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function validateCacheTtl(
+  annotations: NonNullable<ExtendedCommandBody['annotations']>,
+  commandPath: readonly string[],
+): void {
+  const ttl = annotations.cacheTtlNanos;
+  if (ttl === undefined) return;
+  const command = commandPath.join(' ');
+  if (typeof ttl !== 'bigint') {
+    toolBuildError(
+      'invalid-metadata-value',
+      `command "${command}" cache ttlNanos must be a bigint`,
+    );
+  }
+  if (ttl <= 0n) {
+    toolBuildError(
+      'invalid-metadata-value',
+      `command "${command}" cache ttl must be greater than zero; leave it out to run every call`,
+    );
+  }
+  if (ttl > U64_MAX) {
+    toolBuildError(
+      'invalid-metadata-value',
+      `command "${command}" cache ttl ${ttl}ns does not fit in u64 nanoseconds`,
+    );
+  }
 }
 
 function validateOption(option: ExtendedOptionSpec, codecs: SchemaCodec[]): void {

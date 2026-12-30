@@ -13,6 +13,9 @@ const (
 	STATUS_START_CANCELLED uint32 = 3
 )
 
+// Native execution has no component-task host context.
+func CurrentTaskOwner() func() bool { return func() bool { return false } }
+
 func FutureOrStreamWait(uint32, int32) (uint32, uint32) {
 	panic("golem: stream host calls require WebAssembly")
 }

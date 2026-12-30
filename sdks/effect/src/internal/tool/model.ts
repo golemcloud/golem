@@ -10,6 +10,7 @@ import { Uint32 } from "../../WitTypes.js"
 import type { HostServices } from "../../host/HostLive.js"
 import type { RejectLiveValues } from "../liveValues.js"
 import type { Caller } from "../../InvocationContext.js"
+import type { ReadOnlyOption } from "../method.js"
 import type { Scope } from "effect"
 import { registerTool } from "./registry.js"
 import {
@@ -28,7 +29,16 @@ export type RepeatableMode =
   | "either"
   | { readonly delimited: string }
   | { readonly either: string }
-export type CommandAnnotations = Partial<ToolCommon.CommandAnnotations>
+/** Read-only declaration of a tool command. `cache.ttlNanos` lets the host reuse a successful result for that long. @since 1.6.0 @category models */
+export type CommandReadOnlyOption = {
+  readonly cache?: Extract<NonNullable<ReadOnlyOption["cache"]>, object>
+}
+/** Behavioral hints of a tool command. @since 1.6.0 @category models */
+export type CommandAnnotations = Partial<
+  Omit<ToolCommon.CommandAnnotations, "readOnly" | "cacheTtlNanos">
+> & {
+  readonly readOnly?: boolean | CommandReadOnlyOption
+}
 export type Fields = Readonly<Record<string, Schema.Top>>
 export type Decoded<F extends Fields> = { readonly [K in keyof F]: F[K]["Type"] }
 export type CommandInput<B extends BodyModel> =
@@ -784,10 +794,14 @@ export function compileDefinition(
       })),
       annotations: b.model.annotations
         ? {
-            readOnly: b.model.annotations.readOnly ?? false,
+            readOnly: !!b.model.annotations.readOnly,
             destructive: b.model.annotations.destructive ?? true,
             idempotent: b.model.annotations.idempotent ?? false,
             openWorld: b.model.annotations.openWorld ?? true,
+            cacheTtlNanos:
+              typeof b.model.annotations.readOnly === "object"
+                ? b.model.annotations.readOnly.cache?.ttlNanos
+                : undefined,
           }
         : undefined,
     }
@@ -838,6 +852,7 @@ const resolveRoot = (codec: CompiledWitCodec<any>) => {
   return body
 }
 
+const maxU64 = 18446744073709551615n
 const identifier = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/
 function validateDefinition(root: CommandModel): void {
   const visit = (
@@ -889,6 +904,18 @@ function validateDefinition(root: CommandModel): void {
         )
           throw new Error(`invalid bounds for tail '${argument.name}'`)
       }
+    }
+    const readOnly = command.body?.annotations?.readOnly
+    const ttlNanos = typeof readOnly === "object" ? readOnly.cache?.ttlNanos : undefined
+    if (ttlNanos !== undefined) {
+      if (typeof ttlNanos !== "bigint")
+        throw new Error(`cache ttlNanos of command '${command.name}' must be a bigint`)
+      if (ttlNanos <= 0n)
+        throw new Error(
+          `cache ttlNanos of command '${command.name}' must be positive; leave it out to run every call`,
+        )
+      if (ttlNanos > maxU64)
+        throw new Error(`cache ttlNanos of command '${command.name}' does not fit u64 nanoseconds`)
     }
     const resolvable = names
     for (const constraint of command.body?.constraints ?? []) {

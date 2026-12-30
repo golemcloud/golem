@@ -588,6 +588,7 @@ async fn p3_tcp_completed_conversation_replays_without_contacting_the_peer(
         peer.connections(),
         vec![Connection {
             received: b"ping-7f3a\n".to_vec(),
+            answered: Vec::new(),
             closed: true,
         }],
         "replay neither connects nor sends again"

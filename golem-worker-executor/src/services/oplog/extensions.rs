@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use tracing::warn;
 
 async fn deserialize_oplog_payload<T: BinaryCodec + Send + 'static>(
     bytes: Vec<u8>,
@@ -79,6 +80,38 @@ impl From<OplogPayloadDownloadError> for String {
 
 #[async_trait]
 pub trait OplogOps: Oplog {
+    /// Deletes the external payload of `entry`, the acceptance of an invocation or the completion
+    /// of a promise, so a refused request leaves no payload behind. Only for an entry that was
+    /// definitely not stored: after a failed append or commit, the entry can still refer to it.
+    async fn delete_unappended_payload(&self, agent_id: &AgentId, entry: OplogEntry) {
+        if let OplogEntry::PendingAgentInvocation {
+            payload:
+                OplogPayload::External {
+                    payload_id,
+                    md5_hash,
+                    ..
+                },
+            ..
+        }
+        | OplogEntry::PromiseCompleted {
+            value:
+                OplogPayload::External {
+                    payload_id,
+                    md5_hash,
+                    ..
+                },
+            ..
+        } = entry
+            && let Err(error) = self.delete_raw_payload(payload_id, md5_hash).await
+        {
+            warn!(
+                agent_id = %agent_id,
+                error = %error,
+                "Failed to delete the payload of an oplog entry that was not stored"
+            );
+        }
+    }
+
     /// Uploads a big oplog payload and returns a reference to it
     async fn upload_payload<T: BinaryCodec + Debug + Clone + PartialEq + Sync>(
         &self,
@@ -316,6 +349,7 @@ pub trait OplogOps: Oplog {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let (start_idx, end_idx) = self
             .add_pair(

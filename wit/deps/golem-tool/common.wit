@@ -105,6 +105,11 @@ interface common {
     aliases: list<string>,
     doc:     doc,
     scope:   tool-middleware-scope,
+    /// Whether a reused tool result may skip this middleware. It is
+    /// skipped only if every middleware inside it also allows it. The
+    /// host trusts this declaration: a middleware that allows it and
+    /// has effects of its own misses the calls that reuse a result.
+    skip-on-cache-hit: bool,
     /// Schema of the static configuration supplied for each installation.
     parameter-schema: schema-graph,
   }
@@ -185,7 +190,7 @@ interface common {
   }
 
   /// Behavioral hints surfaced to MCP and other LLM-facing
-  /// surfaces. All four follow the MCP convention. When absent
+  /// surfaces. The four flags follow the MCP convention. When absent
   /// the surface treats them as untrusted defaults
   /// (`destructive: true`, `open-world: true`, `read-only: false`,
   /// `idempotent: false`), per MCP guidance.
@@ -199,6 +204,10 @@ interface common {
     /// Tool reaches outside the host's controlled environment
     /// (network calls, external APIs, the open world).
     open-world:  bool,
+    /// How long, in nanoseconds, the host may reuse a successful
+    /// result for the same call. Absent means that every call runs.
+    /// It needs `read-only` and must not be zero.
+    cache-ttl-nanos: option<u64>,
   }
 
   // Positionals (variadic only at the tail, structurally)

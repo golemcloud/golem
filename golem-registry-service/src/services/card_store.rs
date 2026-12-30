@@ -51,8 +51,9 @@ impl From<CardStoreRepoError> for CardStoreError {
 error_forwarding!(CardStoreError, RepoError);
 
 /// The 2.0 card store: the records of stored cards with their full ancestor lists, the wallets
-/// of people, accounts and tools, and the tombstones of stored cards, initial cards and
-/// narrowings. An agent's wallet is folded from its oplog, so the store refuses agent holders.
+/// of people, accounts and tools, and the tombstones of stored cards, initial cards, narrowings
+/// and the creation cards of invocations. An agent's wallet is folded from its oplog, so the
+/// store refuses agent holders.
 pub struct CardStoreService {
     repo: Arc<dyn CardStoreRepo>,
     golem_issuer: GolemIssuer,
@@ -106,8 +107,8 @@ impl CardStoreService {
     }
 
     /// Whether the card or any card of its ancestor list has a tombstone in this store, read by
-    /// ID in one pass over the whole list. A creation card's tombstone lives with its entity and
-    /// is not read here.
+    /// ID in one pass over the whole list. The creation card of an entity other than an
+    /// invocation keeps its tombstone with its entity, and it is not read here.
     pub async fn is_revoked(&self, card: &Card) -> Result<bool, CardStoreError> {
         if card.revoked_at.is_some() {
             return Ok(true);

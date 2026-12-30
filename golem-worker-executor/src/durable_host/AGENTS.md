@@ -306,7 +306,7 @@ rather than replaced by a recorded result.
   export with its durable host calls replayed from the owner oplog, validates the claim, then
   releases the recorded terminal. Completed external effects are never performed again; the guest
   export itself does run again — unless the recorded terminal carries
-  `body_execution: Skipped` (admission rejected before the body ran), in which case
+  `body_execution: Skipped` (admission rejected before the body ran, or an earlier result reused), in which case
   `execute_recorded_skipped_tool_call` returns it without a body. Incomplete replay completes
   under the original `Start` index.
 - Trapped replay also rebuilds shared filesystem effects and partial stdout, then validates the
@@ -406,6 +406,13 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Data that an owner attaches to an invocation follows the hooks of `InvocationData`
+(`invocation_lifecycle.rs`): start, recovery, final outcome, next invocation and fork. Change it
+only there. A suspension, a crash, a retried trap or an interrupt that the agent can resume from is
+not a final outcome: end such a guest call with `GuestCallEnd::Undecided`. An ephemeral agent never
+resumes after an interrupt, so there the interrupt is the final outcome. A hook records nothing, so
+derive its data from the recorded acceptance on recovery and call no external service.
 
 Work that resumes after its invocation settled still belongs to that invocation. It reads the record
 that `Invocations::close` keeps: the invocation's ID, caller, ancestry, strictness, call counts,

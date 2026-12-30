@@ -14,6 +14,7 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
@@ -31,28 +32,43 @@ use golem_common::model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PrincipalRef, PublicCaller, TokenProvenance,
     ToolPrincipal, UserPrincipal,
 };
+use golem_common::model::card::EffectiveSurface;
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
+use golem_common::model::invocation_session_public::{
+    INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicNativeToolTarget,
+    PublicServerMessage, PublicTypedValue,
+};
 use golem_common::model::oplog::OplogInclude;
+use golem_common::model::plan::PlanId;
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
+use golem_common::schema::public_json::{PublicSchemaValueError, encode_public_schema_value};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
     TypedSchemaValue,
 };
 use golem_common::{agent_key, data_value};
-use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
 use golem_test_framework::components::worker_service::{
     WorkerService, restartable::RestartableWorkerService,
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::invocation_session::id_target;
+use golem_test_framework::dsl::invocation_error::InvocationError;
+use golem_test_framework::dsl::invocation_session::{
+    InvocationStartBuilder, SessionTerminal, id_target,
+};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::assert_api_error;
+use integration_tests::public_session::PublicInvocationSocket;
 use integration_tests::registry::{env_path, share_permissions};
+use integration_tests::standalone_tool::{
+    IDEMPOTENCY_KEY, StandaloneToolCall, TOOL_NAME, no_stream_input,
+};
 use pretty_assertions::assert_eq;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -426,6 +442,185 @@ async fn verify_invocation_history_after_tool_removal(
             code,
         );
     }
+    Ok(())
+}
+
+/// Asserts that `seen`, the answer for `real`, is `unknown`, the answer for `missing`, with
+/// `missing` replaced by `real`, so the answer does not tell that `real` exists.
+#[track_caller]
+fn assert_looks_unknown(
+    route: &str,
+    seen: &(StatusCode, String),
+    unknown: &(StatusCode, String),
+    real: &str,
+    missing: &str,
+) {
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{route}: {unknown:?}");
+    assert_eq!(
+        seen,
+        &(unknown.0, unknown.1.replace(missing, real)),
+        "{route}"
+    );
+}
+
+/// Only the starter of a standalone invocation reaches it. Another caller who may view and
+/// invoke everything in the environment gets the answer of an invocation or an owner that does
+/// not exist. The starter who names the owner by agent ID gets `NOT_AN_AGENT`, and the refusal
+/// changes nothing. A session start on the owner is a validation rejection for the starter and
+/// the system, on gRPC and on the public WebSocket session.
+#[test]
+#[timeout("6m")]
+async fn standalone_tool_invocations_answer_only_their_starter(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let call = StandaloneToolCall::start(deps).await?;
+    let starter = &call.starter.token;
+    let other = &call.other.token;
+    let id = call.invocation_id().to_string();
+    let missing_id = format!("tool:{TOOL_NAME}.{}", Uuid::new_v4());
+
+    // Another caller's get and cancel by invocation ID → the answer of a missing invocation.
+    for (route, method, suffix) in [
+        ("get", Method::GET, ""),
+        ("cancel", Method::POST, "/cancel"),
+    ] {
+        let seen = call
+            .rest(other, method.clone(), &format!("invocations/{id}{suffix}"))
+            .await?;
+        let unknown = call
+            .rest(other, method, &format!("invocations/{missing_id}{suffix}"))
+            .await?;
+        assert_looks_unknown(route, &seen, &unknown, &id, &missing_id);
+    }
+    // Another caller's lookup by the starter's key → the answer of a key without an invocation.
+    // The key names the caller's own scope, so this checks the key scope only.
+    let missing_key = Uuid::new_v4().to_string();
+    let seen = call.lookup(other, IDEMPOTENCY_KEY).await?;
+    let unknown = call.lookup(other, &missing_key).await?;
+    assert_looks_unknown("lookup", &seen, &unknown, IDEMPOTENCY_KEY, &missing_key);
+
+    // Requests that name the owner by agent ID → the answer of a missing owner for another
+    // caller, and NOT_AN_AGENT for the starter.
+    let owner = call.owner().to_string();
+    let missing_owner = call.missing_owner().to_string();
+    let promise = json!({ "oplogIdx": 7, "fingerprint": Uuid::new_v4(), "data": [] });
+    for (route, method, suffix, request) in [
+        ("delete", Method::DELETE, "", None),
+        ("oplog", Method::GET, "/oplog?count=10", None),
+        ("complete", Method::POST, "/complete", Some(&promise)),
+    ] {
+        let seen = call
+            .rest_with_body(
+                other,
+                method.clone(),
+                &format!("agents/{owner}{suffix}"),
+                request,
+            )
+            .await?;
+        let unknown = call
+            .rest_with_body(
+                other,
+                method.clone(),
+                &format!("agents/{missing_owner}{suffix}"),
+                request,
+            )
+            .await?;
+        assert_looks_unknown(route, &seen, &unknown, &owner, &missing_owner);
+        let (status, body) = call
+            .rest_with_body(starter, method, &format!("agents/{owner}{suffix}"), request)
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "starter, {route}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)?["code"],
+            error_code::NOT_AN_AGENT,
+            "starter, {route}: {body}"
+        );
+    }
+
+    // A session start that names the owner by agent ID → a validation rejection for the
+    // starter and the system, so that an RPC caller does not retry it. The starter check
+    // compares only the account, so the starter's plan and grants stay empty.
+    let starter_auth = AuthCtx::User(UserAuthCtx {
+        account_id: call.starter.account_id,
+        account_email: call.starter.account_email.clone(),
+        account_plan_id: PlanId(Uuid::nil()),
+        account_roles: BTreeSet::new(),
+        effective_surface: EffectiveSurface::default(),
+        delegation_surface: None,
+        authenticated_by: None,
+    });
+    let owner_target = OwnedAgentId::new(call.env().id, &call.owner());
+    for (who, auth) in [("starter", starter_auth), ("system", AuthCtx::System)] {
+        let start = InvocationStartBuilder::new(call.caller_component(), "no-stream", auth)
+            .on_agent(&owner_target)
+            .build()?;
+        let outcome = call.starter.open_session(start).await?.collect().await?;
+        match outcome.terminal {
+            SessionTerminal::Rejected(InvocationError::Rejected { rejected, .. }) => assert_eq!(
+                rejected.reason,
+                InvocationRejectionReason::Validation as i32,
+                "{who}, session start: {rejected:?}"
+            ),
+            other => anyhow::bail!("{who}, session start: not rejected: {other:?}"),
+        }
+    }
+    // The starter's tool start on the owner over the public WebSocket session → a validation
+    // rejection too.
+    let (graph, value) = no_stream_input()?.into_parts();
+    let input = PublicTypedValue {
+        value: encode_public_schema_value(&graph, &graph.root, &value, |_, _| {
+            Err(PublicSchemaValueError::new(
+                PublicErrorCode::UnsupportedValue,
+                "no-stream takes no streams",
+            ))
+        })
+        .map_err(|error| anyhow!("{error:?}"))?,
+        graph,
+    };
+    let mut socket = PublicInvocationSocket::connect(deps, call.env().id, Some(starter)).await?;
+    socket
+        .send(&PublicClientMessage::ToolStart {
+            attempt_id: Uuid::new_v4(),
+            application: call.env().application_name.to_string(),
+            environment: call.env().name.to_string(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tool_name: TOOL_NAME.to_string(),
+            command_path: vec!["no-stream".to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: call.owner(),
+            },
+            input: Box::new(input),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::new(),
+            version: INVOCATION_SESSION_VERSION,
+        })
+        .await?;
+    match socket.receive().await? {
+        PublicServerMessage::InvocationRejected { code, message, .. } => assert_eq!(
+            code,
+            PublicErrorCode::ValidationError,
+            "starter, WebSocket tool start: {message}"
+        ),
+        other => anyhow::bail!("starter, WebSocket tool start: not rejected: {other:?}"),
+    }
+
+    // The refused delete left the invocation in place for its starter.
+    let (status, body) = call
+        .rest(starter, Method::GET, &format!("invocations/{id}"))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "starter, get: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body)?["summary"]["invocationId"],
+        id.as_str()
+    );
+    let (status, body) = call.lookup(starter, IDEMPOTENCY_KEY).await?;
+    assert_eq!(status, StatusCode::OK, "starter, lookup: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body)?["invocations"][0]["invocationId"],
+        id.as_str()
+    );
     Ok(())
 }
 

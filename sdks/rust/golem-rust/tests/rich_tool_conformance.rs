@@ -377,7 +377,8 @@ mod fixture {
             read_only = true,
             destructive = false,
             idempotent = true,
-            open_world = false
+            open_world = false,
+            ttl = "30s"
         ))]
         #[arg(region = "global", aliases = ["location"], default = "eu-west-1")]
         #[arg(trace = "global", kind = "flag", aliases = ["diagnostics"], negatable = true, default = false)]
@@ -644,6 +645,7 @@ mod fixture {
             })).collect::<Vec<_>>(),
             "annotations": body.annotations.as_ref().map(|x| json!({
                 "readOnly": x.read_only, "destructive": x.destructive, "idempotent": x.idempotent, "openWorld": x.open_world,
+                "cacheTtlNanos": x.cache_ttl_nanos,
             })),
         }));
         json!({

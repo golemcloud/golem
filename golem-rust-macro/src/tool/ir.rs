@@ -95,13 +95,16 @@ pub struct SubtreeIr {
     pub name_override: Option<String>,
 }
 
-/// `#[command(annotations(destructive = .., read_only = .., idempotent = .., open_world = ..))]`.
+/// `#[command(annotations(destructive = .., read_only = .., idempotent = .., open_world = ..,
+/// ttl = ".."))]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommandAnnotationsIr {
     pub read_only: Option<bool>,
     pub destructive: Option<bool>,
     pub idempotent: Option<bool>,
     pub open_world: Option<bool>,
+    /// From `ttl = "30s"`: how long a successful result may be reused for the same call.
+    pub cache_ttl_nanos: Option<u64>,
 }
 
 /// Where an argument lives in the command surface, as written in the leading

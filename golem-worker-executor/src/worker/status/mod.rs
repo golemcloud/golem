@@ -49,6 +49,7 @@ use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
 use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
+use fields::calculate_tool_creation_records;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
@@ -128,6 +129,7 @@ impl From<StatusError> for WorkerExecutorError {
 pub(super) struct StatusOplogReader<'a> {
     service: Arc<dyn OplogService>,
     opened: Option<&'a dyn Oplog>,
+    committed_entries: Option<&'a BTreeMap<OplogIndex, OplogEntry>>,
     owned_agent_id: &'a OwnedAgentId,
     agent_mode: AgentMode,
     horizon: OplogIndex,
@@ -289,6 +291,29 @@ fn baseline_is_invalidated(
             || has_uncovered_prefix(&baseline_without_overrides, &new_without_overrides))
 }
 
+/// Borrows the decoded record retained by a live append, without decoding or loading its payload.
+fn cached_stream_session_record(entry: &OplogEntry) -> Option<&StreamSessionRecord> {
+    match entry {
+        OplogEntry::StreamSession {
+            record: OplogPayload::Inline(record),
+            ..
+        } => Some(record.as_ref()),
+        OplogEntry::StreamSession {
+            record:
+                OplogPayload::SerializedInline {
+                    cached: Some(record),
+                    ..
+                }
+                | OplogPayload::External {
+                    cached: Some(record),
+                    ..
+                },
+            ..
+        } => Some(record.as_ref()),
+        _ => None,
+    }
+}
+
 /// The regions and the update steps of a region fold, which the status after the folded range
 /// takes: it moves the regions in.
 struct FoldedRegions<'a> {
@@ -422,6 +447,11 @@ fn update_status_with_precomputed_regions(
         deleted_regions,
         &new_entries,
     )?;
+    let tool_creation_records = calculate_tool_creation_records(
+        last_known.tool_creation_records,
+        deleted_regions,
+        &new_entries,
+    );
     let resolved_names = resolved_names::calculate_resolved_names(
         last_known.resolved_names,
         &unreplayed,
@@ -445,12 +475,8 @@ fn update_status_with_precomputed_regions(
         if deleted_regions.is_in_deleted_region(*index) {
             continue;
         }
-        if let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
-        {
-            match record.as_ref() {
+        if let Some(record) = cached_stream_session_record(entry) {
+            match record {
                 StreamSessionRecord::ConsumerCancelIntent(intent) => {
                     if !pending_durable_stream_cancellations
                         .values()
@@ -594,6 +620,7 @@ fn update_status_with_precomputed_regions(
         source_card_transfers,
         secret_stand_ins,
         entity_replay_progress,
+        tool_creation_records,
         resolved_names,
         durable_stream_sessions,
         awaited_rpc,

@@ -1,3 +1,36 @@
+# Invocation task ownership
+
+Go agent types admit concurrent invocations by default. Set `Serial: true` in
+`golem.Spec` for serial admission. Serial admission does not serialize goroutines
+within one invocation. Use `sync.Mutex` to protect shared state across RPC waits.
+
+Before returning a result, an in-guest channel receive needs a live progress
+source, such as another runnable goroutine, a pending host call or a timer.
+Concurrent admission alone does not keep a channel-only wait alive for a future
+invocation; without a progress source, the handler fails to produce a result.
+For coordination with a later caller, create a Golem promise in a preparation
+method, return its ID, and await that promise in the waiting method. The host
+promise keeps the wait resumable until the caller completes it.
+
+A handler's goroutine can park on an in-guest channel after the result without
+keeping the agent busy. A later invocation can wake it. The goroutine, its children,
+timer callbacks and iterators retain their owning component task and outgoing
+RPC caller. Capture `ctx.Caller()` before a non-stream handler returns if a child
+will read it later: a first local read after the result is rejected.
+Pass `ctx` to share the invocation's cancellation signal. When the result returns,
+new background host calls use the agent's authority without the invocation's lent
+scope card or a later invocation's scope card. Calls admitted before the result
+retain their admitted authority. Background work parked only on guest state is not saved in an
+application snapshot; save any state needed to reconstruct it in the actor.
+
+Pending timer callbacks keep their owning component task alive even after its
+last goroutine exits. Stopping the last timer of a task with no goroutines
+releases its host clock wait and closes the task. A task with parked goroutines
+can retain an obsolete clock wait until that wait completes or the task closes.
+Timers created during package initialization join the first component task
+that services them. Their callbacks run on that task; its ordinary clock reads
+and yields service the timers without advancing custom durability clocks.
+
 # Results and tool outputs
 
 `tool.Invocation.Detach` permanently stops local result delivery. A later `Wait` returns

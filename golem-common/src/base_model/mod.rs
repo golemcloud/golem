@@ -37,6 +37,7 @@ pub mod deployment;
 pub mod diff;
 pub mod domain_registration;
 pub mod durable_stream;
+pub mod entity;
 pub mod environment;
 pub mod environment_plugin_grant;
 pub mod environment_tool_grant;
@@ -78,8 +79,8 @@ pub mod worker_filter;
 pub use durable_stream::*;
 pub use interrupt::InterruptKind;
 pub use invocation_id::{
-    AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationOwner,
-    InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
+    AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationCreationRecord,
+    InvocationOwner, InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
 };
 pub use worker_filter::*;
 

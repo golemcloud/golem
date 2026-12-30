@@ -29,6 +29,7 @@ mod execution_state;
 mod file_lock;
 mod filesystem;
 mod invocation;
+pub mod invocation_lifecycle;
 pub(crate) mod never_live;
 mod recovery;
 mod replay_to_live;
@@ -254,9 +255,9 @@ use crate::worker::start_outcome::{self, BaselineRole, SnapshotRecoveryResult};
 use crate::worker::status::{StatusError, calculate_last_known_status_with_checkpoint};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
-    ExternalOperations, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
-    WorkerCtx,
+    ExternalOperations, GuestCallEnd, InvocationContextManagement, InvocationHooks,
+    InvocationManagement, PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement,
+    UpdateManagement, WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -668,6 +669,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         elements: Vec::new(),
                     },
                 ),
+                caching: Arc::default(),
             },
         );
         let operation = operation
@@ -1800,16 +1802,18 @@ impl PrivateDurableWorkerState {
         self.attributed_key() == key && self.invocations.is_open(key)
     }
 
-    /// Begins the invocation the invocation loop runs next.
+    /// Begins the invocation the invocation loop runs next. Returns whether work that an earlier
+    /// invocation left, and that could change what tools read, ended since the last one began.
     pub fn set_current_idempotency_key(
         &mut self,
         invocation_key: golem_common::model::InvocationId,
-    ) {
+    ) -> bool {
         let key = attribution::InvocationKey::Invocation(invocation_key);
         self.invocations.begin(key);
-        self.retain_open_export_returns();
+        let late_writer_ended = self.retain_open_export_returns();
         self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
+        late_writer_ended
     }
 
     /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
@@ -1837,14 +1841,15 @@ impl PrivateDurableWorkerState {
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
     /// has the agent's own authority, which no return cuts off. Forgets the records of the closed
-    /// invocations once their work all ended.
-    fn retain_open_export_returns(&mut self) {
+    /// invocations once their work all ended, and returns whether such work could change what tools
+    /// read.
+    fn retain_open_export_returns(&mut self) -> bool {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
         let working = self.attribution.working_invocations();
-        self.invocations.retain_closed(|key| working.contains(&key));
+        self.invocations.retain_closed(|key| working.contains(&key))
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
@@ -1861,7 +1866,11 @@ impl PrivateDurableWorkerState {
         if start_index.is_some() && self.tail_work.current_invocation() == start_index {
             self.tail_work.end_invocation();
         }
-        self.invocations.close(self.invocations.loop_key());
+        let key = self.invocations.loop_key();
+        self.invocations.close(key);
+        if self.attribution.working_invocations().contains(&key) {
+            self.invocations.mark_late_writer(key);
+        }
     }
 
     /// Ends the loop's invocation without beginning another, as an entity Store does when its

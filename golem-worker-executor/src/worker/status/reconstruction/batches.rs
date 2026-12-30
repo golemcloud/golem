@@ -29,21 +29,35 @@ impl<'a> StatusBatches<'a> {
         let count = self
             .chunk_size
             .min(reader.horizon.as_u64() - first.as_u64() + 1);
-        let permit = StatusFoldRead(()).into();
-        let entries = match reader.opened {
-            Some(oplog) => oplog.read_exact(&permit, first, count).await?,
-            None => {
-                reader
-                    .service
-                    .read_exact(
-                        &permit,
-                        reader.owned_agent_id,
-                        reader.agent_mode,
-                        first,
-                        count,
-                    )
-                    .await?
-            }
+        let last = OplogIndex::from_u64(first.as_u64() + count - 1);
+        let supplied: BTreeMap<_, _> = reader
+            .committed_entries
+            .into_iter()
+            .flat_map(|entries| entries.range(first..=last))
+            .map(|(index, entry)| (*index, entry.clone()))
+            .collect();
+        let entries = if supplied.len() as u64 == count {
+            supplied
+        } else {
+            let permit = StatusFoldRead(()).into();
+            let mut stored = match reader.opened {
+                Some(oplog) => oplog.read_exact(&permit, first, count).await?,
+                None => {
+                    reader
+                        .service
+                        .read_exact(
+                            &permit,
+                            reader.owned_agent_id,
+                            reader.agent_mode,
+                            first,
+                            count,
+                        )
+                        .await?
+                }
+            };
+            // A stored copy has no decoded cache. The commit receipt retains that authority.
+            stored.extend(supplied);
+            stored
         };
         // An empty batch before the horizon signals missing history to the fold.
         self.first = entries

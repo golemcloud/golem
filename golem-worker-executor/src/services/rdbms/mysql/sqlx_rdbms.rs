@@ -57,7 +57,30 @@ impl PoolCreator<sqlx::MySql> for RdbmsPoolKey {
             .await
             .map_err(RdbmsError::connection_failure)?;
 
-        MysqlType::create_transaction_table(&pool).await?;
+        // The table creation can wait for a lock on the server, such as a backup lock, and
+        // `acquire_timeout` does not bound it. The creation of a shared pool can outlive all its
+        // callers, so the pool of the address would stay pending until the server answers.
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(RdbmsError::connection_failure)?;
+        match tokio::time::timeout(
+            config.acquire_timeout,
+            MysqlType::create_transaction_table(&mut *connection),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                // A release to the pool would wait for the stalled statement, so the connection
+                // is closed instead.
+                drop(connection.detach());
+                return Err(RdbmsError::ConnectionFailure(format!(
+                    "the creation of the 'golem_transactions' table did not end within {:?}",
+                    config.acquire_timeout
+                )));
+            }
+        }
 
         Ok(pool)
     }

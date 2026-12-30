@@ -6809,6 +6809,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -7136,6 +7137,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         },
     ];
     for invocation in invocations {
@@ -7244,6 +7246,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -7332,6 +7335,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             spans,
             Default::default(),
             true,
+            None,
         )
         .rounded();
         let second = old.add(pending.clone()).await.unwrap();
@@ -8908,6 +8912,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 pending_spans,
                 Box::new(ancestors.clone()),
                 true,
+                None,
             ))
             .await
             .unwrap();
@@ -9086,6 +9091,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -9398,6 +9404,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
         .rounded();
         oplog.add(entry.clone()).await.unwrap();
@@ -15410,6 +15417,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -15498,6 +15506,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -15552,6 +15561,7 @@ fn reserved_start_entry_builder(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 

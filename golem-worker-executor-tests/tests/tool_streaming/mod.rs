@@ -161,6 +161,7 @@ mod node_tool_processes;
 mod path_policy_acceptance;
 mod python_sidecar;
 mod rdbms_drop;
+mod result_cache;
 mod retention_storage;
 mod rust_sdk_tool_clients;
 mod schedule;

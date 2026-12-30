@@ -33,7 +33,7 @@ use crate::preview2::golem_api_1_x;
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
-use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
+use crate::workerctx::{GuestCallEnd, PublicWorkerIo, ResultRecordedAt, WorkerCtx};
 use futures::FutureExt;
 use golem_common::model::AgentId;
 use golem_common::model::InterruptKind;
@@ -247,19 +247,17 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                             request.registrations,
                             topologies,
                             started,
+                            // The acceptance of this invocation is already stored.
+                            |_| Ok(()),
                             request.acceptance_committed,
-                            move |bindings| StreamSessionPreparedRecord {
+                            StreamSessionPreparedRecord {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 session_key: idempotency_key,
                                 public_session_id: request.public_session_id,
                                 route_scope,
                                 expiry_policy: request.expiry_policy,
                                 expiry_deadline_millis: request.expiry_deadline_millis,
-                                stream_mappings: if foreign.is_empty() {
-                                    bindings
-                                } else {
-                                    foreign
-                                },
+                                stream_mappings: foreign,
                                 attempt,
                             },
                         )
@@ -387,6 +385,7 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
     } = call
     else {
         return Err(WorkerExecutorError::runtime(
@@ -483,6 +482,7 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         )
         .await;
         drop(context);
@@ -614,7 +614,10 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         .exclusive()?
         .durable_ctx_mut()
         .set_invocation_id(false)?;
-    runtime.exclusive()?.on_agent_invocation_finished().await;
+    runtime
+        .exclusive()?
+        .on_agent_invocation_finished(guest_call_end(&result))
+        .await;
     record_invocation_outcome(was_live, &result);
     result
 }
@@ -729,11 +732,13 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
             Ok(Some(lowered))
         }
         Ok(false) => {
-            ctx.on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished(GuestCallEnd::Undecided)
+                .await;
             Ok(None)
         }
         Err(error) => {
-            ctx.on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished(GuestCallEnd::Undecided)
+                .await;
             record_invocation(was_live_before, "failed");
             Err(error)
         }
@@ -768,6 +773,21 @@ pub async fn invoke_observed_and_traced<Ctx: WorkerCtx>(
     let result = invoke_observed(lowered, &mut store, instance, stream_session, recorder).await;
     record_invocation_outcome(was_live_before, &result);
     result
+}
+
+/// Whether `result`, with which the guest call of an invocation ended, is the final outcome of the
+/// invocation. A trap is not: the failure decision ends the invocation or retries it.
+fn guest_call_end(result: &Result<InvokeResult, WorkerExecutorError>) -> GuestCallEnd {
+    match result {
+        Ok(
+            InvokeResult::Succeeded { .. }
+            | InvokeResult::MethodFailed { .. }
+            | InvokeResult::Exited { .. },
+        ) => GuestCallEnd::FinalOutcome,
+        Ok(InvokeResult::Failed { .. } | InvokeResult::Interrupted { .. }) | Err(_) => {
+            GuestCallEnd::Undecided
+        }
+    }
 }
 
 /// Counts the invocation that ended with `result` in the invocation metrics.
@@ -891,7 +911,10 @@ impl InvocationCall {
         let call = match materialize_call(store, call) {
             Ok(call) => call,
             Err(error) => {
-                store.data_mut().on_agent_invocation_finished().await;
+                store
+                    .data_mut()
+                    .on_agent_invocation_finished(GuestCallEnd::Undecided)
+                    .await;
                 return Err(error);
             }
         };
@@ -908,7 +931,10 @@ impl InvocationCall {
         {
             Ok(primary_body) => primary_body,
             Err(error) => {
-                store.data_mut().on_agent_invocation_finished().await;
+                store
+                    .data_mut()
+                    .on_agent_invocation_finished(GuestCallEnd::Undecided)
+                    .await;
                 return Err(error);
             }
         };
@@ -1174,7 +1200,10 @@ impl InvocationCall {
             .durable_ctx_mut()
             .focus_invocation(self.key)
         {
-            store.data_mut().on_agent_invocation_finished().await;
+            store
+                .data_mut()
+                .on_agent_invocation_finished(guest_call_end(&call_result))
+                .await;
         }
 
         apply_invocation_deadline(store, self.deadline, call_result).await
@@ -1312,7 +1341,7 @@ pub enum Waited {
     /// Its export returned.
     Returned(ReturnedExport),
     /// Its recorded terminal was read: `None` at the replay tail.
-    TerminalRead(Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>),
+    TerminalRead(Box<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>),
     /// Its own work ended, or the agent is idle.
     Drained,
     /// Its recorded result can settle without driving the stopped Store.
@@ -1450,7 +1479,7 @@ impl InFlightInvocation {
                 // record an entry before the recorded terminal is read.
                 run_guest_call_until_return(store, async |_accessor| read.as_mut().await)
                     .await
-                    .map(Waited::TerminalRead)
+                    .map(|read| Waited::TerminalRead(Box::new(read)))
             }
             InFlightPhase::Draining { .. } => {
                 run_until_settled(store).await.map(|()| Waited::Drained)
@@ -1583,7 +1612,7 @@ impl InFlightInvocation {
                 InFlightPhase::ReadingTerminal { mut result, .. } => {
                     match waited {
                         Ok(Waited::TerminalRead(read)) => {
-                            if let Some(terminal) = read.transpose() {
+                            if let Some(terminal) = (*read).transpose() {
                                 store
                                     .data_mut()
                                     .durable_ctx_mut()
@@ -2419,7 +2448,10 @@ impl Wait<'_> {
             Self::Return(returned) => Pin::new(&mut **returned)
                 .poll(cx)
                 .map(|received| Waited::Returned(ReturnedExport::received(received))),
-            Self::Terminal(read) => read.as_mut().poll(cx).map(Waited::TerminalRead),
+            Self::Terminal(read) => read
+                .as_mut()
+                .poll(cx)
+                .map(|read| Waited::TerminalRead(Box::new(read))),
             Self::Walk(walk) => walk.as_mut().poll(cx).map(Waited::Walked),
             Self::Materialize(materialized) => Pin::new(&mut **materialized)
                 .poll(cx)
@@ -3647,6 +3679,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
     } = call
     {
         // The tool's body runs in its own entity Store; the task that drives it is host code,
@@ -3665,6 +3698,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         };
         let (sender, receiver) = futures::channel::oneshot::channel();
         store
@@ -4370,6 +4404,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         } => {
             let _usage = store.data().durable_ctx().begin_guest_resource_usage();
             store.data().durable_ctx().activate_live_resource_usage();
@@ -4385,6 +4420,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 stderr,
                 caller,
                 env_overlay,
+                authority,
             )
             .await;
             let consumed_fuel =
@@ -5073,6 +5109,7 @@ enum LoweredCall {
         stderr: bool,
         caller: golem_common::model::caller::Caller,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<golem_common::model::card::RequestAuthority>,
     },
 }
 
@@ -5120,6 +5157,7 @@ enum PreparedCall {
         stderr: bool,
         caller: golem_common::model::caller::Caller,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<golem_common::model::card::RequestAuthority>,
     },
 }
 
@@ -5243,6 +5281,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         } => PreparedCall::ExternalTool {
             activation: std::sync::Arc::from(activation),
             tool_name,
@@ -5253,6 +5292,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         },
     })
 }
@@ -5298,6 +5338,7 @@ pub(crate) fn validate_fresh_invocation(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     lower_invocation(invocation, component_metadata, owner_context, None).map(|_| ())
 }
@@ -5415,6 +5456,7 @@ pub fn lower_invocation<'a>(
             activation,
             caller,
             env_overlay,
+            authority,
             ..
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
@@ -5430,6 +5472,7 @@ pub fn lower_invocation<'a>(
                 stderr,
                 caller,
                 env_overlay,
+                authority,
             },
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
@@ -6257,6 +6300,7 @@ mod tests {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         }
     }
 
@@ -6929,6 +6973,7 @@ mod tests {
             caller: accepted.caller.clone(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
             ancestors: Default::default(),
         };
         assert!(invocation_uses_streams(&invocation, None, None));
@@ -6978,6 +7023,7 @@ mod tests {
                 stderr: true,
                 caller: Caller::anonymous(),
                 env_overlay: Default::default(),
+                authority: None,
             },
         };
         assert!(!lowered.records_result_at_return());
