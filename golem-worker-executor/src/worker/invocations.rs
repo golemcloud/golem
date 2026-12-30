@@ -242,10 +242,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> Result<Result<ObservedInvocationResult, WorkerExecutorError>, WorkerExecutorError> {
         let mut owner = self.clone();
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
+        let ancestors_here = ancestors.on(&self.owned_agent_id.agent_id);
         let reentrant_call = || {
             Err(WorkerExecutorError::reentrant_call(
                 &self.owned_agent_id.agent_id,

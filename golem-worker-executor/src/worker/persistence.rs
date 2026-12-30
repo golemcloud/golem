@@ -156,6 +156,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn last_known_status_detached(&self) -> bool {
         self.last_known_status_detached.load(Ordering::Acquire)
     }
+    /// The published status without waiting for the state actor, or none while it is detached
+    /// from the oplog. It can lag the oplog: the caller must accept an older view.
+    pub(crate) fn attached_published_status(&self) -> Option<Arc<AgentStatusRecord>> {
+        (!self.last_known_status_detached()).then(|| self.last_known_status.load_full())
+    }
     /// The status of a generation that a caller pinned by its fingerprint. A deletion, even one
     /// that later fails, can stop the state actor of a generation that is still cached, so such
     /// a generation is refused as a deleting one instead of read, and answered as not found once

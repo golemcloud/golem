@@ -688,14 +688,16 @@ async fn a_call_from_a_triggered_descendant_is_refused_only_while_its_ancestor_o
     Ok(())
 }
 
-/// A non-serial agent that triggers itself 100 times in a chain while outside calls read it:
-/// every call is accepted and runs, and each persisted request lists every chain invocation
-/// before it on the agent. An outside call that ends after the next step began leaves that
+/// An agent that triggers itself 100 times in a chain while outside calls read it: every call is
+/// accepted and runs, and each persisted request lists its direct predecessor and only earlier
+/// chain invocations on the agent. A step drops the steps that ended before it made its call, so
+/// on a serial agent, where a step starts only after the one before it ended, each request lists
+/// exactly its predecessor. An outside call that ends after the next step began leaves that
 /// step's ancestry alone.
 #[test]
 #[timeout("300s")]
 #[tracing::instrument]
-async fn a_self_trigger_chain_runs_and_persists_its_full_ancestry(
+async fn a_self_trigger_chain_runs_and_lists_only_the_steps_that_have_not_ended(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -707,47 +709,66 @@ async fn a_self_trigger_chain_runs_and_persists_its_full_ancestry(
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .store()
         .await?;
-    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
 
-    let first: u64 = invoke(&executor, &component, &a, "chain", data_value!(100u64)).await?;
-    assert!(first >= 1);
-    // Reading the total while the chain runs interleaves outside invocations with its steps.
-    eventually(
-        "the chain ends",
-        || total(&executor, &component, &a),
-        |total| *total == 101,
-    )
-    .await?;
-    assert_eq!(
-        outcomes(&executor, &component, &a).await?,
-        Vec::<String>::new()
-    );
+    for shared in [true, false] {
+        let a = HopAgent::start(
+            &executor,
+            &component,
+            &context,
+            &format!("a-{shared}"),
+            shared,
+        )
+        .await?;
 
-    let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
-    let mut chain_ids = Vec::new();
-    let mut listed = Vec::new();
-    for entry in &oplog {
-        if let PublicOplogEntry::PendingAgentInvocation(params) = &entry.entry
-            && let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation
-            && call.method_name == "chain"
-        {
-            chain_ids.push(call.invocation_id.to_string());
-            let here: Vec<_> = params
-                .ancestors
-                .iter()
-                .filter(|ancestors| ancestors.agent_id == a.id.agent_id)
-                .flat_map(|ancestors| ancestors.invocation_ids.iter().map(ToString::to_string))
-                .collect();
-            listed.push(here);
+        let first: u64 = invoke(&executor, &component, &a, "chain", data_value!(100u64)).await?;
+        assert!(first >= 1);
+        // Reading the total while the chain runs interleaves outside invocations with its steps.
+        eventually(
+            "the chain ends",
+            || total(&executor, &component, &a),
+            |total| *total == 101,
+        )
+        .await?;
+        assert_eq!(
+            outcomes(&executor, &component, &a).await?,
+            Vec::<String>::new()
+        );
+
+        let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
+        let mut chain_ids = Vec::new();
+        let mut listed = Vec::new();
+        for entry in &oplog {
+            if let PublicOplogEntry::PendingAgentInvocation(params) = &entry.entry
+                && let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation
+                && call.method_name == "chain"
+            {
+                chain_ids.push(call.invocation_id.to_string());
+                let here: Vec<_> = params
+                    .ancestors
+                    .iter()
+                    .filter(|ancestors| ancestors.agent_id == a.id.agent_id)
+                    .flat_map(|ancestors| ancestors.invocation_ids.iter().map(ToString::to_string))
+                    .collect();
+                listed.push(here);
+            }
         }
-    }
-    assert_eq!(chain_ids.len(), 101);
-    for (step, here) in listed.iter().enumerate() {
-        let mut here = here.clone();
-        let mut expected = chain_ids[..step].to_vec();
-        here.sort();
-        expected.sort();
-        assert_eq!(here, expected, "chain step {step}");
+        assert_eq!(chain_ids.len(), 101, "shared {shared}");
+        assert!(listed[0].is_empty(), "shared {shared}");
+        for (step, here) in listed.iter().enumerate().skip(1) {
+            let predecessor = &chain_ids[step - 1];
+            if shared {
+                assert!(
+                    here.contains(predecessor),
+                    "shared chain step {step} lists {here:?}"
+                );
+                assert!(
+                    here.iter().all(|id| chain_ids[..step].contains(id)),
+                    "shared chain step {step} lists {here:?}"
+                );
+            } else {
+                assert_eq!(here, &vec![predecessor.clone()], "serial chain step {step}");
+            }
+        }
     }
 
     drop(executor);
@@ -1313,6 +1334,8 @@ struct ParkedAncestor {
     c: HopAgent,
     call_back: PromiseId,
     second_call_back: PromiseId,
+    /// Releases a hop through C that the first path can take before it reaches B.
+    relay: PromiseId,
     /// Ends the background work once it is woken.
     work: PromiseId,
     awaits: ObservedAwaits,
@@ -1329,6 +1352,7 @@ impl ParkedAncestor {
             last_unique_id,
             deps,
             agent_sdk_rust,
+            |_, _, _| Vec::new(),
             call_back_with,
             "wait_when_woken",
             |work, paths| data_value!(work, paths),
@@ -1337,11 +1361,13 @@ impl ParkedAncestor {
     }
 
     /// Starts the ancestor with `method`, whose parameters `params` makes from the promise that
-    /// ends the background work and the paths of the calls back.
+    /// ends the background work and the paths of the calls back. The first path takes the hops
+    /// that `via` makes from A, C and the relay promise before it reaches B.
     async fn start_with_work(
         last_unique_id: &LastUniqueId,
         deps: &WorkerExecutorTestDependencies,
         agent_sdk_rust: &PrecompiledComponent,
+        via: impl FnOnce(&HopAgent, &HopAgent, &PromiseId) -> Vec<Hop>,
         call_back_with: impl Fn(&HopAgent) -> Hop,
         method: &str,
         params: impl FnOnce(PromiseId, Vec<Vec<Hop>>) -> TypedSchemaValue,
@@ -1363,6 +1389,7 @@ impl ParkedAncestor {
         let c = HopAgent::start(&executor, &component, &context, "c", false).await?;
         let call_back = create_release(&executor, &component, &b).await?;
         let second_call_back = create_release(&executor, &component, &c).await?;
+        let relay = create_release(&executor, &component, &c).await?;
         let work = create_release(&executor, &component, &a).await?;
         let _: Vec<String> = invoke(
             &executor,
@@ -1372,10 +1399,13 @@ impl ParkedAncestor {
             params(
                 work.clone(),
                 vec![
-                    vec![
-                        Hop::to(&b).before(&call_back).detached(),
-                        call_back_with(&a),
-                    ],
+                    via(&a, &c, &relay)
+                        .into_iter()
+                        .chain([
+                            Hop::to(&b).before(&call_back).detached(),
+                            call_back_with(&a),
+                        ])
+                        .collect(),
                     vec![
                         Hop::to(&c).before(&second_call_back).detached(),
                         Hop::to(&a).awaited(),
@@ -1393,6 +1423,7 @@ impl ParkedAncestor {
             c,
             call_back,
             second_call_back,
+            relay,
             work,
             awaits,
         })
@@ -1594,6 +1625,7 @@ async fn a_call_from_the_tree_of_work_that_waits_for_its_cancel_request_waits_fo
         last_unique_id,
         deps,
         agent_sdk_rust,
+        |_, _, _| Vec::new(),
         |a| Hop::to(a).awaited(),
         "watch_cancel_when_woken",
         |_, paths| data_value!(paths),
@@ -1653,6 +1685,54 @@ async fn a_waiting_call_is_ended_when_the_parked_work_of_its_ancestor_becomes_li
     parked.complete(&parked.work).await?;
     await_settled(&parked.executor, &parked.a.id, "wake_and_wait").await?;
     assert_eq!(started(&parked.executor, &parked.a, "route").await?, 0);
+    Ok(())
+}
+
+/// Like `a_waiting_call_is_ended_when_the_parked_work_of_its_ancestor_becomes_live`, with an
+/// older ancestor. The settled invocation X with the parked work routes through C, which starts Y
+/// on A after X settled, and Y triggers B and ends. Y lists X, which has ended, but whose work can
+/// still run. When that work becomes live, X occupies A, so A ends B's waiting call, which
+/// descends from X through Y.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_call_is_ended_when_the_parked_work_of_an_older_ancestor_becomes_live(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let parked = ParkedAncestor::start_with_work(
+        last_unique_id,
+        deps,
+        agent_sdk_rust,
+        |a, c, relay| vec![Hop::to(c).before(relay).detached(), Hop::to(a).detached()],
+        |a| Hop::to(a).awaited(),
+        "wait_when_woken",
+        |work, paths| data_value!(work, paths),
+    )
+    .await?;
+    parked.complete(&parked.relay).await?;
+    await_settled(&parked.executor, &parked.a.id, "route").await?;
+    let wake = create_release(&parked.executor, &parked.component, &parked.a).await?;
+    // A accepted Y as a `route` invocation before B's call.
+    parked
+        .queue_call_back("wake_and_wait", data_value!(Some(wake.clone())), 1)
+        .await?;
+
+    parked.complete(&wake).await?;
+    assert_eq!(
+        parked.outcome_on_b().await?,
+        vec!["err:reentrant-call"],
+        "Y passes X, whose work can still run, to B's call"
+    );
+    parked.complete(&parked.work).await?;
+    await_settled(&parked.executor, &parked.a.id, "wake_and_wait").await?;
+    assert_eq!(
+        started(&parked.executor, &parked.a, "route").await?,
+        1,
+        "A ran Y alone, not B's call"
+    );
     Ok(())
 }
 
