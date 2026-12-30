@@ -116,8 +116,8 @@ Guest clients that `golem build` generates for `dependencies.agents` (see `golem
 import provider "golem.local/bridge/stream-provider-guest-client"
 
 remote := provider.MustUpsertStreamProvider(provider.StreamProviderID{Name: "main"})
-total := remote.MustSum(golem.StreamOf[int32](1, 2, 3))
-doubled := remote.MustDoubled(golem.ProduceStream(func(w *golem.AgentStreamWriter[int32]) error {
+total := remote.MustSum(ctx, golem.StreamOf[int32](1, 2, 3))
+doubled := remote.MustDoubled(ctx, golem.ProduceStream(func(w *golem.AgentStreamWriter[int32]) error {
 	return w.WriteAll(1, 2, 3)
 }))
 ```

@@ -98,6 +98,7 @@ impl HttpApiOpenApiSpec {
         let routes: Vec<_> = routes
             .iter()
             .filter(|route| match &route.behavior {
+                RichRouteBehaviour::CallTool(_) => false,
                 RichRouteBehaviour::CallAgent(inner) => {
                     inner.route_mode == AgentRouteMode::Plain
                         || (matches!(

@@ -311,23 +311,22 @@ where
             let recorded = handle
                 .recorded_request_access(accessor, accessor.getter())
                 .await?;
-            let started = handle
-                .recorded_span_started_access(accessor, accessor.getter())
-                .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::unexpected_oplog_entry(
-                        handle.start_index(),
-                        "RPC connection Start carrying span_started",
-                        "RPC connection Start without span metadata",
-                    )
-                })?;
+            let started = handle.recorded_span_started().ok_or_else(|| {
+                WorkerExecutorError::unexpected_oplog_entry(
+                    handle.start_index(),
+                    "RPC connection Start carrying span_started",
+                    "RPC connection Start without span metadata",
+                )
+            })?;
             let span = with_import_access(accessor, |mut access| {
                 restore_embedded_span(access.get(), &started)
             })?;
             (span, recorded)
         };
         let ownership = with_import_access(accessor, |mut access| {
-            super::UndeliveredRpcBinding::new(access.get(), span.span_id().clone())
+            let ctx = access.get();
+            ctx.state.keep_resource_span(span.span_id());
+            super::UndeliveredRpcBinding::new(ctx, span.span_id().clone())
         });
         Ok::<_, anyhow::Error>((span, recorded, ownership))
     }

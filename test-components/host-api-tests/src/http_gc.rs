@@ -4,7 +4,7 @@ use crate::raw_wasi_http::send_http_request;
 use golem_rust::wasip3::http::types;
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait HttpGc {
     fn new(name: String) -> Self;
     fn configure(&mut self, live: u8, restored: u8);

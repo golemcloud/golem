@@ -90,10 +90,10 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Invocations run **concurrently by default**, interleaving at awaits on one thread. Methods take `&self`; use `Cell`, `RefCell` or an async mutex for changing state. Release `RefCell` borrows before `.await`; the generated Cargo manifest denies Clippy's `await_holding_refcell_ref` lint. Use `#[agent_definition(serial = true)]` to admit one invocation at a time and allow `&mut self` methods
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
-- **Futures cannot outlive invocations** — every `Future` spawned during an invocation must complete (be `.await`ed or driven to completion) before the invocation returns; do not store unresolved futures in agent state to poll them from a later invocation
+- `golem_rust::agentic::spawn_local` starts `'static` background work that may outlive the method's result. It retains the invocation that spawned it; host calls from that work keep the same invocation context
 
 ## Durability & Automatic Retries
 

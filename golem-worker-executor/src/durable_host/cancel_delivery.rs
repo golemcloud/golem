@@ -25,8 +25,9 @@
 //! Closing the invocation's entry, at its settlement or at a terminal that settles it, closes the
 //! delivery under the same lock that reserves the marker, so no marker follows the settlement.
 //!
-//! The delivery is passive: it is not tail work of the invocation and holds back neither its
-//! settlement nor idle.
+//! The wait for a request is passive: it is not tail work of the invocation and holds back neither
+//! its settlement nor idle. Only a request that still has to reach a guest that waits for it holds
+//! back the settlement ([`CancelDelivery::must_deliver_before_settlement`]).
 
 use super::replay_state::{ReplayDeliveryBarrier, ReplayState};
 use crate::services::HasWorker;
@@ -147,6 +148,23 @@ impl CancelDelivery {
         drop(slot);
     }
 
+    /// Whether guest code waits for the request, and the request must reach it before the
+    /// invocation settles: replay has its recorded marker ahead, or the request is committed and
+    /// the recorded history does not settle the invocation without a delivery.
+    pub fn must_deliver_before_settlement(&self) -> bool {
+        // The future that drives the delivery holds the lock while the guest waits.
+        if *self.phase.borrow() != Phase::Open || self.driver.try_lock().is_ok() {
+            return false;
+        }
+        let invocation_id = self.scope.invocation_id;
+        self.replay_state
+            .cancel_delivery_marker(invocation_id, self.scope.entity_parent_start_index)
+            .is_some()
+            || (self.continue_live.is_some()
+                && self.requests.is_requested(&self.scope)
+                && !self.replay_state.settles_in_history(invocation_id))
+    }
+
     /// Completes once the request reached the guest code, and delivers it while the Store polls
     /// it. It completes in its first poll when the request already reached the guest code, and
     /// never completes after the delivery closed.
@@ -241,6 +259,13 @@ impl CancelDelivery {
             self.scope.entity_parent_start_index,
         ) {
             self.take_barrier(marker).await?;
+            // Cancellation can let the guest return and drop the Store tasks restoring its
+            // accepted writes. Writes accepted after delivery can depend on the signal itself.
+            if let Some(body) = self.scope.entity_parent_start_index {
+                self.replay_state
+                    .await_tool_attachment_reconstruction_before(body, Some(marker))
+                    .await?;
+            }
             self.runtime.hold_cancel_delivery().guest_block().await;
             self.phase.send_if_modified(|phase| {
                 let open = *phase == Phase::Open;

@@ -5,7 +5,7 @@ use golem_rust::{
     endpoint, prompt,
 };
 
-#[agent_definition(mount = "/workflows/{workflow_id}")]
+#[agent_definition(serial = true, mount = "/workflows/{workflow_id}")]
 pub trait WorkflowAgent {
     fn new(workflow_id: String) -> Self;
 

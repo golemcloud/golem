@@ -27,7 +27,7 @@ use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
-use golem_common::model::authority::{CatalogOperation, Resource};
+use golem_common::model::authority::{CatalogOperation, Resource, ToolTarget};
 use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
 use golem_common::model::card::{
     AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, OplogResourcePattern,
@@ -153,8 +153,27 @@ impl WorkerService {
             && let Some(index) = details.request_index
             && !authorized.contains(&index)
         {
-            if agent.component.is_none() && !auth_ctx.is_system() {
-                return Err(read.denied(agent_id));
+            if agent.component.is_none() {
+                // No card allows a read of the request entry of a standalone tool invocation, so
+                // only the system reads its claims.
+                let InvocationOwner::Tool(tool_name) = invocation_id.owner() else {
+                    return Err(read.denied(agent_id));
+                };
+                let oplog_read = AgentAccess::new(
+                    CatalogOperation::ReadToolInvocationOplog,
+                    Resource::None,
+                    Vec::new(),
+                );
+                let tool = ToolTarget {
+                    environment_id,
+                    tool_name: tool_name.clone(),
+                };
+                let (operation, checks) = oplog_read
+                    .tool_invocation_decision(tool, invocation_id.id(), false)
+                    .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+                self.decide(&auth_ctx, &oplog_read, operation, checks, surface)
+                    .await
+                    .map_err(|error| error.hide_denial(|| read.denied(agent_id)))?;
             }
             if authorized.len() == MAX_CLAIMS_READS {
                 return Err(WorkerServiceError::Internal(format!(
@@ -583,8 +602,10 @@ impl WorkerService {
         }
     }
 
-    /// The invocation owner after the caller is authorized for `access`.
-    /// This also accepts standalone tool owners for result reads.
+    /// The invocation owner after the caller is authorized for `access`. For the owner of a
+    /// standalone tool invocation, `access` must name that invocation, and the decision is on the
+    /// invocation that the tool owns: its starter may read or cancel it, and no card lets another
+    /// caller do so.
     pub(super) async fn agent_for_invocation_read(
         &self,
         environment_id: EnvironmentId,
@@ -617,11 +638,21 @@ impl WorkerService {
                 || owner.as_ref().is_some_and(
                     |owner| !matches!(owner, InvocationOwner::Tool(name) if *name == pin.tool_name),
                 )
-                || (!auth_ctx.is_system()
-                    && !pin.caller.is_same_starter(&self.rest_caller(auth_ctx)))
             {
                 return Err(access.denied(*agent_id));
             }
+            let starter =
+                auth_ctx.is_system() || pin.caller.is_same_starter(&self.rest_caller(auth_ctx));
+            let tool = ToolTarget {
+                environment_id,
+                tool_name: pin.tool_name.clone(),
+            };
+            let (operation, checks) = access
+                .tool_invocation_decision(tool, pin.invocation_id, starter)
+                .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+            self.decide(auth_ctx, access, operation, checks, surface)
+                .await
+                .map_err(|error| error.hide_denial(|| access.denied(*agent_id)))?;
             return Ok(InvocationAgent {
                 agent_id: OwnedAgentId::new(environment_id, agent_id),
                 metadata: existing.metadata,

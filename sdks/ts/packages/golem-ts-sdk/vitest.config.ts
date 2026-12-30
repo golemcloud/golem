@@ -46,6 +46,10 @@ export default defineConfig({
         __dirname,
         'types/golem_secrets_0_1_0_reveal.d.ts',
       ),
+      'golem:secrets/verify-mac@0.1.0': path.resolve(
+        __dirname,
+        'types/golem_secrets_0_1_0_verify_mac.d.ts',
+      ),
       'golem:permissions/types@0.1.0': path.resolve(
         __dirname,
         'types/golem_permissions_0_1_0_types.d.ts',

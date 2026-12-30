@@ -3242,6 +3242,7 @@ pub(crate) fn public_start_error(error: PublicAgentSessionStartError) -> (Public
         PublicAgentSessionStartError::Worker(error) => {
             let code = match &error {
                 WorkerServiceError::TypeChecker(_)
+                | WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent { .. })
                 | WorkerServiceError::RegistryServiceError(RegistryServiceError::BadRequest(_)) => {
                     PublicErrorCode::ValidationError
                 }
@@ -6732,5 +6733,15 @@ mod tests {
             assert!(message.is_some());
             assert!(custom_error.is_none());
         }
+    }
+
+    #[test]
+    fn a_session_start_on_an_address_that_is_not_an_agent_is_a_validation_error() {
+        let (code, _) = public_start_error(PublicAgentSessionStartError::Worker(
+            WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent {
+                agent_id: session_agent_id(),
+            }),
+        ));
+        assert_eq!(code, PublicErrorCode::ValidationError);
     }
 }

@@ -69,7 +69,7 @@ async fn moonbit_guest_streams_context() -> TestContext {
             pub siblings: Vec<AgentStream<StreamItem>>,
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamProvider {
             fn new(name: String) -> Self;
             async fn consume(&self, input: AgentStream<i8>) -> i32;
@@ -137,7 +137,7 @@ async fn moonbit_guest_streams_context() -> TestContext {
             fn status(&self) -> String { "ready".into() }
         }
 
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait StreamGate {
             fn new(name: String) -> Self;
             fn arm(&mut self, promise: golem_rust::PromiseId);

@@ -17,9 +17,10 @@ use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::GuestPermissionCardHandle;
 use golem_rust::schema::wit::wire::{RpcError, ToolError as WireToolError};
 use golem_rust::{
-    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaGraph,
-    SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition, agent_implementation,
-    decode_typed_schema_value_owned, encode_schema_value, read_only,
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, PromiseId,
+    SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition,
+    agent_implementation, await_promise, create_promise, decode_typed_schema_value_owned,
+    encode_schema_value, read_only,
 };
 use matrix_core_tool_guest_client::{
     MatrixCoreArtifactInspectError, MatrixCoreClient, MatrixDimensions, MatrixRequest,
@@ -27,7 +28,9 @@ use matrix_core_tool_guest_client::{
 use matrix_permission_issuer_tool_guest_client::MatrixPermissionIssuerClient;
 use matrix_resource_tool_guest_client::MatrixResourceClient;
 use secret_policy_probe_tool_guest_client::SecretPolicyProbeClient;
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
@@ -239,7 +242,6 @@ pub struct RustSdkTerminalObservation {
     pub failed_terminal: String,
     pub failed_result: bool,
     pub cancellation_result: String,
-    pub cancellation_closed_stdin: bool,
     pub abandoned_writer_bytes: Vec<u8>,
     pub abandoned_writer_result: bool,
     pub finish_failure_bytes: Vec<u8>,
@@ -568,14 +570,68 @@ pub trait ConcurrentStreamingCaller {
     async fn native_filesystem_roundtrip(&self, uri: String) -> String;
     async fn edit_native_file(&self) -> String;
     fn read_native_file(&self) -> String;
+
+    async fn create_release(&self) -> PromiseId;
+
+    /// Echoes `early` through the streaming tool and leaves background work, which waits on
+    /// in-guest state until `wake_echo` wakes it, then waits for `release` and echoes `late`.
+    /// Returns the first echo.
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String;
+
+    /// Wakes the work that `echo_and_leave_echo` left. With `wait`, returns only after it echoed.
+    async fn wake_echo(&self, wait: bool);
+
+    /// The echoes of the background work.
+    fn late_echoes(&self) -> Vec<String>;
 }
 
-struct ConcurrentStreamingCallerImpl;
+#[derive(Default)]
+struct ConcurrentStreamingCallerImpl {
+    sleeping: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+    echoed: RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    late_echoes: Rc<RefCell<Vec<String>>>,
+}
 
 #[agent_implementation]
 impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     fn new(_name: String) -> Self {
-        Self
+        Self::default()
+    }
+
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
+    }
+
+    async fn echo_and_leave_echo(&self, release: Option<PromiseId>) -> String {
+        let early = echo_through_tool("early").await;
+        let (wake, woken) = futures::channel::oneshot::channel();
+        let (done, echoed) = futures::channel::oneshot::channel();
+        self.sleeping.replace(Some(wake));
+        self.echoed.replace(Some(echoed));
+        let late_echoes = self.late_echoes.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            if let Some(release) = release {
+                await_promise(&release).await;
+            }
+            let late = echo_through_tool("late").await;
+            late_echoes.borrow_mut().push(late);
+            let _ = done.send(());
+        });
+        early
+    }
+
+    async fn wake_echo(&self, wait: bool) {
+        let wake = self.sleeping.take().expect("work is asleep");
+        let echoed = self.echoed.take().expect("work is asleep");
+        let _ = wake.send(());
+        if wait {
+            let _ = echoed.await;
+        }
+    }
+
+    fn late_echoes(&self) -> Vec<String> {
+        self.late_echoes.borrow().clone()
     }
 
     fn replay_probe(&self) -> String {
@@ -617,6 +673,22 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     }
 }
 
+/// Sends `text` to the stdin of the streaming tool and returns what it wrote to stdout.
+async fn echo_through_tool(text: &str) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (target, stdout) = tool_host::create_output().await;
+    let invocation = rpc.start_nested(
+        &["run".to_string()],
+        raw_input("echo"),
+        Some(raw_stdin(vec![text.as_bytes().to_vec()])),
+        Some(target),
+        None,
+    );
+    let echoed = read_all(stdout).await;
+    raw_result(&invocation).await.expect("the echo succeeds");
+    String::from_utf8(echoed).expect("the echo is text")
+}
+
 // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the
 // cancelled result, connects a WebSocket to `websocket_url` and makes one receive that times out
 // at once.
@@ -647,7 +719,7 @@ async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String 
     )
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
 
@@ -698,7 +770,7 @@ pub struct EnvOverlayObservation {
 }
 
 /// Calls `env-overlay-probe` from the agent's primary instance.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait EnvOverlayCaller {
     fn new(name: String) -> Self;
 
@@ -754,7 +826,7 @@ impl OverlappingEnvOverlayCaller for OverlappingEnvOverlayCallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolSecretCaller {
     fn new(name: String, #[agent_config] config: Config<ToolSecretCallerConfig>) -> Self;
 
@@ -856,7 +928,7 @@ fn invocation_handle(id: &str) -> golem_rust::golem_agentic::golem::agent::host:
     })
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ToolStreamingCaller {
     fn new(name: String, #[agent_config] config: Config<ToolStreamingCallerConfig>) -> Self;
 
@@ -950,6 +1022,9 @@ pub trait ToolStreamingCaller {
     async fn overlapping_incomplete_calls(&self, http_port: u16, peer: String);
     /// Waits ten minutes on a P3 clock.
     async fn wait_long(&self);
+    /// Panics right after it drops a P3 HTTP request to `127.0.0.1:http_port`, while it still
+    /// reads the transmission result of the request and a tool call runs for three seconds.
+    async fn trap_after_dropped_http_send(&self, http_port: u16);
     async fn aggregate_clocks_through_tool_entities(&self) -> Vec<String>;
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32;
     async fn filesystem_tool_roundtrip(&self) -> Vec<String>;
@@ -1066,7 +1141,7 @@ struct ToolStreamingCallerImpl {
     retained_stdin_closed: std::cell::RefCell<Option<tool_host::ToolStdinClosed>>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustResourceToolStreamingCaller {
     fn new(
         name: String,
@@ -1497,6 +1572,20 @@ fn gated_typed_input<T: IntoWire + FromWire + 'static>(items: [T; 3]) -> AgentSt
 
 fn raw_stdin(chunks: Vec<Vec<u8>>) -> tool_host::ToolStdin {
     pump_tool_stdin(input_stream(chunks))
+}
+
+/// Writes to the stdin of a cancelled call until it closes. Stdin stays open until the cancelled
+/// body drops it, at the latest when the body ends, so a write can still be accepted after stdout
+/// has ended as cancelled. The count of accepted writes is not recorded and must not reach the
+/// result.
+async fn write_until_closed(
+    source: &mut wit_bindgen::StreamWriter<Result<Vec<u8>, ByteStreamFailure>>,
+) {
+    while source
+        .write_one(Ok(b"after-cancel".to_vec()))
+        .await
+        .is_none()
+    {}
 }
 
 fn closed_raw_stdin() -> tool_host::ToolStdin {
@@ -2116,6 +2205,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     /// tool result reached the guest before it blocked again.
     async fn yielding_tool_result_observation(&self, yields: u32) -> bool {
         let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+        // A delivery consumes every guest block before it. This wait blocks the guest before its
+        // timer completes, so no earlier block is left for the tool result. The call starts after
+        // the wait, because its pending import could deliver the result at that block.
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
         let invocation = rpc.start_nested(
             &["no-stream".to_string()],
             raw_no_stream_input("ok"),
@@ -2123,9 +2216,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             None,
             None,
         );
-        // A delivery consumes every guest block before it. This wait blocks the guest before its
-        // timer completes, so no earlier block is left for the tool result.
-        golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
         let mut result = Box::pin(raw_result(&invocation));
         let mut observed_while_yielding = false;
         for _ in 0..yields {
@@ -2712,10 +2802,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             ),
             "expected cancelled stdout terminal, got {cancellation_terminal:?}"
         );
-        let cancellation_closed_stdin = !cancel_source
-            .write_all(vec![Ok(b"after-cancel".to_vec())])
-            .await
-            .is_empty();
+        write_until_closed(&mut cancel_source).await;
 
         let abandoned_writer = StreamingClient::default()
             .run("writer-abandonment".to_string(), input_stream(Vec::new()))
@@ -2813,7 +2900,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             failed_terminal,
             failed_result,
             cancellation_result,
-            cancellation_closed_stdin,
             abandoned_writer_bytes: abandoned_writer
                 .stdout
                 .expect("writer-abandonment stdout finishes")
@@ -3599,6 +3685,43 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(600 * 1_000_000_000).await;
     }
 
+    async fn trap_after_dropped_http_send(&self, http_port: u16) {
+        use golem_rust::wasip3::http::{client, types};
+        use golem_rust::wasip3::{clocks::monotonic_clock, wit_future};
+
+        let tool = ClockRaceClient::new();
+        let mut tool_call = std::pin::pin!(tool.race_p3_sleeps(vec![3]));
+        let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+        let (request, transmission) =
+            types::Request::new(types::Fields::new(), None, trailers_reader, None);
+        drop(trailers);
+        request
+            .set_scheme(Some(&types::Scheme::Http))
+            .expect("set the scheme");
+        request
+            .set_authority(Some(&format!("127.0.0.1:{http_port}")))
+            .expect("set the authority");
+        request
+            .set_path_with_query(Some("/"))
+            .expect("set the path");
+        let mut transmission = std::pin::pin!(async move { transmission.await });
+        let send = async {
+            let _ = client::send(request).await;
+            panic!("the send returned before its drop");
+        };
+        let transmitted = async {
+            let _ = transmission.as_mut().await;
+            panic!("the transmission resolved before the drop of the send");
+        };
+        let tool_result = async {
+            let _ = tool_call.as_mut().await;
+            panic!("the tool returned before the drop of the send");
+        };
+        let cancel = monotonic_clock::wait_for(500_000_000);
+        (tool_result, send, transmitted, cancel).race().await;
+        panic!("trap after the dropped send");
+    }
+
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32 {
         for _ in 0..local_reads {
             let _ = golem_rust::wasip3::clocks::system_clock::now();
@@ -4293,11 +4416,14 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         // Poll the result throughout the gate wait, not only after cancellation.
         let (result, (), timer) = (raw_result(&native), cancel, timer).join().await;
         assert!(
-            result.is_ok(),
-            "the native handler preserves its successful return after observing cancellation"
+            matches!(
+                result.as_ref().map_err(|error| error.as_ref()),
+                Err(RpcError::Cancelled(_))
+            ),
+            "the caller that cancels its call gets the cancellation, not the handler's result"
         );
         vec![
-            "cancel-observed".to_string(),
+            "cancelled".to_string(),
             timer.to_string(),
             ClockRaceClient::new()
                 .follow_up()
@@ -4393,9 +4519,13 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"native:started");
         assert_eq!(raw_chunk(&mut cancel_stderr).await, b"diagnostic:started");
         cancelled.cancel();
-        raw_result(&cancelled)
-            .await
-            .expect("native handler returned success after cancellation");
+        assert!(matches!(
+            raw_result(&cancelled)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        ));
 
         let (counter_target, counter_stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
@@ -5018,13 +5148,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             cancel_stdout.next().await,
             Some(Err(ByteStreamFailure::Cancelled))
         ));
-        assert!(
-            !cancel_source
-                .write_all(vec![Ok(b"after-cancel".to_vec())])
-                .await
-                .is_empty(),
-            "cancellation must close the stdin pump"
-        );
+        write_until_closed(&mut cancel_source).await;
 
         let (detached_target, detached_stdout) = tool_host::create_output().await;
         let detached = rpc.start_nested(
@@ -5534,7 +5658,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         );
         cancelled.cancel();
         assert!(matches!(
-            raw_result(&cancelled).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&cancelled)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(cancelled_source);
@@ -6048,7 +6175,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
         assert!(matches!(
-            raw_result(&result).await.as_ref().map_err(|error| error.as_ref()),
+            raw_result(&result)
+                .await
+                .as_ref()
+                .map_err(|error| error.as_ref()),
             Err(RpcError::Cancelled(_))
         ));
         drop(source);

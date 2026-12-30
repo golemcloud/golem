@@ -164,7 +164,7 @@ async fn can_extract_tool_metadata_from_component_bytes(
 
 #[test]
 async fn metadata_extraction_links_the_shared_secret_resource() -> anyhow::Result<()> {
-    for interface in ["types", "reveal", "disguise"] {
+    for interface in ["types", "reveal", "disguise", "verify-mac"] {
         let component = format!(
             r#"(component
                 (import "golem:core/types@2.0.0" (instance $core

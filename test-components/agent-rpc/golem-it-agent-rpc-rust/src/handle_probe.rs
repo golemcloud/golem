@@ -38,7 +38,7 @@ pub enum HandleAnswer {
     },
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait HandleProbe {
     fn new(name: String) -> Self;
 

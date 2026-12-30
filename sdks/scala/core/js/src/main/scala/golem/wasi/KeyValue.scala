@@ -16,6 +16,7 @@
 
 package golem.wasi
 
+import golem.FutureInterop.fromBorrowingPromise
 import golem.host.js._
 
 import scala.scalajs.js
@@ -99,7 +100,7 @@ object KeyValue {
   final class Bucket private[KeyValue] (private[golem] val underlying: js.Any) {
 
     def get(key: String): Future[Option[Array[Byte]]] =
-      EventualModule.get(underlying, key).toFuture.map { result =>
+      fromBorrowingPromise(EventualModule.get(underlying, key), underlying).map { result =>
         if (js.isUndefined(result) || result == null) None
         else {
           val iv = new IncomingValue(result.asInstanceOf[JsKvIncomingValue])
@@ -110,21 +111,21 @@ object KeyValue {
     def set(key: String, value: Array[Byte]): Future[Unit] = {
       val ov = OutgoingValue.create()
       ov.writeSync(value)
-      EventualModule.set(underlying, key, ov.underlying).toFuture
+      fromBorrowingPromise(EventualModule.set(underlying, key, ov.underlying), underlying, ov.underlying)
     }
 
     def delete(key: String): Future[Unit] =
-      EventualModule.delete_(underlying, key).toFuture
+      fromBorrowingPromise(EventualModule.delete_(underlying, key), underlying)
 
     def exists(key: String): Future[Boolean] =
-      EventualModule.exists(underlying, key).toFuture
+      fromBorrowingPromise(EventualModule.exists(underlying, key), underlying)
 
     def keys(): Future[List[String]] =
-      EventualBatchModule.keys(underlying).toFuture.map(_.toList)
+      fromBorrowingPromise(EventualBatchModule.keys(underlying), underlying).map(_.toList)
 
     def getMany(keys: List[String]): Future[List[Option[Array[Byte]]]] = {
       val arr = js.Array(keys: _*)
-      EventualBatchModule.getMany(underlying, arr).toFuture.map { values =>
+      fromBorrowingPromise(EventualBatchModule.getMany(underlying, arr), underlying).map { values =>
         values.toList.map { result =>
           if (js.isUndefined(result) || result == null) None
           else Some(new IncomingValue(result.asInstanceOf[JsKvIncomingValue]).consumeSync())
@@ -133,7 +134,7 @@ object KeyValue {
     }
 
     def deleteMany(keys: List[String]): Future[Unit] =
-      EventualBatchModule.deleteMany(underlying, js.Array(keys: _*)).toFuture
+      fromBorrowingPromise(EventualBatchModule.deleteMany(underlying, js.Array(keys: _*)), underlying)
   }
 
   object Bucket {

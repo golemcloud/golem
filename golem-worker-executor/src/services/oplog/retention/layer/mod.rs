@@ -21,8 +21,7 @@
 //! entries between storage tiers with their own handles and do not see the retained start.
 
 use super::{
-    OplogRetention, oplog_fingerprint, read_stored_oplog_retention, remove_oplog_retention,
-    restore_oplog_retention,
+    OplogRetention, read_stored_oplog_retention, remove_oplog_retention, restore_oplog_retention,
 };
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
@@ -125,8 +124,12 @@ impl Oplog for RetentionOplog {
         self.inner.task_owner()
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
-        self.inner.enqueue_add(entry)
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
+        self.inner.enqueue_add_with_assignment(entry, assigned)
     }
 
     async fn add_atomic_batch(
@@ -166,6 +169,10 @@ impl Oplog for RetentionOplog {
         self.inner.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.inner.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &StreamSessionKey,
@@ -185,6 +192,7 @@ impl Oplog for RetentionOplog {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -193,13 +201,14 @@ impl Oplog for RetentionOplog {
             &self.owner.agent_id,
             oplog_index,
             n,
-            self.inner.read_exact(oplog_index, n),
+            self.inner.read_exact(permit, oplog_index, n),
         )
         .await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -208,13 +217,14 @@ impl Oplog for RetentionOplog {
             &self.owner.agent_id,
             oplog_index,
             n,
-            self.inner.read_source(oplog_index, n),
+            self.inner.read_source(permit, oplog_index, n),
         )
         .await
     }
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
@@ -222,7 +232,7 @@ impl Oplog for RetentionOplog {
             .check_agent_read(&self.owner.agent_id, oplog_index, n)
             .map_err(|error| error.to_string())?;
         // The inner read gives the part of the range that its layer holds, so it reports no gap.
-        self.inner.try_read_source(oplog_index, n).await
+        self.inner.try_read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
@@ -311,8 +321,8 @@ impl Oplog for RetentionOplog {
 
 /// The [`OplogService`] that reads the retention record of each agent oplog and keeps every read
 /// at or after the retained start. `create` and `create_fresh` read no record, so the handle of a
-/// new oplog starts at index 1. `open` and the reads of the service read the exact incarnation's
-/// record. The delete removes that record only after the
+/// new oplog starts at index 1. `open` and the reads of the service read the record, also a record
+/// that an earlier incarnation of the agent left. The delete removes the record only after the
 /// delete of the oplog succeeds (fenced for a durable oplog). When the fence refuses the delete, or
 /// the delete fails, the record stays, and the oplog that stays keeps its start.
 pub struct RetentionOplogService {
@@ -510,7 +520,6 @@ impl OplogService for RetentionOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
-        let fingerprint = initial_worker_metadata.fingerprint;
         let inner = self
             .inner
             .open(
@@ -530,7 +539,6 @@ impl OplogService for RetentionOplogService {
             self.key_value_storage.as_ref(),
             owned_agent_id,
             agent_mode,
-            fingerprint,
         )
         .await?;
         let retention = match stored {
@@ -544,7 +552,6 @@ impl OplogService for RetentionOplogService {
                 self.key_value_storage.as_ref(),
                 owned_agent_id,
                 agent_mode,
-                fingerprint,
                 retention,
             )
             .await?;
@@ -581,16 +588,10 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        let Some(fingerprint) =
-            oplog_fingerprint(self.inner.as_ref(), owned_agent_id, agent_mode).await?
-        else {
-            return Ok(OplogRetention::FULL);
-        };
         match read_stored_oplog_retention(
             self.key_value_storage.as_ref(),
             owned_agent_id,
             agent_mode,
-            fingerprint,
         )
         .await?
         {
@@ -627,18 +628,14 @@ impl OplogService for RetentionOplogService {
                 expected_epoch,
             )
             .await?;
-        remove_oplog_retention(
-            self.key_value_storage.as_ref(),
-            owned_agent_id,
-            agent_mode,
-            fingerprint,
-        )
-        .await
-        .map_err(OplogError::Maintenance)
+        remove_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode)
+            .await
+            .map_err(OplogError::Maintenance)
     }
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -649,13 +646,15 @@ impl OplogService for RetentionOplogService {
             agent_mode,
             idx,
             n,
-            self.inner.read_exact(owned_agent_id, agent_mode, idx, n),
+            self.inner
+                .read_exact(permit, owned_agent_id, agent_mode, idx, n),
         )
         .await
     }
 
     async fn read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -666,7 +665,8 @@ impl OplogService for RetentionOplogService {
             agent_mode,
             idx,
             n,
-            self.inner.read_source(owned_agent_id, agent_mode, idx, n),
+            self.inner
+                .read_source(permit, owned_agent_id, agent_mode, idx, n),
         )
         .await
     }

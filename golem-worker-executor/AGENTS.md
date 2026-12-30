@@ -216,14 +216,18 @@ began, which gets a request like a started invocation.
   after a terminal that no settlement follows, changes nothing.
 - **Registry.** `worker/cancel_requests.rs` holds the committed requests for every Store of the
   worker. Add a key only after its entry is committed, so guest code never observes a request that
-  the oplog does not hold. Seed it once from the loaded status.
+  the oplog does not hold. Seed it once from the loaded status. It drops a request at the
+  settlement of its invocation, so the late work of a settled invocation reads
+  `ReplayState::cancel_requested_before_settlement` instead, which follows the oplog order.
 - **Delivery.** Guest code observes a request only through `is-cancel-requested` (a durable
   `ReadLocal` read) and the `cancel-requested` future. The producer of that future drives the
   delivery (`durable_host/cancel_delivery.rs`): live, at a guest block that no import holds, it
   reserves `InvocationCancelDelivered` and resolves the future in the same poll; replay resolves it
   at the recorded marker. The marker is a delivery boundary, like `CompletionDelivered`. Closing
   the invocation's entry closes the delivery under the marker's lock, so no marker follows the
-  settlement. The delivery is passive: it never holds back settlement or idle. An undelivered
+  settlement. The wait for a request is passive: a pending `cancel-requested` read never holds back
+  settlement or idle. A committed request that a guest task waits for reaches the task before the
+  invocation settles at idle (`CancelDelivery::must_deliver_before_settlement`). An undelivered
   request holds back automatic suspension (`CancelDeliveryHold`) and resumes a suspended agent.
   After a restart the delivery takes the Store live at the replay tail itself, because the guest
   can wait only for the request and make no other host call.

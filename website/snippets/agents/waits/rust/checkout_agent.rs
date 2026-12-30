@@ -1,7 +1,8 @@
 use golem_rust::wasip3::clocks::monotonic_clock::wait_for as sleep;
 
 // webhooks require this agent to have an HTTP mount:
-#[agent_definition(mount = "/checkout/{order_id}")]
+#[agent_definition(serial = true,
+  mount = "/checkout/{order_id}")]
 pub trait CheckoutAgent {
   fn new(order_id: String) -> Self;
   async fn pay(&mut self, amount: u64) -> Result<(), AppError>;

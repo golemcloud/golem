@@ -38,6 +38,17 @@ pub struct TaggedAgentType {
     pub implemented_by: Option<RegisteredAgentTypeImplementer>,
 }
 
+/// What the type tag of an agent ID names in an environment.
+#[derive(Clone, Debug)]
+pub enum TaggedAddress {
+    /// The ID has no type ID, or the environment never assigned its type ID.
+    NoType,
+    /// The type ID names another kind of type, such as a tool.
+    OtherType,
+    /// The type ID names an agent type.
+    AgentType(TaggedAgentType),
+}
+
 /// Resolves the agent types of an environment by name and by an agent ID's type tag. The
 /// registry invalidation events drop what a deployment change makes stale; a lookup that is in
 /// flight during an invalidation is repeated, so it never keeps the old deployment's answer.
@@ -191,28 +202,27 @@ impl AgentTypeResolver {
         }
     }
 
-    /// The agent type that the agent ID's type tag names in the environment. `None` for the
-    /// reserved tag, a tag that the environment never assigned, and a tool's tag.
+    /// What the agent ID's type tag names in the environment, from one resolution of the tag.
     pub async fn tagged(
         &self,
         environment_id: EnvironmentId,
         agent_id: AgentId,
-    ) -> Result<Option<TaggedAgentType>, RegistryServiceError> {
+    ) -> Result<TaggedAddress, RegistryServiceError> {
         let Some(type_id) = agent_id.type_id() else {
-            return Ok(None);
+            return Ok(TaggedAddress::NoType);
         };
         let Some(resolved) = self.type_ids.resolve(environment_id, type_id).await? else {
-            return Ok(None);
+            return Ok(TaggedAddress::NoType);
         };
         let (kind, name) = resolved.as_ref();
         if *kind != TypeIdKind::AgentType {
-            return Ok(None);
+            return Ok(TaggedAddress::OtherType);
         }
         let implemented_by = self
             .type_ids
             .deployed_implementer(environment_id, type_id)
             .await?;
-        Ok(Some(TaggedAgentType {
+        Ok(TaggedAddress::AgentType(TaggedAgentType {
             name: AgentTypeName(name.clone()),
             implemented_by,
         }))

@@ -22,6 +22,7 @@ use golem_common::serialization::serialize;
 mod indexed;
 mod projection;
 mod rows;
+pub use indexed::StreamTerminalRead;
 
 pub(super) use indexed::read_terminal_event;
 #[allow(unused_imports)]
@@ -63,6 +64,7 @@ pub enum ProducerMetadataKey {
     Position(StreamId, OplogIndex),
     ExternalProducerHead(StreamSessionKey, StreamId, ExternalProducerId),
     ExternalProducerSequence(StreamSessionKey, StreamId, ExternalProducerId, u64, u64),
+    Result(StreamSessionKey),
 }
 
 impl ProducerMetadataKey {
@@ -99,7 +101,14 @@ impl ProducerMetadataKey {
         let bindings: &[StreamBindingRecord] = match record {
             StreamSessionRecord::Mapping(record) => std::slice::from_ref(&record.mapping),
             StreamSessionRecord::Prepared(record) => &record.stream_mappings,
-            StreamSessionRecord::RemoteResult(record) => &record.stream_mappings,
+            StreamSessionRecord::RemoteResult(record) => {
+                keys.push(Self::Result(record.session_key.qualify(
+                    owner_environment_id,
+                    owner,
+                    owner_fingerprint,
+                )));
+                &record.stream_mappings
+            }
             _ => &[],
         };
         keys.extend(bindings.iter().filter_map(|binding| {
@@ -237,6 +246,7 @@ pub enum ProducerMetadataRow {
     Position(u64, u64),
     ExternalProducer(IndexedExternalProducer),
     ExternalProducerOffset(StreamOffset),
+    Result(OplogIndex, Box<ResultEvidence>),
 }
 
 #[cfg(test)]
