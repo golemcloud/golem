@@ -6942,19 +6942,29 @@ async fn committed_mixed_receipt_preserves_cached_external_session_without_blob_
         })
     ));
 
-    let (folded, repair, projected_through) = fold_committed_status(
+    let baseline = test_case.entries[0].expected_status.clone();
+    assert_eq!(
+        receipt.keys().copied().collect::<Vec<_>>(),
+        (baseline.oplog_idx.next().as_u64()..=horizon.as_u64())
+            .map(OplogIndex::from_u64)
+            .collect::<Vec<_>>()
+    );
+    let (folded, receipt_gap, projected_through) = fold_committed_status(
         &test_case,
         owned,
         oplog.as_ref(),
         AgentMode::Durable,
         CommitLevel::Always,
         horizon,
-        test_case.entries[0].expected_status.clone(),
+        baseline,
         receipt,
     )
     .await;
     let folded = folded.unwrap().unwrap();
-    assert!(repair, "only the older uncached record needs repair");
+    assert!(
+        !receipt_gap,
+        "a complete receipt is not missing any entries"
+    );
     assert_eq!(projected_through, horizon);
     assert_eq!(folded.oplog_idx, horizon);
     assert_eq!(
@@ -7161,7 +7171,7 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
                 )
             })
             .collect();
-        let (repaired, repair, _) = fold_committed_status(
+        let (repaired, receipt_gap, _) = fold_committed_status(
             &test_case,
             &test_case.owned_agent_id,
             fixture.oplog.as_ref(),
@@ -7173,8 +7183,8 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
         )
         .await;
         assert!(
-            repair,
-            "a receipt without decoded records uses reconstruction"
+            !receipt_gap,
+            "reconstructing decoded records does not imply a receipt gap"
         );
         assert_eq!(repaired.unwrap().unwrap(), baseline);
         fixture.archive.release(1);

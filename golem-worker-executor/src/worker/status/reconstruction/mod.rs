@@ -381,7 +381,7 @@ where
         };
         (
             try_fold_status_from_reader(this, &reader, baseline).await,
-            true,
+            !contiguous || !baseline_is_readable,
             horizon,
         )
     }
