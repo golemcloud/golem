@@ -83,6 +83,7 @@ impl<'a> StatusOplogReader<'a> {
         Self {
             service: this.oplog_service(),
             opened,
+            committed_entries: None,
             owned_agent_id,
             agent_mode,
             horizon,
@@ -340,20 +341,20 @@ where
         _ => horizon == baseline.oplog_idx,
     };
     let baseline_is_readable = delivery_snapshots_are_readable(&baseline);
-    if contiguous && baseline_is_readable {
+    let deleted = deleted_regions(baseline.deleted_regions.clone(), &entries);
+    // Re-read receipts can lack decoded records. Reconstruction keeps the supplied entries so
+    // repairing an older record never loses a newer append's decoded external payload.
+    let has_uncached_session = entries.iter().any(|(index, entry)| {
+        !deleted.is_in_deleted_region(*index)
+            && matches!(entry, OplogEntry::StreamSession { .. })
+            && cached_stream_session_record(entry).is_none()
+    });
+    if contiguous && baseline_is_readable && !has_uncached_session {
         // Live appends keep the decoded lookup payloads; only a payload without one downloads.
-        let deleted = deleted_regions(baseline.deleted_regions.clone(), &entries);
         let status = async {
-            // A commit report that was read again from storage holds serialized records. The
-            // fold applies a stream session record only in its decoded form.
-            hydrate_stream_session_payloads(
-                this,
-                owned_agent_id,
-                agent_mode,
-                &deleted,
-                &mut entries,
-            )
-            .await?;
+            validate_delivery_snapshots(owned_agent_id, &deleted, &entries)?;
+            hydrate_awaited_rpc_payloads(this, owned_agent_id, agent_mode, &deleted, &mut entries)
+                .await?;
             hydrate_lookup_payloads(
                 this,
                 owned_agent_id,
@@ -370,7 +371,9 @@ where
         (status, false, horizon)
     } else {
         // Opened-oplog reads include ephemeral handoffs. Never flush the newer buffered tail.
-        let reader = StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
+        let mut reader =
+            StatusOplogReader::new(this, owned_agent_id, agent_mode, Some(oplog), horizon);
+        reader.committed_entries = Some(&entries);
         let baseline = if baseline_is_readable {
             baseline
         } else {
@@ -378,7 +381,7 @@ where
         };
         (
             try_fold_status_from_reader(this, &reader, baseline).await,
-            true,
+            !contiguous || !baseline_is_readable,
             horizon,
         )
     }
@@ -622,7 +625,9 @@ where
 {
     validate_delivery_snapshots(owned_agent_id, deleted_regions, entries)?;
     for (index, entry) in entries.iter_mut() {
-        if deleted_regions.is_in_deleted_region(*index) {
+        if deleted_regions.is_in_deleted_region(*index)
+            || cached_stream_session_record(entry).is_some()
+        {
             continue;
         }
         if let OplogEntry::StreamSession { record, .. } = entry {
@@ -639,6 +644,24 @@ where
                     )
                 })?;
             *record = OplogPayload::Inline(Box::new(decoded));
+        }
+    }
+    hydrate_awaited_rpc_payloads(this, owned_agent_id, agent_mode, deleted_regions, entries).await
+}
+
+async fn hydrate_awaited_rpc_payloads<T>(
+    this: &T,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    deleted_regions: &DeletedRegions,
+    entries: &mut BTreeMap<OplogIndex, OplogEntry>,
+) -> Result<(), StatusError>
+where
+    T: HasOplogService + Sync,
+{
+    for (index, entry) in entries.iter_mut() {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
         }
         if let OplogEntry::AwaitedRpc { record, .. } = entry {
             let decoded = this

@@ -51,9 +51,9 @@ use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
 use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
     CallCountManagement, EntityCallIdentity, EntityInvocationManagement, ExternalOperations,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
-    WorkerFilesystemContext,
+    FuelManagement, GuestCallEnd, InvocationContextManagement, InvocationHooks,
+    InvocationManagement, PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement,
+    WorkerCtx, WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -697,8 +697,8 @@ impl InvocationHooks for Context {
             .await
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.durable_ctx.on_agent_invocation_finished().await
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        self.durable_ctx.on_agent_invocation_finished(end).await
     }
 
     async fn on_invocation_failure(

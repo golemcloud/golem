@@ -265,6 +265,7 @@ mod tests {
                 aliases: Vec::new(),
                 doc: Doc::default(),
                 scope: ToolMiddlewareScope::Universal,
+                skip_on_cache_hit: false,
                 parameter_schema: SchemaGraph::empty(),
             },
             metadata_version: "0.1.0".to_string(),

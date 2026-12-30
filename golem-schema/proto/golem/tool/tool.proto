@@ -21,6 +21,7 @@ message ToolMiddleware {
   Doc doc = 4;
   ToolMiddlewareScope scope = 5;
   golem.schema.SchemaGraph parameter_schema = 6;
+  bool skip_on_cache_hit = 7;
 }
 
 message ToolMiddlewareScope {
@@ -99,6 +100,7 @@ message CommandAnnotations {
   bool destructive = 2;
   bool idempotent = 3;
   bool open_world = 4;
+  optional uint64 cache_ttl_nanos = 5;
 }
 
 message Positionals {

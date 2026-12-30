@@ -841,6 +841,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card,
+                authority: Some(auth_ctx.request_authority()),
             };
 
             let admission = worker
@@ -1032,6 +1033,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             invocation_context: self_stack,
             caller,
             scope_card,
+            authority: Some(auth_ctx.request_authority()),
         };
         let origin = crate::grpc::capture_rpc_origin(&start)?;
         let admission = worker
@@ -1362,6 +1364,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,
+                authority: Some(auth_ctx.request_authority()),
             };
 
             let started = worker.clone().invoke_and_start(invocation, true).await;

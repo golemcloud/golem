@@ -235,6 +235,7 @@ pub fn kitchen_sink_tool() -> Tool {
         destructive: false,
         idempotent: true,
         open_world: false,
+        cache_ttl_nanos: None,
     });
     body.stdin = Some(StreamSpec {
         doc: Doc::default(),

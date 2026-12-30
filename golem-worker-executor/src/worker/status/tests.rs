@@ -12,16 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::PrimaryOplogService;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::tests::{
+    default_execution_status, default_last_known_status, make_agent_metadata,
+};
+use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
+use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 
 use crate::model::ExecutionStatus;
 use crate::read_only_lock;
 use crate::services::component::ComponentService;
 use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::UnreadableOplog;
-use crate::services::oplog::{Oplog, OplogService, ScanPage};
+use crate::services::oplog::{
+    CommitLevel, Oplog, OplogOps, OplogService, ScanPage, gated_ephemeral_fixture,
+};
 use crate::services::{HasComponentService, HasConfig, HasOplogService};
 use crate::worker::snapshot_selection::names_in_use;
 use crate::worker::state_actor::{
@@ -48,11 +56,15 @@ use golem_common::model::agent::{AgentMode, OwnerKind};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::durable_stream::{
-    AttachmentId, AttemptId, PersistedStreamInvocationDescriptor, StartAttemptDescriptor,
-    StreamExportFork, StreamExportForkAdmittedRecord, StreamExportForkCandidate,
-    StreamForkCutRecord, StreamId, StreamInvocationId, StreamSessionAttachedRecord,
-    StreamSessionExpiryPolicy, StreamSessionPreparedRecord, StreamSessionRecord,
+    AttachmentId, AttemptId, LocalStreamId, PersistedStreamInvocationDescriptor, SessionStreamRole,
+    StartAttemptDescriptor, StreamCancellationRequest, StreamConsumerCancelAppliedRecord,
+    StreamConsumerCancelIntentRecord, StreamEndpointSide, StreamError, StreamExportFork,
+    StreamExportForkAdmittedRecord, StreamExportForkCandidate, StreamForkCutRecord, StreamId,
+    StreamInvocationId, StreamRecordReference, StreamRegistrationInvocation,
+    StreamSessionAttachedRecord, StreamSessionExpiryPolicy, StreamSessionPreparedRecord,
+    StreamSessionRecord, StreamTerminal, StreamTerminalAuthor,
 };
+use golem_common::model::entity::{AgentEntity, EntityCreationRecord};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::{InvocationContextStack, TraceId};
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -63,6 +75,7 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::regions::{DeletedRegions, DeletedRegionsBuilder, OplogRegion};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult,
     AgentMetadata, AgentResourceDescription, AgentStatus, AgentStatusRecord, AuthoritativeSnapshot,
@@ -173,6 +186,22 @@ async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
         };
         run_test_case(fixture.build()).await;
     }
+}
+
+fn stream_session_payloads(record: StreamSessionRecord) -> Vec<OplogPayload<StreamSessionRecord>> {
+    let cached = Arc::new(record.clone());
+    vec![
+        OplogPayload::Inline(Box::new(record)),
+        OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(cached.as_ref()).unwrap(),
+            cached: Some(cached.clone()),
+        },
+        OplogPayload::External {
+            payload_id: PayloadId::new(),
+            md5_hash: vec![0; 16],
+            cached: Some(cached),
+        },
+    ]
 }
 
 #[test]
@@ -529,6 +558,7 @@ fn webhook_delivery_entry(key: InvocationId, webhook_number: u64, body: &[u8]) -
         Vec::new(),
         Box::default(),
         false,
+        None,
     )
 }
 
@@ -1178,75 +1208,79 @@ fn cancellation_obligations_survive_status_checkpoint_without_local_prepared() {
         StreamError, StreamRecordReference, StreamRegistrationInvocation, StreamTerminal,
         StreamTerminalAuthor,
     };
-    let intent = StreamConsumerCancelIntentRecord {
-        format_version: 1,
-        session_key: StreamRegistrationInvocation::Remote(StreamInvocationId {
-            callee_environment_id: EnvironmentId::new(),
-            callee: AgentId::from_parts(7, 1),
-            callee_fingerprint: golem_common::model::AgentFingerprint(Uuid::new_v4()),
-            idempotency_key: InvocationId(Uuid::new_v4()),
-        }),
-        consumer_invocation: InvocationId(Uuid::from_u128(1)),
-        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(21))),
-        epoch: 7,
-        cancellation: StreamCancellationRequest {
-            direction: SessionStreamRole::Output,
-            side: StreamEndpointSide::Consumer,
-            authored_by: StreamTerminalAuthor::Host,
-            terminal: StreamTerminal::Failed(StreamError::Interrupted("stream cancelled".into())),
-        },
-    };
-    let entry = |record| OplogEntry::StreamSession {
-        timestamp: Timestamp::now_utc(),
-        entity_parent_start_index: None,
-        record: OplogPayload::Inline(Box::new(record)),
-        summary: None,
-    };
-    let fold = |status, index, record| {
-        update_status_with_new_entries(
-            AgentMode::Durable,
-            status,
-            BTreeMap::from([(OplogIndex::from_u64(index), entry(record))]),
-            &RetryConfig::default(),
-        )
-        .unwrap()
-    };
-    let pending = fold(
-        AgentStatusRecord::default(),
-        2,
-        StreamSessionRecord::ConsumerCancelIntent(intent.clone()),
-    );
-    assert!(pending.durable_stream_sessions.iter().next().is_none());
-    assert_eq!(
-        pending.pending_durable_stream_cancellations,
-        HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])])
-    );
-    let bytes = golem_common::serialization::serialize(&pending).unwrap();
-    let pending: AgentStatusRecord = golem_common::serialization::deserialize(&bytes).unwrap();
-    let mut wrong = intent.clone();
-    wrong.epoch = 8;
-    let pending = fold(
-        pending,
-        3,
-        StreamSessionRecord::ConsumerCancelApplied(StreamConsumerCancelAppliedRecord {
+    for representation in 0..3 {
+        let intent = StreamConsumerCancelIntentRecord {
             format_version: 1,
-            intent: wrong,
-        }),
-    );
-    assert_eq!(
-        pending.pending_durable_stream_cancellations,
-        HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])])
-    );
-    let applied = fold(
-        pending,
-        4,
-        StreamSessionRecord::ConsumerCancelApplied(StreamConsumerCancelAppliedRecord {
-            format_version: 1,
-            intent,
-        }),
-    );
-    assert!(applied.pending_durable_stream_cancellations.is_empty());
-    assert!(applied.durable_stream_sessions.iter().next().is_none());
+            session_key: StreamRegistrationInvocation::Remote(StreamInvocationId {
+                callee_environment_id: EnvironmentId::new(),
+                callee: AgentId::from_parts(7, 1),
+                callee_fingerprint: golem_common::model::AgentFingerprint(Uuid::new_v4()),
+                idempotency_key: InvocationId(Uuid::new_v4()),
+            }),
+            consumer_invocation: InvocationId(Uuid::from_u128(1)),
+            source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(21))),
+            epoch: 7,
+            cancellation: StreamCancellationRequest {
+                direction: SessionStreamRole::Output,
+                side: StreamEndpointSide::Consumer,
+                authored_by: StreamTerminalAuthor::Host,
+                terminal: StreamTerminal::Failed(StreamError::Interrupted(
+                    "stream cancelled".into(),
+                )),
+            },
+        };
+        let entry = |record| OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: stream_session_payloads(record).swap_remove(representation),
+            summary: None,
+        };
+        let fold = |status, index, record| {
+            update_status_with_new_entries(
+                AgentMode::Durable,
+                status,
+                BTreeMap::from([(OplogIndex::from_u64(index), entry(record))]),
+                &RetryConfig::default(),
+            )
+            .unwrap()
+        };
+        let pending = fold(
+            AgentStatusRecord::default(),
+            2,
+            StreamSessionRecord::ConsumerCancelIntent(intent.clone()),
+        );
+        assert!(pending.durable_stream_sessions.iter().next().is_none());
+        assert_eq!(
+            pending.pending_durable_stream_cancellations,
+            HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])])
+        );
+        let bytes = golem_common::serialization::serialize(&pending).unwrap();
+        let pending: AgentStatusRecord = golem_common::serialization::deserialize(&bytes).unwrap();
+        let mut wrong = intent.clone();
+        wrong.epoch = 8;
+        let pending = fold(
+            pending,
+            3,
+            StreamSessionRecord::ConsumerCancelApplied(StreamConsumerCancelAppliedRecord {
+                format_version: 1,
+                intent: wrong,
+            }),
+        );
+        assert_eq!(
+            pending.pending_durable_stream_cancellations,
+            HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])])
+        );
+        let applied = fold(
+            pending,
+            4,
+            StreamSessionRecord::ConsumerCancelApplied(StreamConsumerCancelAppliedRecord {
+                format_version: 1,
+                intent,
+            }),
+        );
+        assert!(applied.pending_durable_stream_cancellations.is_empty());
+        assert!(applied.durable_stream_sessions.iter().next().is_none());
+    }
 }
 
 #[test]
@@ -1888,6 +1922,7 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
         Vec::new(),
         Box::new(ancestors),
         true,
+        None,
     );
 
     let created = update_status_with_new_entries(
@@ -2987,6 +3022,7 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let retry_error = |call, retry_at| {
         OplogEntry::error(
@@ -3059,6 +3095,7 @@ fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_ow
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let end = |start_index| OplogEntry::End {
         timestamp: Timestamp::now_utc(),
@@ -3360,6 +3397,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             |mut status| {
                 assert_eq!(status.oplog_idx, background_start);
@@ -3753,6 +3791,7 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
         Vec::new(),
         Default::default(),
         true,
+        None,
     )
 }
 
@@ -5032,6 +5071,151 @@ fn revert_validation_removes_only_crossed_assisted_promotion() {
     assert!(regions_with_overlap.is_in_deleted_region(OplogIndex::from_u64(2)));
 }
 
+/// The creation record of each acceptance stays with its invocation while it is pending, runs and
+/// ends, whatever part of the oplog a stored status already folded. A snapshot-based update skips
+/// the history of the invocations and keeps their records; a revert removes the record of the tool
+/// invocation that it drops.
+#[test]
+fn creation_records_stay_with_their_invocations() {
+    use golem_common::base_model::InvocationCreationRecord;
+
+    let record = |byte: u8| InvocationCreationRecord(vec![byte, 0, byte]);
+    let accepted = |key: &InvocationId, record: InvocationCreationRecord| {
+        let mut entry = pending_invocation_entry(key);
+        let OplogEntry::PendingAgentInvocation {
+            creation_record, ..
+        } = &mut entry
+        else {
+            unreachable!("a pending invocation entry");
+        };
+        *creation_record = Some(Box::new(record));
+        entry
+    };
+    let run = InvocationId(Uuid::from_u128(1));
+    let withdrawn = InvocationId(Uuid::from_u128(2));
+    let tool_start = OplogIndex::from_u64(5);
+    let tool_record = EntityCreationRecord {
+        entity: AgentEntity::Tool(ToolName::try_from("summarize").unwrap()),
+        record: record(3),
+    };
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::restart(),
+        accepted(&run, record(1)),
+        accepted(&withdrawn, record(2)),
+        started_invocation(&run),
+        OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("tool".to_string()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::WriteLocal,
+            span_started: None,
+            denial: None,
+            creation_record: Some(Box::new(tool_record.clone())),
+        },
+        OplogEntry::cancel_pending_invocation(withdrawn, None, None),
+        finished_invocation(&run),
+        OplogEntry::pending_update(
+            UpdateDescription::SnapshotBased {
+                target_revision: ComponentRevision::new(2).unwrap(),
+                payload: OplogPayload::Inline(Box::new(vec![])),
+                mime_type: "application/octet-stream".to_string(),
+                filesystem_snapshot: None,
+            },
+            None,
+            Box::new(Caller::anonymous()),
+        ),
+        successful_snapshot_based_update(None),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let fold = |status, entries| {
+        update_status_with_new_entries(AgentMode::Durable, status, entries, &RetryConfig::default())
+            .unwrap()
+    };
+    let prefix = |end: u64| {
+        let end = OplogIndex::from_u64(end);
+        fold(
+            AgentStatusRecord::default(),
+            entries
+                .range(..=end)
+                .map(|(i, e)| (*i, e.clone()))
+                .collect(),
+        )
+    };
+
+    assert_eq!(
+        prefix(3)
+            .pending_invocations
+            .iter()
+            .map(|pending| pending.creation_record.clone())
+            .collect::<Vec<_>>(),
+        [Some(record(1)), Some(record(2))]
+    );
+    assert_eq!(
+        prefix(5)
+            .running
+            .executing()
+            .map(|running| running.request().creation_record.clone())
+            .collect::<Vec<_>>(),
+        [Some(record(1))]
+    );
+    // The update skips the history, so no status stored inside it folds the update.
+    let after_update = [("after the update", prefix(entries.len() as u64))];
+    let before_update = (1..=7).map(|end| {
+        let stored: AgentStatusRecord = golem_common::serialization::decode(
+            &golem_common::serialization::serialize(&prefix(end)).unwrap(),
+        )
+        .unwrap();
+        let tail = entries
+            .range(OplogIndex::from_u64(end + 1)..OplogIndex::from_u64(8))
+            .map(|(i, e)| (*i, e.clone()))
+            .collect();
+        ("before the update", fold(stored, tail))
+    });
+    for (when, status) in before_update.chain(after_update) {
+        for (key, expected) in [(&run, record(1)), (&withdrawn, record(2))] {
+            assert_eq!(
+                status
+                    .invocation_results
+                    .position(key)
+                    .and_then(|result| result.creation_record.clone()),
+                Some(expected),
+                "{when}"
+            );
+        }
+        assert_eq!(
+            status.tool_creation_records.get(&tool_start),
+            Some(&tool_record),
+            "{when}"
+        );
+    }
+
+    let mut reverted = entries.clone();
+    reverted.split_off(&OplogIndex::from_u64(8));
+    reverted.insert(
+        OplogIndex::from_u64(8),
+        OplogEntry::revert(
+            OplogRegion {
+                start: tool_start,
+                end: OplogIndex::from_u64(7),
+            },
+            ComponentRevision::INITIAL,
+            Box::new(Caller::anonymous()),
+        ),
+    );
+    assert!(
+        fold(AgentStatusRecord::default(), reverted)
+            .tool_creation_records
+            .is_empty(),
+        "a revert drops the tool invocation"
+    );
+}
+
 /// A snapshot-based update to revision 2 whose `PendingUpdate` entry is at 5, followed by its
 /// outcome at 9.
 fn snapshot_based_update_with_outcome(outcome: OplogEntry) -> BTreeMap<OplogIndex, OplogEntry> {
@@ -5658,6 +5842,7 @@ async fn multiple_reverts() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -5707,6 +5892,7 @@ async fn cancel_pending_invocation() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .pending_invocation(AgentInvocation::AgentMethod {
             ancestors: Default::default(),
@@ -5717,6 +5903,7 @@ async fn cancel_pending_invocation() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .cancel_pending_invocation(k1)
         .build();
@@ -5737,6 +5924,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .rejected_pending_invocation(
             idempotency_key,
@@ -5789,6 +5977,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .rejected_pending_invocation(
             idempotency_key,
@@ -6805,123 +6994,544 @@ fn revert_repair_fixture(
 
 #[test]
 #[test_r::timeout("30s")]
-async fn committed_acceptance_retains_attachment_authority_before_and_after_preparation() {
-    use crate::services::oplog::{CommitLevel, gated_ephemeral_fixture};
-
-    for split_pending in [false, true] {
-        let test_case = TestCase::builder(0)
-            .agent_mode(AgentMode::Ephemeral)
-            .build();
-        let fixture = gated_ephemeral_fixture(100).await;
-        let key = StreamInvocationId {
-            callee_environment_id: test_case.owned_agent_id.environment_id,
-            callee: test_case.owned_agent_id.agent_id(),
-            callee_fingerprint: AgentFingerprint::new(),
-            idempotency_key: InvocationId(Uuid::new_v4()),
-        };
-        let prepared = crate::services::worker_fork::lineage::tests::prepared(&key);
-        let attached = StreamSessionRecord::Attached(StreamSessionAttachedRecord {
-            format_version: 1,
-            session_key: key.idempotency_key,
-            attachment_id: prepared.attempt.attachment_id,
-            attempt_id: prepared.attempt.attempt_id,
-            epoch: 7,
-            pending_invocation_oplog_index: OplogIndex::from_u64(2),
-            acceptance: prepared.acceptance(),
-        });
-        fixture
-            .oplog
-            .add(test_case.entries[0].oplog_entry.clone())
-            .await
-            .unwrap();
-        fixture
-            .oplog
-            .add(pending_invocation_entry(&key.idempotency_key))
-            .await
-            .unwrap();
-        let mut baseline = AgentStatusRecord::default();
-        for record in [
+async fn committed_mixed_receipt_preserves_cached_external_session_without_blob_reads() {
+    let mut test_case = TestCase::builder(0).build();
+    test_case.payload_unavailable = true;
+    let service = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        100,
+        1024,
+        0,
+        RetryConfig::default(),
+    )
+    .await;
+    let owned = &test_case.owned_agent_id;
+    let oplog = service
+        .create_fresh(
+            &mut service.lock_lifecycle(&owned.agent_id).await,
+            owned,
+            AgentMode::Durable,
+            test_case.entries[0].oplog_entry.clone(),
+            make_agent_metadata(owned.agent_id, AccountId::new(), owned.environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
             None,
-            Some(attached),
-            Some(StreamSessionRecord::Prepared(prepared.clone())),
-        ] {
-            if record.is_none() && !split_pending {
-                continue;
-            }
-            if let Some(record) = record {
-                fixture
-                    .oplog
-                    .add(OplogEntry::StreamSession {
-                        timestamp: Timestamp::now_utc(),
-                        entity_parent_start_index: None,
-                        record: OplogPayload::Inline(Box::new(record)),
-                        summary: None,
-                    })
-                    .await
-                    .unwrap();
-            }
-            let receipt = fixture.oplog.commit(CommitLevel::Deferred).await.unwrap();
-            let horizon = *receipt.last_key_value().unwrap().0;
-            let (folded, gap, _) = fold_committed_status(
-                &test_case,
-                &test_case.owned_agent_id,
-                fixture.oplog.as_ref(),
-                AgentMode::Ephemeral,
-                CommitLevel::Deferred,
-                horizon,
-                baseline,
-                receipt,
-            )
-            .await;
-            baseline = folded.unwrap().unwrap();
-            assert!(!gap);
-            if horizon.as_u64() >= 3 {
-                let status = baseline
-                    .durable_stream_sessions
-                    .get(&key.idempotency_key)
-                    .unwrap();
-                assert_eq!(status.attachment_epoch, Some(7));
-                assert_eq!(
-                    status.attachment_attempt_id,
-                    Some(prepared.attempt.attempt_id)
-                );
-                assert_eq!(status.attachment_attached, Some(true));
-                assert_eq!(status.prepared.is_some(), horizon.as_u64() >= 4);
-                assert_eq!(status.lifecycle_error, None);
-            }
+        )
+        .await
+        .unwrap();
+    let key = StreamInvocationId {
+        callee_environment_id: owned.environment_id,
+        callee: owned.agent_id(),
+        callee_fingerprint: AgentFingerprint::new(),
+        idempotency_key: InvocationId::new(),
+    };
+    let prepared =
+        StreamSessionRecord::Prepared(crate::services::worker_fork::lineage::tests::prepared(&key));
+    let payload = oplog.upload_payload(&prepared).await.unwrap();
+    assert!(matches!(
+        payload,
+        OplogPayload::SerializedInline {
+            cached: Some(_),
+            ..
         }
+    ));
+    let prepared_index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: payload,
+            summary: None,
+        })
+        .await
+        .unwrap();
+    // The second buffered entry forces auto-commit, and zero retained batches erases its cache.
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    let intent = StreamConsumerCancelIntentRecord {
+        format_version: 1,
+        session_key: StreamRegistrationInvocation::Remote(key.clone()),
+        consumer_invocation: key.idempotency_key,
+        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(29))),
+        epoch: 11,
+        cancellation: StreamCancellationRequest {
+            direction: SessionStreamRole::Output,
+            side: StreamEndpointSide::Consumer,
+            authored_by: StreamTerminalAuthor::Host,
+            terminal: StreamTerminal::Failed(StreamError::Interrupted("cancelled".repeat(256))),
+        },
+    };
+    let payload = oplog
+        .upload_payload(&StreamSessionRecord::ConsumerCancelIntent(intent.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        payload,
+        OplogPayload::External {
+            cached: Some(_),
+            ..
+        }
+    ));
+    let horizon = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: payload,
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let receipt = oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(matches!(
+        receipt.get(&prepared_index),
+        Some(OplogEntry::StreamSession {
+            record: OplogPayload::SerializedInline { cached: None, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        receipt.get(&horizon),
+        Some(OplogEntry::StreamSession {
+            record: OplogPayload::External {
+                cached: Some(_),
+                ..
+            },
+            ..
+        })
+    ));
+
+    let baseline = test_case.entries[0].expected_status.clone();
+    assert_eq!(
+        receipt.keys().copied().collect::<Vec<_>>(),
+        (baseline.oplog_idx.next().as_u64()..=horizon.as_u64())
+            .map(OplogIndex::from_u64)
+            .collect::<Vec<_>>()
+    );
+    let (folded, receipt_gap, projected_through) = fold_committed_status(
+        &test_case,
+        owned,
+        oplog.as_ref(),
+        AgentMode::Durable,
+        CommitLevel::Always,
+        horizon,
+        baseline,
+        receipt,
+    )
+    .await;
+    let folded = folded.unwrap().unwrap();
+    assert!(
+        !receipt_gap,
+        "a complete receipt is not missing any entries"
+    );
+    assert_eq!(projected_through, horizon);
+    assert_eq!(folded.oplog_idx, horizon);
+    assert_eq!(
+        folded.pending_durable_stream_cancellations,
+        HashMap::from([((intent.source.clone(), intent.epoch), vec![intent])])
+    );
+    assert_eq!(
+        folded
+            .durable_stream_sessions
+            .get(&key.idempotency_key)
+            .unwrap()
+            .prepared,
+        Some(prepared_index)
+    );
+    assert!(test_case.read_starts.lock().unwrap().is_empty());
+    oplog.retire();
+    oplog.closed().await.unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn committed_stream_session_records_match_stored_reconstruction_without_payload_reads() {
+    let mut test_case = TestCase::builder(0)
+        .agent_mode(AgentMode::Ephemeral)
+        .build();
+    // Cached external records must work even when the payload backend cannot answer.
+    test_case.payload_unavailable = true;
+    let fixture = gated_ephemeral_fixture(100).await;
+    let key = StreamInvocationId {
+        callee_environment_id: test_case.owned_agent_id.environment_id,
+        callee: test_case.owned_agent_id.agent_id(),
+        callee_fingerprint: AgentFingerprint::new(),
+        idempotency_key: InvocationId(Uuid::new_v4()),
+    };
+    let prepared = crate::services::worker_fork::lineage::tests::prepared(&key);
+    let attached = StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+        format_version: 1,
+        session_key: key.idempotency_key,
+        attachment_id: prepared.attempt.attachment_id,
+        attempt_id: prepared.attempt.attempt_id,
+        epoch: 7,
+        pending_invocation_oplog_index: OplogIndex::from_u64(2),
+        acceptance: prepared.acceptance(),
+    });
+    let intent = StreamConsumerCancelIntentRecord {
+        format_version: 1,
+        session_key: StreamRegistrationInvocation::Remote(key.clone()),
+        consumer_invocation: key.idempotency_key,
+        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(29))),
+        epoch: 11,
+        cancellation: StreamCancellationRequest {
+            direction: SessionStreamRole::Output,
+            side: StreamEndpointSide::Consumer,
+            authored_by: StreamTerminalAuthor::Host,
+            terminal: StreamTerminal::Failed(StreamError::Interrupted("cancelled".repeat(256))),
+        },
+    };
+    let remaining = StreamConsumerCancelIntentRecord {
+        source: StreamRecordReference::Local(LocalStreamId(OplogIndex::from_u64(31))),
+        epoch: 12,
+        ..intent.clone()
+    };
+    fixture
+        .oplog
+        .add(test_case.entries[0].oplog_entry.clone())
+        .await
+        .unwrap();
+    fixture
+        .oplog
+        .add(pending_invocation_entry(&key.idempotency_key).rounded())
+        .await
+        .unwrap();
+
+    let records = [
+        (attached, false, HashMap::new()),
+        (
+            StreamSessionRecord::ConsumerCancelIntent(intent.clone()),
+            true,
+            HashMap::from([((intent.source.clone(), intent.epoch), vec![intent.clone()])]),
+        ),
+        (
+            StreamSessionRecord::ConsumerCancelIntent(remaining.clone()),
+            true,
+            HashMap::from([
+                ((intent.source.clone(), intent.epoch), vec![intent.clone()]),
+                (
+                    (remaining.source.clone(), remaining.epoch),
+                    vec![remaining.clone()],
+                ),
+            ]),
+        ),
+        (
+            StreamSessionRecord::ConsumerCancelApplied(StreamConsumerCancelAppliedRecord {
+                format_version: 1,
+                intent: intent.clone(),
+            }),
+            true,
+            HashMap::from([(
+                (remaining.source.clone(), remaining.epoch),
+                vec![remaining.clone()],
+            )]),
+        ),
+    ];
+    let mut baseline = AgentStatusRecord::default();
+    let mut stored_entries = BTreeMap::new();
+    for (record, external, expected) in records {
+        // Exercise the real upload/append boundary, not an Inline-only receipt fixture.
+        let payload = fixture.oplog.upload_payload(&record).await.unwrap();
+        if external {
+            assert!(matches!(
+                payload,
+                OplogPayload::External {
+                    cached: Some(_),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                payload,
+                OplogPayload::SerializedInline {
+                    cached: Some(_),
+                    ..
+                }
+            ));
+        }
+        if let OplogPayload::External { payload_id, .. } = &payload {
+            test_case.raw_payloads.lock().unwrap().push((
+                payload_id.clone(),
+                golem_common::serialization::serialize(&record).unwrap(),
+            ));
+        }
+        fixture
+            .oplog
+            .add(OplogEntry::StreamSession {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                record: payload,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        let receipt = fixture.oplog.commit(CommitLevel::Deferred).await.unwrap();
+        stored_entries.extend(receipt.clone());
+        let horizon = *receipt.last_key_value().unwrap().0;
+        test_case.payload_unavailable = true;
+        test_case.read_starts.lock().unwrap().clear();
+        let (committed, repair, _) = fold_committed_status(
+            &test_case,
+            &test_case.owned_agent_id,
+            fixture.oplog.as_ref(),
+            AgentMode::Ephemeral,
+            CommitLevel::Deferred,
+            horizon,
+            baseline,
+            receipt,
+        )
+        .await;
+        baseline = committed.unwrap().unwrap();
+        assert!(!repair);
+        assert!(test_case.read_starts.lock().unwrap().is_empty());
+        assert_eq!(
+            baseline
+                .durable_stream_sessions
+                .get(&key.idempotency_key)
+                .unwrap()
+                .validated_initial_pending_invocation,
+            Some(OplogIndex::from_u64(2))
+        );
+        assert_eq!(baseline.pending_durable_stream_cancellations, expected);
+
+        // Serialization removes decoded caches, as in a read from persisted oplog storage.
+        test_case.entries = stored_entries
+            .values()
+            .map(|entry| TestEntry {
+                oplog_entry: golem_common::serialization::decode(
+                    &golem_common::serialization::serialize(entry).unwrap(),
+                )
+                .unwrap(),
+                expected_status: AgentStatusRecord::default(),
+            })
+            .collect();
+        test_case.payload_unavailable = false;
         let reader = StatusOplogReader::new(
             &test_case,
             &test_case.owned_agent_id,
             AgentMode::Ephemeral,
-            Some(fixture.oplog.as_ref()),
-            baseline.oplog_idx,
+            None,
+            horizon,
         );
-        let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
-            &test_case,
-            &reader,
-            AgentStatusRecord::default(),
-            1,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let session = rebuilt
-            .durable_stream_sessions
-            .get(&key.idempotency_key)
+        let stored = try_fold_status_from_reader(&test_case, &reader, AgentStatusRecord::default())
+            .await
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            session.validated_initial_pending_invocation,
-            Some(OplogIndex::from_u64(2))
+        assert_eq!(baseline, stored);
+
+        let reread_receipt = test_case
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    OplogIndex::from_u64(index as u64 + 1),
+                    entry.oplog_entry.clone(),
+                )
+            })
+            .collect();
+        let (repaired, receipt_gap, _) = fold_committed_status(
+            &test_case,
+            &test_case.owned_agent_id,
+            fixture.oplog.as_ref(),
+            AgentMode::Ephemeral,
+            CommitLevel::Deferred,
+            horizon,
+            AgentStatusRecord::default(),
+            reread_receipt,
+        )
+        .await;
+        assert!(
+            !receipt_gap,
+            "reconstructing decoded records does not imply a receipt gap"
         );
-        assert_eq!(
-            session.initial_request.as_ref().unwrap().invocation_id,
-            key.idempotency_key
-        );
-        assert_eq!(session.attachment_epoch, Some(7));
-        fixture.archive.release(3);
-        fixture.oplog.retire();
-        fixture.oplog.closed().await.unwrap();
+        assert_eq!(repaired.unwrap().unwrap(), baseline);
+        fixture.archive.release(1);
+    }
+    fixture.oplog.retire();
+    fixture.oplog.closed().await.unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn committed_fold_does_not_reconstruct_for_a_reverted_uncached_session() {
+    let mut test_case = TestCase::builder(0)
+        .agent_mode(AgentMode::Ephemeral)
+        .build();
+    test_case.payload_unavailable = true;
+    let fixture = gated_ephemeral_fixture(100).await;
+    let baseline = test_case.entries[0].expected_status.clone();
+    let entries = BTreeMap::from([
+        (
+            OplogIndex::from_u64(2),
+            OplogEntry::StreamSession {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                record: OplogPayload::External {
+                    payload_id: PayloadId::new(),
+                    md5_hash: vec![0; 16],
+                    cached: None,
+                },
+                summary: None,
+            },
+        ),
+        (
+            OplogIndex::from_u64(3),
+            OplogEntry::revert(
+                OplogRegion {
+                    start: OplogIndex::from_u64(2),
+                    end: OplogIndex::from_u64(2),
+                },
+                ComponentRevision::INITIAL,
+                Box::new(Caller::anonymous()),
+            ),
+        ),
+    ]);
+    let (folded, repair, _) = fold_committed_status(
+        &test_case,
+        &test_case.owned_agent_id,
+        fixture.oplog.as_ref(),
+        AgentMode::Ephemeral,
+        CommitLevel::Deferred,
+        OplogIndex::from_u64(3),
+        baseline,
+        entries,
+    )
+    .await;
+    let folded = folded.unwrap().unwrap();
+    assert!(!repair);
+    assert_eq!(folded.oplog_idx, OplogIndex::from_u64(3));
+    assert!(folded.pending_durable_stream_cancellations.is_empty());
+    assert!(folded.durable_stream_sessions.iter().next().is_none());
+    assert!(test_case.read_starts.lock().unwrap().is_empty());
+    fixture.oplog.retire();
+    fixture.oplog.closed().await.unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn committed_acceptance_retains_attachment_authority_before_and_after_preparation() {
+    use crate::services::oplog::{CommitLevel, gated_ephemeral_fixture};
+
+    for representation in 0..3 {
+        for split_pending in [false, true] {
+            let test_case = TestCase::builder(0)
+                .agent_mode(AgentMode::Ephemeral)
+                .build();
+            let fixture = gated_ephemeral_fixture(100).await;
+            let key = StreamInvocationId {
+                callee_environment_id: test_case.owned_agent_id.environment_id,
+                callee: test_case.owned_agent_id.agent_id(),
+                callee_fingerprint: AgentFingerprint::new(),
+                idempotency_key: InvocationId(Uuid::new_v4()),
+            };
+            let prepared = crate::services::worker_fork::lineage::tests::prepared(&key);
+            let attached = StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+                format_version: 1,
+                session_key: key.idempotency_key,
+                attachment_id: prepared.attempt.attachment_id,
+                attempt_id: prepared.attempt.attempt_id,
+                epoch: 7,
+                pending_invocation_oplog_index: OplogIndex::from_u64(2),
+                acceptance: prepared.acceptance(),
+            });
+            fixture
+                .oplog
+                .add(test_case.entries[0].oplog_entry.clone())
+                .await
+                .unwrap();
+            fixture
+                .oplog
+                .add(pending_invocation_entry(&key.idempotency_key))
+                .await
+                .unwrap();
+            let mut baseline = AgentStatusRecord::default();
+            for record in [
+                None,
+                Some(attached),
+                Some(StreamSessionRecord::Prepared(prepared.clone())),
+            ] {
+                if record.is_none() && !split_pending {
+                    continue;
+                }
+                if let Some(record) = record {
+                    fixture
+                        .oplog
+                        .add(OplogEntry::StreamSession {
+                            timestamp: Timestamp::now_utc(),
+                            entity_parent_start_index: None,
+                            record: stream_session_payloads(record).swap_remove(representation),
+                            summary: None,
+                        })
+                        .await
+                        .unwrap();
+                }
+                let receipt = fixture.oplog.commit(CommitLevel::Deferred).await.unwrap();
+                let horizon = *receipt.last_key_value().unwrap().0;
+                let (folded, gap, _) = fold_committed_status(
+                    &test_case,
+                    &test_case.owned_agent_id,
+                    fixture.oplog.as_ref(),
+                    AgentMode::Ephemeral,
+                    CommitLevel::Deferred,
+                    horizon,
+                    baseline,
+                    receipt,
+                )
+                .await;
+                baseline = folded.unwrap().unwrap();
+                assert!(!gap);
+                if horizon.as_u64() >= 3 {
+                    let status = baseline
+                        .durable_stream_sessions
+                        .get(&key.idempotency_key)
+                        .unwrap();
+                    assert_eq!(status.attachment_epoch, Some(7));
+                    assert_eq!(
+                        status.attachment_attempt_id,
+                        Some(prepared.attempt.attempt_id)
+                    );
+                    assert_eq!(status.attachment_attached, Some(true));
+                    assert_eq!(
+                        status.validated_initial_pending_invocation,
+                        Some(OplogIndex::from_u64(2))
+                    );
+                    assert_eq!(status.prepared.is_some(), horizon.as_u64() >= 4);
+                    assert_eq!(status.lifecycle_error, None);
+                }
+            }
+            let reader = StatusOplogReader::new(
+                &test_case,
+                &test_case.owned_agent_id,
+                AgentMode::Ephemeral,
+                Some(fixture.oplog.as_ref()),
+                baseline.oplog_idx,
+            );
+            let rebuilt = super::reconstruction::fold_status_with_precomputed_regions(
+                &test_case,
+                &reader,
+                AgentStatusRecord::default(),
+                1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let session = rebuilt
+                .durable_stream_sessions
+                .get(&key.idempotency_key)
+                .unwrap();
+            assert_eq!(
+                session.validated_initial_pending_invocation,
+                Some(OplogIndex::from_u64(2))
+            );
+            assert_eq!(
+                session.initial_request.as_ref().unwrap().invocation_id,
+                key.idempotency_key
+            );
+            assert_eq!(session.attachment_epoch, Some(7));
+            fixture.archive.release(3);
+            fixture.oplog.retire();
+            fixture.oplog.closed().await.unwrap();
+        }
     }
 }
 
@@ -7640,6 +8250,7 @@ impl TestCaseBuilder {
                 durable_function_type: func_type,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             |status| status,
         )
@@ -7833,6 +8444,7 @@ impl TestCaseBuilder {
             invocation_context.to_oplog_data(),
             Box::new(ancestors),
             true,
+            None,
         )
         .rounded();
         let oplog_idx = OplogIndex::from_u64(self.entries.len() as u64 + 1);
@@ -7859,6 +8471,7 @@ impl TestCaseBuilder {
                 manual_update_target_revision,
                 operation,
                 caller_waits: true,
+                creation_record: None,
             });
             status
         })
@@ -7890,6 +8503,7 @@ impl TestCaseBuilder {
                             .and_then(|pending| pending.operation.clone()),
                         accepted_at: request.as_ref().map(|pending| pending.timestamp),
                         changed_at: timestamp,
+                        creation_record: None,
                     },
                 );
             }
@@ -8957,8 +9571,7 @@ async fn inline_dns_decode_failure_names_the_agent_and_entry_without_panicking()
                 invocation_id: None,
                 observational_owner: None,
                 span_started: None,
-                denial: None,
-            };
+                denial: None, creation_record: None, };
             if bad_request {
                 let OplogEntry::Start { request, .. } = &mut start else {
                     unreachable!()
@@ -11680,6 +12293,7 @@ mod region_fold {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -12313,6 +12927,7 @@ mod invocation_payloads {
                 trace_id,
                 trace_states,
                 invocation_context,
+                creation_record,
             } => OplogEntry::PendingAgentInvocation {
                 ancestors: Default::default(),
                 caller_waits,
@@ -12324,6 +12939,7 @@ mod invocation_payloads {
                 trace_id,
                 trace_states,
                 invocation_context,
+                creation_record,
             },
             other => other,
         }
@@ -12370,6 +12986,7 @@ mod invocation_payloads {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -12997,6 +13614,7 @@ fn expect_started(
                 .and_then(|pending| pending.operation.clone())
                 .unwrap_or(operation),
         ),
+        creation_record: None,
     };
     status.running.start(key, request, timestamp);
 }
@@ -13026,6 +13644,7 @@ fn expect_ended(
                 .and_then(|request| request.operation.clone()),
             accepted_at: request.as_ref().map(|request| request.accepted_at),
             changed_at: timestamp,
+            creation_record: None,
         },
     );
     if end == InvocationEnd::Retrying {
@@ -13089,6 +13708,7 @@ fn a_finished_invocation_keeps_its_acceptance_operation_and_change_time() {
                 // The acceptance is the pending entry, not the start.
                 accepted_at: Some(pending.timestamp()),
                 changed_at: finished.timestamp(),
+                creation_record: None,
             }
         )]
     );
@@ -13233,6 +13853,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
         trace_states,
         invocation_context,
         caller_waits: true,
+        creation_record: None,
     };
     let status = update_status_with_new_entries(
         AgentMode::Durable,
@@ -13782,6 +14403,7 @@ mod status_baseline {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 
@@ -14202,6 +14824,7 @@ mod status_baseline {
                     durable_function_type: DurableFunctionType::ReadRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 }
             }
             Generated::NameLookupEnd(choice) => match select(&state.lookups, *choice) {

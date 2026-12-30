@@ -314,6 +314,7 @@ impl ScopedEntityStop {
                     invocation_context: InvocationContextStack::fresh(),
                     caller,
                     scope_card: None,
+                    authority: None,
                 };
                 invoke_observed_and_traced(
                     lower_invocation(

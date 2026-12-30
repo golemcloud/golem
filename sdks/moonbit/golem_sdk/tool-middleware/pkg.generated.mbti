@@ -126,6 +126,7 @@ pub(all) struct ToolMiddleware {
   aliases : Array[String]
   doc : @common.Doc
   scope : ToolMiddlewareScope
+  skip_on_cache_hit : Bool
   parameter_schema : @schema_model.SchemaGraph
 }
 

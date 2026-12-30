@@ -37,7 +37,7 @@ In exchange for honoring this contract, Golem provides:
 
 | Guarantee | What it means |
 |---|---|
-| Cached result | The result is cached per `(method, normalized input, caller)` on the worker. |
+| Cached result | The result is cached per `(method, normalized input, caller, permissions)` on the worker. |
 | Queue & loading bypass | A cache hit returns immediately — it never acquires the actor's invocation queue and never loads an evicted actor. |
 
 <Callout type="info">
@@ -63,9 +63,10 @@ instance does not. `ttl(d)` entries additionally expire by time. `no-cache` neve
 
 ## Caching per caller
 
-The executor keys each cached result on the method, the normalized input and the full caller of the invocation:
-the original and immediate principals and the tokens (see
-[Make Secure HTTP APIs](/next/invoke/making-custom-apis/authentication)). Two calls by the same signed-in user can
+The executor keys each cached result on the method, the normalized input, the permissions of the request and the
+full caller of the invocation: the original and immediate principals and the tokens (see
+[Make Secure HTTP APIs](/next/invoke/making-custom-apis/authentication)). When the permissions of a caller change,
+its next call runs. Two calls by the same signed-in user can
 share an entry. Calls by two different users never share one. Anonymous calls share an entry only when their whole caller record is the same, for example two anonymous requests that carry no token. There is no
 option for this, and a method needs no extra parameter for it.
 

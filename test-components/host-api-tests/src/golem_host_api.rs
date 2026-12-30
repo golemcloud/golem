@@ -20,7 +20,10 @@ use golem_rust::{
 };
 use serde::{Deserialize, Serialize};
 
+// The module is shared with the tool-streaming Rust caller, which also uses its stdout-drained
+// nested calls.
 #[path = "../../tool-streaming/rust-caller/src/nested_call.rs"]
+#[allow(dead_code)]
 mod nested_call;
 use nested_call::NestedRpc;
 

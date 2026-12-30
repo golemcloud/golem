@@ -112,6 +112,7 @@ impl WebSocketHandler {
             route,
             behaviour,
             &agent_id,
+            false,
             &mut start,
         )
         .await?

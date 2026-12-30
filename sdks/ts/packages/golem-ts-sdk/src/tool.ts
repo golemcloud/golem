@@ -29,6 +29,7 @@ import type {
 import type { ByteStreamItem, ToolOutputWriter } from 'golem:tool/streams@0.1.0';
 import { Invocation } from './bridge/agent';
 import type { InvocationId } from './invocationId';
+import type { ReadOnlyOption } from './method';
 import {
   compileToolHttp,
   compileToolMount,
@@ -841,12 +842,28 @@ export interface ImplementedToolMiddleware<Name extends string = string> {
   readonly name: Name;
 }
 
+/**
+ * Behavioral hints of a command. `readOnly` is `true` or an object with a
+ * `cache` time-to-live: Golem may reuse a successful result of the same call
+ * for `ttlNanos` nanoseconds.
+ */
+export interface CommandAnnotationsOptions {
+  readonly readOnly?:
+    | boolean
+    | { readonly cache?: Extract<ReadOnlyOption['cache'], { ttlNanos: bigint }> };
+  readonly destructive?: boolean;
+  readonly idempotent?: boolean;
+  readonly openWorld?: boolean;
+}
+
 interface ToolMiddlewareMetadataOptions<Name extends string> {
   readonly name: Name;
   readonly version?: string;
   readonly aliases?: readonly string[];
   readonly doc?: DocInput;
   readonly parameterSchema?: StandardSchemaV1;
+  /** Whether a reused tool result may skip this middleware. Defaults to `false`. */
+  readonly skipOnCacheHit?: boolean;
 }
 
 export type ToolMiddlewareOptions<
@@ -952,6 +969,8 @@ export interface UniversalToolMiddlewareOptions<
   readonly aliases?: readonly string[];
   readonly doc?: DocInput;
   readonly parameterSchema?: ParameterSchema;
+  /** Whether a reused tool result may skip this middleware. Defaults to `false`. */
+  readonly skipOnCacheHit?: boolean;
   readonly invoke: UniversalToolMiddlewareInvoke<SchemaOutput<ParameterSchema>, Invocation>;
 }
 
@@ -1565,7 +1584,7 @@ export class CommandBuilder<
   }
 
   annotations(
-    annotations: Partial<CommandAnnotations>,
+    annotations: CommandAnnotationsOptions,
   ): CommandBuilder<Name, Globals, Body, Children, Root> {
     return new CommandBuilder(
       this.name,
@@ -2906,6 +2925,9 @@ function appendAnnotationHelp(lines: string[], annotations: CommandAnnotations):
     `  idempotent: ${String(annotations.idempotent)}`,
     `  open-world: ${String(annotations.openWorld)}`,
   );
+  if (annotations.cacheTtlNanos !== undefined) {
+    lines.push(`  cache-ttl: ${annotations.cacheTtlNanos}ns`);
+  }
 }
 
 function appendIndentedDoc(lines: string[], doc: Doc): void {
@@ -3097,6 +3119,7 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
   readonly version: string;
   readonly aliases: readonly string[];
   readonly doc: Doc;
+  readonly skipOnCacheHit: boolean;
 } {
   if (typeof options.name !== 'string') {
     throw new Error('tool middleware name must be a string');
@@ -3105,6 +3128,10 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
   const version = options.version ?? '0.0.0';
   if (typeof version !== 'string') {
     throw new Error(`tool middleware "${options.name}" version must be a string`);
+  }
+  const skipOnCacheHit = options.skipOnCacheHit ?? false;
+  if (typeof skipOnCacheHit !== 'boolean') {
+    throw new Error(`tool middleware "${options.name}" skipOnCacheHit must be a boolean`);
   }
 
   if (options.aliases !== undefined && !Array.isArray(options.aliases)) {
@@ -3150,15 +3177,19 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
     });
   }
 
-  return { name: options.name, version, aliases, doc: normalizeDoc(input) };
+  return { name: options.name, version, aliases, doc: normalizeDoc(input), skipOnCacheHit };
 }
 
-function normalizeAnnotations(input: Partial<CommandAnnotations>): CommandAnnotations {
+function normalizeAnnotations(input: CommandAnnotationsOptions): CommandAnnotations {
+  const readOnly = input.readOnly ?? false;
   return {
-    readOnly: input.readOnly ?? false,
+    readOnly: readOnly !== false,
     destructive: input.destructive ?? true,
     idempotent: input.idempotent ?? false,
     openWorld: input.openWorld ?? true,
+    ...(typeof readOnly === 'object' && readOnly.cache !== undefined
+      ? { cacheTtlNanos: readOnly.cache.ttlNanos }
+      : {}),
   };
 }
 

@@ -22,7 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::schema::{SchemaGraph, SchemaType};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_schema::schema::render::from_untrusted_json_value;
-use golem_service_base::custom_api::CallAgentBehaviour;
+use golem_service_base::custom_api::{CallAgentBehaviour, DurableStreamSlot};
 use golem_service_base::model::auth::AuthCtx;
 use http::{HeaderName, HeaderValue, StatusCode};
 use prost::Message;
@@ -66,11 +66,15 @@ impl DurableStreamsHandler {
         let mut metadata = self
             .read_slot(route, agent_id, session, slot, Vec::new(), 0, 0)
             .await?;
-        if metadata.is_none() && !allow_create {
+        if metadata.is_none() && !(allow_create && declared_slot.writable()) {
             return Ok(response(StatusCode::NOT_FOUND));
         }
         if metadata.as_ref().is_some_and(|m| m.tombstoned) {
             return Ok(response(StatusCode::GONE));
+        }
+        // Only a creating request sets the session's expiry policy.
+        if metadata.is_some() && expiry_policy.is_some() {
+            return Ok(response(StatusCode::BAD_REQUEST));
         }
         // A missing session must not be created by an invalid append. Existing sessions keep
         // their readiness and read-only response precedence.
@@ -79,33 +83,7 @@ impl DurableStreamsHandler {
                 .prepare_append(request, declared_slot, None, allow)
                 .await?
             {
-                Ok(prepared) => {
-                    let field = behaviour
-                        .method_input
-                        .input_schema
-                        .fields()
-                        .iter()
-                        .find(|field| field.name == declared_slot.canonical_name)
-                        .ok_or_else(|| anyhow::anyhow!("compiled input stream field missing"))?;
-                    let mut graph = behaviour.method_input.graph.clone();
-                    let SchemaType::Stream {
-                        inner: Some(element),
-                        ..
-                    } = graph
-                        .resolve_ref(&field.schema)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                    else {
-                        return Err(anyhow::anyhow!(
-                            "compiled input stream element schema missing"
-                        )
-                        .into());
-                    };
-                    graph.root = (**element).clone();
-                    if let Err((path, detail)) = prepared.2.encode(&graph) {
-                        return Ok(problem(StatusCode::BAD_REQUEST, &path, &detail));
-                    }
-                    Some(prepared)
-                }
+                Ok(prepared) => Some(prepared),
                 Err(response) => return Ok(response),
             }
         } else {
@@ -122,27 +100,51 @@ impl DurableStreamsHandler {
                     .await?
                     .is_some()
                 {
-                    return Ok(response(StatusCode::NOT_FOUND));
+                    // Another request created the session after the read of the slot, so this
+                    // append goes to an existing session.
+                    if expiry_policy.is_some() {
+                        return Ok(response(StatusCode::BAD_REQUEST));
+                    }
+                } else {
+                    // Items that the deployed route refuses must not create a session. An append to
+                    // an existing session is checked only against that session's schema, below.
+                    if let Some((_, _, body)) = &prepared
+                        && let Err((path, detail)) =
+                            body.encode(&input_element_schema(behaviour, declared_slot)?)
+                    {
+                        return Ok(problem(StatusCode::BAD_REQUEST, &path, &detail));
+                    }
+                    if !arguments_come_from_url(behaviour) {
+                        let path = request
+                            .underlying
+                            .uri()
+                            .path()
+                            .rsplit_once("/streams/")
+                            .map(|(session_path, _)| session_path)
+                            .unwrap_or_default();
+                        let path = super::resource_url(request, route, behaviour, path)?;
+                        return Ok(problem(
+                            StatusCode::NOT_FOUND,
+                            "$",
+                            &format!(
+                                "Create the session with PUT {path} and its non-stream arguments first"
+                            ),
+                        ));
+                    }
+                    let sets_expiry = expiry_policy.is_some();
+                    match self
+                        .create(request, route, behaviour, target, session, expiry_policy)
+                        .await?
+                    {
+                        // Another request created the session after the reads above.
+                        Ok(created) if created.replayed && sets_expiry => {
+                            request.accepted_invocation = None;
+                            return Ok(response(StatusCode::BAD_REQUEST));
+                        }
+                        Ok(_) => {}
+                        Err(denied) => return Ok(denied),
+                    }
                 }
-                if !arguments_come_from_url(behaviour) {
-                    let path = request
-                        .underlying
-                        .uri()
-                        .path()
-                        .rsplit_once("/streams/")
-                        .map(|(session_path, _)| session_path)
-                        .unwrap_or_default();
-                    let path = super::resource_url(request, route, behaviour, path)?;
-                    return Ok(problem(
-                        StatusCode::NOT_FOUND,
-                        "$",
-                        &format!(
-                            "Create the session with PUT {path} and its non-stream arguments first"
-                        ),
-                    ));
-                }
-                self.create(request, route, behaviour, target, session, expiry_policy)
-                    .await?;
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,
                 golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::WaitReady, None).await?;
@@ -215,7 +217,7 @@ impl DurableStreamsHandler {
     async fn prepare_append(
         &self,
         request: &mut RichRequest,
-        declared_slot: &golem_service_base::custom_api::DurableStreamSlot,
+        declared_slot: &DurableStreamSlot,
         metadata: Option<&golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
         allow: &str,
     ) -> Result<
@@ -286,6 +288,32 @@ impl DurableStreamsHandler {
         }
         Ok(Ok((producer, close, body)))
     }
+}
+
+/// The element schema that the deployed route gives an input slot.
+fn input_element_schema(
+    behaviour: &CallAgentBehaviour,
+    slot: &DurableStreamSlot,
+) -> anyhow::Result<SchemaGraph> {
+    let field = behaviour
+        .method_input
+        .input_schema
+        .fields()
+        .iter()
+        .find(|field| field.name == slot.canonical_name)
+        .ok_or_else(|| anyhow::anyhow!("compiled input stream field missing"))?;
+    let mut graph = behaviour.method_input.graph.clone();
+    let SchemaType::Stream {
+        inner: Some(element),
+        ..
+    } = graph
+        .resolve_ref(&field.schema)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    else {
+        anyhow::bail!("compiled input stream element schema missing");
+    };
+    graph.root = (**element).clone();
+    Ok(graph)
 }
 
 fn producer_headers(headers: &http::HeaderMap) -> Result<Option<ExternalStreamProducer>, String> {

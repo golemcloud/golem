@@ -823,6 +823,7 @@ async fn record_entity_call(
             durable_function_type,
             span_started: None,
             denial,
+            creation_record: None,
         })
         .await?;
     oplog
@@ -1925,6 +1926,7 @@ pub(crate) async fn invoke_entity_method(
         invocation_context: InvocationContextStack::fresh(),
         caller,
         scope_card: None,
+        authority: None,
     };
     let lowered = lower_invocation(
         method.clone(),
@@ -2315,6 +2317,7 @@ async fn stage_entity_boundary(
         layers.push(EntityInvocationPlanLayer::Middleware {
             activation: activation.as_ref().clone(),
             parameters: empty.clone(),
+            skip_on_cache_hit: false,
             expected_definition: None,
             presented_definition: None,
             next_effective_definition: Tool {
@@ -2374,6 +2377,7 @@ async fn stage_entity_boundary(
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await?;
     assert_eq!(index, scope.invocation_id().start_index());

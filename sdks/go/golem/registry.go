@@ -45,6 +45,7 @@ type agentEntry struct {
 	desc     string
 	hint     string
 	mode     common.AgentMode
+	serial   bool
 	mount    *Mount         // HTTP mount, if any
 	snapshot SnapshotPolicy // snapshot cadence
 	configs  []configDecl   // declared config keys + secrets
@@ -145,6 +146,7 @@ func defineAgentInto[Id any, Cfg any](d *definitions, spec Spec) *AgentDefinitio
 		desc:     spec.Description,
 		hint:     spec.PromptHint,
 		mode:     spec.Mode.toWit(),
+		serial:   spec.Serial,
 		mount:    spec.HTTP,
 		snapshot: spec.Snapshot,
 		a2a:      spec.A2A,

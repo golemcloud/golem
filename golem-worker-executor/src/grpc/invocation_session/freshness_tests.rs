@@ -290,6 +290,7 @@ mod retained_admission {
                     context.to_oplog_data(),
                     Box::new(ancestors),
                     true,
+                    None,
                 ))
                 .await
                 .unwrap(),
@@ -720,6 +721,7 @@ fn builder_fixture_for(
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     (request, metadata, invocation)
 }

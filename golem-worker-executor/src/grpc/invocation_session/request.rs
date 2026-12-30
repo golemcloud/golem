@@ -969,6 +969,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
             caller,
             scope_card,
             env_overlay,
+            authority,
         } => {
             let (graph, value) = input.into_parts();
             AgentInvocation::ExternalTool {
@@ -988,6 +989,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             }
         }
         other => other,

@@ -193,6 +193,34 @@ fn entity_invocation_id_protobuf_roundtrip_is_structured() {
     assert_eq!(decoded, invocation_id);
 }
 
+#[test]
+fn entity_invocation_id_converts_to_its_card_reference_and_back() {
+    let owner = owner();
+    let fingerprint = AgentFingerprint(Uuid::from_u128(37));
+    for entity in [
+        AgentEntity::Tool(ToolName::try_from("search").unwrap()),
+        AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("search").unwrap()),
+    ] {
+        let invocation_id = EntityInvocationId::new(
+            OwnedAgentEntityId {
+                owner: owner.clone(),
+                entity: entity.clone(),
+            },
+            OplogIndex::from_u64(59),
+        )
+        .unwrap();
+
+        let card_ref = invocation_id.card_ref(fingerprint);
+
+        assert_eq!(card_ref.environment_id(), owner.environment_id);
+        assert_eq!(card_ref.agent_id(), owner.agent_id);
+        assert_eq!(card_ref.fingerprint(), fingerprint);
+        assert_eq!(card_ref.entity(), &entity);
+        assert_eq!(card_ref.start_index(), OplogIndex::from_u64(59));
+        assert_eq!(EntityInvocationId::from(&card_ref), invocation_id);
+    }
+}
+
 fn owner_principal(owner: &OwnedAgentId) -> Principal {
     Principal::Agent(AgentPrincipal::of_agent(
         "https://golem.example".to_string(),
@@ -266,6 +294,7 @@ fn entity_invocation_plan_roundtrip_and_descendant_reference_do_not_repeat_plan(
         EntityInvocationPlanLayer::Middleware {
             activation: middleware_activation(),
             parameters: parameters.clone(),
+            skip_on_cache_hit: false,
             expected_definition: None,
             presented_definition: None,
             next_effective_definition: definition.clone(),
@@ -277,6 +306,7 @@ fn entity_invocation_plan_roundtrip_and_descendant_reference_do_not_repeat_plan(
                 crate::schema::SchemaGraph::anonymous(crate::schema::SchemaType::u64()),
                 crate::schema::SchemaValue::U64(7),
             ),
+            skip_on_cache_hit: false,
             expected_definition: None,
             presented_definition: None,
             next_effective_definition: definition,
@@ -360,6 +390,7 @@ fn entity_invocation_plan_validates_each_middleware_policy_against_recorded_leaf
                         elements: Vec::new(),
                     },
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: tool_definition(),
@@ -439,6 +470,7 @@ fn entity_invocation_plan_rejects_tool_activation_in_middleware_layer() {
                     elements: Vec::new(),
                 },
             ),
+            skip_on_cache_hit: false,
             expected_definition: None,
             presented_definition: None,
             next_effective_definition: tool_definition(),
@@ -587,6 +619,7 @@ fn middleware_invocation_scope_roundtrips_through_binary_and_protobuf() {
                             elements: Vec::new(),
                         },
                     ),
+                    skip_on_cache_hit: false,
                     expected_definition: None,
                     presented_definition: None,
                     next_effective_definition: tool_definition(),
@@ -1172,6 +1205,7 @@ fn a_plan_without_installation_parameters_cleans_every_layer() {
                     crate::schema::SchemaGraph::anonymous(crate::schema::SchemaType::u64()),
                     crate::schema::SchemaValue::U64(7),
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: tool_definition(),

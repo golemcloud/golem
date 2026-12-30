@@ -32,4 +32,6 @@ var (
 	Ownership         = Agent.Method[golem.Unit, string]("ownership")
 	Resources         = Agent.Method[ResourceInput, string]("resources")
 	InputCancellation = Agent.Method[InputCancellationInput, string]("input-cancellation")
+	Background        = Agent.Method[TargetInput, int64]("background")
+	ChildPanic        = Agent.Method[golem.Unit, string]("child-panic")
 )

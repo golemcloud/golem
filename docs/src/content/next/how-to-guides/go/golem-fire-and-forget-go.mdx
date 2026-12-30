@@ -2,7 +2,7 @@
 
 ## Overview
 
-`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result**. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle, or an error if the invocation was not accepted (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker actor. Unlike a synchronous `Call`, `Trigger` waits only for the target to accept the invocation, not for it to run — so it is also safe for an actor to message **itself** (a synchronous self-`Call` fails with a `reentrant-call` RPC error, since one instance handles one invocation at a time).
+`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result**. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle, or an error if the invocation was not accepted (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker actor. `Trigger` waits only for acceptance, so it is safe for an actor to message **itself**, including a serial actor. An awaited self-`Call` is permitted for a concurrent actor; it fails with `reentrant-call` for a serial actor.
 
 ## Steps
 
@@ -42,7 +42,7 @@ Fanning out is just a loop of `Trigger` calls — each runs independently on its
 
 ## Trigger vs Call
 
-- `Call(ctx, c, in) (Out, error)` / `MustCall(ctx, c, in) Out` — blocks, returns the result; cancelling `ctx` drops the call and sends a cancel request to the target. Use when you need the value. A self-`Call` fails with `reentrant-call`.
+- `Call(ctx, c, in) (Out, error)` / `MustCall(ctx, c, in) Out` — blocks, returns the result; cancelling `ctx` drops the call and sends a cancel request to the target. Use when you need the value. A self-`Call` to a serial actor fails with `reentrant-call`.
 - `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications, fan-out, and self-messaging.
 - To have several awaited calls in flight at once, make each `Call` in its own goroutine (see [`golem-parallel-workers-go`](/next/how-to-guides/go/golem-parallel-workers-go)).
 

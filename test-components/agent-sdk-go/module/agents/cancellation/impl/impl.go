@@ -11,6 +11,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/durability"
+	"github.com/golemcloud/golem/sdks/go/golem/logging"
 	"github.com/golemcloud/golem/sdks/go/golem/reflection"
 )
 
@@ -23,6 +24,25 @@ func scoped[T any](name string, body func() T) T {
 }
 
 func init() {
+	implementation.Handle(cancellation.Background, func(ctx *golem.Context[state], in cancellation.TargetInput) int64 {
+		promise := golem.NewPromise[string]()
+		entered := make(chan struct{})
+		go func() {
+			close(entered)
+			_, err := promise.AwaitContext(ctx)
+			if !errors.Is(err, context.Canceled) {
+				panic("child received the wrong cancellation")
+			}
+			logging.Log(logging.Info, "child-cancelled", in.Target)
+		}()
+		<-entered
+		return int64(promise.ID().OplogIndex)
+	})
+	implementation.Handle(cancellation.ChildPanic, func(*golem.Context[state], golem.Unit) string {
+		go func() { panic("unhandled child panic") }()
+		<-make(chan struct{})
+		return "unreachable"
+	})
 	implementation.Handle(cancellation.Normal, func(ctx *golem.Context[state], _ golem.Unit) string {
 		scoped("normal", func() golem.Unit { return golem.Unit{} })
 		if ctx.Err() != nil {

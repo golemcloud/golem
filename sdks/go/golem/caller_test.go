@@ -217,7 +217,7 @@ func TestAContextReadsItsCallerLazily(t *testing.T) {
 		return common.Caller{Original: witUser("u-1", "{}"), Immediate: witAgent()}
 	}
 	t.Cleanup(func() { currentCaller = prev })
-	read, _ := lazyCaller()
+	read, _ := lazyCaller(func() bool { return true })
 	ctx := &Context[liveState]{InvocationContext: &InvocationContext{caller: read}}
 	if reads != 0 {
 		t.Fatal("the host was read before the caller was used")
@@ -243,7 +243,7 @@ func TestAContextRefusesAFirstReadAfterItsCallEnded(t *testing.T) {
 	}
 
 	// A context read during its call gives that call's caller.
-	read, end := lazyCaller()
+	read, end := lazyCaller(func() bool { return true })
 	if got := subject(read()); got != "A" {
 		t.Errorf("read during the call = %q", got)
 	}
@@ -255,7 +255,7 @@ func TestAContextRefusesAFirstReadAfterItsCallEnded(t *testing.T) {
 	}
 
 	// A context first read after its call ended refuses.
-	late, lateEnd := lazyCaller()
+	late, lateEnd := lazyCaller(func() bool { return true })
 	lateEnd(false)
 	defer func() {
 		if r := recover(); r == nil || !strings.Contains(r.(string), "belongs to a call that has ended") {
@@ -277,7 +277,7 @@ func TestACallThatReturnsAStreamKeepsItsCallerForTheProducer(t *testing.T) {
 
 	// The call returned a stream and its producer had not read the caller yet: the end of
 	// the call reads it, while the host still holds it, and the producer gets that value.
-	read, end := lazyCaller()
+	read, end := lazyCaller(func() bool { return true })
 	end(true)
 	current = "B"
 	ref, _ := read().Original.Ref()
@@ -286,10 +286,44 @@ func TestACallThatReturnsAStreamKeepsItsCallerForTheProducer(t *testing.T) {
 	}
 
 	// A call that returned no stream reads nothing at its end.
-	_, plainEnd := lazyCaller()
+	_, plainEnd := lazyCaller(func() bool { return true })
 	plainEnd(false)
 	if reads != 1 {
 		t.Errorf("the end of a call without a stream read the host")
+	}
+}
+
+func TestCallerFirstReadRequiresItsComponentTask(t *testing.T) {
+	reads := 0
+	prev := currentCaller
+	currentCaller = func() common.Caller {
+		reads++
+		return common.Caller{Original: witUser("Alice", "{}"), Immediate: witAgent()}
+	}
+	t.Cleanup(func() { currentCaller = prev })
+	ownerActive := false
+	read, _ := lazyCaller(func() bool { return ownerActive })
+	ctx := &InvocationContext{caller: read}
+	func() {
+		defer func() {
+			if r := recover(); r != "caller read requires this InvocationContext's component task" {
+				t.Errorf("foreign first read did not refuse: %v", r)
+			}
+		}()
+		ctx.Caller()
+	}()
+	if reads != 0 {
+		t.Fatal("a foreign task read the host caller")
+	}
+	ownerActive = true
+	ref, _ := ctx.Caller().Original.Ref()
+	if ref.Subject != "Alice" || reads != 1 {
+		t.Fatalf("owner read %q after %d host reads", ref.Subject, reads)
+	}
+	ownerActive = false
+	ref, _ = ctx.Caller().Original.Ref()
+	if ref.Subject != "Alice" || reads != 1 {
+		t.Fatalf("cached caller changed to %q after %d reads", ref.Subject, reads)
 	}
 }
 
