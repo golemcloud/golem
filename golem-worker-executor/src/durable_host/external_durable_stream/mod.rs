@@ -915,7 +915,7 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
             let permit = match authorize_live_permissions_at_serialized_access_with(
                 accessor,
                 accessor.getter(),
-                &[destination.permission.clone()],
+                std::slice::from_ref(&destination.permission),
                 OperatorBypass::Allowed,
             )
             .await?
