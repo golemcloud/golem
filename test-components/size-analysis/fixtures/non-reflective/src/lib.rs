@@ -14,7 +14,7 @@ impl EchoTool for EchoToolImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Caller {
     fn new() -> Self;
     async fn call(&self, value: String) -> String;
@@ -29,11 +29,11 @@ impl Caller for CallerImpl {
     }
 
     async fn call(&self, value: String) -> String {
-        EchoClient::upsert().echo(value).await
+        EchoClient::upsert().await.echo(value).await
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Echo {
     fn new() -> Self;
     fn echo(&self, value: String) -> String;

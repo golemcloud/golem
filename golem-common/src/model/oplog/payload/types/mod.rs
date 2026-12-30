@@ -151,6 +151,76 @@ pub enum SecretEgressError {
 #[derive(
     Debug,
     Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretMacAlgorithm {
+    HmacSha1,
+    HmacSha256,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretSignatureEncoding {
+    Hex,
+    Base64,
+}
+
+/// The outcome of one MAC check. It names the key revision, and never holds the message, the
+/// signature or the MAC.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SecretMacVerdict {
+    pub path: Vec<String>,
+    pub revision: AgentSecretRevision,
+    pub valid: bool,
+}
+
+/// Value-free reasons why a MAC was not checked.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+    thiserror::Error,
+)]
+#[desert(evolution())]
+pub enum SecretVerifyMacError {
+    #[error(transparent)]
+    Refused(SecretEgressError),
+    #[error("the MAC key is empty, or is not a string, binary or list<u8> secret")]
+    UnsupportedKey,
+}
+
+#[derive(
+    Debug,
+    Clone,
     PartialEq,
     Eq,
     BinaryCodec,
@@ -1211,15 +1281,18 @@ pub enum SerializableRpcError {
     RemoteAgentError {
         error: Box<crate::model::agent::AgentError>,
     },
+    RemoteToolError {
+        error: Box<crate::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     Conflict {
         details: String,
     },
-    /// The awaited invocation was cancelled before it started.
+    /// The awaited invocation was cancelled: withdrawn before it started, or ended early
+    /// because a cancel request reached it.
     Cancelled {
-        details: String,
-    },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
         details: String,
     },
     /// The call would wait for an invocation of its target that it descends from.
@@ -1296,6 +1369,21 @@ pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
 }
 
+/// A handle observes the structured terminal without owning the invocation's attachments.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationOutput {
+    Agent(SchemaValue),
+    Tool(SerializableToolInvocationResult),
+}
+
 #[derive(
     Debug,
     Clone,
@@ -1334,6 +1422,22 @@ pub struct PublicRpcResponse {
 )]
 pub struct PublicSecretDisguised {
     pub result: Result<String, SecretEgressError>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub struct PublicSecretMacVerified {
+    pub result: Result<PublicSecretMacVerdict, SecretVerifyMacError>,
+}
+
+/// `key` is the redacted path and revision of the secret, such as `‹secret stripe.webhook r5›`.
+#[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub struct PublicSecretMacVerdict {
+    pub key: String,
+    pub valid: bool,
 }
 
 #[derive(

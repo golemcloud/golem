@@ -101,6 +101,26 @@ impl ShardManagerService for ShardManagerServiceImpl {
         )))
     }
 
+    async fn get_live_shard_epoch(
+        &self,
+        request: tonic::Request<golem::shardmanager::v1::GetLiveShardEpochRequest>,
+    ) -> Result<Response<golem::shardmanager::v1::GetLiveShardEpochResponse>, tonic::Status> {
+        let shard_id = request
+            .into_inner()
+            .shard_id
+            .ok_or_else(|| tonic::Status::invalid_argument("shard_id is required"))?
+            .into();
+        let epoch = self
+            .shard_management
+            .live_shard_epoch(shard_id)
+            .await
+            .map_err(|err| tonic::Status::unavailable(err.to_string()))?
+            .map(|epoch| epoch.0);
+        Ok(Response::new(
+            golem::shardmanager::v1::GetLiveShardEpochResponse { epoch },
+        ))
+    }
+
     async fn register(
         &self,
         request: tonic::Request<golem::shardmanager::v1::RegisterRequest>,

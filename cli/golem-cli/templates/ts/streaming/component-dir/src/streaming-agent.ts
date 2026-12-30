@@ -130,7 +130,7 @@ export const StreamingAgentImpl = StreamingAgent.implement({
       );
     },
     async appendExternal({ url, producerId, values, close }) {
-      const writer = createDurableJsonWriter(z.string(), {
+      const writer = await createDurableJsonWriter(z.string(), {
         url,
         producerId,
         auth: this.config.externalAuth,
@@ -143,7 +143,7 @@ export const StreamingAgentImpl = StreamingAgent.implement({
     },
     async readExternal({ url }) {
       const values: string[] = [];
-      for await (const value of readDurableJsonStream(z.string(), {
+      for await (const value of await readDurableJsonStream(z.string(), {
         url,
         auth: this.config.externalAuth,
       })) {

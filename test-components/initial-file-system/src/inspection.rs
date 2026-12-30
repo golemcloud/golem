@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Inspection {
     fn new(name: String, path: String, contents: Vec<u8>, fail: bool) -> Self;
     fn replace(&self, path: String, contents: Vec<u8>, delay_ms: u64);

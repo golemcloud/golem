@@ -1,19 +1,19 @@
 ---
 name: golem-file-io-go
-description: "Reading and writing files from a Go Golem agent with the standard os/io packages. Use when the user asks to read files, write files, or do filesystem operations from Go agent code."
+description: "Reading and writing files from a Go Golem actor (agent) with the standard os/io packages. Use when the user asks to read files, write files, or do filesystem operations from Go actor code."
 ---
 
-# File I/O in a Go Agent
+# File I/O in a Go Actor
 
 ## Overview
 
-There is **no** Golem-specific filesystem API in the Go SDK — you use the Go standard library. Golem agents run on a WASI filesystem, and the standard `os` and `io` packages work against it out of the box (the same runtime that exposes `os.Getenv`/`os.Environ` also serves file operations). So read and write files with `os.ReadFile`, `os.WriteFile`, `os.Open`, `os.OpenFile`, etc., exactly as in ordinary Go.
+There is **no** Golem-specific filesystem API in the Go SDK — you use the Go standard library. Golem actors run on a WASI filesystem, and the standard `os` and `io` packages work against it out of the box (the same runtime that exposes `os.Getenv`/`os.Environ` also serves file operations). So read and write files with `os.ReadFile`, `os.WriteFile`, `os.Open`, `os.OpenFile`, etc., exactly as in ordinary Go.
 
-To provision files *into* an agent's filesystem at startup, declare them in the `files:` section of `golem.yaml` — load `golem-add-initial-files` for that.
+To provision files *into* an actor's filesystem at startup, declare them in the `files:` section of `golem.yaml` — load `golem-add-initial-files` for that.
 
 ## Steps
 
-1. **Import** `os` (and `io`/`bufio` as needed) in your agent's `impl` package.
+1. **Import** `os` (and `io`/`bufio` as needed) in your actor's `impl` package.
 2. **Read** provisioned files with `os.ReadFile` / write with `os.WriteFile`.
 3. **Provision** any initial files via the `files:` block in `golem.yaml` (see `golem-add-initial-files`).
 
@@ -25,7 +25,7 @@ import "os"
 // Text (or any) file → []byte
 data, err := os.ReadFile("/data/config.json")
 if err != nil {
-	// handle: with golem.Must this would trap the component and fail the agent
+	// handle: with golem.Must this would trap the component and fail the actor
 }
 text := string(data)
 ```
@@ -69,12 +69,12 @@ for _, e := range entries {
 }
 ```
 
-## Complete Agent Example
+## Complete Actor Example
 
 Definition (`agents/reader/reader.go`):
 
 ```go
-// Package reader is the DEFINITION of a file-reading agent.
+// Package reader is the DEFINITION of a file-reading actor.
 package reader
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -96,7 +96,7 @@ var (
 Implementation (`agents/reader/impl/impl.go`):
 
 ```go
-// Package impl is the IMPLEMENTATION of the file-reading agent.
+// Package impl is the IMPLEMENTATION of the file-reading actor.
 package impl
 
 import (
@@ -146,20 +146,20 @@ agents:
         permissions: read-write
 ```
 
-See `golem-add-initial-files` for the full cascade (component / agent / preset levels), directory and remote sources, and merge modes.
+See `golem-add-initial-files` for the full cascade (component / actor / preset levels), directory and remote sources, and merge modes.
 
 ## Key Constraints
 
 - Use the **standard library** (`os`, `io`, `bufio`) — there is no SDK file API, and none is needed. The WASI filesystem backs it.
 - Files provisioned with `read-only` (the default) **cannot be written**; write to `read-write` paths or unprovisioned paths like `/tmp`.
 - `targetPath` values are **absolute** and unique across file entries.
-- The filesystem is **per-agent-instance** and isolated; each instance has its own view.
-- Initial files are declared at the **agent type** level in `golem.yaml`, not passed per instance at creation time.
+- The filesystem is **per-actor-instance** and isolated; each instance has its own view.
+- Initial files are declared at the **actor type** level in `golem.yaml`, not passed per instance at creation time.
 
 ### Related Skills
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-initial-files` | Provision files into the agent filesystem via `golem.yaml` |
-| `golem-add-agent-go` | Define the agent that does the file I/O |
+| `golem-add-initial-files` | Provision files into the actor filesystem via `golem.yaml` |
+| `golem-add-agent-go` | Define the actor that does the file I/O |
 | `golem-add-config-go` | Prefer typed config over files for structured settings |

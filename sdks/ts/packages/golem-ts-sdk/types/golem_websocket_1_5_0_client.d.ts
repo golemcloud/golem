@@ -6,12 +6,12 @@ declare module 'golem:websocket/client@1.5.0' {
      * Optional headers for auth, subprotocols, etc.
      * @throws Error
      */
-    static connect(url: string, headers: [string, string][] | undefined, reconstructionPolicy: ReconstructionPolicy | undefined): WebsocketConnection;
+    static connect(url: string, headers: [string, string][] | undefined, reconstructionPolicy: ReconstructionPolicy | undefined): Promise<WebsocketConnection>;
     /**
      * Send a message (text or binary)
      * @throws Error
      */
-    send(message: Message): void;
+    send(message: Message): Promise<void>;
     /**
      * Receive the next message (blocks until available)
      * @throws Error
@@ -29,7 +29,7 @@ declare module 'golem:websocket/client@1.5.0' {
      * Dropping the resource releases it locally without opening a connection.
      * @throws Error
      */
-    close(code: number | undefined, reason: string | undefined): void;
+    close(code: number | undefined, reason: string | undefined): Promise<void>;
   }
   export type EgressAuthKind = golemSecrets010Types.EgressAuthKind;
   export type ReconstructionPolicy = "reconnect-automatically" | "report-connection-loss";

@@ -68,7 +68,6 @@ use golem_common::base_model::durable_stream::{
     StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
     ToolByteStreamRole,
 };
-use golem_common::base_model::oplog::OplogEntry;
 use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::entity::OwnerRuntime;
@@ -105,6 +104,7 @@ mod attachment;
 mod cancellation;
 mod forwarding;
 mod input;
+pub use input::InputDataRead;
 mod input_outcome;
 mod input_producer;
 mod input_receive;
@@ -717,6 +717,7 @@ struct ConsumerHistory {
 
 struct ConsumerObservations {
     original_index: OplogIndex,
+    original: Arc<StreamSessionRecord>,
     boundaries: Vec<(OplogIndex, StreamConsumerObservation)>,
 }
 
@@ -776,6 +777,7 @@ struct AttachedDurableCatchUpReader {
 
 struct DurableInputRead {
     reader: Option<DurableStreamReader>,
+    reader_id: LocalStreamReaderId,
     event: Option<CommittedProducerStreamEvent>,
     endpoints: HashMap<u64, DurableInputEndpoint>,
     guest_bytes: Option<bytes::Bytes>,
@@ -906,7 +908,7 @@ struct DurableInputLiveAdmission<Ctx> {
 
 #[derive(Debug)]
 pub(crate) enum DurableInputEvent {
-    Item(SchemaValue),
+    Item(SchemaValue, LocalStreamReaderId, u64),
     Terminal {
         authored_by: StreamTerminalAuthor,
         terminal: StreamTerminal,
@@ -936,7 +938,7 @@ struct DurableInputDropTask {
 }
 
 enum DurableInputItem {
-    Value(SchemaValue),
+    Value(SchemaValue, LocalStreamReaderId, u64),
     Bytes(bytes::Bytes),
     Terminal(StreamResult),
 }

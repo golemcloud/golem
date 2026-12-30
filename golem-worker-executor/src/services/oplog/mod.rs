@@ -81,14 +81,16 @@ mod ephemeral;
 mod fenced_stream;
 mod invocation_result;
 pub use invocation_result::{
-    InvocationResultReader, read_invocation_returned, resolve_finished_result,
-    unreadable_invocation_result,
+    InvocationResultReader, decode_returned_value, invocation_return_payload,
+    read_invocation_returned, resolve_finished_result, unreadable_invocation_result,
 };
 mod multilayer;
 pub mod plugin;
 mod primary;
 pub mod rate_limited;
 mod raw_session;
+mod stream_tail;
+pub use stream_tail::{StreamFact, StreamTail};
 mod reader;
 pub mod retention;
 
@@ -122,6 +124,64 @@ pub(crate) use scan::{
 pub use ephemeral::tests::fixture as gated_ephemeral_fixture;
 
 pub use reader::{OplogReadError, OplogReadSource, UnreadableOplog};
+
+/// Authority to read physical entries. Layers may borrow it for forwarding, but
+/// cannot retain it. Opening an oplog grants no authority to traverse history.
+///
+/// ```compile_fail,E0061
+/// use golem_worker_executor::services::oplog::Oplog;
+/// use golem_common::model::OplogIndex;
+/// async fn lookup(log: &dyn Oplog) { log.read(OplogIndex::INITIAL).await.unwrap(); }
+/// ```
+/// ```compile_fail,E0061
+/// use golem_worker_executor::services::oplog::OplogService;
+/// use golem_common::model::{OwnedAgentId, OplogIndex, agent::AgentMode};
+/// async fn scan(service: &dyn OplogService, id: &OwnedAgentId) {
+///     service.read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 10).await.unwrap();
+/// }
+/// ```
+pub struct ReadPermit(());
+
+// Each owner keeps its witness constructor private. A dependency on a worker,
+// a service, or even a concrete storage layer is not a witness.
+macro_rules! read_owners {
+    ($($owner:path),+ $(,)?) => {$(
+        impl From<$owner> for ReadPermit {
+            fn from(_: $owner) -> Self {
+                Self(())
+            }
+        }
+    )+};
+}
+
+read_owners!(
+    crate::worker::OutcomeRead,
+    crate::durable_host::StderrRead,
+    crate::durable_host::durable_session::InputDataRead,
+    crate::durable_host::durable_stream::StreamFoldRead,
+    crate::services::stream_session_index::SessionFoldRead,
+    crate::durable_host::concurrent::EffectRead,
+    crate::durable_host::replay_state::ReplayRead,
+    crate::durable_host::durable_stream::StreamDataRead,
+    crate::durable_host::durable_stream::StreamForkRead,
+    crate::durable_host::durable_stream::StreamResultRead,
+    crate::durable_host::durable_stream::metadata::StreamTerminalRead,
+    crate::model::public_oplog::InspectionRead,
+    crate::services::rpc::awaited_rpc::ObservationRead,
+    crate::services::scheduler::ScheduleIdentityRead,
+    crate::services::worker::IdentityRead,
+    crate::services::worker::IndexCatchUpRead,
+    crate::services::worker_fork::ForkRead,
+    crate::worker::cut_point::CutRead,
+    crate::worker::RevertRead,
+    crate::worker::status::StatusFoldRead,
+);
+
+#[cfg(any(test, feature = "test-utils"))]
+pub const TEST_READ: &ReadPermit = &ReadPermit(());
+
+/// The storage transaction limit shared by compressed and blob archive chunks.
+pub const MAX_ATOMIC_OPLOG_BATCH_SIZE: usize = 4096;
 
 #[cfg(test)]
 pub(crate) use reader::{checked_range_end, exact_from_source};
@@ -358,6 +418,7 @@ pub trait OplogService: Debug + Send + Sync {
     /// Reads exactly `n` contiguous entries starting at `idx`.
     async fn read_exact(
         &self,
+        permit: &ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -370,12 +431,14 @@ pub trait OplogService: Debug + Send + Sync {
     /// logical read by default.
     async fn read_source(
         &self,
+        permit: &ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(owned_agent_id, agent_mode, idx, n).await
+        self.read_exact(permit, owned_agent_id, agent_mode, idx, n)
+            .await
     }
 
     /// Checks whether the oplog exists in the oplog, without opening it
@@ -477,6 +540,54 @@ pub enum CommitLevel {
 /// collect them with [`CommitLevel::ReportOnly`]. The oplog holds it weakly and does not call it
 /// after its owner dropped it.
 pub(crate) type AutoCommitCallback = dyn Fn() + Send + Sync;
+
+/// The append actor orders both updates and settlement proofs with its index assignments.
+/// Only the current replay generation can certify a stopped invocation.
+pub trait CallTracker: Debug + Send + Sync {
+    fn append(&self, index: OplogIndex, entry: &OplogEntry);
+    fn has_open_calls(
+        &self,
+        horizon: OplogIndex,
+        anchor: OplogIndex,
+        invocation: golem_common::model::InvocationId,
+    ) -> bool;
+}
+
+pub enum CallTracking {
+    Install(Weak<dyn CallTracker>),
+    Check(
+        Weak<dyn CallTracker>,
+        OplogIndex,
+        golem_common::model::InvocationId,
+    ),
+}
+
+#[derive(Default, Debug)]
+pub struct TrackedCalls(Option<Weak<dyn CallTracker>>);
+
+impl TrackedCalls {
+    pub fn append(&self, index: OplogIndex, entry: &OplogEntry) {
+        if let Some(tracker) = self.0.as_ref().and_then(Weak::upgrade) {
+            tracker.append(index, entry);
+        }
+    }
+
+    pub fn apply(&mut self, request: CallTracking, horizon: OplogIndex) -> (OplogIndex, bool) {
+        let open = match request {
+            CallTracking::Install(tracker) => {
+                self.0 = Some(tracker);
+                true
+            }
+            CallTracking::Check(tracker, anchor, invocation) => self
+                .0
+                .as_ref()
+                .filter(|current| current.ptr_eq(&tracker))
+                .and_then(Weak::upgrade)
+                .is_none_or(|current| current.has_open_calls(horizon, anchor, invocation)),
+        };
+        (horizon, open)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct AutoCommitListener(Arc<std::sync::Mutex<Option<Weak<AutoCommitCallback>>>>);
@@ -721,7 +832,11 @@ impl Display for OplogRefusal {
 /// domain. Creating this receipt reserves the entry's position; awaiting it returns the assigned
 /// index after the append finishes.
 pub type OplogAddReceipt = BoxFuture<'static, Result<OplogIndex, OplogError>>;
+/// The leaf writer reports the assigned position before checking its commit threshold.
+/// Dropping the sender without a position means the writer refused the entry before push.
+pub type OplogAssignment = Option<tokio::sync::oneshot::Sender<OplogIndex>>;
 pub type OplogAddPairReceipt = BoxFuture<'static, Result<(OplogIndex, OplogIndex), OplogError>>;
+pub type RetainedSnapshot = (OplogPayload<Vec<u8>>, String);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawDurableStreamSessionStatus {
@@ -795,7 +910,27 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Replayable implementations and wrapper layers must reserve the entry in the same ordering
     /// domain as [`Self::add`] before this method returns; they must not implement it by merely
     /// boxing an unpolled call to `add`.
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt;
+    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+        self.enqueue_add_with_assignment(entry, None)
+    }
+
+    /// Same ordering as `enqueue_add`. Forward the assignment to the leaf unchanged: even a
+    /// failed receipt can refer to a persisted entry when a commit acknowledgement was lost.
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: OplogAssignment,
+    ) -> OplogAddReceipt;
+
+    /// Appends a small batch with no recoverable partial prefix. At most
+    /// `MAX_ATOMIC_OPLOG_BATCH_SIZE` entries are accepted. The ephemeral leaf isolates the batch
+    /// from preceding and later writes so an archive cannot split it between storage chunks.
+    /// Dropping the receipt does not cancel a batch already enqueued. Callers still commit at
+    /// `Always` before publishing an authority decision.
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError>;
 
     /// Atomically appends producer-stream records built from the first assigned index. A production
     /// leaf externalizes each large record before committing any entry, and commit-threshold checks
@@ -879,6 +1014,20 @@ pub trait Oplog: Any + Debug + Send + Sync {
         level: CommitLevel,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError>;
 
+    /// Settles writes admitted before this barrier, even after fencing or retirement. Success
+    /// proves that this writer can no longer persist those writes, not that they were stored.
+    /// Inspect persisted history through the outer service to resolve an uncertain receipt.
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        if let Some(inner) = self.inner() {
+            inner.settle_pending_writes().await
+        } else {
+            self.commit(CommitLevel::Always)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
+
     /// Registers the callback that the leaf oplog calls after it committed entries by itself.
     /// The owner then collects the entries with [`CommitLevel::ReportOnly`]. A new registration
     /// replaces the earlier one.
@@ -888,11 +1037,25 @@ pub trait Oplog: Any + Debug + Send + Sync {
         }
     }
 
+    /// Installation and checks sample the horizon in the same FIFO job. A missing
+    /// tracker cannot prove settlement.
+    async fn track_calls(&self, request: CallTracking) -> (OplogIndex, bool) {
+        match self.inner() {
+            Some(inner) => inner.track_calls(request).await,
+            None => (OplogIndex::NONE, true),
+        }
+    }
+
     /// Returns the current oplog index
     async fn current_oplog_index(&self) -> OplogIndex;
 
     async fn try_current_oplog_index(&self) -> Result<OplogIndex, String> {
         Ok(self.current_oplog_index().await)
+    }
+
+    /// Captures the append owner's uncommitted stream facts and their committed base together.
+    async fn stream_tail(&self) -> StreamTail {
+        StreamTail::committed(self.current_oplog_index().await)
     }
 
     /// Returns actor-ordered lifecycle metadata including buffered raw appends. Absence is proven
@@ -920,6 +1083,7 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Reads exactly `n` contiguous entries starting at `oplog_index`.
     async fn read_exact(
         &self,
+        permit: &ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>;
@@ -927,29 +1091,35 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Reads the part of the requested range physically present in this oplog.
     async fn read_source(
         &self,
+        permit: &ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(oplog_index, n).await
+        self.read_exact(permit, oplog_index, n).await
     }
 
     /// The part of the range present in this oplog, for archive maintenance: every storage failure
     /// is returned, not only an unreadable archive.
     async fn try_read_source(
         &self,
+        permit: &ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
         Ok(self
-            .read_source(oplog_index, n)
+            .read_source(permit, oplog_index, n)
             .await
             .map_err(|error| error.to_string())?)
     }
 
     /// Reads the entry at the given oplog index.
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        permit: &ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         Ok(self
-            .read_exact(oplog_index, 1)
+            .read_exact(permit, oplog_index, 1)
             .await?
             .remove(&oplog_index)
             .unwrap_or_else(|| {
@@ -1110,6 +1280,20 @@ pub trait Oplog: Any + Debug + Send + Sync {
     fn retention(&self) -> retention::OplogRetention {
         self.inner()
             .map_or(retention::OplogRetention::FULL, |inner| inner.retention())
+    }
+
+    /// Resolve the selected payload from folded status only while its record is retained.
+    fn retained_snapshot(
+        &self,
+        agent_id: &AgentId,
+        status: &AgentStatusRecord,
+        index: OplogIndex,
+    ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
+        self.retention().check_agent_from(agent_id, index)?;
+        Ok(status
+            .history
+            .snapshot_payload(index)
+            .map(|(data, mime)| (data.clone(), mime.to_owned())))
     }
 
     /// Returns the inner oplog wrapped by this implementation, if any.

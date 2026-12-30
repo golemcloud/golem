@@ -10,10 +10,10 @@ import * as WalletHost from "golem:permissions/wallet@0.1.0"
 type Grants = TypesHost.PatternGrant[]
 
 export interface PermissionsClientShape {
-  readonly id: (card: PermissionCard) => TypesHost.CardId
-  readonly parents: (card: PermissionCard) => TypesHost.CardId[]
-  readonly expiresAt: (card: PermissionCard) => TypesHost.Timestamp | undefined
-  readonly inspect: (card: PermissionCard) => TypesHost.CardView
+  readonly id: (card: PermissionCard) => Promise<TypesHost.CardId>
+  readonly parents: (card: PermissionCard) => Promise<TypesHost.CardId[]>
+  readonly expiresAt: (card: PermissionCard) => Promise<TypesHost.Timestamp | undefined>
+  readonly inspect: (card: PermissionCard) => Promise<TypesHost.CardView>
   readonly derive: (
     parent: PermissionCard,
     lowerPositiveToRetain: Grants,
@@ -21,25 +21,25 @@ export interface PermissionsClientShape {
     upperPositiveToRetain: Grants,
     upperNegativeToAdd: Grants,
     lifespan: TypesHost.Duration | undefined,
-  ) => TypesHost.PersistentCard
+  ) => Promise<TypesHost.PersistentCard>
   readonly deriveFromWallet: (
     lowerPositive: Grants,
     lowerNegative: Grants,
     upperPositive: Grants,
     upperNegative: Grants,
     lifespan: TypesHost.Duration | undefined,
-  ) => TypesHost.PersistentCard
+  ) => Promise<TypesHost.PersistentCard>
   readonly deriveScope: (
     parents: PermissionCard[],
     lowerPositive: Grants,
     lowerNegative: Grants,
     upperPositive: Grants,
     upperNegative: Grants,
-  ) => PermissionCard
-  readonly revoke: (card: PermissionCard) => number
-  readonly wallet: () => TypesHost.WalletCard[]
-  readonly walletVersion: () => TypesHost.WalletVersionToken
-  readonly install: (card: PermissionCard, target: TypesHost.Holder) => void
+  ) => Promise<PermissionCard>
+  readonly revoke: (card: PermissionCard) => Promise<number>
+  readonly wallet: () => Promise<TypesHost.WalletCard[]>
+  readonly walletVersion: () => Promise<TypesHost.WalletVersionToken>
+  readonly install: (card: PermissionCard, target: TypesHost.Holder) => Promise<void>
   readonly listModules: () => KernelHost.KernelModule[]
   readonly validateGrant: (grant: TypesHost.PatternGrant) => void
   readonly drop: (card: PermissionCard) => void

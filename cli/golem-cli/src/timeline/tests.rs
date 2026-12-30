@@ -1451,6 +1451,19 @@ fn the_timeline_shows_the_recorded_waits_and_calls() {
         assert_eq!(event(function, None), Some(wait(function)), "{function}");
     }
     for function in [
+        "golem::tool::host::tool-rpc::trigger",
+        "golem::tool::host::tool-rpc::schedule",
+    ] {
+        assert_eq!(
+            event(function, None),
+            Some(TimelineEvent::Call {
+                function: function.to_string(),
+                denial: None,
+            }),
+            "{function}"
+        );
+    }
+    for function in [
         "monotonic_clock::subscribe_duration",
         "golem::tool::host::tool-rpc::invoke-and-await",
         "golem::tool::host::tool-rpc::invoke",
@@ -1503,6 +1516,8 @@ fn the_query_selects_the_shown_entries() {
         cancelled(4, 0xd, None).1,
         start(5, "golem::api::get_promise_result", Some(1)).1,
         start(6, "http::client::send", Some(1)).1,
+        start(7, "golem::tool::host::tool-rpc::trigger", Some(1)).1,
+        start(8, "golem::tool::host::tool-rpc::schedule", Some(1)).1,
     ];
     for entry in &shown {
         assert!(entry.matches(&query), "{entry:?}");

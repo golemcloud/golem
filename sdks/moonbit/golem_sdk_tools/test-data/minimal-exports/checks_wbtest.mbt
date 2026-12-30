@@ -77,11 +77,11 @@ test "generated tool invocation and snapshot hooks" {
             empty,
             group,
           )
-          is Err(@common.AgentError::InvalidType("Counter")),
+          is Err(@types.AgentError::InvalidType("Counter")),
         )
         assert_true(
           @agentGuest.invoke("add", empty, group)
-          is Err(@common.AgentError::InvalidMethod("add")),
+          is Err(@types.AgentError::InvalidMethod("add")),
         )
         let snapshot = @saveSnapshot.save(group).unwrap()
         assert_eq(snapshot.payload.length(), 0)

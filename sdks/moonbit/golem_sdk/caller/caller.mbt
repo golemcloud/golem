@@ -475,10 +475,11 @@ pub fn Caller::from_wit(c : @common.Caller) -> Caller {
 /// use, during the call, and the answer is kept for the rest of the invocation. Once the call
 /// has ended the host holds another invocation's caller, so a context that has not read it by
 /// then refuses to, and a context that has keeps the value it read.
-pub struct InvocationContext {
-  priv mut cached : Caller?
-  priv mut ended : Bool
-  priv read : () -> Caller
+struct InvocationContext {
+  mut cached : Caller?
+  mut ended : Bool
+  read : () -> Caller
+  cancel_signal : CancelSignal
 }
 
 ///|
@@ -488,13 +489,25 @@ pub fn InvocationContext::current() -> InvocationContext {
     cached: None,
     ended: false,
     read: () => Caller::from_wit(@invocationContext.caller()),
+    cancel_signal: { requested: false, },
   }
 }
 
 ///|
 /// The context of an invocation made by `caller`.
 pub fn InvocationContext::from_caller(caller : Caller) -> InvocationContext {
-  { cached: Some(caller), ended: false, read: () => caller, }
+  {
+    cached: Some(caller),
+    ended: false,
+    read: () => caller,
+    cancel_signal: { requested: false, },
+  }
+}
+
+///|
+/// The cooperative cancellation signal shared by this invocation's tasks.
+pub fn InvocationContext::signal(self : InvocationContext) -> CancelSignal {
+  self.cancel_signal
 }
 
 ///|

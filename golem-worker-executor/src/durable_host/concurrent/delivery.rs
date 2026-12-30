@@ -246,47 +246,6 @@ fn receipt_for_pending_append(append: OrderedAppend) -> MarkerReceipt {
     MarkerReceipt::pending(receipt)
 }
 
-#[cfg(test)]
-mod marker_receipt_tests {
-    use super::*;
-    use test_r::test;
-
-    #[test]
-    async fn marker_receipt_preserves_success_and_error_results() {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut receipt = MarkerReceipt::pending(receiver);
-        sender.send(Ok(())).unwrap();
-        await_marker_receipt(&mut receipt).await.unwrap();
-
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut receipt = MarkerReceipt::pending(receiver);
-        sender
-            .send(Err(WorkerExecutorError::runtime("marker failed")))
-            .unwrap();
-        assert!(
-            await_marker_receipt(&mut receipt)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("marker failed")
-        );
-    }
-
-    #[test]
-    async fn marker_receipt_preserves_closed_sender_error() {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        drop(sender);
-        let mut receipt = MarkerReceipt::pending(receiver);
-        assert!(
-            await_marker_receipt(&mut receipt)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("completion-marker recorder dropped a command without replying")
-        );
-    }
-}
-
 pub(super) fn task_for_marker_receipt(
     mut receipt: MarkerReceipt,
 ) -> tokio::task::JoinHandle<Result<(), WorkerExecutorError>> {
@@ -471,7 +430,7 @@ impl CompletionDelivery {
         }
     }
 
-    pub(super) fn unarmed() -> Self {
+    pub(in crate::durable_host) fn unarmed() -> Self {
         Self {
             state: CompletionDeliveryState::Unarmed,
         }
@@ -783,13 +742,51 @@ impl CompletionDelivery {
     /// without a guest-visible subtask, a token that no observer watches, and a dropped observer
     /// never run it.
     pub(crate) async fn deliver_at_accessor_terminal_with_delivered<T, D>(
-        mut self,
+        self,
         store: &Accessor<T, D>,
         on_delivered: OnDelivered,
     ) -> Result<(), WorkerExecutorError>
     where
         T: 'static,
         D: HasData + ?Sized,
+    {
+        self.deliver_at_accessor_terminal_with_result(store, || Ok(()), on_delivered)
+            .await
+    }
+
+    /// Constructs the guest result after delivery admission, then arms its terminal observer
+    /// without another await. A construction failure suppresses delivery instead of recording
+    /// a discard. Captures of `on_delivered` remain owned until consumption or observer teardown.
+    pub(crate) async fn deliver_at_accessor_terminal_with_result<T, D, R, E>(
+        self,
+        store: &Accessor<T, D>,
+        construct: impl FnOnce() -> Result<R, E>,
+        on_delivered: OnDelivered,
+    ) -> Result<R, E>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        E: From<WorkerExecutorError>,
+    {
+        self.deliver_at_accessor_terminal_with_owned_result(store, construct, on_delivered, None)
+            .await
+    }
+
+    /// Retains result ownership until Wasmtime consumes the terminal. With tail registration,
+    /// both delivery and cancellation of a returned terminal transfer its lowered resources
+    /// to the guest. Cancellation before the final poll never installs this observer. The
+    /// caller must return without another suspension after this method completes.
+    pub(crate) async fn deliver_at_accessor_terminal_with_owned_result<T, D, R, E>(
+        mut self,
+        store: &Accessor<T, D>,
+        construct: impl FnOnce() -> Result<R, E>,
+        on_delivered: OnDelivered,
+        on_consumed: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<R, E>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        E: From<WorkerExecutorError>,
     {
         if self.is_replay_discarded() {
             // The caller has restored its resources after replaying the terminal. Withhold
@@ -802,7 +799,7 @@ impl CompletionDelivery {
         ) && !store.has_guest_visible_subtask()
         {
             self.state = CompletionDeliveryState::Done;
-            return Ok(());
+            return construct();
         }
         if store.has_guest_visible_subtask() {
             self.prepare_delivery_for(
@@ -813,19 +810,30 @@ impl CompletionDelivery {
         } else {
             self.prepare_host_delivery(None).await?;
         }
+        let result = match construct() {
+            Ok(result) => result,
+            Err(error) => {
+                self.suppress();
+                return Err(error);
+            }
+        };
         let replay_barrier = matches!(
             self.state,
             CompletionDeliveryState::ReplayDelivered(ReplayDelivery::Armed(_))
         );
-        if !self.is_live_armed() && !replay_barrier {
+        if !self.is_live_armed()
+            && !replay_barrier
+            && !(on_consumed.is_some() && store.has_guest_visible_subtask())
+        {
             let recorded = matches!(self.state, CompletionDeliveryState::Unarmed);
             self.delivered();
             on_delivered(Delivery { recorded });
-            return Ok(());
+            return Ok(result);
         }
         let guard = AccessorDeliveryGuard {
             delivery: Some(self),
             on_delivered: Some(on_delivered),
+            on_consumed,
         };
         if let Err(error) =
             store.register_terminal_observer(move |consumption| guard.consume(consumption))
@@ -835,14 +843,14 @@ impl CompletionDelivery {
             if replay_barrier {
                 return Err(WorkerExecutorError::runtime(format!(
                     "recorded completion delivery has no guest-visible host subtask during replay: {error}"
-                )));
+                )).into());
             } else {
                 tracing::debug!(
                     "durable call completion has no guest-visible host subtask to observe: {error}"
                 );
             }
         }
-        Ok(())
+        Ok(result)
     }
 
     fn settle(&mut self) {
@@ -938,6 +946,7 @@ impl CompletionDelivery {
         start_idx: OplogIndex,
     ) -> Result<Self, WorkerExecutorError> {
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -1060,6 +1069,7 @@ impl Drop for CompletionDelivery {
 pub(super) struct AccessorDeliveryGuard {
     pub(super) delivery: Option<CompletionDelivery>,
     pub(super) on_delivered: Option<OnDelivered>,
+    pub(super) on_consumed: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A hook that runs when the guest receives a completion; see
@@ -1081,6 +1091,13 @@ impl AccessorDeliveryGuard {
             .delivery
             .take()
             .expect("terminal observers are invoked at most once");
+        if matches!(
+            consumption,
+            TerminalConsumption::Delivered | TerminalConsumption::NotDelivered
+        ) && let Some(callback) = self.on_consumed.take()
+        {
+            callback();
+        }
         match consumption {
             // Queue the successful delivery marker immediately before Wasmtime enters the guest
             // callback (or after wait/poll/sync lowering handed the result to the guest).
@@ -1168,5 +1185,46 @@ impl Drop for MarkerAwaitGuard {
                 self.live_call_permit.take(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod marker_receipt_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    async fn marker_receipt_preserves_success_and_error_results() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut receipt = MarkerReceipt::pending(receiver);
+        sender.send(Ok(())).unwrap();
+        await_marker_receipt(&mut receipt).await.unwrap();
+
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut receipt = MarkerReceipt::pending(receiver);
+        sender
+            .send(Err(WorkerExecutorError::runtime("marker failed")))
+            .unwrap();
+        assert!(
+            await_marker_receipt(&mut receipt)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("marker failed")
+        );
+    }
+
+    #[test]
+    async fn marker_receipt_preserves_closed_sender_error() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(sender);
+        let mut receipt = MarkerReceipt::pending(receiver);
+        assert!(
+            await_marker_receipt(&mut receipt)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("completion-marker recorder dropped a command without replying")
+        );
     }
 }

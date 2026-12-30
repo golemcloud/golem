@@ -3,7 +3,13 @@ import {
   "golemcloud/golem_sdk/interface/golem/websocket/client",
 }
 
+import {
+  "golemcloud/golem_sdk/internal/test_support",
+} for "wbtest"
+
 supported_targets = "+wasm+wasm-gc"
+
+pkgtype(kind: "library")
 
 options(
   link: { "wasm-gc": { "export-memory-name": "memory" } },

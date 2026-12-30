@@ -21,7 +21,7 @@ continues.
 Replay: claim `Start#11` by identity (`StartClaim`), resolve `End#12` through
 `ReplayStarts` under the cursor lock, classify as `Delivered`, release `v` to the guest at the boundary
 recorded by `#13` (`CompletionDelivery::AtMarker`). No live action runs.
-Owners: `concurrent/call.rs::run`, `concurrent/delivery.rs`, `replay_state/cursor.rs`.
+Owners: `concurrent/call/`, `concurrent/delivery.rs`, `replay_state/cursor/retained.rs`.
 
 ## 2. Crash after `End`, before guest observation
 
@@ -456,8 +456,8 @@ Owner O oplog
 ```
 
 #66 records how the body ended; host tasks select it, so its position says nothing about when
-O saw the result. O's result await (`invoke-and-await`,
-`get-invoke-results`, `underlying-invoke-result.get`) is its own guest-facing call #65, and #68
+O saw the result. O's result await (native async `invoke-and-await` or middleware
+`underlying-invoke-result.get`) is its own guest-facing call #65, and #68
 is the guest boundary. Replay releases the result at #68, at a blocked wait.
 
 Completed replay (`InvocationExecutionMode::ReplayingCompleted`): `StartClaim::owned_tool_invocation`
@@ -535,8 +535,7 @@ root via `observational_owner` / `parent_start_index`.
 ```
 
 Completed root (`End { start_index: 70 }` present): replay returns the recorded root result and the
-body does **not** run; every nested entry is consumed as a replay-inert subtree (`cursor.rs`
-`custom_subtrees`).
+body does **not** run; every nested entry is consumed as a replay-inert subtree (`cursor/retained.rs::register_replay_inert_subtree_root`).
 
 Incomplete root (as above): the block goes live under the *original* root `Start` #70 and the
 **whole body runs again**. The nested calls that had already completed are re-recorded as new

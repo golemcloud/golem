@@ -19,6 +19,7 @@ package link
 
 import (
 	"io"
+	"time"
 
 	"github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/core/values"
@@ -27,7 +28,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Engine is the root package's type system: the variants, enums, flags,
@@ -61,15 +62,14 @@ var (
 	TypedValue func(types.TypedSchemaValue) any
 	// TypedValueWit unwraps a golem.TypedValue.
 	TypedValueWit func(any) types.TypedSchemaValue
-	// Caller returns a function that reads the caller of the running invocation
-	// as a golem.Caller on its first call (a func() golem.Caller, as any), and a
-	// function that ends the call, after which a first read panics. A call that
-	// returned a stream ends with true: the end reads the caller for its producer.
-	Caller func() (read any, end func(returnedStream bool))
+	// InvocationContext creates the running invocation's cancellation and lazy
+	// caller scope, a *golem.InvocationContext as any. The end function closes
+	// caller bookkeeping, reading it for a returned stream's producer when true.
+	InvocationContext func() (scope any, end func(returnedStream bool))
 	// AgentError converts a host agent-error into a *golem.AgentError.
-	AgentError func(common.AgentError) error
+	AgentError func(types.AgentError) error
 	// RemoteCallError converts a host rpc-error into a *golem.RemoteCallError.
-	RemoteCallError func(target, method string, e host.RpcError) error
+	RemoteCallError func(target, method string, e types.RpcError) error
 	// LocalAgentTypes derives the agent types this component defines, as
 	// discovery publishes them.
 	LocalAgentTypes func() ([]common.AgentType, error)
@@ -92,6 +92,9 @@ var (
 	ScopeCardHandle func(card any) witTypes.Option[*types.PermissionCard]
 	// ReleaseCard gives a permission-card handle back to the host.
 	ReleaseCard func(*types.PermissionCard)
+	// CachePolicyTTL reads a golem.CachePolicy: its time-to-live, and whether
+	// it was built with golem.CacheFor.
+	CachePolicyTTL func(policy any) (ttl time.Duration, isTTL bool)
 )
 
 // InvocationOps are the operations of the handle of one accepted agent
@@ -102,11 +105,11 @@ type InvocationOps struct {
 	// ID is the ID of the invocation.
 	ID types.InvocationId
 	// Status reads the invocation's lifecycle state.
-	Status func() witTypes.Result[host.InvocationStatus, host.RpcError]
+	Status func() witTypes.Result[host.InvocationStatus, types.RpcError]
 	// Await waits for the invocation's result.
-	Await func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
-	// Cancel withdraws the invocation if it has not started.
-	Cancel func() witTypes.Result[bool, host.RpcError]
+	Await func() witTypes.Result[types.InvocationOutput, types.RpcError]
+	// Cancel withdraws pending work or requests cancellation of running work.
+	Cancel func() witTypes.Result[bool, types.RpcError]
 }
 
 // Tools, set by the tool package when a component uses it.
@@ -125,4 +128,8 @@ var (
 	// ToolMetadata reads a tool.Metadata: the tool's lookup name and published
 	// metadata.
 	ToolMetadata func(any) (string, toolCommon.Tool)
+	// AdmitToolCall accepts independent work through the tool host.
+	AdmitToolCall func(string, []string, types.TypedSchemaValue, io.Reader, *time.Time) (InvocationOps, error)
+	// ToolCallError decodes the host's typed tool error.
+	ToolCallError func(string, []string, types.RpcError) error
 )

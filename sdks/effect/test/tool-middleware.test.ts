@@ -4,6 +4,7 @@ import { compile } from "../src/WitCodec.js"
 import { err, toolDefinition } from "../src/Tool.js"
 import * as WitTypes from "../src/WitTypes.js"
 import {
+  NoParameters,
   resetMiddlewares,
   toolMiddlewareGuest,
   typed,
@@ -11,6 +12,7 @@ import {
   type TypedImplementation,
 } from "../src/Middleware.js"
 import { byteItems, startMiddleware, type ByteStreamItem } from "./tool-middleware-test-support.js"
+import * as InvocationHost from "./mocks/golem-agent-invocation-context.js"
 import { __resetCaller, __setCaller, withCaller } from "./mocks/golem-agent-invocation-context.js"
 import { accountPrincipal, userPrincipal } from "./callers.js"
 import * as Durability from "../src/Durability.js"
@@ -204,6 +206,7 @@ describe("typed tool middleware", () => {
       },
     })
     const middleware = toolMiddlewareGuest.getToolMiddleware("configured-policy")
+    expect(middleware.skipOnCacheHit).toBe(false)
     const parameters = wire(Schema.Struct({ prefix: Schema.String, retries: Schema.Number }), {
       prefix: "attempts",
       retries: 3,
@@ -227,6 +230,29 @@ describe("typed tool middleware", () => {
         Effect.runSync(compile(Schema.String)).decode((await result.completion).result!.value),
       ),
     ).resolves.toBe("attempts:3")
+  })
+
+  it("exports whether a reused tool result may skip the middleware", () => {
+    const presented = toolDefinition("cached").body((body) =>
+      body.annotate({ readOnly: { cache: { ttlNanos: 1_000_000_000n } } }),
+    )
+    universal({
+      name: "skippable-audit",
+      parameters: NoParameters,
+      skipOnCacheHit: true,
+      handler: () => Effect.succeed({}),
+    })
+    universal({ name: "always-audit", parameters: NoParameters, handler: () => Effect.succeed({}) })
+    typed({
+      name: "skippable-policy",
+      parameters: NoParameters,
+      presented,
+      skipOnCacheHit: true,
+      handler: { cached: () => Effect.void },
+    })
+    expect(toolMiddlewareGuest.getToolMiddleware("skippable-audit").skipOnCacheHit).toBe(true)
+    expect(toolMiddlewareGuest.getToolMiddleware("always-audit").skipOnCacheHit).toBe(false)
+    expect(toolMiddlewareGuest.getToolMiddleware("skippable-policy").skipOnCacheHit).toBe(true)
   })
 
   it("rejects incompatible installation parameter payloads at the guest boundary", async () => {
@@ -271,6 +297,63 @@ describe("typed tool middleware", () => {
       }),
     ).toThrow(/secret/)
   })
+
+  it.each(["handler", "underlying"] as const)(
+    "ends a middleware call cancelled through its %s as cancelled",
+    async (source) => {
+      let deliver!: () => void
+      let entered!: () => void
+      let finalized = false
+      const started = new Promise<void>((resolve) => (entered = resolve))
+      const requested = new Promise<void>((resolve) => (deliver = resolve))
+      const observer = vi
+        .spyOn(InvocationHost, "cancelRequested")
+        .mockReturnValueOnce(Object.assign(requested, { weak: () => requested }))
+      universal({
+        name: "cooperative-cancel",
+        parameters: Schema.Struct({}),
+        handler: (invocation, underlying) =>
+          Effect.gen(function* () {
+            expect(invocation.signal.aborted).toBe(false)
+            entered()
+            if (source === "underlying")
+              return yield* underlying.invoke([], invocation.input, undefined)
+            return yield* Effect.never
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                finalized = true
+              }),
+            ),
+          ),
+      })
+      try {
+        const result = toolMiddlewareGuest.invokeToolMiddleware(
+          "cooperative-cancel",
+          "tool",
+          metadata,
+          wire(Schema.Struct({}), {}),
+          [],
+          wire(Schema.Struct({}), {}),
+          undefined,
+          undefined,
+          undefined,
+          {
+            invoke: vi.fn(async () => {
+              throw { tag: "cancelled", val: "the call was cancelled" }
+            }),
+          } as never,
+        )
+        const rejected = expect(result).rejects.toEqual({ tag: "cancelled" })
+        await started
+        if (source === "handler") deliver()
+        await rejected
+        expect(finalized).toBe(true)
+      } finally {
+        observer.mockRestore()
+      }
+    },
+  )
 
   it("keeps the caller of the call for a stream that the handler returns", async () => {
     const presented = toolDefinition("presented").body((body) =>
@@ -524,6 +607,13 @@ describe("typed tool middleware", () => {
       parameters: Schema.Struct({}),
       handler: (invocation, underlying) =>
         Effect.gen(function* () {
+          expect(invocation.functionName).toBe(invocation.toolName)
+          expect(invocation.function).toBe(invocation.tool)
+          for (const key of ["functionName", "function"]) {
+            expect(Object.getOwnPropertyDescriptor(invocation, key)?.enumerable).toBe(false)
+            expect(Object.keys(invocation)).not.toContain(key)
+            expect({ ...invocation }).not.toHaveProperty(key)
+          }
           const scope = yield* Scope.make()
           const started = yield* underlying
             .start([], invocation.input, invocation.stdin)
@@ -902,6 +992,54 @@ describe("typed tool middleware", () => {
     await result.completion
     expect(dispose).toHaveBeenCalledOnce()
     expect(cancel).not.toHaveBeenCalled()
+  })
+
+  it("preserves a reentrant underlying failure and exports it as an invalid result", async () => {
+    const failure = { tag: "reentrant-call", val: "self" } as const
+    universal({
+      name: "reentrant-underlying",
+      parameters: Schema.Struct({}),
+      handler: (_invocation, underlying) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const started = yield* underlying.start([], wire(Schema.Void, undefined))
+            yield* started.get.pipe(
+              Effect.tapError((error) => Effect.sync(() => expect(error.cause).toEqual(failure))),
+            )
+            return {}
+          }),
+        ),
+    })
+    const dispose = vi.fn()
+    const result = startMiddleware(
+      toolMiddlewareGuest.invokeToolMiddleware,
+      "reentrant-underlying",
+      "target",
+      metadata,
+      wire(Schema.Struct({}), {}),
+      [],
+      wire(Schema.Void, undefined),
+      undefined,
+      undefined,
+      {
+        invoke: async () => [
+          {
+            get: async () => {
+              throw failure
+            },
+            cancel: vi.fn(),
+            [Symbol.dispose]: dispose,
+          },
+          undefined,
+          undefined,
+        ],
+      } as never,
+    )
+    await expect(result.completion).rejects.toEqual({
+      tag: "invalid-result",
+      val: "reentrant-call: self",
+    })
+    expect(dispose).toHaveBeenCalledOnce()
   })
 
   it("does not call a released raw observer through escaped effects", async () => {
@@ -1288,7 +1426,10 @@ describe("typed tool middleware", () => {
         invoke: async () =>
           underlyingResult(undefined).map((value, index) =>
             index === 0
-              ? { ...value, get: async () => Promise.reject({ tag: "tool-error", val: custom }) }
+              ? {
+                  ...value,
+                  get: async () => Promise.reject({ tag: "remote-tool-error", val: custom }),
+                }
               : value,
           ),
       } as never,

@@ -78,18 +78,18 @@ export class WebsocketConnection {
    * inside a unit test (i.e. someone forgot to provide a fake
    * `WebsocketClient`), the trap below makes the mistake visible.
    */
-  static connect(
+  static async connect(
     _url: string,
     _headers: [string, string][] | undefined,
     _policy: import("golem:websocket/client@1.5.0").ReconstructionPolicy | undefined,
-  ): WebsocketConnection {
+  ): Promise<WebsocketConnection> {
     throw {
       tag: "connection-failure",
       val: "WebsocketConnection.connect (mock): tests must provide a WebsocketClient layer fake",
     }
   }
 
-  send(message: Message): void {
+  async send(message: Message): Promise<void> {
     if (this._closed) {
       throw { tag: "send-failure", val: "connection is closed" } as WsError
     }
@@ -121,7 +121,7 @@ export class WebsocketConnection {
     return frame.msg
   }
 
-  close(code: number | undefined, reason: string | undefined): void {
+  async close(code: number | undefined, reason: string | undefined): Promise<void> {
     if (this._closed) return
     this._closed = true
     this._outboundCloses.push({ code, reason })

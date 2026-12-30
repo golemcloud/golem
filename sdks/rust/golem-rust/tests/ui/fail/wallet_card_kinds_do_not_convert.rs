@@ -44,13 +44,14 @@ fn wallet_card_as_concrete(card: WalletCard) -> PermissionCard {
 
 async fn lend_template_card(card: &PolymorphicPermissionCard) {
     ReceiverClient::upsert("target".to_string())
+        .await
         .with_scope_card(card)
         .call()
         .await;
 }
 
-fn default_template_card(card: &PolymorphicPermissionCard) {
-    let mut client = ReceiverClient::upsert("target".to_string());
+async fn default_template_card(card: &PolymorphicPermissionCard) {
+    let mut client = ReceiverClient::upsert("target".to_string()).await;
     client.set_default_scope_card(card);
 }
 

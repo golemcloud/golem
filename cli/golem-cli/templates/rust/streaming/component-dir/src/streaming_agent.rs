@@ -202,6 +202,7 @@ impl StreamingAgent for StreamingAgentImpl {
                 ..WriteOptions::default()
             },
         )
+        .await
         .expect("failed to create external Durable Stream writer");
         writer
             .append_json(&values, close)
@@ -217,7 +218,8 @@ impl StreamingAgent for StreamingAgentImpl {
                 auth: Some(self.auth.clone()),
                 ..ReadOptions::default()
             },
-        );
+        )
+        .await;
         let mut values = Vec::new();
         while let Some(value) = stream
             .next()

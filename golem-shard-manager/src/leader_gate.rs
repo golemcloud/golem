@@ -282,7 +282,7 @@ where
                     // begun. The answer of a call that ended after that is not handed out as a
                     // leader's: the caller is told what it is told about a lapsed lease. The call
                     // may have run, so unlike a refusal before running this is a plain refusal.
-                    if lease.is_some_and(|lease| !lease.held()) {
+                    if gate.is_stopped() || lease.is_some_and(|lease| !lease.held()) {
                         return Ok(lapsed_while_running().into_http());
                     }
                     Ok(response)
@@ -435,6 +435,20 @@ mod tests {
             "the call ran, so the refusal must not say that it did not"
         );
         assert_eq!(leader_of(&refusal), None);
+    }
+
+    #[test]
+    async fn an_admitted_call_cannot_answer_after_the_gate_stops() {
+        let gate = LeaderGate::new();
+        gate.serve(SlowServed(Duration::from_millis(20)), None);
+        let mut call = GatedService::new(gate.clone()).call(http::Request::new(Body::default()));
+        assert!(futures::poll!(&mut call).is_pending());
+        gate.stop();
+
+        let response = call.await.unwrap();
+        let refusal = status(&response);
+        assert_eq!(refusal.code(), tonic::Code::Unavailable);
+        assert!(!refused_before_running(&refusal));
     }
 
     #[test]

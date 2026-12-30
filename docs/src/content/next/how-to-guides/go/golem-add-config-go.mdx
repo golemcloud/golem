@@ -1,10 +1,10 @@
-# Adding Typed Configuration to a Go Agent
+# Adding Typed Configuration to a Go Actor
 
 ## Overview
 
-A Go agent's configuration is a single **config struct** attached to the agent's type. Each exported field becomes one whole config value unless it has a `golemConfig:"nested"` tag. The host resolves static values from deployment config, creation overrides, and code defaults. The first `ctx.Config(...)` call materializes the config; later calls on that instance reuse it. Secret fields are lazy handles and read the host only when revealed.
+A Go actor's configuration is a single **config struct** attached to the actor's type. Each exported field becomes one whole config value unless it has a `golemConfig:"nested"` tag. The host resolves static values from deployment config, creation overrides, and code defaults. The first `ctx.Config(...)` call materializes the config; later calls on that instance reuse it. Secret fields are lazy handles and read the host only when revealed.
 
-Two things change versus a plain agent:
+Two things change versus a plain actor:
 
 - define with `golem.DefineConfiguredAgent[ID, Cfg]` instead of `golem.DefineAgent[ID]`,
 - implement with `Agent.ImplementConfigured` (its constructor receives an `*golem.InitContext[ID, state, Cfg]`),
@@ -22,14 +22,14 @@ then read the config with `ctx.Config(Agent)` inside a method, or `ctx.Config()`
 ## Definition (`agents/shop/shop.go`)
 
 ```go
-// Package shop is the DEFINITION of the shop agent.
+// Package shop is the DEFINITION of the shop actor.
 package shop
 
 import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-// Config is the agent's whole config surface. Each exported field is one config
+// Config is the actor's whole config surface. Each exported field is one config
 // value; a struct field is one record, not a group of config declarations.
 type Config struct {
 	Greeting string
@@ -81,7 +81,7 @@ The SDK validates defaults against each field's schema and exports them in metad
 ## Implementation (`agents/shop/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the shop agent.
+// Package impl is the IMPLEMENTATION of the shop actor.
 package impl
 
 import (
@@ -140,7 +140,7 @@ agents:
 
 ## Overriding Config Over RPC
 
-When one agent calls another, the caller can override the callee's **local** (non-secret) config when it creates the callee, with the callee definition's `WithConfig` option to `Create`, which checks the config type at compile time. `golem.Keyed()` creates the keyed agent of the `ID`, the one `Upsert` reaches, and fails with a `*golem.RemoteCallError` of kind `golem.RemoteConflict` when it already exists; without it, `Create` makes a new agent without a key:
+When one actor calls another, the caller can override the callee's **local** (non-secret) config when it creates the callee, with the callee definition's `WithConfig` option to `Create`, which checks the config type at compile time. `golem.Keyed()` creates the keyed actor of the `ID`, the one `Upsert` reaches, and fails with a `*golem.RemoteCallError` of kind `golem.RemoteConflict` when it already exists; without it, `Create` makes a new actor without a key:
 
 ```go
 client, err := shop.Agent.Create(
@@ -150,18 +150,18 @@ client, err := shop.Agent.Create(
 )
 ```
 
-`Upsert` takes no config overrides: an agent that it creates gets its provisioned config. Only declared local keys can be overridden; secret fields are always platform-provisioned and are skipped. `WithConfig` replaces every local value: it sends every local field of the struct, zero values included. To set only some, or to call an agent in another component, use the generated guest client's `With<Agent>Config` option (see [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go)). It sends only the fields you set, through `golem.WithConfigEntries(golem.ConfigEntryOf(path, value)…)`.
+`Upsert` takes no config overrides: an actor that it creates gets its provisioned config. Only declared local keys can be overridden; secret fields are always platform-provisioned and are skipped. `WithConfig` replaces every local value: it sends every local field of the struct, zero values included. To set only some, or to call an actor in another component, use the generated guest client's `With<Agent>Config` option (see [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go)). It sends only the fields you set, through `golem.WithConfigEntries(golem.ConfigEntryOf(path, value)…)`.
 
 ## Key Constraints
 
-- Config is **agent-attached and instance-bound** — read only from within that agent's own constructor or methods, never from free-floating code.
+- Config is **actor-attached and instance-bound** — read only from within that actor's own constructor or methods, never from free-floating code.
 - Reading an **undeclared** key, or an unset **required** key, traps. Declare a field as a pointer (`*T`) to read an absent value back as `nil` instead of trapping.
 - Static fields are cached on the running instance. Secret handles defer host reads until `.Get()` or `.MustGet()`, and each reveal reads the current config-backed secret (see [`golem-add-secret-go`](/next/how-to-guides/go/golem-add-secret-go)).
-- Use `golem.DefineAgent[ID]` (no config) for agents that need none; `golem.NoConfig` is the empty config type and never needs naming.
+- Use `golem.DefineAgent[ID]` (no config) for actors that need none; `golem.NoConfig` is the empty config type and never needs naming.
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the base agent this config attaches to |
+| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the base actor this config attaches to |
 | [`golem-add-secret-go`](/next/how-to-guides/go/golem-add-secret-go) | Add `golem.Secret[T]` fields for sensitive values |
 | [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Override a callee's config with the definition's `WithConfig` over RPC |

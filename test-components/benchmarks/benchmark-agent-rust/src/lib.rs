@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/rust/{name}")]
+#[agent_definition(serial = true, mount = "/rust/{name}")]
 trait RustBenchmarkAgent {
     fn new(name: String) -> Self;
 
@@ -13,7 +13,7 @@ trait RustBenchmarkAgent {
     #[endpoint(post = "/cpu-intensive")]
     fn cpu_intensive(&mut self, length: f64) -> u32; // length is f64 to have the same interface as the TS agent
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
     fn sleep(&mut self, millis: u64) -> bool;
 }
 
@@ -39,8 +39,8 @@ impl RustBenchmarkAgent for RustBenchmarkAgentImpl {
         common_lib::cpu_intensive(length as u32)
     }
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        common_lib::oplog_heavy(length, commit)
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
+        common_lib::oplog_heavy(length, commit).await
     }
 
     fn sleep(&mut self, millis: u64) -> bool {
@@ -50,13 +50,13 @@ impl RustBenchmarkAgent for RustBenchmarkAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait RustEphemeralBenchmarkAgent {
     fn new(name: String) -> Self;
     fn echo(&mut self, message: String) -> String;
     fn large_input(&mut self, input: Vec<u8>) -> u32;
     fn cpu_intensive(&mut self, length: f64) -> u32;
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32;
 }
 
 struct RustEphemeralBenchmarkAgentImpl {
@@ -81,12 +81,12 @@ impl RustEphemeralBenchmarkAgent for RustEphemeralBenchmarkAgentImpl {
         common_lib::cpu_intensive(length as u32)
     }
 
-    fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        common_lib::oplog_heavy(length, commit)
+    async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
+        common_lib::oplog_heavy(length, commit).await
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait RustRpcBenchmarkAgent {
     fn new(name: String) -> Self;
     async fn echo(&mut self, message: String) -> String;
@@ -106,28 +106,28 @@ impl RustRpcBenchmarkAgent for RustRpcBenchmarkAgentImpl {
     }
 
     async fn echo(&mut self, message: String) -> String {
-        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone()).await;
         client.echo(message).await
     }
 
     async fn large_input(&mut self, input: Vec<u8>) -> u32 {
-        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone()).await;
         client.large_input(input).await
     }
 
     async fn cpu_intensive(&mut self, length: f64) -> u32 {
-        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone()).await;
         client.cpu_intensive(length).await
     }
 
     async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone()).await;
         client.oplog_heavy(length, commit).await
     }
 }
 
 /// A serial agent whose `wait` waits on a timer without blocking the instance.
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait RustSerialWaitAgent {
     fn new(name: String) -> Self;
     async fn wait(&mut self, millis: u64) -> bool;

@@ -47,7 +47,7 @@ dependency must therefore be compatible with both the Rollup build and the Quick
 
 ## Using a Package from an Effect Method
 
-Agent handlers must still return an `Effect`. Wrap a synchronous package call in `Effect.sync` so
+Actor handlers must still return an `Effect`. Wrap a synchronous package call in `Effect.sync` so
 the package's result is the method's success value:
 
 ```typescript

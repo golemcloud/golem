@@ -1,5 +1,8 @@
 import {
   "golemcloud/golem_sdk/async-core",
+  "golemcloud/golem_sdk/caller",
+  "golemcloud/golem_sdk/rpc",
+  "golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock,
   "golemcloud/golem_sdk/interface/golem/core/types",
   "golemcloud/golem_sdk/interface/golem/tool/common" @toolCommon,
   "golemcloud/golem_sdk/interface/golem/tool/host" @toolHost,
@@ -21,6 +24,8 @@ import {
 warnings = "-44-result_error_return"
 
 supported_targets = "+wasm+wasm-gc"
+
+pkgtype(kind: "library")
 
 options(
   link: { "wasm-gc": { "export-memory-name": "memory" } },

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod awaited_rpc;
 pub mod call_link;
 pub mod matcher;
 pub mod payload;
@@ -29,6 +30,7 @@ pub use crate::base_model::oplog::{
     ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
     StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
 };
+pub use awaited_rpc::*;
 pub use payload::*;
 pub use public_types::*;
 pub use raw_types::*;
@@ -183,6 +185,14 @@ impl OplogEntry {
             | OplogEntry::SpanClosed {
                 entity_parent_start_index,
                 ..
+            }
+            | OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index,
+                ..
+            }
+            | OplogEntry::InvocationCancelRequested {
+                entity_parent_start_index,
+                ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
@@ -220,6 +230,7 @@ impl OplogEntry {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -312,6 +323,9 @@ impl OplogEntry {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -371,39 +385,42 @@ impl OplogScopeProjection {
     /// Returns whether `entry` belongs to the rooted call tree and records descendant Starts for
     /// subsequent entries. Transaction markers reference their owning scope Start explicitly.
     pub fn includes(&mut self, index: OplogIndex, entry: &OplogEntry) -> bool {
+        if index == self.root && matches!(entry, OplogEntry::Start { .. }) {
+            return true;
+        }
+        if !Self::direct_parent(entry).is_some_and(|parent| self.starts.contains(&parent)) {
+            return false;
+        }
+        if matches!(entry, OplogEntry::Start { .. }) {
+            self.starts.insert(index);
+        }
+        true
+    }
+
+    /// The direct scope edge. An observational owner alone does not open a protocol scope.
+    pub fn direct_parent(entry: &OplogEntry) -> Option<OplogIndex> {
         match entry {
             OplogEntry::Start {
                 parent_start_index, ..
-            } => {
-                if index == self.root {
-                    true
-                } else if parent_start_index.is_some_and(|parent| self.starts.contains(&parent)) {
-                    self.starts.insert(index);
-                    true
-                } else {
-                    false
-                }
-            }
+            } => *parent_start_index,
             OplogEntry::End { start_index, .. }
             | OplogEntry::Cancelled { start_index, .. }
             | OplogEntry::CompletionDiscarded { start_index, .. }
-            | OplogEntry::CompletionDelivered { start_index, .. } => {
-                self.starts.contains(start_index)
-            }
-            OplogEntry::FilesystemOrderingPoint { anchor, .. } => self.starts.contains(anchor),
+            | OplogEntry::CompletionDelivered { start_index, .. } => Some(*start_index),
+            OplogEntry::FilesystemOrderingPoint { anchor, .. } => Some(*anchor),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
             | OplogEntry::Log {
                 parent_start_index: Some(parent_start_index),
                 ..
-            } => self.starts.contains(parent_start_index),
+            } => Some(*parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
-            | OplogEntry::WebhookGate { .. } => false,
+            | OplogEntry::WebhookGate { .. } => None,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::CreateResource { .. }
@@ -426,19 +443,16 @@ impl OplogScopeProjection {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => entry
-                .entity_parent_start_index()
-                .is_some_and(|parent| self.starts.contains(&parent)),
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::InvocationCancelDelivered { .. } => entry.entity_parent_start_index(),
             OplogEntry::BeginRemoteTransaction {
                 original_begin_index: begin,
                 ..
-            } => self.starts.contains(begin),
+            } => Some(*begin),
             OplogEntry::PreCommitRemoteTransaction { begin_index, .. }
             | OplogEntry::PreRollbackRemoteTransaction { begin_index, .. }
             | OplogEntry::CommittedRemoteTransaction { begin_index, .. }
-            | OplogEntry::RolledBackRemoteTransaction { begin_index, .. } => {
-                self.starts.contains(begin_index)
-            }
+            | OplogEntry::RolledBackRemoteTransaction { begin_index, .. } => Some(*begin_index),
             // Keep exclusions explicit so adding an oplog variant requires deciding whether and
             // how it belongs to a durable invocation scope.
             OplogEntry::Create { .. }
@@ -468,12 +482,14 @@ impl OplogScopeProjection {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::RpcWaiterRegistered { .. }
-            | OplogEntry::RpcWaitersWoken { .. } => false,
+            | OplogEntry::RpcWaitersWoken { .. } => None,
         }
     }
 }

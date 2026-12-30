@@ -1,5 +1,6 @@
 ---
 import { Image } from "astro:assets";
+import AgentSkill from "./AgentSkill.astro";
 import brand from "../assets/logo/golem-horizontal-black.svg";
 import { navigation, hero } from "../data/next";
 import { urls } from "../data/site";
@@ -24,6 +25,7 @@ import { urls } from "../data/site";
           </a>
         ))
       }
+      <a href="/#start" class="mobile-start">{hero.primary} →</a>
     </nav>
     <a class="source" href={urls.github} aria-label="Golem on GitHub"
       ><svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
@@ -32,7 +34,10 @@ import { urls } from "../data/site";
         ></path></svg
       ></a
     >
-    <a href="/#start" class="button small">{hero.primary}<span aria-hidden="true">→</span></a>
+    <AgentSkill />
+    <a href="/#start" class="button small nav-start"
+      >{hero.primary}<span aria-hidden="true">→</span></a
+    >
   </div>
 </header>
 <script>

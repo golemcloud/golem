@@ -1,13 +1,13 @@
 ---
 name: golem-http-params-scala
-description: "Mapping HTTP request elements to Scala agent parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
+description: "Mapping HTTP request elements to Scala actor (agent) parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
 ---
 
 # HTTP Request and Response Parameter Mapping (Scala)
 
 ## Overview
 
-When an agent is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
+When an actor is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
 
 ## Path Variables
 
@@ -140,8 +140,8 @@ override def getNote(id: String): Future[UnstructuredText["en" | "de"]] =
 - Responses: text is sent as `text/plain; charset=utf-8` with the language code as
   `Content-Language`; binary uses its MIME type (default `application/octet-stream`); a `Url`
   value is a 307 redirect.
-- Generated RPC clients do not copy the agent trait file's imports, so use the fully qualified
-  `golem.schema.…` names in the agent trait.
+- Generated RPC clients do not copy the actor trait file's imports, so use the fully qualified
+  `golem.schema.…` names in the actor trait.
 
 ## Return Type to HTTP Response Mapping
 
@@ -182,4 +182,4 @@ These are the public HTTP schema encodings, not a general Scala JSON library's d
 
 ## Related Skills
 
-- Load `golem-add-http-endpoint-scala` for the high-level workflow of defining and mounting HTTP endpoints on an agent
+- Load `golem-add-http-endpoint-scala` for the high-level workflow of defining and mounting HTTP endpoints on an actor

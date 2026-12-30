@@ -9,7 +9,7 @@ Golem uses three related but distinct concepts for targeting deployments:
 
 - **CLI Profiles** — stored in `~/.golem/config.json`, define how the CLI connects to a Golem server (URL, authentication)
 - **App Environments** — defined in `golem.yaml` under `environments:`, describe deployment targets with server, account, presets, and CLI/deployment options
-- **Component/Agent Presets** — defined in `golem.yaml` under `presets:` within components, agents, or component templates, provide named configuration overrides (env vars, plugins, files, config) that environments can activate
+- **Component/Actor Presets** — defined in `golem.yaml` under `presets:` within components, actors, or component templates, provide named configuration overrides (env vars, plugins, files, config) that environments can activate
 
 ## How They Relate
 
@@ -138,10 +138,10 @@ environments:
     cli:
       format: json                   # Default output format
       autoConfirm: true              # Auto-answer "yes" to prompts
-      redeployAgents: true           # Delete/recreate agents; agent state is lost
+      redeployAgents: true           # Delete/recreate actors; actor state is lost
 ```
 
-`reset: true` is equivalent to `--reset`: it deletes existing agents for the deployed components
+`reset: true` is equivalent to `--reset`: it deletes existing actors for the deployed components
 after deployment, losing their state, and enables incompatibility-replacement fallbacks. The
 environment itself is retained. It takes precedence over `redeployAgents` when both are configured.
 
@@ -224,15 +224,15 @@ resourceDefaults:
       units: requests
 ```
 
-## Component and Agent Presets
+## Component and Actor Presets
 
-Presets are named configuration overrides defined within components, agents, or component templates. They allow the same codebase to run with different settings per environment.
+Presets are named configuration overrides defined within components, actors, or component templates. They allow the same codebase to run with different settings per environment.
 
 ### Defining presets
 
 Load `golem-edit-manifest` when adding or modifying preset sections in `golem.yaml` to ensure correct manifest structure.
 
-Presets can be defined at the **component template**, **component**, or **agent** level:
+Presets can be defined at the **component template**, **component**, or **actor** level:
 
 ```yaml
 componentTemplates:
@@ -277,7 +277,7 @@ agents:
 
 **Component presets** can override: `env`, `wasiConfig`, `plugins`, `files`, `config`, `build`, `componentWasm`, `customCommands`, `clean`.
 
-**Agent presets** can override: `env`, `wasiConfig`, `plugins`, `files`, `config`.
+**Actor presets** can override: `env`, `wasiConfig`, `plugins`, `files`, `config`.
 
 Presets **cannot** override structural fields like `dir` or `templates`.
 
@@ -300,7 +300,7 @@ Presets **cannot** override structural fields like `dir` or `templates`.
    golem deploy --yes -P debug,verbose
    ```
 
-3. **Default preset**: A component, agent, or template with custom presets always applies at least one custom preset. If no preset name selected by the environment or CLI matches that component, agent, or template, it applies its default custom preset. One custom preset can be marked `default: true`. If none is marked, the first custom preset in declaration order is the default, even if it is the only custom preset. This fallback is resolved independently for each component, agent, and template.
+3. **Default preset**: A component, actor, or template with custom presets always applies at least one custom preset. If no preset name selected by the environment or CLI matches that component, actor, or template, it applies its default custom preset. One custom preset can be marked `default: true`. If none is marked, the first custom preset in declaration order is the default, even if it is the only custom preset. This fallback is resolved independently for each component, actor, and template.
 
 Presets named `app-env:<environment-name>` are environment presets, not custom presets. They apply only for the matching environment and do not participate in default selection.
 
@@ -328,7 +328,7 @@ golem deploy --yes
 golem deploy --yes -P debug
 ```
 
-Use the same empty-default pattern under a template's or agent's `presets` to keep its other presets opt-in. It also works for a preset that installs an optional plugin, such as OTLP: put the plugin in the opt-in preset and leave the default preset empty.
+Use the same empty-default pattern under a template's or actor's `presets` to keep its other presets opt-in. It also works for a preset that installs an optional plugin, such as OTLP: put the plugin in the opt-in preset and leave the default preset empty.
 
 > **Naming guideline**: Avoid using the same name for an environment and a preset (e.g. both called `local`). Although they are separate concepts, sharing names makes the manifest harder to read and reason about. Prefer distinct preset names such as `dev`, `debug`, `release`, or `optimized` that describe what the preset *does*, rather than mirroring the environment name.
 
@@ -343,7 +343,7 @@ componentTemplates (including their selected presets)
 ```
 
 Golem resolves the base component, including its template and component presets, before it applies
-agent overrides and agent presets. Preset properties merge with or override the base properties of
+actor overrides and actor presets. Preset properties merge with or override the base properties of
 their layer using the same merge modes (`envMergeMode`, `pluginsMergeMode`, etc.).
 
 ## How the presets differ
@@ -386,9 +386,9 @@ section, which holds the Go function names, with `wasm-tools strip`. This sectio
 metadata, so the behavior does not differ between the presets. Only Wasm trap backtraces of a
 `release` build show function indexes instead of function names.
 
-## Per-Agent Configuration
+## Per-Actor Configuration
 
-Configuration in the manifest is **per agent**. Each agent type can have its own:
+Configuration in the manifest is **per actor**. Each actor type can have its own:
 
 - `env` — environment variables
 - `files` — initial filesystem
@@ -415,7 +415,7 @@ agents:
       retentionDays: 90
 ```
 
-Each agent can also have its own presets, allowing environment-specific overrides per agent type.
+Each actor can also have its own presets, allowing environment-specific overrides per actor type.
 
 ## Common Patterns
 

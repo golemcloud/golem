@@ -17,6 +17,7 @@
 package tool
 
 import (
+	"context"
 	"reflect"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
@@ -42,12 +43,15 @@ func typedValue(w types.TypedSchemaValue) golem.TypedValue {
 
 func witOf(v golem.TypedValue) types.TypedSchemaValue { return link.TypedValueWit(v) }
 
-// currentCaller returns a function that reads the caller of the running
-// invocation on its first call, and a function that ends the call: with true
-// when the call returned a stream, whose producer still reads the caller.
-func currentCaller() (func() golem.Caller, func(bool)) {
-	read, end := link.Caller()
-	return read.(func() golem.Caller), end
+type invocationContext interface {
+	context.Context
+	Caller() golem.Caller
+}
+
+// currentCaller creates the root scope before any command or middleware runs.
+func currentCaller() (invocationContext, func(bool)) {
+	scope, end := link.InvocationContext()
+	return scope.(*golem.InvocationContext), end
 }
 
 // misplacedCaller is the build-time refusal of a live value in a command's arguments.

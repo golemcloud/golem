@@ -1,20 +1,22 @@
 ---
 name: golem-undo-agent-state
-description: "Reverting agent state by undoing operations. Use when reverting invocations, rolling back agent state, or recovering from errors by undoing recorded operations."
+description: "Reverting actor (agent) state by undoing operations. Use when reverting invocations, rolling back actor state, or recovering from errors by undoing recorded operations."
 ---
 
-# Undoing Agent State
+# Undoing Actor State
 
-Both `golem` and `golem-cli` can be used — all commands below work with either binary.
+Use `actor revert` to return one actor to an earlier state. To change its code, update the actor. To change which release new actors use, roll back the deployment.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+**Reverting permanently discards later history.** It cannot undo external writes. Pause new requests, confirm the environment and actor, and use `golem actor oplog` to choose a recovery point before running a command.
 
-## `agent revert` — Undo Operations
+Replace `<AGENT_ID>` with the actor’s ID or its quoted key. The commands work with both `golem` and `golem-cli`.
 
-Reverts an agent by undoing its last recorded operations. Useful for recovering from errors or unwanted state changes.
+## `actor revert` — Undo Operations
+
+Choose exactly one option. Review the target before confirming.
 
 ```shell
-golem agent revert <AGENT_ID> [OPTIONS]
+golem actor revert <AGENT_ID> [OPTIONS]
 ```
 
 ### Flags
@@ -28,12 +30,16 @@ golem agent revert <AGENT_ID> [OPTIONS]
 
 Revert the last invocation:
 ```shell
-golem agent revert <AGENT_ID> --number-of-invocations 1 --yes
+golem actor revert <AGENT_ID> --number-of-invocations 1
 ```
 
-Revert to a specific oplog index (use `agent oplog` to find the index):
+Alternatively, replace `<INDEX>` with the last entry you want to keep.
 ```shell
-golem agent revert <AGENT_ID> --last-oplog-index 42 --yes
+golem actor revert <AGENT_ID> --last-oplog-index <INDEX>
 ```
 
-Reverting is destructive and asks for interactive confirmation; pass `--yes` (`-Y`) when running non-interactively.
+For unattended use, `--yes` skips confirmation. Verify the target and recovery point before authorizing automation.
+
+## Verify the result
+
+Check the actor’s status with `golem actor get <AGENT_ID>` and review the retained history with `golem actor oplog <AGENT_ID>`. Read a known value and reconcile external effects before resuming requests.

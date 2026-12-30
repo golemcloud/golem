@@ -1,0 +1,158 @@
+---
+interface Props {
+  personalHref: string;
+}
+
+const { personalHref } = Astro.props;
+const icons = [
+  "M5 15V10M10 15V4M15 15V7",
+  "M3 6H17V16H3ZM3 9H17M7 4V7M13 4V7",
+  "M3 10L8 15L17 5",
+  "M4 14V5H16V14ZM7 17H13M10 14V17",
+  "M10 3V17M3 10H17M5 5L15 15M15 5L5 15",
+  "M3 16L8 5L12 12L15 8L18 16Z",
+  "M5 5H15M5 10H12M5 15H9",
+  "M3 10H6L8 4L12 16L14 10H17",
+  "M5 15L4 17L4 4H16V14H7Z",
+  "M8 14V6L16 4V12M8 14a2 2 0 1 1 -2 -2H8M16 12a2 2 0 1 1 -2 -2H16",
+  "M10 3L17 10L10 17L3 10Z",
+  "M3 7H17M3 13H17M7 3V17M13 3V17",
+];
+---
+
+<figure class="scale individual">
+  <div class="modes" role="group" aria-label="Compare app usage">
+    <button type="button" aria-pressed="false">One shared app</button>
+    <button type="button" aria-pressed="true">An app per person</button>
+  </div>
+  <svg viewBox="0 0 480 124" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <g class="shared">
+      {icons.map((_, i) => <path class="wire" d={`M240 36V41Q240 56 ${i * 40 + 20} 60V88`} />)}
+      <rect x="212" y="4" width="56" height="36" rx="6" fill="var(--orange)"></rect>
+      <path d="M212 14H268M220 26H234M240 26H251"></path>
+    </g>
+    {
+      icons.map((path, i) => (
+        <g transform={`translate(${i * 40 + 20},0)`}>
+          <g class:list={["personal", { active: [1, 5, 9].includes(i) }]}>
+            <path class="wire" d="M0 40V88" />
+            <rect x="-16" y="6" width="32" height="32" rx="6" />
+            <path
+              transform="translate(-10,12)"
+              d={path}
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </g>
+          <circle cy="97" r="6" />
+          <path d="M-11 119a11 11 0 0 1 22 0Z" />
+        </g>
+      ))
+    }
+  </svg>
+  <figcaption aria-live="polite">
+    <div hidden>
+      <span>One app serves everyone.</span>
+      <p>Give each account its own actor. Different accounts can make changes in parallel.</p>
+    </div>
+    <div>
+      <span>Each app wakes independently.</span>
+      <p>
+        <a class="cloud-link" href={personalHref}>Personal apps</a> can give back their CPU and memory
+        between visits. Their data stays in storage.
+      </p>
+    </div>
+  </figcaption>
+</figure>
+<script>
+  const figure = document.querySelector<HTMLElement>(".scale")!;
+  const buttons = figure.querySelectorAll("button");
+  const captions = figure.querySelectorAll("figcaption > div");
+  buttons.forEach((button, selected) => {
+    button.addEventListener("click", () => {
+      figure.classList.toggle("individual", selected === 1);
+      buttons.forEach((item, index) => {
+        item.setAttribute("aria-pressed", String(index === selected));
+        captions[index].hidden = index !== selected;
+      });
+    });
+  });
+</script>
+<style>
+  .scale {
+    margin-block: 24px 16px;
+  }
+  .modes {
+    display: flex;
+    border-block: 1px solid var(--rule);
+  }
+  .modes button {
+    flex: 1;
+    min-height: 46px;
+    font-size: clamp(13px, 1.1vw, 16px);
+    color: var(--muted);
+  }
+  .modes button:hover {
+    color: var(--ember);
+  }
+  @media (forced-colors: active) {
+    .modes button[aria-pressed="true"] {
+      text-decoration: underline;
+    }
+  }
+  .modes button[aria-pressed="true"] {
+    box-shadow: inset 0 -3px var(--orange);
+    color: var(--ink);
+    font-weight: 500;
+  }
+  svg {
+    display: block;
+    width: 100%;
+    margin: 22px auto 12px;
+    max-width: 520px;
+  }
+  .wire {
+    stroke: #89857a;
+    stroke-width: 1.5;
+  }
+  .personal:not(.active) .wire {
+    stroke-dasharray: 4 4;
+  }
+  .personal.active rect {
+    fill: var(--orange);
+  }
+  .personal:not(.active) {
+    color: var(--muted);
+  }
+  .personal,
+  .individual .shared {
+    opacity: 0;
+  }
+  .individual .personal {
+    opacity: 1;
+  }
+  figcaption p {
+    margin-top: 16px;
+    font-size: 17px;
+    line-height: 1.55;
+  }
+  figcaption span {
+    display: block;
+    text-align: center;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .personal,
+    .shared {
+      transition: opacity 280ms ease;
+    }
+    .personal {
+      transform: translateY(8px);
+      transition-property: opacity, transform;
+    }
+    .individual .personal {
+      transform: translateY(0);
+    }
+  }
+</style>

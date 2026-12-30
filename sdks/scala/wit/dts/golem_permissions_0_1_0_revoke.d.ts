@@ -12,7 +12,7 @@ declare module 'golem:permissions/revoke@0.1.0' {
    * Consumes the owned handle.
    * @throws PermissionError
    */
-  export function revokeCard(c: PermissionCard): number;
+  export function revokeCard(c: PermissionCard): Promise<number>;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type PermissionError = golemPermissions010Types.PermissionError;
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };

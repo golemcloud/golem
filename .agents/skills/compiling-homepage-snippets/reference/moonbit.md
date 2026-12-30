@@ -61,10 +61,7 @@ add. They are hand-formatted with 2-space indentation and are not
 
 ## Prerequisites and versions
 
-- **MoonBit toolchain**: `moon 0.1.20261126 (ccd306a)`, `moonc
-  v1.0.0-rc1+3c0520448 (2026-11-26)`, installed into a private `MOON_HOME` at
-  `.amp/in/langs/moonbit/moonhome` with the standard installer
-  (`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=<dir> bash`).
+- **MoonBit toolchain**: Use the `moonbit-version` pin in `.github/workflows/prepare-golem-release.yaml` as the source of truth. Install that version into a private `MOON_HOME` at `.amp/in/langs/moonbit/moonhome`.
   A recent toolchain is required: the SDK and harness use the `moon.mod` /
   `moon.pkg` DSL (feature flags `rr_moon_mod,rr_moon_pkg`); the older
   `~/.moon` (`moon 0.1.20260427`) fails with "Unexpected key 'readme' found
@@ -400,7 +397,7 @@ module names, package and type names:
 |---|---|---|
 | `research-agent-guest-client/client` (`@research`) | Output of the in-tree `golem_sdk_tools agents` for an agent `ResearchAgent(topic)` with `gather() -> Facts` and `refresh()`, plus the generated `golem_derive` impls for `Facts { summary, sources }` (type id `research.Facts`) | Real Golem RPC through `@rpc.AgentClient` (`get`, `drop`, `gather`, `trigger_*`, `schedule_*`, `get_*_invocation`). The real bridge for a Rust agent comes from `cli/golem-cli/src/bridge_gen/moonbit` with the same signatures. |
 | `slack-agent-guest-client/client` (`@slack`) | Same generator, agent `SlackAgent(channel)` with `post(text)` | Real RPC, as above. |
-| `bash-tool-guest-client/client` (`@bash`) | Hand-written after `bridge_gen/moonbit/tool.rs` and the bash 0.4.0 schema (`cli/golem-cli/src/command_handler/ssh/bash-0.4.0.json`): `BashClient::new()`, `new_for`, `drop`, `run(script, cwd, timeout : UInt, stdin : @async-core.Stream[Byte]?) -> Result[@tool.TypedToolInvocation[BashResult, BashRunError], @tool.ToolError[BashRunError]]` (async `collect()` gives the result, stdout and stderr), `BashResult { exit_code : Byte, cwd }` | `run` aborts at runtime. |
+| `bash-tool-guest-client/client` (`@bash`) | Hand-written after `bridge_gen/moonbit/tool.rs` and the bash 0.4.0 schema (`cli/golem-cli/src/command_handler/ssh/bash-0.4.0.json`): `BashClient::new()`, `new_for`, `drop`, `run(script, cwd, timeout : UInt) -> Result[@tool.TypedToolInvocation[BashResult, BashRunError], @tool.ToolError[BashRunError]]` (async `collect()` gives the result, stdout and stderr), `BashResult { exit_code : Byte, cwd }` | `run` aborts at runtime. |
 | `crm-find-customer-tool-guest-client/client` (`@crm`) | **Stand-in, labelled as such in the file.** Hand-written after `bridge_gen/moonbit/tool.rs` for the MCP import `{ name: crm, prefix: crm }` whose tool `find_customer` has input `{ email: string }` (`additionalProperties: false`, so no extra-properties map parameter) and output schema `{ name: string, plan: string }`: `pub(all) struct CrmFindCustomerClient { client : @tool.ToolClient, inherited }`, `new()`, `drop()`, `crm_find_customer(email) -> Result[@tool.TypedToolInvocation[CrmFindCustomerResult, CrmFindCustomerError], @tool.ToolError[CrmFindCustomerError]]`, `CrmFindCustomerResult { structured : CrmFindCustomerStructured { name, plan }, content }`, `CrmFindCustomerError::McpToolError(String)`. The record type names and the `content` type are placeholders (the snippet names neither); `collect()` and `TypedToolInvocation` are the real SDK types. | `crm_find_customer` aborts at runtime. |
 
 To regenerate the two agent stubs: put `#derive.agent` structs with those

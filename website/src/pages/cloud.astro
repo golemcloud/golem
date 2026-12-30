@@ -69,10 +69,13 @@ import {
                     <b>{step.state}</b>
                   </>
                 </div>
-                <p>{step.copy}</p>
+                <p>
+                  {step.copy} {i === 1 && <a href="#pricing">See pricing ↓</a>}
+                </p>
               </div>
             ))
           }
+          <div class="other-account">Account 43 · Processing</div>
         </div>
       </figure>
     </section>
@@ -318,7 +321,15 @@ import {
     color: var(--paper);
     font-size: 18px;
   }
+  @media (max-width: 400px) {
+    figcaption {
+      padding-inline: 14px;
+      gap: 6px;
+      font-size: 15px;
+    }
+  }
   figcaption span {
+    white-space: nowrap;
     font-size: 12px;
     text-transform: uppercase;
     letter-spacing: 0.07em;
@@ -381,6 +392,18 @@ import {
   .lifecycle p {
     margin-top: 1rem;
     min-height: 4.65em;
+  }
+  .other-account {
+    margin-top: 1rem;
+    border-top: 1px solid var(--rule);
+    padding-top: 1rem;
+    font-size: 14px;
+    color: var(--muted);
+  }
+  .lifecycle p a {
+    white-space: nowrap;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
   .benefits {
     border-top: 1px solid var(--rule);

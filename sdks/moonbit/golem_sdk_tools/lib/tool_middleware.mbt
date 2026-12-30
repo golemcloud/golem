@@ -56,6 +56,7 @@ pub(all) struct ToolMiddlewareInfo {
   aliases : Array[String]
   description : String
   parameter_type : ParamType?
+  skip_on_cache_hit : Bool
   scope : ToolMiddlewareScopeInfo
 }
 
@@ -69,6 +70,7 @@ priv struct MonomorphicMiddlewareDecl {
   presented : String
   expected : String
   parameter_type : ParamType?
+  skip_on_cache_hit : Bool
 }
 
 ///|
@@ -81,10 +83,20 @@ fn middleware_props(
   attr : @attribute.Attribute,
   name : String,
 ) -> Array[@attribute.Prop]? {
-  guard attr.raw.has_prefix("#derive." + name + "(") else {
+  let synonym = match name {
+    "tool_middleware" => "function_middleware"
+    "universal_tool_middleware" => "universal_function_middleware"
+    _ => name
+  }
+  let source_name = if attr.raw.has_prefix("#derive." + synonym + "(") {
+    synonym
+  } else {
+    name
+  }
+  guard attr.raw.has_prefix("#derive." + source_name + "(") else {
     return derive_props(attr, name)
   }
-  let prefix = "#derive." + name
+  let prefix = "#derive." + source_name
   let repaired = rewrite_command_alias_label(attr.raw)
   let reparsed = @attribute.Attribute::new(
     loc=attr.loc,
@@ -129,13 +141,14 @@ fn parse_middleware_metadata(
   annotation : String,
   owner : String,
   monomorphic : Bool,
-) -> (String, String, Array[String], String?, String?, ParamType?) raise ToolMiddlewareParseError {
+) -> (String, String, Array[String], String?, String?, ParamType?, Bool) raise ToolMiddlewareParseError {
   let mut name : String? = None
   let mut version : String? = None
   let aliases : Array[String] = []
   let mut presented : String? = None
   let mut expected : String? = None
   let mut parameter_type : ParamType? = None
+  let mut skip_on_cache_hit : Bool? = None
   for prop in props {
     match prop_string(prop) {
       Some((None, value)) =>
@@ -144,7 +157,8 @@ fn parse_middleware_metadata(
         } else {
           middleware_fail("Duplicate middleware name on " + owner)
         }
-      Some((Some("tool_alias" | "alias"), value)) => aliases.push(value)
+      Some((Some("tool_alias" | "function_alias" | "alias"), value)) =>
+        aliases.push(value)
       Some((Some("version"), value)) =>
         if version is None {
           version = Some(value)
@@ -168,6 +182,12 @@ fn parse_middleware_metadata(
           parameter_type = Some(Simple(value))
         } else {
           middleware_fail("Duplicate middleware parameters type on " + owner)
+        }
+      _ if prop_bool(prop) is Some(("skip_on_cache_hit", value)) =>
+        if skip_on_cache_hit is None {
+          skip_on_cache_hit = Some(value)
+        } else {
+          middleware_fail("Duplicate skip_on_cache_hit on " + owner)
         }
       _ =>
         middleware_fail(
@@ -197,6 +217,7 @@ fn parse_middleware_metadata(
     presented,
     expected,
     parameter_type,
+    skip_on_cache_hit.unwrap_or(false),
   )
 }
 
@@ -786,7 +807,9 @@ fn validate_handler_signature(
     )
   }
   for index in 0..<expected.length() {
-    if actual[index] != expected[index] {
+    if actual[index].0 != expected[index].0 ||
+      canonical_middleware_type(actual[index].1) !=
+      canonical_middleware_type(expected[index].1) {
       middleware_fail(
         "Tool middleware handler '" +
         owner +
@@ -796,7 +819,8 @@ fn validate_handler_signature(
       )
     }
   }
-  if handler_return_type(decl, owner) != expected_handler_return(surface) {
+  if canonical_middleware_type(handler_return_type(decl, owner)) !=
+    canonical_middleware_type(expected_handler_return(surface)) {
     middleware_fail(
       "Tool middleware handler '" +
       owner +
@@ -910,14 +934,15 @@ fn validate_universal_handler(
   if parameter_type is Some(parameter_type) {
     expected.insert(0, ("parameters", parameter_type))
   }
-  if params != expected {
+  if params.map(pair => (pair.0, canonical_middleware_type(pair.1))) !=
+    expected.map(pair => (pair.0, canonical_middleware_type(pair.1))) {
     middleware_fail(
       owner +
       " handler must accept exactly '(invocation : @toolMiddleware.RawToolInvocation, underlying : @toolMiddleware.UnderlyingTool)'",
     )
   }
-  if handler_return_type(decl, decl.name.name) !=
-    expected_universal_return_type() {
+  if canonical_middleware_type(handler_return_type(decl, decl.name.name)) !=
+    canonical_middleware_type(expected_universal_return_type()) {
     middleware_fail(
       owner +
       " handler must return 'Result[@toolMiddleware.RawInvocationResult, @toolMiddleware.ToolInvokeError[@toolMiddleware.RawTypedSchemaValue]]'",
@@ -986,6 +1011,7 @@ fn reject_qualified_tool_subtrees_for_middleware(
 }
 
 ///|
+#alias(parse_function_middlewares)
 pub fn parse_tool_middlewares(
   files : Array[(String, String)],
 ) -> Array[ToolMiddlewareInfo] raise ToolMiddlewareParseError {
@@ -1031,7 +1057,15 @@ pub fn parse_tool_middlewares(
                     "' must be empty",
                   )
               }
-              let (name, version, aliases, presented, expected, parameter_type) = parse_middleware_metadata(
+              let (
+                name,
+                version,
+                aliases,
+                presented,
+                expected,
+                parameter_type,
+                skip_on_cache_hit,
+              ) = parse_middleware_metadata(
                 middleware_props(attr, "tool_middleware").unwrap(),
                 "tool_middleware",
                 "middleware " + decl.tycon,
@@ -1054,6 +1088,7 @@ pub fn parse_tool_middlewares(
                 presented,
                 expected: expected.unwrap_or(presented),
                 parameter_type,
+                skip_on_cache_hit,
               })
             }
             _ => ()
@@ -1083,7 +1118,15 @@ pub fn parse_tool_middlewares(
                   "#derive.universal_tool_middleware must annotate an async free function",
                 )
               }
-              let (name, version, aliases, presented, expected, parameter_type) = parse_middleware_metadata(
+              let (
+                name,
+                version,
+                aliases,
+                presented,
+                expected,
+                parameter_type,
+                skip_on_cache_hit,
+              ) = parse_middleware_metadata(
                 middleware_props(attr, "universal_tool_middleware").unwrap(),
                 "universal_tool_middleware",
                 "function " + fun_decl.name.name,
@@ -1099,6 +1142,7 @@ pub fn parse_tool_middlewares(
                 aliases,
                 description: tool_doc(fun_decl.doc),
                 parameter_type,
+                skip_on_cache_hit,
                 scope: Universal({ handler_name: fun_decl.name.name, }),
               })
             }
@@ -1131,6 +1175,7 @@ pub fn parse_tool_middlewares(
       aliases: middleware.aliases,
       description: middleware.description,
       parameter_type: middleware.parameter_type,
+      skip_on_cache_hit: middleware.skip_on_cache_hit,
       scope: Monomorphic({ presented, expected, handlers, underlying_methods, }),
     })
   }

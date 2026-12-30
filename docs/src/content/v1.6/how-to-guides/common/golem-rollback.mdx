@@ -1,30 +1,40 @@
 # Rolling Back a Deployment
 
-Both `golem` and `golem-cli` can be used — all commands below work with either binary.
-
 ## Overview
 
-Every `golem deploy` creates a new **deployment revision** — an immutable snapshot of the environment's components and HTTP API deployments. Rollback lets you revert the environment to a previous revision, restoring the exact component versions and API configuration that were active at that point.
+Restore a previous deployment when you want new actors to use earlier code. Golem reactivates the saved components and HTTP API configuration for the whole environment without rebuilding or uploading code.
 
-Rollback does **not** rebuild or re-upload components — it re-activates a previously deployed revision on the server side.
+**Existing actors keep their code and data by default.** An actor created during a faulty release still runs that code. Check those actors separately before deciding whether to [update them](/v1.6/develop/updating). A rollback cannot undo external effects such as a payment.
 
 ## Rollback by Revision
 
-```shell
-golem deploy --revision <REVISION_NUMBER> --yes
-```
+Choose a deployment revision from the target environment’s history. This number identifies the deployment as a whole. Each component has its own revision number. Run the first command, check the environment and diff, then run the second command to apply the change.
 
-Reverts the environment to the exact state captured at the given deployment revision number. The revision must exist in the environment's deployment history.
+```shell
+golem deploy --revision <REVISION_NUMBER> --plan
+golem deploy --revision <REVISION_NUMBER>
+```
 
 If the specified revision is not found, the CLI prints an error and lists all available deployments with their revision numbers and versions.
 
 ## Rollback by Version
 
 ```shell
-golem deploy --version <VERSION_STRING> --yes
+golem deploy --version <VERSION_STRING>
 ```
 
 Looks up the deployment whose version label matches `<VERSION_STRING>` and rolls back to that revision. If multiple deployments share the same version string, the CLI reports an error and asks you to use `--revision` instead.
+
+## Verify a rollback
+
+In a test environment, select a component that changed between the two deployments. Before rolling back, record an existing actor’s revision and a known value. After restoring the deployment, create a fresh actor of the same type with an unused ID.
+
+| Check | Expected result for a rollback without post-deploy actions |
+| --- | --- |
+| `golem actor get <NEW_ACTOR_ID>` | The new actor uses the component revision in the restored deployment. |
+| `golem actor get <EXISTING_ACTOR_ID>` | The existing actor still runs its original component revision. |
+| Read the known value from the existing actor | The rollback preserved its data. |
+| Call an HTTP route that changed | The route follows the restored API configuration. |
 
 ## How Rollback Works
 
@@ -47,31 +57,19 @@ Rollback supports the same post-deploy flags as a normal deploy:
 
 `--reset` does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The rollback still restores the target deployment's component versions and API configuration. Actors are created again on invocation rather than recreated by the command.
 
-### Examples
-
-Roll back and update all running actors automatically:
-
-```shell
-golem deploy --revision 3 --update-actors auto --yes
-```
-
-Roll back by version and redeploy actors:
-
-```shell
-golem deploy --version "v1.2.0" --redeploy-actors --yes
-```
+[Test updates](/v1.6/develop/updating) separately before moving existing actors. Both `--redeploy-actors` and `--reset` discard actor state.
 
 ## Planning a Rollback (Dry Run)
 
 ```shell
-golem deploy --yes --revision 3 --plan
+golem deploy --revision 3 --plan
 ```
 
-Shows the diff of what would change without applying anything. Useful for inspecting the impact before committing.
+This shows the changes for deployment revision 3 without applying them.
 
 ## Listing Available Revisions
 
-If you do not know which revision to target, deploy with a non-existent revision number — the CLI will print all available deployments. Alternatively, use the environment API or the Golem dashboard to browse deployment history.
+Consult the environment’s deployment history or the recorded output of the earlier deployment. Use the deployment revision, which can differ from an individual component’s revision.
 
 ## Constraints
 

@@ -20,6 +20,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
         Self::start_if_needed_internal(this, 0, None).await
     }
+    /// Starts an unloaded agent only when its status leaves work that only a start runs
+    /// (`AgentStatusRecord::needs_start`). The rule is checked under the instance lock with the
+    /// status that the start reads, so an interrupt that committed before it keeps the agent
+    /// interrupted. A start that someone already waits for goes ahead. Gives `None` when the rule
+    /// declines the start.
+    pub async fn start_for_pending_work(
+        this: Arc<Worker<Ctx>>,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        Self::start_with(this, 0, None, None, true).await
+    }
     pub(in crate::worker) async fn start_if_needed_internal(
         this: Arc<Worker<Ctx>>,
         oom_retry_count: u32,
@@ -45,6 +55,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         oom_retry_count: u32,
         existing_start_attempt: Option<Uuid>,
         requester: Option<Caller>,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        Self::start_with(
+            this,
+            oom_retry_count,
+            existing_start_attempt,
+            requester,
+            false,
+        )
+        .await
+    }
+    async fn start_with(
+        this: Arc<Worker<Ctx>>,
+        oom_retry_count: u32,
+        existing_start_attempt: Option<Uuid>,
+        requester: Option<Caller>,
+        only_for_pending_work: bool,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
         let resumed_at = Timestamp::now_utc();
         let mut instance_guard = this.lock_non_stopping_worker().await;
@@ -78,6 +104,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             LifecycleTransition::Unloaded(unloaded) => {
                 let start_attempt =
                     existing_start_attempt.or_else(|| this.startup_attempt.pending());
+                if only_for_pending_work
+                    && start_attempt.is_none()
+                    && !this
+                        .state_actor
+                        .status()
+                        .await
+                        .needs_start(Timestamp::now_utc())
+                {
+                    return Ok(None);
+                }
                 if start_attempt.is_none() {
                     this.clear_unavailable_periodic();
                 }

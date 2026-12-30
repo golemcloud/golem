@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use futures::future::BoxFuture;
 use golem_common::base_model::caller::Pair;
-use golem_common::base_model::card::v2::{Card, CardId};
+use golem_common::base_model::card::v2::{Card, CardId, EntityRef};
 use golem_common::error_forwarding;
 use golem_common::model::Timestamp;
 use golem_service_base::db::postgres::PostgresPool;
@@ -142,9 +142,10 @@ pub trait CardStoreRepo: Send + Sync {
     /// The stored cards in the holder's wallet, revoked cards included.
     async fn wallet(&self, holder: &Pair) -> RepoResult<Vec<StoredCardRecord>>;
 
-    /// Writes the tombstone of a stored card, an initial card or a narrowing, and returns
-    /// whether the card was live before. A new tombstone records `CardTombstoned` in the same
-    /// transaction. A creation card's tombstone lives with its entity.
+    /// Writes the tombstone of a stored card, an initial card, a narrowing or the creation card
+    /// of an invocation, and returns whether the card was live before. A new tombstone records
+    /// `CardTombstoned` in the same transaction. The creation card of any other entity keeps its
+    /// tombstone with its entity.
     async fn revoke(
         &self,
         card_id: &CardId,
@@ -542,6 +543,10 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             CardId::Stored(_) => None,
             CardId::Initial { .. } => Some("initial_card_revocations"),
             CardId::Narrowing { .. } => Some("narrowing_revocations"),
+            CardId::Creation {
+                entity: EntityRef::Invocation(_),
+                ..
+            } => Some("invocation_creation_revocations"),
             CardId::Creation { .. } | CardId::Lent { .. } => {
                 return Err(CardStoreRepoError::NoTombstoneHere(card_id.clone()));
             }
@@ -572,11 +577,16 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
         let mut stored = Vec::new();
         let mut initial = Vec::new();
         let mut narrowings = Vec::new();
+        let mut invocation_creations = Vec::new();
         for card_id in card_ids {
             match card_id {
                 CardId::Stored(id) => stored.push(*id),
                 CardId::Initial { .. } => initial.push(card_id.to_string()),
                 CardId::Narrowing { .. } => narrowings.push(card_id.to_string()),
+                CardId::Creation {
+                    entity: EntityRef::Invocation(_),
+                    ..
+                } => invocation_creations.push(card_id.to_string()),
                 CardId::Creation { .. } | CardId::Lent { .. } => {}
             }
         }
@@ -592,6 +602,10 @@ impl CardStoreRepo for DbCardStoreRepo<PostgresPool> {
             .into_iter()
             .chain(
                 self.revoked_texts("narrowing_revocations", &narrowings)
+                    .await?,
+            )
+            .chain(
+                self.revoked_texts("invocation_creation_revocations", &invocation_creations)
                     .await?,
             )
         {

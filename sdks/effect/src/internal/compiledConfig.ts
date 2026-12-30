@@ -72,7 +72,7 @@ export function compiledConfigRuntime<RD, RE>(
                   borrow,
                   get: Effect.gen(function* () {
                     const raw = yield* borrowRaw
-                    const revealed = yield* Effect.try({
+                    const revealed = yield* Effect.tryPromise({
                       try: () => secrets!.reveal(raw, leaf.codec.schemaGraph),
                       catch: (cause) => new ConfigError(leaf.path, { _tag: "HostTrap", cause }),
                     })

@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-go
-description: "Using MySQL from a Go Golem agent via the golem/rdbms/mysql wrapper. Use when the user asks to connect to MySQL, run SQL, scan rows, or execute a MySQL transaction in a Go Golem project."
+description: "Using MySQL from a Go Golem actor (agent) via the golem/rdbms/mysql wrapper. Use when the user asks to connect to MySQL, run SQL, scan rows, or execute a MySQL transaction in a Go Golem project."
 ---
 
-# Using MySQL from a Go Agent
+# Using MySQL from a Go Actor
 
 ## Overview
 
@@ -13,7 +13,7 @@ There is **no** native driver and **no** raw socket — all traffic goes through
 
 ## Steps
 
-1. **Import** `.../golem/rdbms/mysql` in your agent's `impl` package.
+1. **Import** `.../golem/rdbms/mysql` in your actor's `impl` package.
 2. **Open** a connection with `mysql.Open(addr)` and `defer db.Close()`.
 3. **Exec / Query** with `?` placeholders; pass plain Go values or typed constructors.
 4. **Scan** rows with `row.Scan(&dst…)` or the typed getters.
@@ -24,7 +24,7 @@ Prefer a config value or env var for the connection string over hardcoding it (s
 ## Definition (`agents/notes/notes.go`)
 
 ```go
-// Package notes is the DEFINITION of the notes agent.
+// Package notes is the DEFINITION of the notes actor.
 package notes
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -49,7 +49,7 @@ var (
 ## Implementation (`agents/notes/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the notes agent.
+// Package impl is the IMPLEMENTATION of the notes actor.
 package impl
 
 import (
@@ -168,8 +168,8 @@ if err != nil {
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Create the agent that owns this MySQL client |
+| `golem-add-agent-go` | Create the actor that owns this MySQL client |
 | `golem-add-postgres-go` | Use PostgreSQL instead of (or alongside) MySQL |
 | `golem-add-config-go` | Read the connection string from typed config |
-| `golem-add-transactions-go` | Coordinate a saga across agents (distinct from a single DB transaction) |
+| `golem-add-transactions-go` | Coordinate a saga across actors (distinct from a single DB transaction) |
 | `golem-mark-read-only-go` | Understand why DB calls trap in read-only methods |

@@ -1,6 +1,6 @@
 ---
 name: golem-deploy
-description: "Deploying a Golem application. Use when asked to deploy agents to a Golem server, update running agents, or troubleshoot deployment issues."
+description: "Deploying a Golem application. Use when asked to deploy actors (agents) to a Golem server, update running actors, or troubleshoot deployment issues."
 ---
 
 # Deploying a Golem Application with `golem deploy`
@@ -20,9 +20,9 @@ Run this from the application root directory (where the root `golem.yaml` is loc
 1. **Builds** — automatically builds all components if needed, with proper up-to-date checks (same as `golem build`).
 2. **Stages** — compares local component artifacts with what is currently deployed on the server.
 3. **Uploads** — pushes new or changed component versions to the server.
-4. **Deploys** — activates the uploaded components so agents can be created and invoked.
+4. **Deploys** — activates the uploaded components so actors can be created and invoked.
 
-Existing running agents are **not affected** by default — they continue running with their previous component version. Use `--update-agents` or `--redeploy-agents` to change this behavior.
+Existing running actors are **not affected** by default — they continue running with their previous component version. Use `--update-actors` or `--redeploy-actors` to change this behavior.
 
 ## Available Options
 
@@ -33,9 +33,9 @@ Existing running agents are **not affected** by default — they continue runnin
 | `--version <VERSION>` | Roll the environment back to the deployment with this version label (see `golem-rollback`) |
 | `--revision <REVISION>` | Roll the environment back to the deployment with this revision (see `golem-rollback`) |
 | `--force-build` | Skip modification-time based up-to-date checks |
-| `-u, --update-agents <MODE>` | Update existing agents: `automatic` or `manual` |
-| `--redeploy-agents` | Delete and recreate existing agents |
-| `-r, --reset` | Deploy, then delete existing agents of the deployed components; their state is lost, and the environment is retained |
+| `-u, --update-actors <MODE>` | Update existing actors: `automatic` or `manual` |
+| `--redeploy-actors` | Delete and recreate existing actors |
+| `-r, --reset` | Deploy, then delete existing actors of the deployed components; their state is lost, and the environment is retained |
 | `-P, --preset <PRESET>` | Select custom component presets |
 | `-Y, --yes` | Non-interactive mode — **always use this flag** |
 
@@ -56,7 +56,7 @@ Existing running agents are **not affected** by default — they continue runnin
 golem deploy --yes
 ```
 
-Builds, uploads, and activates all components. Agents are created on first invocation.
+Builds, uploads, and activates all components. Actors are created on first invocation.
 
 ### Iterative development (recommended)
 
@@ -64,17 +64,17 @@ Builds, uploads, and activates all components. Agents are created on first invoc
 golem deploy --yes --reset
 ```
 
-Deploys, then deletes existing agents of the deployed components, even if the deployment is already up to date. Their state is lost. Agents are created again on invocation rather than recreated by the command. Use this when iterating on code changes — without it, existing agent instances keep running with the old component version.
+Deploys, then deletes existing actors of the deployed components, even if the deployment is already up to date. Their state is lost. Actors are created again on invocation rather than recreated by the command. Use this when iterating on code changes — without it, existing actor instances keep running with the old component version.
 
-`--reset` retains the environment. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible agent secrets; it does not create a new environment.
+`--reset` retains the environment. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible actor secrets; it does not create a new environment.
 
-### Update running agents in-place
+### Update running actors in-place
 
 ```shell
-golem deploy --yes --update-agents automatic
+golem deploy --yes --update-actors automatic
 ```
 
-Updates existing agents to the new component version automatically. Suspended agents are woken up, and the command waits until the updates complete.
+Updates existing actors to the new component version automatically. Suspended actors are woken up, and the command waits until the updates complete.
 
 ### Preview changes without applying
 

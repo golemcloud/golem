@@ -12,9 +12,9 @@ Both `golem` and `golem-cli` can emit machine-readable structured output. Use th
 Use the global `--format` flag before the command:
 
 ```shell
-golem --format json agent list
+golem --format json actor list
 golem --format yaml component list
-golem --format toon agent stream <AGENT_ID>
+golem --format toon actor stream <AGENT_ID>
 ```
 
 For automation, prefer `--format json` unless you specifically need YAML or TOON.
@@ -87,16 +87,16 @@ golem output-schema
 
 Most structured commands emit exactly one document to stdout.
 
-Some commands emit a finite set of structured documents during one command run. Different `$type`s may appear conditionally, and not every possible document appears every time. For example, `golem deploy` may emit `deploy.diff`, `deploy.plan`, `deploy.environment-setup-plan`, `deploy.environment-tool-grants`, and/or `deploy.deployment`, followed by a final `deploy` success document. Another example: `golem agent oplog --obfuscate` emits one `agent.oplog-export-header` first, one `agent.oplog-export-entry` per oplog entry in index order, and one `agent.oplog-export-coverage` last; a sequence without the coverage document is from a failed export. The schemas mark these types `multi-document`.
+Some commands emit a finite set of structured documents during one command run. Different `$type`s may appear conditionally, and not every possible document appears every time. For example, `golem deploy` may emit `deploy.diff`, `deploy.plan`, `deploy.environment-setup-plan`, `deploy.environment-tool-grants`, and/or `deploy.deployment`, followed by a final `deploy` success document. Another example: `golem actor oplog --obfuscate` emits one `agent.oplog-export-header` first, one `agent.oplog-export-entry` per oplog entry in index order, and one `agent.oplog-export-coverage` last; a sequence without the coverage document is from a failed export. The schemas mark these types `multi-document`.
 
 Some commands emit a stream of documents:
 
 | Command | `$type` | Shape |
 |---------|---------|-------|
-| `agent stream` | `agent.stream` | One document per stream event |
-| `agent oplog` | `agent.oplog` | One document per oplog entry, without `--obfuscate` |
+| `actor stream` | `agent.stream` | One document per stream event |
+| `actor oplog` | `agent.oplog` | One document per oplog entry, without `--obfuscate` |
 
-`agent oplog --page` reads one page instead and emits one `agent.oplog-page` document. Its `entries` are the `agent.oplog` documents of the page, and its `cursor`, when present, is passed back as `--cursor` to read the next page. A page can be empty and still have a cursor.
+`actor oplog --page` reads one page instead and emits one `agent.oplog-page` document. Its `entries` are the `agent.oplog` documents of the page, and its `cursor`, when present, is passed back as `--cursor` to read the next page. A page can be empty and still have a cursor.
 
 For compact `--format json`, each streamed document is emitted as one JSON line. Parse stdout line by line. For `pretty-json`, YAML, and TOON, parse stdout as a sequence or framed stream, not as one JSON object or array.
 
@@ -124,7 +124,7 @@ Parse stdout by splitting on exact `@toon` and `@end` marker lines.
 
 ## Text-Only Interactive Output
 
-Some interactive terminal modes are text-only. For example, `agent list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
+Some interactive terminal modes are text-only. For example, `actor list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
 
 ## Practical Parsing Guidance
 

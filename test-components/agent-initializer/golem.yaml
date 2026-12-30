@@ -11,7 +11,7 @@ includes:
 - ../golem-test-components-common.yaml
 
 # The component's core initializer depends on INITIALIZER_VARIANT at compile time. The base build
-# gives it_agent_initializer_release.wasm; the key-value variant is a later revision of it.
+# gives it_agent_initializer_release.wasm; the config variant is a later revision of it.
 componentTemplates:
   initializer-variants:
     templates: rust, rust-test-component
@@ -20,7 +20,7 @@ componentTemplates:
         customCommands:
           copy:
           - command: cp "{{ cargoTarget }}/wasm32-wasip2/release/it_agent_initializer.wasm" ../it_agent_initializer_release.wasm
-          - command: sh -c 'for variant in key-value; do INITIALIZER_VARIANT=$variant cargo build --target wasm32-wasip2 --release && cp "{{ cargoTarget }}/wasm32-wasip2/release/it_agent_initializer.wasm" "../it_agent_initializer_${variant}_release.wasm" || exit 1; done && cargo build --target wasm32-wasip2 --release'
+          - command: sh -c 'for variant in config; do INITIALIZER_VARIANT=$variant cargo build --target wasm32-wasip2 --release && cp "{{ cargoTarget }}/wasm32-wasip2/release/it_agent_initializer.wasm" "../it_agent_initializer_${variant}_release.wasm" || exit 1; done && cargo build --target wasm32-wasip2 --release'
 
 components:
   it:agent-initializer:

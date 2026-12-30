@@ -52,19 +52,19 @@ trait MatrixResourceTool {
 @toolDefinition(name = "secret", version = "1.0.0")
 trait MatrixSecretTool {
   @command(name = "exchange")
-  def secretExchange(secret: GuestSecretHandle, context: InvocationContext): SecretExchange
+  def secretExchange(secret: GuestSecretHandle, context: InvocationContext): Future[SecretExchange]
 }
 
 @toolDefinition(name = "quota", version = "1.0.0")
 trait MatrixQuotaTool {
   @command(name = "exchange")
-  def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): QuotaExchange
+  def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): Future[QuotaExchange]
 }
 
 @toolDefinition(name = "permissions", version = "1.0.0")
 trait MatrixPermissionsTool {
   @command(name = "exchange")
-  def permissionExchange(card: GuestPermissionCardHandle, context: InvocationContext): PermissionExchange
+  def permissionExchange(card: GuestPermissionCardHandle, context: InvocationContext): Future[PermissionExchange]
 }
 
 @toolDefinition(name = "typed", version = "1.0.0")
@@ -86,34 +86,51 @@ final class MatrixResourceToolImpl extends MatrixResourceTool {
 }
 
 final class MatrixSecretToolImpl extends MatrixSecretTool {
-  override def secretExchange(secret: GuestSecretHandle, context: InvocationContext): SecretExchange = {
-    val (provider, principalEvidence, ownerAgentId) = matrixResourceEvidence(context)
-    SecretExchange(
-      provider = provider,
-      principal = principalEvidence,
-      ownerAgentId = ownerAgentId,
-      revealed = SecretApi.reveal[String](secret) == "matrix-secret-value",
-      secret = secret
-    )
+  private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
+
+  override def secretExchange(secret: GuestSecretHandle, context: InvocationContext): Future[SecretExchange] = {
+    matrixResourceEvidence(context).flatMap { case (provider, principalEvidence, ownerAgentId) =>
+      SecretApi.reveal[String](secret).map { value =>
+        SecretExchange(
+          provider = provider,
+          principal = principalEvidence,
+          ownerAgentId = ownerAgentId,
+          revealed = value == "matrix-secret-value",
+          secret = secret
+        )
+      }
+    }
   }
 }
 
 final class MatrixQuotaToolImpl extends MatrixQuotaTool {
-  override def quotaExchange(token: NamedQuotaToken["matrix-capacity"], context: InvocationContext): QuotaExchange = {
-    val (provider, principalEvidence, ownerAgentId) = matrixResourceEvidence(context)
-    val reserved = token.reserve(BigInt(1)) match {
-      case Right(reservation) => reservation.commit(BigInt(1)); true
-      case Left(_)            => false
+  private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
+
+  override def quotaExchange(
+    token: NamedQuotaToken["matrix-capacity"],
+    context: InvocationContext
+  ): Future[QuotaExchange] = {
+    matrixResourceEvidence(context).flatMap { case (provider, principalEvidence, ownerAgentId) =>
+      token.reserve(BigInt(1)).flatMap {
+        case Right(reservation) => reservation.commit(BigInt(1)).map(_ => true)
+        case Left(_)            => Future.successful(false)
+      }.map { reserved =>
+        QuotaExchange(provider, principalEvidence, ownerAgentId, reserved, token)
+      }
     }
-    QuotaExchange(provider, principalEvidence, ownerAgentId, reserved, token)
   }
 }
 
 final class MatrixPermissionsToolImpl extends MatrixPermissionsTool {
-  override def permissionExchange(card: GuestPermissionCardHandle, context: InvocationContext): PermissionExchange = {
-    val (provider, principalEvidence, ownerAgentId) = matrixResourceEvidence(context)
-    PermissionExchange(provider, principalEvidence, ownerAgentId, card)
-  }
+  private implicit val ec: ExecutionContext = golem.concurrent.Implicits.global
+
+  override def permissionExchange(
+    card: GuestPermissionCardHandle,
+    context: InvocationContext
+  ): Future[PermissionExchange] =
+    matrixResourceEvidence(context).map { case (provider, principalEvidence, ownerAgentId) =>
+      PermissionExchange(provider, principalEvidence, ownerAgentId, card)
+    }
 }
 
 final class MatrixTypedToolImpl extends MatrixTypedTool {
@@ -123,14 +140,21 @@ final class MatrixTypedToolImpl extends MatrixTypedTool {
     input.map(value => UInt(value.value * 3L + 1L))
 }
 
-private def matrixResourceEvidence(context: InvocationContext): (String, String, String) =
-  (
-    "scala",
-    s"${context.caller.original.toString}|${context.caller.immediate.toString}",
-    HostApi.getSelfMetadata().agentId.toString
-  )
+private def matrixResourceEvidence(context: InvocationContext)(implicit
+  ec: ExecutionContext
+): Future[(String, String, String)] =
+  HostApi.getSelfMetadata().map { self =>
+    (
+      "scala",
+      s"${context.caller.original.toString}|${context.caller.immediate.toString}",
+      self.agentId.toString
+    )
+  }
 
-/** The evidence of a caller whose original caller is the user with the acceptance subject. */
+/**
+ * The evidence of a caller whose original caller is the user with the
+ * acceptance subject.
+ */
 private def isAcceptanceCaller(text: String): Boolean = {
   val original = text.takeWhile(_ != '|')
   original.startsWith("user (") && original.endsWith(",\"matrix-resource-acceptance\")")
@@ -207,10 +231,10 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
   override def matrix_secret_observation(): Future[MatrixResourceObservation] = {
     val configuredSecret = config.value.secret.handle()
     MatrixResourceToolClient().secret().secretExchange(configuredSecret).flatMap {
-      case Left(error) => Future.failed(new IllegalStateException(s"first matrix secret exchange failed: $error"))
+      case Left(error)  => Future.failed(new IllegalStateException(s"first matrix secret exchange failed: $error"))
       case Right(first) =>
         MatrixResourceToolClient().secret().secretExchange(first.secret).map {
-          case Left(error) => throw new IllegalStateException(s"second matrix secret exchange failed: $error")
+          case Left(error)   => throw new IllegalStateException(s"second matrix secret exchange failed: $error")
           case Right(second) =>
             emptyObservation.copy(
               secretFirstProvider = first.provider,
@@ -226,28 +250,29 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
 
   override def matrix_quota_observation(): Future[MatrixResourceObservation] = {
     val original = QuotaToken.named["matrix-capacity"](BigInt(2))
-    MatrixResourceToolClient().quota().quotaExchange(original).map {
-      case Left(error) => throw new IllegalStateException(s"matrix quota exchange failed: $error")
+    MatrixResourceToolClient().quota().quotaExchange(original).flatMap {
+      case Left(error)     => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
       case Right(exchange) =>
         val originalConsumed = !original.isPresent
-        val returnedUsable = exchange.token.reserve(BigInt(0)) match {
-          case Right(reservation) => reservation.commit(BigInt(0)); true
-          case Left(_)            => false
+        exchange.token.reserve(BigInt(0)).flatMap {
+          case Right(reservation) => reservation.commit(BigInt(0)).map(_ => true)
+          case Left(_)            => Future.successful(false)
+        }.map { returnedUsable =>
+          emptyObservation.copy(
+            quotaProvider = exchange.provider,
+            quotaReserved = exchange.reserved,
+            quotaReturnedUsable = returnedUsable,
+            quotaOriginalConsumed = originalConsumed,
+            quotaPrincipal = exchange.principal,
+            quotaOwnerAgentId = exchange.ownerAgentId
+          )
         }
-        emptyObservation.copy(
-          quotaProvider = exchange.provider,
-          quotaReserved = exchange.reserved,
-          quotaReturnedUsable = returnedUsable,
-          quotaOriginalConsumed = originalConsumed,
-          quotaPrincipal = exchange.principal,
-          quotaOwnerAgentId = exchange.ownerAgentId
-        )
     }
   }
 
   override def matrix_permission_observation(): Future[MatrixResourceObservation] =
     MatrixPermissionIssuerClient().issue().flatMap {
-      case Left(error) => Future.failed(new IllegalStateException(s"matrix permission issue failed: $error"))
+      case Left(error)                            => Future.failed(new IllegalStateException(s"matrix permission issue failed: $error"))
       case Right(issue) if issue.issuer != "rust" =>
         Future.failed(new IllegalStateException(s"matrix permission issuer was ${issue.issuer}, expected rust"))
       case Right(issue) if !isAcceptanceCaller(issue.principal) =>
@@ -256,16 +281,11 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
             s"matrix permission issuer principal was ${issue.principal}, expected a user caller with subject matrix-resource-acceptance"
           )
         )
-      case Right(issue) if issue.ownerAgentId != HostApi.getSelfMetadata().agentId.toString =>
-        Future.failed(
-          new IllegalStateException(
-            s"matrix permission issuer owner was ${issue.ownerAgentId}, expected the calling agent"
-          )
-        )
       case Right(issue) =>
+        requireCallingOwner(issue.ownerAgentId).flatMap { _ =>
         val original = issue.card
         MatrixResourceToolClient().permissions().permissionExchange(original).map {
-          case Left(error) => throw new IllegalStateException(s"matrix permission exchange failed: $error")
+          case Left(error)     => throw new IllegalStateException(s"matrix permission exchange failed: $error")
           case Right(exchange) =>
             val originalConsumed = !original.isPresent
             emptyObservation.copy(
@@ -277,6 +297,7 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
               permissionOwnerAgentId = exchange.ownerAgentId
             )
         }
+        }
     }
 
   override def matrix_typed_stream_observation(): Future[MatrixResourceObservation] =
@@ -286,80 +307,93 @@ final class ScalaResourceToolStreamingCallerImpl(name: String, config: Config[Ma
     val configuredSecret = config.value.secret.handle()
 
     MatrixResourceToolClient().secret().secretExchange(configuredSecret).flatMap {
-      case Left(error) => Future.failed(new IllegalStateException(s"first matrix secret exchange failed: $error"))
+      case Left(error)        => Future.failed(new IllegalStateException(s"first matrix secret exchange failed: $error"))
       case Right(firstSecret) =>
         MatrixResourceToolClient().secret().secretExchange(firstSecret.secret).flatMap {
-          case Left(error) => Future.failed(new IllegalStateException(s"second matrix secret exchange failed: $error"))
+          case Left(error)         => Future.failed(new IllegalStateException(s"second matrix secret exchange failed: $error"))
           case Right(secondSecret) =>
             val quota = QuotaToken.named["matrix-capacity"](BigInt(2))
             MatrixResourceToolClient().quota().quotaExchange(quota).flatMap {
-              case Left(error) => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
+              case Left(error)          => Future.failed(new IllegalStateException(s"matrix quota exchange failed: $error"))
               case Right(quotaExchange) =>
                 val quotaOriginalConsumed = !quota.isPresent
-                val quotaReturnedUsable = quotaExchange.token.reserve(BigInt(0)) match {
-                  case Right(reservation) => reservation.commit(BigInt(0)); true
-                  case Left(_)            => false
-                }
-                MatrixPermissionIssuerClient().issue().flatMap {
-                  case Left(error) => Future.failed(new IllegalStateException(s"matrix permission issue failed: $error"))
-                  case Right(issue) if issue.issuer != "rust" =>
-                    Future.failed(new IllegalStateException(s"matrix permission issuer was ${issue.issuer}, expected rust"))
-                  case Right(issue) if !isAcceptanceCaller(issue.principal) =>
-                    Future.failed(
-                      new IllegalStateException(
-                        s"matrix permission issuer principal was ${issue.principal}, expected a user caller with subject matrix-resource-acceptance"
-                      )
-                    )
-                  case Right(issue) if issue.ownerAgentId != HostApi.getSelfMetadata().agentId.toString =>
-                    Future.failed(
-                      new IllegalStateException(
-                        s"matrix permission issuer owner was ${issue.ownerAgentId}, expected the calling agent"
-                      )
-                    )
-                  case Right(issue) =>
-                    val originalCard = issue.card
-                    MatrixResourceToolClient().permissions().permissionExchange(originalCard).flatMap {
+                quotaExchange.token
+                  .reserve(BigInt(0))
+                  .flatMap {
+                    case Right(reservation) => reservation.commit(BigInt(0)).map(_ => true)
+                    case Left(_)            => Future.successful(false)
+                  }
+                  .flatMap { quotaReturnedUsable =>
+                    MatrixPermissionIssuerClient().issue().flatMap {
                       case Left(error) =>
-                        Future.failed(new IllegalStateException(s"matrix permission exchange failed: $error"))
-                      case Right(permissionExchange) =>
-                        val permissionOriginalConsumed = !originalCard.isPresent
-                        val permissionSameIdentity =
-                          permissionOriginalConsumed && permissionExchange.card.isPresent
-                        typedValues().map { values =>
-                          MatrixResourceObservation(
-                            secretFirstProvider = firstSecret.provider,
-                            secretSecondProvider = secondSecret.provider,
-                            secretFirstRevealed = firstSecret.revealed,
-                            secretSecondRevealed = secondSecret.revealed,
-                            secretPrincipal = secondSecret.principal,
-                            secretOwnerAgentId = secondSecret.ownerAgentId,
-                            quotaProvider = quotaExchange.provider,
-                            quotaReserved = quotaExchange.reserved,
-                            quotaReturnedUsable = quotaReturnedUsable,
-                            quotaOriginalConsumed = quotaOriginalConsumed,
-                            quotaPrincipal = quotaExchange.principal,
-                            quotaOwnerAgentId = quotaExchange.ownerAgentId,
-                            permissionSupported = true,
-                            permissionProvider = permissionExchange.provider,
-                            permissionSameIdentity = permissionSameIdentity,
-                            permissionOriginalConsumed = permissionOriginalConsumed,
-                            permissionPrincipal = permissionExchange.principal,
-                            permissionOwnerAgentId = permissionExchange.ownerAgentId,
-                            typedValues = values
+                        Future.failed(new IllegalStateException(s"matrix permission issue failed: $error"))
+                      case Right(issue) if issue.issuer != "rust" =>
+                        Future.failed(
+                          new IllegalStateException(s"matrix permission issuer was ${issue.issuer}, expected rust")
+                        )
+                      case Right(issue) if !isAcceptanceCaller(issue.principal) =>
+                        Future.failed(
+                          new IllegalStateException(
+                            s"matrix permission issuer principal was ${issue.principal}, expected a user caller with subject matrix-resource-acceptance"
                           )
+                        )
+                      case Right(issue) =>
+                        requireCallingOwner(issue.ownerAgentId).flatMap { _ =>
+                        val originalCard = issue.card
+                        MatrixResourceToolClient().permissions().permissionExchange(originalCard).flatMap {
+                          case Left(error) =>
+                            Future.failed(new IllegalStateException(s"matrix permission exchange failed: $error"))
+                          case Right(permissionExchange) =>
+                            val permissionOriginalConsumed = !originalCard.isPresent
+                            val permissionSameIdentity     =
+                              permissionOriginalConsumed && permissionExchange.card.isPresent
+                            typedValues().map { values =>
+                              MatrixResourceObservation(
+                                secretFirstProvider = firstSecret.provider,
+                                secretSecondProvider = secondSecret.provider,
+                                secretFirstRevealed = firstSecret.revealed,
+                                secretSecondRevealed = secondSecret.revealed,
+                                secretPrincipal = secondSecret.principal,
+                                secretOwnerAgentId = secondSecret.ownerAgentId,
+                                quotaProvider = quotaExchange.provider,
+                                quotaReserved = quotaExchange.reserved,
+                                quotaReturnedUsable = quotaReturnedUsable,
+                                quotaOriginalConsumed = quotaOriginalConsumed,
+                                quotaPrincipal = quotaExchange.principal,
+                                quotaOwnerAgentId = quotaExchange.ownerAgentId,
+                                permissionSupported = true,
+                                permissionProvider = permissionExchange.provider,
+                                permissionSameIdentity = permissionSameIdentity,
+                                permissionOriginalConsumed = permissionOriginalConsumed,
+                                permissionPrincipal = permissionExchange.principal,
+                                permissionOwnerAgentId = permissionExchange.ownerAgentId,
+                                typedValues = values
+                              )
+                            }
+                        }
                         }
                     }
-                }
+                  }
             }
         }
     }
   }
 
+  /** Fails unless the issuer reports this agent as the owner of its card. */
+  private def requireCallingOwner(ownerAgentId: String): Future[Unit] =
+    HostApi.getSelfMetadata().flatMap { self =>
+      if (ownerAgentId != self.agentId.toString)
+        Future.failed(
+          new IllegalStateException(s"matrix permission issuer owner was $ownerAgentId, expected the calling agent")
+        )
+      else Future.unit
+    }
+
   private def typedValues(): Future[List[UInt]] = {
     val values = Iterator(UInt(2), UInt(5), UInt(9))
-    val input = AgentStream.fromPull(() => Future.successful(if (values.hasNext) Some(values.next()) else None))
+    val input  = AgentStream.fromPull(() => Future.successful(if (values.hasNext) Some(values.next()) else None))
     MatrixResourceToolClient().typed().transform(input).flatMap {
-      case Left(error)  => Future.failed(new IllegalStateException(s"matrix-resource typed transform failed: $error"))
+      case Left(error)   => Future.failed(new IllegalStateException(s"matrix-resource typed transform failed: $error"))
       case Right(output) => drainAgentStream(output, Nil)
     }
   }

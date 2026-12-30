@@ -203,7 +203,9 @@ TsPeer.implement({
           }
         })(),
       )
-      const output = await EffectFixture.upsert(tenant).transformStream({
+      const output = await (
+        await EffectFixture.upsert(tenant)
+      ).transformStream({
         prefix: "typescript",
         items: source,
       })
@@ -234,7 +236,7 @@ TsPeer.implement({
       return `${result}|${new TextDecoder().decode(stdout)}`
     },
     async reflectedEffectTool({ payload }) {
-      const tool = reflection.getToolType("effect-cross-streaming")
+      const tool = await reflection.getToolType("effect-cross-streaming")
       if (!tool) return "missing:effect-cross-streaming"
       const stdin = () =>
         new ReadableStream<Uint8Array>({
@@ -270,7 +272,7 @@ TsPeer.implement({
       return `${json.result}|${new TextDecoder().decode(json.stdout)}|${command.result!.unpackJson(native.result!)}|${new TextDecoder().decode(native.stdout)}|${command.result!.unpackJson(dynamic.result!.value)}|${new TextDecoder().decode(dynamic.stdout)}|${invalidRejected}`
     },
     async reflectedEffectOptionalTool() {
-      const tool = reflection.getToolType("effect-optional-reflection")
+      const tool = await reflection.getToolType("effect-optional-reflection")
       if (!tool) return "missing:effect-optional-reflection"
       const command = tool.client.command([])
       let stage = "omitted JSON"
@@ -292,9 +294,9 @@ TsPeer.implement({
       }
     },
     async reflectedEffectAgent() {
-      const agentType = reflection.getAgentType("EffectSnapshotFixture")
+      const agentType = await reflection.getAgentType("EffectSnapshotFixture")
       if (!agentType) return "missing-snapshot-fixture"
-      const client = agentType.client.upsert({ tenant: `ts-reflected-${this.name}` })
+      const client = await agentType.client.upsert({ tenant: `ts-reflected-${this.name}` })
       const value = client.method("value")
       const empty = { tag: "record" as const, fields: [] }
       const beforeJson = await value.invokeJson({})
@@ -302,7 +304,7 @@ TsPeer.implement({
       await client.method("add").invokeJson({ by: 1 })
       const afterJson = await value.invokeJson({})
       const agentId = AgentId.parse(beforeJson.metadata.agentId)
-      const discovered = reflection.getAgentTypeByAgentId(agentId)
+      const discovered = await reflection.getAgentTypeByAgentId(agentId)
       if (!discovered || !value.definition.output) return "missing-reflected-output"
       const rebound = await discovered.client.getById(agentId)
       const reboundValue = await rebound.method("value").invokeValue(empty)
@@ -316,12 +318,11 @@ TsPeer.implement({
     async principalIdentityRoundTrip() {
       const tenant = `principal-${this.name}`
       const owner = new PrincipalRef("https://cross-sdk.example", "ts-peer")
-      const typed = TsPrincipalPeer.client.upsert({ tenant, owner })
+      const typed = await TsPrincipalPeer.client.upsert({ tenant, owner })
       const complete = await typed.value()
-      const discovered = reflection.getAgentType("TsPrincipalPeer")
+      const discovered = await reflection.getAgentType("TsPrincipalPeer")
       if (!discovered) return "missing-principal-type"
-      const reflected = await discovered.client
-        .upsert({ tenant, owner: owner.toJSON() })
+      const reflected = await (await discovered.client.upsert({ tenant, owner: owner.toJSON() }))
         .method("value")
         .invokeJson({})
       const identity = AgentId.parse(reflected.metadata.agentId)
@@ -335,7 +336,7 @@ TsPeer.implement({
       return `${complete}|${reflected.value}|${completeById}|${reflectedById.value}`
     },
     async reflectedConfigRoundTrip() {
-      const agentType = reflection.getAgentType("EffectFixture")
+      const agentType = await reflection.getAgentType("EffectFixture")
       if (!agentType) return "missing-config-type"
       const tenant = `config-${this.name}`
       const prefix = `initial-${this.name}`
@@ -371,18 +372,20 @@ TsPeer.implement({
     },
     async quotaThroughEffect({ tenant }) {
       const token = acquireQuotaToken("cross-sdk-quota", 2n)
-      const returned = await EffectFixture.upsert(tenant).reserveForwardedQuota(token)
-      returned.reserve(1n).unwrap().commit(1n)
+      const returned = await (await EffectFixture.upsert(tenant)).reserveForwardedQuota(token)
+      await (await returned.reserve(1n)).unwrap().commit(1n)
       let oldRejected = false
       try {
-        token.reserve(0n)
+        await token.reserve(0n)
       } catch {
         oldRejected = true
       }
       return `reserved-after-effect:${oldRejected}`
     },
     async richCorpusThroughEffect({ tenant }) {
-      const result = await EffectRichFixture.upsert(tenant).transformRichCorpus({
+      const result = await (
+        await EffectRichFixture.upsert(tenant)
+      ).transformRichCorpus({
         u8: 254,
         u16: 65530,
         u32: 2_147_483_647,
@@ -454,15 +457,15 @@ TsPeer.implement({
       return "rich-corpus-ok"
     },
     async snapshotAdd({ tenant, by }) {
-      return EffectSnapshotFixture.upsert(tenant).add(by)
+      return (await EffectSnapshotFixture.upsert(tenant)).add(by)
     },
     async snapshotValue({ tenant }) {
-      return EffectSnapshotFixture.upsert(tenant).value()
+      return (await EffectSnapshotFixture.upsert(tenant)).value()
     },
     async schemaNodesThroughEffect({ tenant }) {
-      const type = reflection.getAgentType("EffectSchemaFixture")
+      const type = await reflection.getAgentType("EffectSchemaFixture")
       if (!type || type.mode !== "durable") return "missing-schema-fixture"
-      const client = type.client.upsert({ tenant })
+      const client = await type.client.upsert({ tenant })
       const invoke = (name: string, value: unknown) =>
         client.method(name).invokeValue({
           tag: "record",

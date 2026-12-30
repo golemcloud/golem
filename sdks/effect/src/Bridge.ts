@@ -1,5 +1,6 @@
 /** Effect-native runtime used by generated guest agent bridges. @since 1.6.0 */
 import { Effect, Schema, SchemaGetter, Scope, Stream } from "effect"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import type { AgentId } from "./AgentId.js"
 import {
@@ -433,7 +434,12 @@ export const decodeWire = <A>(
   }
 }
 
-const remote = (rpc: RpcConnection): RemoteAgentHandle => {
+/** SDK-produced remote handle with forwarding actor aliases. @since 1.6.0 @category clients */
+export interface RemoteAgentHandleView extends RemoteAgentHandle {
+  readonly actorId: RemoteAgentHandle["agentId"]
+}
+
+const remote = (rpc: RpcConnection): RemoteAgentHandleView => {
   const awaitWithMetadata = <A>(
     name: string,
     input: SchemaValue,
@@ -455,30 +461,40 @@ const remote = (rpc: RpcConnection): RemoteAgentHandle => {
     <A>(decode: (value: SchemaValue | undefined) => A) =>
     (tree: CoreTypes.SchemaValueTree | undefined) =>
       Effect.try({ try: () => decodeWire(tree, decode), catch: wrapHostThrow })
-  return {
-    agentId: connectionAgentId(rpc),
-    invokeAndAwait: (name, input, decode, options) =>
-      Effect.map(awaitWithMetadata(name, input, decode, options), ({ value }) => value),
-    invokeAndAwaitWithMetadata: awaitWithMetadata,
-    trigger: <A>(name: string, input: SchemaValue, decode: (value: SchemaValue | undefined) => A) =>
-      encode(input).pipe(
-        Effect.flatMap((tree) =>
-          triggerInvocation<A, never>(rpc, name, tree, decodeHandle(decode)),
+  return nonEnumerableAliases<RemoteAgentHandleView>(
+    {
+      agentId: connectionAgentId(rpc),
+      get actorId() {
+        return this.agentId
+      },
+      invokeAndAwait: (name, input, decode, options) =>
+        Effect.map(awaitWithMetadata(name, input, decode, options), ({ value }) => value),
+      invokeAndAwaitWithMetadata: awaitWithMetadata,
+      trigger: <A>(
+        name: string,
+        input: SchemaValue,
+        decode: (value: SchemaValue | undefined) => A,
+      ) =>
+        encode(input).pipe(
+          Effect.flatMap((tree) =>
+            triggerInvocation<A, never>(rpc, name, tree, decodeHandle(decode)),
+          ),
         ),
-      ),
-    schedule: <A>(
-      at: Datetime.Input,
-      name: string,
-      input: SchemaValue,
-      decode: (value: SchemaValue | undefined) => A,
-    ) =>
-      Datetime.fromInput(at).pipe(
-        Effect.flatMap((time) => encode(input).pipe(Effect.map((tree) => [time, tree] as const))),
-        Effect.flatMap(([time, tree]) =>
-          scheduleInvocation<A, never>(rpc, time, name, tree, decodeHandle(decode)),
+      schedule: <A>(
+        at: Datetime.Input,
+        name: string,
+        input: SchemaValue,
+        decode: (value: SchemaValue | undefined) => A,
+      ) =>
+        Datetime.fromInput(at).pipe(
+          Effect.flatMap((time) => encode(input).pipe(Effect.map((tree) => [time, tree] as const))),
+          Effect.flatMap(([time, tree]) =>
+            scheduleInvocation<A, never>(rpc, time, name, tree, decodeHandle(decode)),
+          ),
         ),
-      ),
-  }
+    },
+    "actorId",
+  )
 }
 
 const encodeConfigs = (configs: readonly AgentConfigEntry[]) =>
@@ -512,7 +528,7 @@ const connected = (acquire: Effect.Effect<RpcConnection, RpcHostError>) =>
 export const upsertRemoteAgent = (
   agentTypeName: string,
   constructor: SchemaValue,
-): Effect.Effect<RemoteAgentHandle, RemoteCallError, ConnectionRequirements> =>
+): Effect.Effect<RemoteAgentHandleView, RemoteCallError, ConnectionRequirements> =>
   Effect.gen(function* () {
     const tree = yield* encode(constructor)
     const host = yield* RpcClient
@@ -543,7 +559,7 @@ export const createRemoteAgent = (
   agentTypeName: string,
   constructor: SchemaValue,
   options: CreateRemoteAgentOptions = {},
-): Effect.Effect<RemoteAgentHandle, RemoteCallError, ConnectionRequirements> =>
+): Effect.Effect<RemoteAgentHandleView, RemoteCallError, ConnectionRequirements> =>
   Effect.gen(function* () {
     const tree = yield* encode(constructor)
     const agentConfig = yield* encodeConfigs(options.configs ?? [])
@@ -570,7 +586,7 @@ export const createRemoteAgent = (
 export const getRemoteAgentById = (
   agentTypeName: string,
   agentId: AgentId,
-): Effect.Effect<RemoteAgentHandle, RemoteCallError, ConnectionRequirements> =>
+): Effect.Effect<RemoteAgentHandleView, RemoteCallError, ConnectionRequirements> =>
   Effect.gen(function* () {
     const raw = yield* Effect.try({
       try: () => agentIdToWit(agentId),
@@ -583,3 +599,17 @@ export const getRemoteAgentById = (
     const host = yield* RpcClient
     return yield* connected(host.getById(agentTypeName, raw))
   })
+/** Actor bridge models and stream helpers. @since 1.6.0 @category models */
+export {
+  type AgentText as ActorText,
+  type AgentBinary as ActorBinary,
+  agentStreamToHandle as actorStreamToHandle,
+  agentStreamFromHandle as actorStreamFromHandle,
+  type AgentConfigEntry as ActorConfigEntry,
+  type RemoteAgentHandle as RemoteActorHandle,
+  type RemoteAgentHandleView as RemoteActorHandleView,
+  upsertRemoteAgent as upsertRemoteActor,
+  type CreateRemoteAgentOptions as CreateRemoteActorOptions,
+  createRemoteAgent as createRemoteActor,
+  getRemoteAgentById as getRemoteActorById,
+} from "./Bridge.js"

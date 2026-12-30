@@ -138,6 +138,10 @@ export class InvalidSnapshotError {
  */
 export class SnapshotDatabaseNotDeclaredError {
   readonly _tag = "SnapshotDatabaseNotDeclaredError"
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly message: string
   constructor(
     readonly agentName: string,
@@ -157,6 +161,10 @@ export class SnapshotDatabaseNotDeclaredError {
  * @category errors
  */
 export class SnapshotDatabaseMissingPartError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseMissingPartError"
   readonly message: string
   constructor(
@@ -187,6 +195,10 @@ export class SnapshotDatabaseMissingPartError {
  * @category errors
  */
 export class SnapshotDatabaseUnknownPartError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseUnknownPartError"
   readonly message: string
   constructor(
@@ -205,6 +217,10 @@ export class SnapshotDatabaseUnknownPartError {
  * @category errors
  */
 export class SnapshotDatabaseNotInAutocommitError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseNotInAutocommitError"
   readonly message: string
   constructor(
@@ -223,6 +239,10 @@ export class SnapshotDatabaseNotInAutocommitError {
  * @category errors
  */
 export class SnapshotDatabaseHasAttachmentsError {
+  /** Actor name associated with the failure. @since 1.6.0 @category models */
+  get actorName() {
+    return this.agentName
+  }
   readonly _tag = "SnapshotDatabaseHasAttachmentsError"
   readonly message: string
   constructor(
@@ -357,6 +377,15 @@ export interface SnapshotRestorationContext<
   readonly config: Config
 }
 
+/** SDK-produced restoration context with forwarding actor aliases. @since 1.6.0 @category models */
+export interface SnapshotRestorationContextView<
+  Id = Readonly<Record<string, unknown>>,
+  Config = unknown,
+> extends SnapshotRestorationContext<Id, Config> {
+  /** The ID of the restored actor. @since 1.6.0 @category models */
+  readonly actorId: AgentId
+}
+
 /**
  * State lifecycle used by a snapshotted agent's initialization, methods, and
  * restoration factory. `save` projects live state to the schema-encoded plain
@@ -372,12 +401,13 @@ export interface Strategy<
   R = never,
   Id = Readonly<Record<string, unknown>>,
   Config = unknown,
+  RestoreContext extends SnapshotRestorationContext<Id, Config> = SnapshotRestorationContext<
+    Id,
+    Config
+  >,
 > {
   readonly save: (state: State) => Effect.Effect<Saved, unknown, R>
-  readonly restore: (
-    saved: Saved,
-    context: SnapshotRestorationContext<Id, Config>,
-  ) => Effect.Effect<State, unknown, R>
+  readonly restore: (saved: Saved, context: RestoreContext) => Effect.Effect<State, unknown, R>
   readonly databases?: (state: State) => Readonly<Record<string, AttachableDatabase>>
 }
 

@@ -11,5 +11,5 @@ interface revoke {
 
     /// Revoke `c` and every card transitively derived from it.
     /// Consumes the owned handle.
-    revoke-card: func(c: permission-card) -> result<u32, permission-error>;
+    revoke-card: async func(c: permission-card) -> result<u32, permission-error>;
 }

@@ -141,6 +141,7 @@ describe('monomorphic tool middleware registration', () => {
       presented.middleware({
         name: 'complete-policy',
         aliases: ['complete-alias'],
+        skipOnCacheHit: true,
         doc: {
           summary: 'Complete policy',
           description: 'Covers every presented leaf.',
@@ -156,6 +157,7 @@ describe('monomorphic tool middleware registration', () => {
 
     const source = monomorphicSource('complete-policy');
     expect(source.aliases).toEqual(['complete-alias']);
+    expect(ToolMiddlewareRegistry.get('complete-policy')!.encoded.skipOnCacheHit).toBe(true);
     expect(source.doc).toEqual({
       summary: 'Complete policy',
       description: 'Covers every presented leaf.',
@@ -197,20 +199,31 @@ describe('monomorphic tool middleware registration', () => {
       doc: { summary: 42 },
       message: 'doc summary must be a string',
     },
-  ])('defers invalid metadata without inserting $name', ({ name, aliases, doc, message }) => {
-    const definition = toolDefinition('presented').body((body) => body.returns(z.void()));
-    definition.middleware({
-      name,
-      aliases,
-      doc: doc as never,
-      implementation: { presented: async () => undefined },
-    });
+    {
+      name: 'valid',
+      aliases: undefined,
+      doc: undefined,
+      skipOnCacheHit: 'yes',
+      message: 'skipOnCacheHit must be a boolean',
+    },
+  ])(
+    'defers invalid metadata without inserting $name',
+    ({ name, aliases, doc, skipOnCacheHit, message }) => {
+      const definition = toolDefinition('presented').body((body) => body.returns(z.void()));
+      definition.middleware({
+        name,
+        aliases,
+        doc: doc as never,
+        skipOnCacheHit: skipOnCacheHit as never,
+        implementation: { presented: async () => undefined },
+      });
 
-    expect(ToolMiddlewareRegistry.getSource(name)).toBeUndefined();
-    expect(ToolMiddlewareRegistry.getRegistrationErrors()).toEqual([
-      { name, messages: [expect.stringContaining(message)] },
-    ]);
-  });
+      expect(ToolMiddlewareRegistry.getSource(name)).toBeUndefined();
+      expect(ToolMiddlewareRegistry.getRegistrationErrors()).toEqual([
+        { name, messages: [expect.stringContaining(message)] },
+      ]);
+    },
+  );
 
   it('rejects an incomplete implementation atomically', () => {
     const definition = toolDefinition('presented').command('leaf', (leaf) =>

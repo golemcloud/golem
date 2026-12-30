@@ -56,7 +56,9 @@ fn emit_universal_tool_middleware_registration(
     emit_strings(middleware.aliases) +
     ",\n        doc: " +
     emit_doc(middleware.description, []) +
-    ",\n        scope: @toolMiddleware.ToolMiddlewareScope::Universal,\n        parameter_schema: " +
+    ",\n        scope: @toolMiddleware.ToolMiddlewareScope::Universal,\n        skip_on_cache_hit: " +
+    middleware.skip_on_cache_hit.to_string() +
+    ",\n        parameter_schema: " +
     (match middleware.parameter_type {
       Some(parameter_type) =>
         "@schema.schema_graph_of_tag((@schema.TypeTag::{  } : @schema.TypeTag[" +
@@ -138,7 +140,7 @@ fn middleware_value_type(surface : ToolMiddlewareCommandInfo) -> ParamType? {
 
 ///|
 fn middleware_is_infallible(surface : ToolMiddlewareCommandInfo) -> Bool {
-  surface.error_type == Simple("@tool.NoToolError")
+  canonical_middleware_type(surface.error_type) == Simple("@tool.NoToolError")
 }
 
 ///|
@@ -157,6 +159,7 @@ fn emit_middleware_protocol_helpers(buf : StringBuilder) -> Unit {
       #|    @types.ToolError::InvalidInput(message) => Err(@toolMiddleware.ToolInvokeError::InvalidInput(message))
       #|    @types.ToolError::ConstraintViolation(message) => Err(@toolMiddleware.ToolInvokeError::ConstraintViolation(message))
       #|    @types.ToolError::InvalidResult(message) => Err(@toolMiddleware.ToolInvokeError::InvalidResult(message))
+      #|    @types.ToolError::Cancelled => Err(@toolMiddleware.ToolInvokeError::Cancelled("tool invocation was cancelled"))
       #|    @types.ToolError::CustomError(value) => {
       #|      @model.drop_wit_capabilities(value.payload.value)
       #|      Err(@toolMiddleware.ToolInvokeError::InvalidResult("canonical field decoding returned a custom tool error"))
@@ -288,9 +291,9 @@ fn emit_expected_underlying(
 ) -> Unit {
   let wrapper = expected.source_name + "Underlying"
   buf.write_string(
-    "///|\npub struct " +
+    "///|\nstruct " +
     wrapper +
-    " { priv underlying : @toolMiddleware.UnderlyingTool }\n\n",
+    " { underlying : @toolMiddleware.UnderlyingTool }\n\n",
   )
   for surface in surfaces {
     if !surface.has_stdout && !surface.has_stderr {
@@ -486,7 +489,9 @@ fn emit_monomorphic_tool_middleware_registration(
     descriptor_name(monomorphic.presented, "middleware") +
     "().to_tool(),\n          expected: Some(" +
     descriptor_name(monomorphic.expected, "middleware") +
-    "().to_tool()),\n        }),\n        parameter_schema: " +
+    "().to_tool()),\n        }),\n        skip_on_cache_hit: " +
+    middleware.skip_on_cache_hit.to_string() +
+    ",\n        parameter_schema: " +
     (match middleware.parameter_type {
       Some(parameter_type) =>
         "@schema.schema_graph_of_tag((@schema.TypeTag::{  } : @schema.TypeTag[" +
@@ -501,6 +506,7 @@ fn emit_monomorphic_tool_middleware_registration(
 }
 
 ///|
+#alias(generate_function_middleware_registration)
 pub fn generate_tool_middleware_registration(
   middlewares : Array[ToolMiddlewareInfo],
   tools : Array[ToolInfo],

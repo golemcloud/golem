@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The host future is released by wait, so a cancel afterwards (a deferred
@@ -27,7 +27,7 @@ func TestCancelAfterWaitDoesNotReachTheReleasedFuture(t *testing.T) {
 	released := false
 	cancels := 0
 	call := guardCancel(toolCall{
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			released = true
 			return witTypes.None[types.TypedSchemaValue](), nil
 		},

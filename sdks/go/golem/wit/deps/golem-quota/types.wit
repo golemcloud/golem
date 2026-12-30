@@ -22,15 +22,15 @@ interface types {
     }
 
     /// A short-lived capability that represents a pending or committed
-    /// resource consumption.  Drop without committing is equivalent to
-    /// committing zero usage.
+    /// resource consumption. Drop without committing keeps the full reserved
+    /// amount charged.
     resource reservation {
         /// Commit actual usage, consuming the reservation.
         ///
         /// If `used` < reserved  — unused capacity is returned to the pool.
         /// If `used` > reserved  — the excess is deducted from the token's
         ///                          remaining allocation as "debt".
-        commit: static func(this: reservation, used: u64);
+        commit: static async func(this: reservation, used: u64);
     }
 
     /// Request a quota capability for the given resource.
@@ -44,10 +44,10 @@ interface types {
 
     /// Reserve `amount` units from the token's local allocation.
     ///
-    /// Blocks internally until capacity is available or the resource's
+    /// Waits asynchronously until capacity is available or the resource's
     /// enforcement action fires.  Returns a `reservation` handle that
-    /// must be committed (or dropped) to release unused capacity.
-    reserve: func(
+    /// must be committed with actual usage to release unused capacity.
+    reserve: async func(
         token: borrow<quota-token>,
         amount: u64,
     ) -> result<reservation, failed-reservation>;

@@ -610,7 +610,15 @@ impl Peer {
             let item = receive(&mut conn).await?;
             assert_eq!(item["type"], "inputStreamItem");
             assert_eq!(item["sequence"], "0");
-            ack(&mut conn, 1, false).await?;
+            send(
+                &mut conn,
+                json!({"type":"inputStreamAck", "channel":1,
+                "highestContiguousSequence":"1", "terminal":false,
+                "mappings":[{"direction":"input", "channel":1, "streamToken":"input",
+                    "provisionalRef":start["methodParameters"]["value"]["provisionalRef"],
+                    "inputHighWater":{"sequence":"1", "terminal":false}}]}),
+            )
+            .await?;
             let terminal = receive(&mut conn).await?;
             assert_eq!(terminal["type"], "stream-end");
             assert_eq!(terminal["direction"], "input");
@@ -692,7 +700,30 @@ impl Peer {
             send(&mut conn, json!({"type":"invocationRejected", "attemptId":start["attemptId"], "code":"invalid-attachment-state", "message":"terminal rejection", "retryable":false})).await?;
             return self.terminal().await;
         }
-        accepted(&mut conn, &start, "original-session", json!([])).await?;
+        if mode == "input-registration-rebound" {
+            let inputs = &start["methodParameters"]["value"]["elements"];
+            let first = &inputs[0]["value"]["provisionalRef"];
+            let second = &inputs[1]["value"]["provisionalRef"];
+            assert!(first.is_string());
+            assert!(second.is_string());
+            assert_ne!(first, second);
+            let mut mappings = json!([{"direction":"input", "channel":1,
+                "streamToken":"input", "provisionalRef":first,
+                "inputHighWater":{"sequence":"0", "terminal":false}}]);
+            accepted(&mut conn, &start, "original-session", mappings.clone()).await?;
+            // Keep the channel and token, but bind them to the other registration.
+            mappings[0]["provisionalRef"] = second.clone();
+            result(&mut conn, mappings).await?;
+            return self.terminal().await;
+        }
+        let replay_mapping = mode == "output-mapping-replay" || mode.starts_with("mapping-");
+        accepted(
+            &mut conn,
+            &start,
+            "original-session",
+            if replay_mapping { output(2) } else { json!([]) },
+        )
+        .await?;
         let cancelling = matches!(
             mode,
             "output-cancel-race"
@@ -700,6 +731,16 @@ impl Peer {
                 | "output-cancel-after-resume-head"
         );
         let mut mappings = output(2);
+        match mode {
+            "mapping-channel-rebound" => mappings[0]["streamToken"] = json!("other"),
+            "mapping-token-rebound" => mappings[0]["channel"] = json!(3),
+            "mapping-direction-rebound" => mappings[0]["direction"] = json!("input"),
+            "mapping-duplicate" => {
+                let mapping = mappings[0].clone();
+                mappings.as_array_mut().unwrap().push(mapping);
+            }
+            _ => {}
+        }
         if cancelling {
             mappings
                 .as_array_mut()
@@ -707,6 +748,9 @@ impl Peer {
                 .push(json!({"direction":"output", "channel":4, "streamToken":"sibling"}));
         }
         result(&mut conn, mappings).await?;
+        if mode.starts_with("mapping-") {
+            return self.terminal().await;
+        }
         if mode == "output-cancel-partial-packed" {
             let metadata = serde_json::to_vec(
                 &json!({"version":1, "kind":"output-u8", "channel":2, "sequence":"0", "itemCount":"3", "cursorToken":"cursor-packed"}),

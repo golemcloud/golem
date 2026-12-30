@@ -6,8 +6,20 @@ Golem is a distributed computing platform built in Rust. It uses `cargo-make` fo
 
 ## Backward Compatibility
 
-Golem development currently makes no backward-compatibility guarantees. Until this section is
-explicitly revised, **do not perform backward-compatibility work**.
+Golem development currently makes no backward-compatibility guarantees. Except for the terminology
+synonyms below, **do not perform backward-compatibility work**.
+
+- Public CLI and SDK synonyms for Golem agents → actors and tools → functions are permitted, so the
+  project can later switch completely to the new names. In the CLI, the actor/function spellings
+  (`actor`, `actor-type`, `function`, `update-actors`, `redeploy-actors`, `--actor`, `--function`,
+  and the other renamed flags) are canonical and shown in help; the agent/tool spellings remain
+  hidden aliases. In the SDKs, the actor/function names are additive synonyms of the existing
+  declarations. Keep existing names, behavior, type/value identity, and registration paths. Include
+  the corresponding macros, annotations, module paths, and generated clients. Keep record fields,
+  enum cases, wire/ABI contracts, package identities, user-defined names, generated filenames, and
+  AI/MCP Tool names unchanged. The docs and the bundled skills use the actor/function terminology but
+  keep SDK identifiers, skill names, and configuration keys. This exception permits terminology
+  synonyms only, not protocol fallbacks or other compatibility work.
 
 - Make breaking changes directly and update every in-tree producer, consumer, test, fixture,
   generated artifact, and document to the new contract in the same change.

@@ -1161,14 +1161,15 @@ async fn standalone_session_reconstruction(
     assert!(result_seen && ended && finished);
     if host_primary {
         assert_eq!(owner_loads.load(Ordering::SeqCst), 0);
+        // The restarted executor counts from zero.
         assert_eq!(
             executor.native_test_effect_count(),
             if matches!(recovery, StandaloneRecovery::Executor) {
-                1
+                0
             } else {
-                2
+                1
             },
-            "incomplete reconstruction enters the native body live; its committed stream prefix is not repeated"
+            "the reconstructed native body replays its recorded stream prefix and does not repeat the effect before it"
         );
     }
     drop(sender);

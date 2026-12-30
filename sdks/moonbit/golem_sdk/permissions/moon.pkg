@@ -13,6 +13,7 @@ import {
 
 import {
   "golemcloud/golem_sdk/gen",
+  "golemcloud/golem_sdk/internal/test_support",
   "golemcloud/golem_sdk/schema_model_host" @model_host,
   "moonbitlang/core/hashset",
 } for "test"
@@ -23,6 +24,8 @@ import {
 warnings = "-44@partial_match"
 
 supported_targets = "+wasm+wasm-gc"
+
+pkgtype(kind: "library")
 
 options(
   link: { "wasm-gc": { "export-memory-name": "memory" } },

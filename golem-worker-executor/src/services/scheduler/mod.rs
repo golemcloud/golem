@@ -39,6 +39,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, error, info, info_span, warn};
 
+pub struct ScheduleIdentityRead(());
+
 #[async_trait]
 pub trait SchedulerService: Send + Sync {
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId;
@@ -729,6 +731,30 @@ impl SchedulerServiceDefault {
                     }
                 }
             }
+            ScheduledAction::StartPendingWork {
+                owned_agent_id,
+                target_worker_fingerprint,
+            } => {
+                match self
+                    .worker_access
+                    .enqueue_exact_existing(
+                        &owned_agent_id,
+                        target_worker_fingerprint,
+                        ExactExistingDelivery::StartPendingWork,
+                    )
+                    .await
+                {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        info!(agent_id = %owned_agent_id, "Dropping stale scheduled start");
+                        true
+                    }
+                    Err(error) => {
+                        error!(agent_id = %owned_agent_id, error = %error, "Failed to start worker for its pending work");
+                        false
+                    }
+                }
+            }
         }
     }
 }
@@ -788,6 +814,7 @@ impl SchedulerService for SchedulerServiceDefault {
                 let create = match self
                     .oplog_service
                     .read_source(
+                        &ScheduleIdentityRead(()).into(),
                         owned_agent_id,
                         golem_common::model::agent::AgentMode::Durable,
                         OplogIndex::INITIAL,

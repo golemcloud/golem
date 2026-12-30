@@ -29,7 +29,7 @@ pub fn large_input(input: Vec<u8>) -> u32 {
     input.len() as u32
 }
 
-pub fn oplog_heavy(length: u32, commit: bool) -> u32 {
+pub async fn oplog_heavy(length: u32, commit: bool) -> u32 {
     let mut result: u32 = 0;
 
     for _i in 0..length {
@@ -40,7 +40,7 @@ pub fn oplog_heavy(length: u32, commit: bool) -> u32 {
         result ^= value;
 
         if commit {
-            golem_rust::oplog_commit(1);
+            golem_rust::oplog_commit(1).await;
         }
     }
 

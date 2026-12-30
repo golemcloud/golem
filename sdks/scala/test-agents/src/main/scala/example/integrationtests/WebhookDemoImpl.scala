@@ -21,15 +21,14 @@ import golem.runtime.annotations.agentImplementation
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class WebhookDemoImpl(@unused private val key: String) extends WebhookDemo {
 
   private var pending: Option[HostApi.WebhookHandler] = None
 
-  override def createWebhookUrl(): Future[String] = Future.successful {
-    val webhook = HostApi.createWebhook()
+  override def createWebhookUrl(): Future[String] = HostApi.createWebhook().map { webhook =>
     pending = Some(webhook)
     webhook.url
   }

@@ -332,9 +332,18 @@ fn build_match_arms(
             syn::ReturnType::Default => syn::parse_quote!(()),
             syn::ReturnType::Type(_, ty) => ty.as_ref().clone(),
         };
+        let cancel_check = quote! {
+            {
+                use golem_rust::agentic::CancelledResult as _;
+                if (&&&golem_rust::agentic::CancelProbe(&result)).is_cancelled_result() {
+                    return Err(golem_rust::schema::wit::wire::AgentError::Cancelled);
+                }
+            }
+        };
         let post_method_param_extraction_logic = match fn_output_info.async_ness {
             Asyncness::Future => quote! {
                 let result = <Self as #trait_path>::#ident(self, #(#param_idents),*).await;
+                #cancel_check
                 if <#output_type as golem_rust::WireSchema>::IS_UNIT {
                     Ok(golem_rust::agentic::AgentInvocationResult { value: None })
                 } else {
@@ -349,6 +358,7 @@ fn build_match_arms(
             },
             Asyncness::Immediate => quote! {
                 let result = <Self as #trait_path>::#ident(self, #(#param_idents),*);
+                #cancel_check
                 if <#output_type as golem_rust::WireSchema>::IS_UNIT {
                     Ok(golem_rust::agentic::AgentInvocationResult { value: None })
                 } else {
@@ -479,7 +489,7 @@ fn generate_base_agent_impl(
             }
 
             async fn invoke(#receiver, method_name: String, input: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
-                -> Result<golem_rust::agentic::AgentInvocationResult, golem_rust::golem_agentic::golem::agent::common::AgentError> {
+                -> Result<golem_rust::agentic::AgentInvocationResult, golem_rust::schema::wit::wire::AgentError> {
                 match method_name.as_str() {
                     #(#match_arms,)*
                     _ => Err(golem_rust::agentic::invalid_method_error(method_name)),
@@ -564,7 +574,7 @@ fn generate_initiator_impl(
         #[golem_rust::async_trait::async_trait(?Send)]
         impl golem_rust::agentic::AgentInitiator for #initiator_ident {
             async fn initiate(&self, params: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
-                -> Result<golem_rust::agentic::ResolvedAgent, golem_rust::golem_agentic::golem::agent::common::AgentError> {
+                -> Result<golem_rust::agentic::ResolvedAgent, golem_rust::schema::wit::wire::AgentError> {
                 #constructor_param_extraction
             }
 

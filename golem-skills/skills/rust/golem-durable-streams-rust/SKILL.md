@@ -6,13 +6,13 @@ description: "Exposes and consumes Durable Streams in Rust. Use for stream-beari
 # Durable Streams in Rust
 
 Durable Streams is an HTTP protocol around an invocation's typed stream slots. It is not generic
-agent-to-agent `AgentStream` RPC: `AgentStream<T>` declares the method value, while the Durable
+actor-to-actor `AgentStream` RPC: `AgentStream<T>` declares the method value, while the Durable
 Streams route creates stable session and slot URLs that external clients can append to, resume,
 tail, cancel, and fork.
 
 ## Expose a Stream-Bearing Method
 
-Mount the agent, annotate the method as an endpoint, and deploy it through `httpApi`:
+Mount the actor, annotate the method as an endpoint, and deploy it through `httpApi`:
 
 ```rust
 use golem_rust::agentic::AgentStream;
@@ -70,7 +70,7 @@ temporarily empty; `live=sse` uses SSE control events. Empty/up-to-date response
 transport failures as errors, not clean closure.
 
 DELETE on a slot cooperatively cancels and tombstones it. DELETE on a session cancels open slots
-but does not interrupt arbitrary agent code. Route policy can disable either operation. Reader,
+but does not interrupt arbitrary actor code. Route policy can disable either operation. Reader,
 append, body, and fork limits can produce 429/413; honor `Retry-After` and do not retry oversized
 data unchanged.
 
@@ -90,7 +90,7 @@ use golem_rust::durable_streams::{
 };
 
 async fn copy(source: String, target: String) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut reader = ExternalDurableStream::<String>::json(source, ReadOptions::default());
+    let mut reader = ExternalDurableStream::<String>::json(source, ReadOptions::default()).await;
     let mut values = Vec::new();
     while let Some(value) = reader.next().await? {
         values.push(value);
@@ -100,7 +100,8 @@ async fn copy(source: String, target: String) -> Result<Vec<String>, Box<dyn std
         target,
         "application/json",
         WriteOptions::default(),
-    )?;
+    )
+    .await?;
     writer.append_json(&values, true).await?;
     Ok(values)
 }

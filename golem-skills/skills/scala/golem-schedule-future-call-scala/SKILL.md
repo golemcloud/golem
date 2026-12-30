@@ -1,13 +1,13 @@
 ---
 name: golem-schedule-future-call-scala
-description: "Scheduling a future agent invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed agent execution."
+description: "Scheduling a future actor (agent) invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed actor execution."
 ---
 
-# Scheduling a Future Agent Invocation (Scala)
+# Scheduling a Future Actor Invocation (Scala)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns the invocation's handle once the target has durably accepted it; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns the invocation's handle once the target has durably accepted it; the target actor processes it when the scheduled time arrives.
 
 ## Usage
 
@@ -22,16 +22,16 @@ val counter = CounterAgentClient.upsert("my-counter")
 
 // Schedule increment to run 5 seconds from now; the future completes on acceptance
 def scheduleIncrement(): Future[Unit] =
-  counter.increment.scheduleAt(Datetime.afterSeconds(5)).map(_ => ())
+  counter.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(5))).map(_ => ())
 
 // Schedule with arguments — method params first, then when
 val reporter = ReportAgentClient.upsert("daily")
 def scheduleReport(): Future[Unit] =
-  reporter.generateReport
+  reporter.flatMap(_.generateReport
     .scheduleAt(
       "summary",
       when = Datetime.afterSeconds(3600) // 1 hour from now
-    )
+    ))
     .map(_ => ())
 ```
 
@@ -48,7 +48,7 @@ Datetime.afterSeconds(3600)   // 1 hour from now
 
 ## Cancelling a Scheduled Invocation
 
-The handle's `cancel(): Future[Boolean]` withdraws the invocation if it has not started yet and returns `true`. It returns `false` when the invocation already finished or was already cancelled, and fails with `AgentRpcError.CannotCancelRunning` when it is running: a running invocation cannot be cancelled. Use asynchronous composition in Scala.js, never `Await.result`. To cancel from a later invocation, keep the `InvocationId`, not a `Future`, and rebuild the handle with `Invocation.get`, which makes no remote call:
+The handle's `cancel(): Future[Boolean]` withdraws the invocation if it has not started yet and returns `true`. For a running invocation it records a cancel request, which the invocation's code observes, and returns `true` as well. It returns `false` when the invocation already finished or was already withdrawn. Use asynchronous composition in Scala.js, never `Await.result`. To cancel from a later invocation, keep the `InvocationId`, not a `Future`, and rebuild the handle with `Invocation.get`, which makes no remote call:
 
 ```scala
 import golem.InvocationId
@@ -59,11 +59,11 @@ import scala.concurrent.Future
 private var pending: Option[InvocationId] = None
 
 def schedule(): Future[Unit] =
-  counter.increment.scheduleAt(Datetime.afterSeconds(60)).map { invocation =>
+  counter.flatMap(_.increment.scheduleAt(Datetime.afterSeconds(60))).map { invocation =>
     pending = Some(invocation.id)
   }
 
-// From a later invocation of the same agent:
+// From a later invocation of the same actor:
 def cancelPending(): Future[Boolean] =
   pending match {
     case Some(id) =>
@@ -73,7 +73,7 @@ def cancelPending(): Future[Boolean] =
   }
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled the invocation, or a caller with the applicable management permission, can observe or cancel it. Dropping the handle only detaches: the scheduled invocation still runs. The handle also has `status()` and `awaitResult()`; see the `golem-fire-and-forget-scala` skill.
+The ID only locates the invocation; it is not authority. Only the actor that scheduled the invocation, or a caller with the applicable management permission, can observe or cancel it. Dropping the handle only detaches: the scheduled invocation still runs. The handle also has `status()` and `awaitResult()`; see the `golem-fire-and-forget-scala` skill.
 
 ## Use Cases
 

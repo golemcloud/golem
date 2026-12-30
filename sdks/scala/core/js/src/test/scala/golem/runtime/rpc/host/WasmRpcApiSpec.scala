@@ -30,7 +30,7 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
 
   private val invocationUuid = java.util.UUID.fromString("3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")
   private val agentId        = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
-  private val invocationId   = InvocationId(agentId, invocationUuid)
+  private val invocationId   = InvocationId(InvocationId.Owner.Agent(agentId), invocationUuid)
 
   private def invocationIdRecord: js.Object =
     js.Dynamic.literal(
@@ -40,8 +40,8 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
 
   private def rawInvocation(
     status: () => js.Promise[String] = () => js.Promise.resolve[String]("scheduled"),
-    awaitResult: () => js.Promise[js.UndefOr[JsSchemaValueTree]] = () =>
-      js.Promise.resolve[js.UndefOr[JsSchemaValueTree]](js.undefined),
+    awaitResult: () => js.Promise[js.Any] = () =>
+      js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "agent", `val` = js.undefined)),
     cancel: () => js.Promise[Boolean] = () => js.Promise.resolve[Boolean](true)
   ): js.Object =
     js.Dynamic.literal(
@@ -83,6 +83,26 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
       .orElseSucceed(None)
 
   def spec = suite("WasmRpcApiSpec")(
+    test("native awaited cancellation preserves the signal reason before the target responds") {
+      val controller         = new golem.concurrent.CancellationController
+      val response           = scala.concurrent.Promise[WasmRpcApi.RawInvocationResultWithMetadata]()
+      var signal: js.Dynamic = null
+      val invoke
+        : js.Function3[String, JsSchemaValueTree, js.Any, js.Promise[WasmRpcApi.RawInvocationResultWithMetadata]] =
+        (_, _, _) => {
+          val native = js.Dynamic.global.__golemImportAbort
+          signal = native.current
+          native
+            .invoke(js.Any.fromFunction0(() => golem.FutureInterop.toPromise(response.future)))
+            .asInstanceOf[js.Promise[WasmRpcApi.RawInvocationResultWithMetadata]]
+        }
+      val client = new WasmRpcApi.WasmRpcClient(js.Dynamic.literal("invokeAndAwait" -> invoke))
+      val result = client.invokeAndAwait("held", null, js.undefined, controller.signal)
+      controller.abort()
+      ZIO.fromFuture(_ => result).flip.map { error =>
+        assertTrue(error eq controller.signal.reason, !response.isCompleted, signal.aborted.asInstanceOf[Boolean])
+      }
+    },
     test("schedule normalizes a pre-epoch instant for the P3 system clock") {
       scheduleAt(-1.0).map { case (captured, id) =>
         assertTrue(id == invocationId, captured.seconds == js.BigInt(-1), captured.nanoseconds == 999000000)
@@ -120,12 +140,32 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
         cancelled
       )
     },
+    test("a handle unwraps an agent value without changing the tree") {
+      val tree       = js.Dynamic.literal(valueNodes = js.Array(), root = 0).asInstanceOf[JsSchemaValueTree]
+      val invocation = handle(
+        rawInvocation(awaitResult = () => js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "agent", `val` = tree)))
+      )
+      ZIO.fromFuture(_ => invocation.awaitResult()).map(result => assertTrue(result.contains(tree)))
+    },
+    test("a handle rejects a tool output with a typed protocol error") {
+      val invocation = handle(
+        rawInvocation(awaitResult =
+          () =>
+            js.Promise.resolve[js.Any](
+              js.Dynamic.literal(tag = "tool", `val` = js.Dynamic.literal(tag = "ok", `val` = js.undefined))
+            )
+        )
+      )
+      failure(invocation.awaitResult()).map(result =>
+        assertTrue(result.contains(AgentRpcError.Protocol("expected an agent invocation output, got tool")))
+      )
+    },
     test("handle operations fail with typed rpc-errors") {
       val invocation = handle(
         rawInvocation(
           status = () => rejected("not-found", "gone"),
           awaitResult = () => rejected("cancelled", "withdrawn"),
-          cancel = () => rejected("cannot-cancel-running", "running")
+          cancel = () => rejected("denied", "not the starter")
         )
       )
       for {
@@ -135,7 +175,7 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
       } yield assertTrue(
         status.contains(AgentRpcError.NotFound("gone")),
         result.contains(AgentRpcError.Cancelled("withdrawn")),
-        cancel.contains(AgentRpcError.CannotCancelRunning("running"))
+        cancel.contains(AgentRpcError.Denied("not the starter"))
       )
     },
     test("an await that would wait for its own ancestor fails with reentrant-call") {

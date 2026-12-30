@@ -158,6 +158,12 @@ impl EffectExternalBridgeGenerator {
                 &names.fresh(self.inner.to_js_ident(&method.name)),
             )?;
         }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id = names.fresh("actorId");
+            out.push_str(&format!(
+                "  /** Returns the ID of the actor; the same as `agentId`. */\n  {actor_id}(): Effect.Effect<base.AgentId, unknown> {{ return this.agentId() }}\n"
+            ));
+        }
         out.push_str("}\n");
         Ok(out)
     }
@@ -685,6 +691,38 @@ export const toEffectValue = (value: any, schema: Node | null, graph: Graph, nam
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn actor_identity_getter_preserves_external_method_names() {
+        for (methods, getter) in [
+            (vec!["read"], "actorId"),
+            (vec!["actor-id", "actor-id1", "agent-id"], "actorId2"),
+        ] {
+            let schema = super::super::identity_test_schema(&methods);
+            let generator =
+                EffectExternalBridgeGenerator::new(schema.clone(), Utf8Path::new("unused"), false)
+                    .unwrap();
+            let source = generator.source().unwrap();
+            assert!(source.contains(&format!(
+                "  {getter}(): Effect.Effect<base.AgentId, unknown> {{ return this.agentId() }}"
+            )));
+            assert!(source.contains("  agentId(): Effect.Effect<base.AgentId, unknown> {"));
+            if methods.len() > 1 {
+                assert!(source.contains("  actorId("));
+                assert!(source.contains("  actorId1("));
+                assert!(source.contains("  agentId1("));
+            }
+            let mut ephemeral = schema;
+            ephemeral.mode = AgentMode::Ephemeral;
+            let source =
+                EffectExternalBridgeGenerator::new(ephemeral, Utf8Path::new("unused"), false)
+                    .unwrap()
+                    .source()
+                    .unwrap();
+            assert!(!source.contains("  agentId(): Effect"));
+            assert!(!source.contains(&format!("  {getter}(): Effect")));
+        }
+    }
 
     #[test]
     fn runtime_is_schema_directed_and_closes_output_iterators() {

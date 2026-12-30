@@ -2,8 +2,8 @@
 fn custom_rpc_error(value : String) -> ReflectError raise {
   let typed = @schema.try_into_typed_schema_value(value)
   rpc_error(
-    @agentHost.RpcError::RemoteAgentError(
-      @common.AgentError::CustomError(@model.typed_schema_value_to_wit(typed)),
+    @types.RpcError::RemoteAgentError(
+      @types.AgentError::CustomError(@model.typed_schema_value_to_wit(typed)),
     ),
   )
 }
@@ -11,19 +11,19 @@ fn custom_rpc_error(value : String) -> ReflectError raise {
 ///|
 test "agent RPC errors preserve variants and distinct custom payloads" {
   assert_eq(
-    rpc_error(@agentHost.RpcError::ProtocolError("bad frame")),
+    rpc_error(@types.RpcError::ProtocolError("bad frame")),
     ReflectError::Remote(AgentRpcError::Protocol("bad frame")),
   )
   assert_eq(
-    rpc_error(@agentHost.RpcError::Denied("no access")),
+    rpc_error(@types.RpcError::Denied("no access")),
     ReflectError::Remote(AgentRpcError::Denied("no access")),
   )
   assert_eq(
-    rpc_error(@agentHost.RpcError::NotFound("no agent")),
+    rpc_error(@types.RpcError::NotFound("no agent")),
     ReflectError::Remote(AgentRpcError::NotFound("no agent")),
   )
   assert_eq(
-    rpc_error(@agentHost.RpcError::Conflict("the key is current")),
+    rpc_error(@types.RpcError::Conflict("the key is current")),
     ReflectError::Remote(AgentRpcError::Conflict("the key is current")),
   )
   let first = custom_rpc_error("first")

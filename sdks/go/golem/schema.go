@@ -22,7 +22,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // namedFields turns a parameter list into WIT named-fields, adding each

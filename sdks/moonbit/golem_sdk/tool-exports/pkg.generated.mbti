@@ -9,8 +9,10 @@ import {
 }
 
 // Values
+#alias(discover_functions)
 pub fn discover_tools() -> Result[Array[@common.Tool], @types.ToolError]
 
+#alias(get_function)
 pub fn get_tool(String) -> Result[@common.Tool, @types.ToolError]
 
 pub async fn invoke(String, Array[String], @types.TypedSchemaValue, @async-core.Stream[Result[FixedArray[Byte], @streams.ByteStreamFailure]]?, @streams.ToolOutputWriter?, @streams.ToolOutputWriter?, @async-core.TaskGroup[Unit]) -> Result[@common.InvocationResult, @types.ToolError]

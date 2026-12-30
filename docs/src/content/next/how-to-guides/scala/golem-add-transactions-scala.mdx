@@ -83,7 +83,7 @@ val result: Future[Either[Transactions.TransactionFailure[Any], (String, String)
 
 ## Guidelines
 
-- After each fully compensated failed infallible attempt, resolve the host policy with verb `saga`, noun the agent URN, and `attempt`/`error-kind` properties. `next-retry-delay` uses the existing evaluator and opaque binary continuation; the SDK uses durable clocks and timers. No match selects the agent default. Unbounded policies are rejected, not capped. Count/time/never exhaustion and selector/evaluator errors return typed failures retaining the original failure. New attempts append history without rewinding.
+- After each fully compensated failed infallible attempt, resolve the host policy with verb `saga`, noun the actor URN, and `attempt`/`error-kind` properties. `next-retry-delay` uses the existing evaluator and opaque binary continuation; the SDK uses durable clocks and timers. No match selects the actor default. Unbounded policies are rejected, not capped. Count/time/never exhaustion and selector/evaluator errors return typed failures retaining the original failure. New attempts append history without rewinding.
 - Caught exceptions and failed Futures run compensation in reverse order. Fallible transactions propagate the original exception only after complete rollback; partial rollback retains both original and compensation failures. An uncatchable guest trap cannot run compensation.
 - Keep compensation logic idempotent — it may be called more than once
 - Compensation runs in reverse order of execution

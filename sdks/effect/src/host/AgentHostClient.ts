@@ -30,46 +30,44 @@ import type * as CoreTypes from "golem:core/types@2.0.0"
 
 export interface AgentHostClientShape {
   /** Mirrors optional agent-type discovery by name. */
-  readonly getAgentType: (name: string) => AgentHost.RegisteredAgentType | undefined
+  readonly getAgentType: (name: string) => Promise<AgentHost.RegisteredAgentType | undefined>
   /** Mirrors discovery of the deployed agent type that the type tag of an agent ID names. */
   readonly getAgentTypeByAgentId: (
     agentId: CoreTypes.AgentId,
-  ) => AgentHost.RegisteredAgentType | undefined
+  ) => Promise<AgentHost.RegisteredAgentType | undefined>
   /** Mirrors discovery of every visible agent type. */
-  readonly getAllAgentTypes: () => ReadonlyArray<AgentHost.RegisteredAgentType>
+  readonly getAllAgentTypes: () => Promise<ReadonlyArray<AgentHost.RegisteredAgentType>>
+  /** Mirrors `golem:api/host.getSelfMetadata`. */
+  readonly getSelfMetadata: () => Promise<ApiHost.AgentMetadata>
   /**
-   * Mirrors `golem:api/host.getSelfMetadata`. Synchronous; errors
-   * thrown by the host become Effect defects when wrapped at the call
-   * site.
-   */
-  readonly getSelfMetadata: () => ApiHost.AgentMetadata
-  /**
-   * Mirrors `golem:agent/host.createWebhook`. Synchronous; errors
-   * thrown by the host (e.g. agent-not-deployed-via-http-api,
+   * Mirrors `golem:agent/host.createWebhook`. Rejections
+   * from the host (e.g. agent-not-deployed-via-http-api,
    * cross-component promise reuse) become Effect defects when wrapped
    * at the call site (see `src/webhook.ts:create`, which routes them
    * into a typed `WebhookHostError`).
    */
-  readonly createWebhook: (promiseId: ApiHost.PromiseId) => string
+  readonly createWebhook: (promiseId: ApiHost.PromiseId) => Promise<string>
   /** Mirrors `golem:api/host.getAgentMetadata`. */
-  readonly getAgentMetadata: (id: ApiHost.AgentId) => ApiHost.AgentMetadata | undefined
+  readonly getAgentMetadata: (id: ApiHost.AgentId) => Promise<ApiHost.AgentMetadata | undefined>
   /** Mirrors `golem:api/host.updateAgent`. */
   readonly updateAgent: (
     id: ApiHost.AgentId,
     targetRevision: ApiHost.ComponentRevision,
     mode: ApiHost.UpdateMode,
-  ) => void
+  ) => Promise<void>
   /** Mirrors `golem:api/host.forkAgent`; returns the ID that Golem issued for the new agent. */
   readonly forkAgent: (
     source: ApiHost.AgentId,
     oplogIdxCutOff: ApiHost.OplogIndex,
-  ) => ApiHost.AgentId
+  ) => Promise<ApiHost.AgentId>
   /** Mirrors `golem:api/host.revertAgent`. */
-  readonly revertAgent: (id: ApiHost.AgentId, target: ApiHost.RevertAgentTarget) => void
+  readonly revertAgent: (id: ApiHost.AgentId, target: ApiHost.RevertAgentTarget) => Promise<void>
   /** Mirrors `golem:api/host.fork`. */
-  readonly fork: () => ApiHost.ForkResult
+  readonly fork: () => Promise<ApiHost.ForkResult>
   /** Mirrors `golem:api/host.resolveComponentId`. */
-  readonly resolveComponentId: (componentReference: string) => ApiHost.ComponentId | undefined
+  readonly resolveComponentId: (
+    componentReference: string,
+  ) => Promise<ApiHost.ComponentId | undefined>
   /** Mirrors `new GetAgents(agentTypeName, filter, precise)`. */
   readonly getAgentsCtor: (
     agentTypeName: string,

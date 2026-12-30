@@ -311,6 +311,7 @@ pub(super) async fn schedule_from(
                     starter.environment_id,
                 ),
                 scope_card: None,
+                authority: None,
             },
             Timestamp::now() + SCHEDULED_LATER,
         )
@@ -638,11 +639,12 @@ async fn invocation_handle_wait_does_not_resume_an_interrupted_target(
     assert_eq!(entries.len(), 1);
     let key = id_of(&entries[0]);
     assert_eq!(state_of(&entries[0]), InvocationLifecycleState::Waiting);
+    // A waiting invocation has started, so a cancel records a request and answers `true`.
     assert!(matches!(
-        handle_error(
+        handle_success(
             &handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel).await?
         ),
-        Some(WorkerExecutorError::CannotCancelRunningInvocation)
+        Some(success::Result::Cancelled(true))
     ));
     executor.interrupt(&target).await?;
     executor
@@ -807,6 +809,7 @@ async fn complete_with_an_external_result(
                 target.environment_id,
             ),
             scope_card: None,
+            authority: None,
         })
         .await?;
     poll_until(
@@ -867,6 +870,7 @@ async fn invocations_are_read_by_id_and_listed_in_pages(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())

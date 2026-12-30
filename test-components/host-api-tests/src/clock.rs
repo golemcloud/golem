@@ -18,7 +18,7 @@ async fn race_p3_sleeps_impl(secs: Vec<u64>) -> u64 {
 }
 
 async fn race_promise_and_p3_sleep_impl(secs: u64) -> String {
-    let promise_id = golem_rust::create_promise();
+    let promise_id = golem_rust::create_promise().await;
     let promise = async {
         golem_rust::await_promise(&promise_id).await;
         "promise".to_string()
@@ -31,7 +31,7 @@ async fn race_promise_and_p3_sleep_impl(secs: u64) -> String {
     (promise, timer).race().await
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Clock {
     fn new(name: String) -> Self;
     fn sleep(&self, secs: u64) -> Result<(), String>;
@@ -265,7 +265,7 @@ impl Clock for ClockImpl {
     }
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralClock {
     fn new(name: String) -> Self;
     fn sleep(&self, secs: u64) -> Result<(), String>;

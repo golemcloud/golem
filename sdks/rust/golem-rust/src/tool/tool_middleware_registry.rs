@@ -145,6 +145,7 @@ mod tests {
                 examples: vec![],
             },
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: false,
             parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                 .unwrap(),
         }
@@ -400,6 +401,7 @@ mod tests {
                         expected: None,
                     },
                 )),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                     .unwrap(),
             },
@@ -426,6 +428,7 @@ mod tests {
                         expected: None,
                     },
                 )),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                     .unwrap(),
             },
@@ -451,6 +454,7 @@ mod tests {
                         expected: Some(tool("registry-shared-name")),
                     },
                 )),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                     .unwrap(),
             },
@@ -481,6 +485,7 @@ mod tests {
                         expected: Some(expected.clone()),
                     },
                 )),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                     .unwrap(),
             },
@@ -497,6 +502,7 @@ mod tests {
                     examples: vec![],
                 },
                 scope: ToolMiddlewareScope::Universal,
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<crate::tool::EmptyMiddlewareParameters>()
                     .unwrap(),
             },

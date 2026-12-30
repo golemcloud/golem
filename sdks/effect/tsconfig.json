@@ -38,6 +38,7 @@
     ],
     "paths": {
       "@golemcloud/effect-golem": ["./src/index.ts"],
+      "@golemcloud/effect-golem/middleware": ["./src/Middleware.ts"],
       "effect": ["./node_modules/effect/dist/index.d.ts"]
     }
   },

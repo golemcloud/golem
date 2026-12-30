@@ -261,6 +261,7 @@ fn monomorphic_middleware(
             version: "1.0.0".to_string(),
             aliases: Vec::new(),
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
                 presented,
@@ -474,6 +475,7 @@ fn accepted_tool_activation_snapshot_round_trip_preserves_binding_identity() {
             aliases: Vec::new(),
             doc: Doc::default(),
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
         },
         provision: ToolProvisionConfig::default(),

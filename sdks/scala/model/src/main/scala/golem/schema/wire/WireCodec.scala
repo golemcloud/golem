@@ -266,14 +266,14 @@ object SchemaWire {
       import SchemaValue._
       v match {
         case SecretValue(h) =>
-          if (!h.isPresent)
-            throw SchemaEncodeError("secret handle was already transferred; an owned secret can only be sent once")
+          if (!h.canTransfer)
+            throw SchemaEncodeError("secret handle is borrowed or already transferred")
           if (!seenHandles.add(h))
             throw SchemaEncodeError("the same secret handle appeared more than once in one value tree")
         case QuotaTokenHandle(h) =>
-          if (!h.isPresent)
+          if (!h.canTransfer)
             throw SchemaEncodeError(
-              "quota-token handle was already transferred; an owned quota-token can only be sent once"
+              "quota-token handle is borrowed or already transferred"
             )
           if (!seenHandles.add(h))
             throw SchemaEncodeError("the same quota-token handle appeared more than once in one value tree")

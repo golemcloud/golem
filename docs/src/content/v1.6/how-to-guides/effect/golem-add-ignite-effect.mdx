@@ -7,7 +7,7 @@ WebAssembly runtime.
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient } from "effect/sql";
 import { method } from "@golemcloud/effect-golem";
 import { Ignite, IgniteClient } from "@golemcloud/effect-golem/ignite2";
 ```
@@ -38,7 +38,7 @@ const findNote = (noteId: number) =>
 const runnable = findNote(1).pipe(Effect.provide(IgniteLive));
 ```
 
-`SqlSchema`, `SqlResolver`, and `Migrator` from `effect/unstable/sql` use this same service for
+`SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` use this same service for
 schema decoding, batching, and migrations. Keep `Ignite` imports only for Ignite-specific rich
 parameter values or dialect behavior. Ignite still rejects nested `withTransaction` calls because
 it has no savepoints; generic repository code must not assume nested transaction support.
@@ -219,7 +219,7 @@ verify rollback semantics for the deployed Ignite configuration.
 - Import the adapter from `@golemcloud/effect-golem/ignite2`, not a native Node Ignite driver.
 - Prefer repository code that consumes `SqlClient.SqlClient`; provide it with
   `IgniteClient.layer`.
-- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/unstable/sql` with the same adapter
+- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer, while avoiding nested transactions on Ignite.
 - Return Effects from actor handlers; do not replace them with `async` functions.
 - Reuse one `IgniteClient` per implemented actor instance.

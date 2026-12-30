@@ -101,6 +101,22 @@ export type FailedUpdateParameters = OplogTypes.FailedUpdateParameters;
 export type GrowMemoryParameters = OplogTypes.GrowMemoryParameters;
 export type MemorySizeReconciledParameters = OplogTypes.MemorySizeReconciledParameters;
 export type AgentResourceId = OplogTypes.AgentResourceId;
+export { AgentId as ActorId } from '../agentId';
+export type {
+  RawLocalAgentConfigEntry as RawLocalActorConfigEntry,
+  LocalAgentConfigEntry as LocalActorConfigEntry,
+  AgentInitializationParameters as ActorInitializationParameters,
+  AgentMethodInvocationParameters as ActorMethodInvocationParameters,
+  AgentInvocation as ActorInvocation,
+  AgentInvocationStartedParameters as ActorInvocationStartedParameters,
+  AgentInvocationOutputParameters as ActorInvocationOutputParameters,
+  AgentInvocationResult as ActorInvocationResult,
+  AgentInvocationFinishedParameters as ActorInvocationFinishedParameters,
+  AgentInvocationFailedParameters as ActorInvocationFailedParameters,
+  AgentInvocationSettledParameters as ActorInvocationSettledParameters,
+  PendingAgentInvocationParameters as PendingActorInvocationParameters,
+  AgentResourceId as ActorResourceId,
+};
 export type CreateResourceParameters = OplogTypes.CreateResourceParameters;
 export type DropResourceParameters = OplogTypes.DropResourceParameters;
 export type LogLevel = OplogTypes.LogLevel;
@@ -127,6 +143,9 @@ export type PeriodicSnapshotRejectionsParameters = OplogTypes.PeriodicSnapshotRe
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
 export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type RpcWaitersWokenParameters = OplogTypes.RpcWaitersWokenParameters;
+export type InvocationCancelRequestedParameters = OplogTypes.InvocationCancelRequestedParameters;
+export type InvocationCancelDeliveredParameters = OplogTypes.InvocationCancelDeliveredParameters;
+export type AwaitedRpcParameters = OplogTypes.AwaitedRpcParameters;
 export type Timestamp = OplogTypes.Timestamp;
 export type PublicAgentEntityKind = OplogTypes.PublicAgentEntityKind;
 export type PublicAgentEntity = OplogTypes.PublicAgentEntity;
@@ -267,7 +286,10 @@ export type PublicOplogEntry =
   | { tag: 'webhook-gate'; val: WebhookGateParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
   | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
-  | { tag: 'resume-requested'; val: ResumeRequestedParameters };
+  | { tag: 'resume-requested'; val: ResumeRequestedParameters }
+  | { tag: 'invocation-cancel-requested'; val: InvocationCancelRequestedParameters }
+  | { tag: 'invocation-cancel-delivered'; val: InvocationCancelDeliveredParameters }
+  | { tag: 'awaited-rpc'; val: AwaitedRpcParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
 export type AttributedPublicOplogEntry = {
@@ -331,8 +353,8 @@ export class GetOplog {
     this.inner = new RawGetOplog(AgentId.toWit(agentId), start);
   }
 
-  getNext(): AttributedPublicOplogEntry[] | undefined {
-    const raw = this.inner.getNext();
+  async getNext(): Promise<AttributedPublicOplogEntry[] | undefined> {
+    const raw = await this.inner.getNext();
     return raw ? raw.map(wrapAttributedPublicOplogEntry) : undefined;
   }
 }
@@ -344,8 +366,8 @@ export class SearchOplog {
     this.inner = new RawSearchOplog(AgentId.toWit(agentId), text);
   }
 
-  getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined {
-    const raw = this.inner.getNext();
+  async getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined> {
+    const raw = await this.inner.getNext();
     return raw
       ? raw.map(
           ([idx, entry]) =>
@@ -358,16 +380,17 @@ export class SearchOplog {
   }
 }
 
-export function enrichOplogEntries(
+export async function enrichOplogEntries(
   environmentId: RawEnvironmentId,
   agentId: AgentId,
   entries: [OplogIndex, import('golem:api/oplog@1.5.0').OplogEntry][],
   componentRevision: ComponentRevision,
-): AttributedPublicOplogEntry[] {
-  return rawEnrichOplogEntries(
+): Promise<AttributedPublicOplogEntry[]> {
+  const raw = await rawEnrichOplogEntries(
     environmentId,
     AgentId.toWit(agentId),
     entries,
     componentRevision,
-  ).map(wrapAttributedPublicOplogEntry);
+  );
+  return raw.map(wrapAttributedPublicOplogEntry);
 }

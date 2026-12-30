@@ -39,7 +39,7 @@ Terminate TLS at a trusted reverse proxy before sending credentials or applicati
 
 Golem images run as uid and gid `65534`. The example mounts a shared named blob volume at `/data/blob_storage`, which belongs to that user in the images. If you use a bind mount, give the host directory to uid `65534` first. See [User and Permissions](/next/deploy#user-and-permissions).
 
-The example disables the default plan's per-agent disk limit because it uses temporary agent filesystems. Finite disk limits need `ManagedXfs`; see [Plans](/next/deploy/cluster#plans).
+The example disables the default plan's per-actor disk limit because it uses temporary actor filesystems. Finite disk limits need `ManagedXfs`; see [Plans](/next/deploy/cluster#plans).
 
 ```bash filename="Terminal" copy
 # Inspect startup failures locally; logs can contain sensitive application data.

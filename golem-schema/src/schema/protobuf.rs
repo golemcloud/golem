@@ -981,7 +981,20 @@ impl TryFrom<proto::SchemaTypeDef> for SchemaTypeDef {
 
 // --- SchemaValue / TypedSchemaValue ------------------------------------------
 
+/// Converts one level of a value. Each level of a deep value can need many KiB of stack in a debug
+/// build, so each level can move to a new stack segment.
+pub fn with_value_level_stack<R>(convert: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 << 10, 2 << 20, convert)
+}
+
 fn schema_value_to_proto(
+    value: SchemaValue,
+    stream_resolver: &mut impl FnMut(SchemaValueStream) -> Result<u64, String>,
+) -> Result<proto::SchemaValue, String> {
+    with_value_level_stack(|| schema_value_node_to_proto(value, stream_resolver))
+}
+
+fn schema_value_node_to_proto(
     value: SchemaValue,
     stream_resolver: &mut impl FnMut(SchemaValueStream) -> Result<u64, String>,
 ) -> Result<proto::SchemaValue, String> {
@@ -1101,6 +1114,7 @@ fn schema_value_to_proto(
             expected_use: q.expected_use,
             last_credit: q.last_credit,
             last_credit_at: Some(datetime_to_proto(q.last_credit_at)),
+            transfer_id: q.transfer_id.map(Into::into),
         }),
         #[cfg(all(feature = "guest", not(feature = "host")))]
         SchemaValue::Secret(_) => {
@@ -1290,6 +1304,7 @@ impl TryFrom<proto::SchemaValue> for SchemaValue {
                         "Missing field: QuotaTokenValue.last_credit_at".to_string()
                     })?,
                 )?,
+                transfer_id: q.transfer_id.map(Into::into),
             }),
             #[cfg(all(feature = "guest", not(feature = "host")))]
             ValueBody::SecretValue(_) => {
@@ -1356,6 +1371,22 @@ impl TryFrom<proto::TypedSchemaValue> for TypedSchemaValue {
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn quota_transfer_identity_survives_protobuf() {
+        for transfer_id in [None, Some(uuid::Uuid::from_u128(17))] {
+            let value = SchemaValue::QuotaToken(QuotaTokenValuePayload {
+                environment_id: crate::model::EnvironmentId::new(uuid::Uuid::from_u128(23)),
+                resource_name: "api-calls".into(),
+                expected_use: 71,
+                last_credit: -13,
+                last_credit_at: jiff::Timestamp::new(91, 37).unwrap(),
+                transfer_id,
+            });
+            let encoded = proto::SchemaValue::try_from(value.clone()).unwrap();
+            assert_eq!(SchemaValue::try_from(encoded).unwrap(), value);
+        }
+    }
 
     #[test]
     fn json_contract_and_named_roles_round_trip() {

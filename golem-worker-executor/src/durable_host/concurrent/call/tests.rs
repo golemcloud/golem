@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
+use crate::services::oplog::TEST_READ;
 use futures::FutureExt;
 use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
@@ -134,7 +135,10 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     let start_idx = OplogIndex::from_u64(8);
     let mut session = live_unfinished_handle::<Cancellable>(start_idx, sink.clone());
     let accepted = AcceptedAccessStart::<Cancellable> {
-        result: Some((start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(None)),
         marker: Arc::new(AtomicBool::new(false)),
         sink: Some(sink.clone()),
@@ -144,13 +148,15 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     };
     session.abandon_for_trap();
     drop(session);
-    let (start_idx, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
+    let (start, state) = accepted.into_executing(LiveCallPermit::new(counter.clone()));
     let executed = ExecutedAccessStart::<
         golem_common::model::oplog::host_functions::MonotonicClockNow,
         Cancellable,
     > {
         start_idx,
+        start: Some(start),
         state,
+        replay_drop: None,
         requires_agent_authority: false,
         agent_auth_ctx: None,
         execution_scope: CallExecutionScope {
@@ -211,7 +217,10 @@ fn guest_drop_before_handover_keeps_the_span_owner_of_the_accepted_start() {
         let mut call = session.dropped_call_snapshot(None);
         call.close_start_span = close_start_span;
         let accepted = AcceptedAccessStart::<Cancellable> {
-            result: Some((start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(call),
             marker: Arc::new(AtomicBool::new(false)),
             sink: Some(sink.clone()),
@@ -243,6 +252,12 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
 ) -> DurableCallSession<golem_common::model::oplog::host_functions::MonotonicClockNow, P> {
     DurableCallSession {
         start_idx,
+        start: Some(RecordedRequest {
+            index: start_idx,
+            entry: Arc::new(clock_start(
+                golem_common::model::oplog::host_functions::MonotonicClockNow::HOST_FUNCTION_NAME,
+            )),
+        }),
         state: SessionState::executing(
             CallRecording::Recorded {
                 request_upload: PendingUpload::already_durable(),
@@ -252,6 +267,7 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
         scope_replay_recovery: ScopeReplayRecovery::default().into(),
         cancellation_span_id: None,
         span_observer: None,
+        cancellation_recorder: None,
         host_internal_calls: false,
         execution_scope: CallExecutionScope {
             retry_from: start_idx,
@@ -425,6 +441,328 @@ fn extracted_execution_retains_cleanup_and_permit_after_session_drop() {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn dropped_call_reuses_its_cancellation_receipt_after_a_torn_wait() {
+    use super::super::tests::InMemoryOplog;
+
+    for before_submission in [false, true] {
+        let oplog = Arc::new(InMemoryOplog::new());
+        let counter = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let (release, held) = tokio::sync::watch::channel(false);
+        let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = live_unfinished_handle_with_counter::<Cancellable>(
+            OplogIndex::from_u64(8),
+            sink.clone(),
+            counter.clone(),
+        );
+        session.set_cancellation_recorder(CancellationRecorder::new({
+            let oplog = oplog.clone();
+            let submitted = submitted.clone();
+            move |entry| {
+                submitted.fetch_add(1, Ordering::AcqRel);
+                let oplog = oplog.clone();
+                let mut held = held.clone();
+                async move {
+                    held.wait_for(|released| *released).await.unwrap();
+                    oplog.add(entry).await?;
+                    Ok(())
+                }
+                .boxed()
+                .shared()
+            }
+        }));
+        drop(session);
+        let DropEvent::UnfinishedCancellable { mut call } = events.try_recv().unwrap() else {
+            panic!("a live drop retains its terminal operation");
+        };
+        call.close_start_span = false;
+        let mut drain = AccessDropEventDrainGuard::new(
+            sink.clone(),
+            vec![DropEvent::UnfinishedCancellable { call }],
+        );
+        assert!(drain.start_next());
+        let mut first = Box::pin(drain.record_cancellation(oplog.clone()));
+        if !before_submission {
+            assert!(futures::poll!(first.as_mut()).is_pending());
+        }
+        drop(first);
+        drop(drain);
+        assert_eq!(
+            submitted.load(Ordering::Acquire),
+            usize::from(!before_submission)
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        let event = events
+            .try_recv()
+            .expect("a torn drain requeues its current call");
+        let mut drain = AccessDropEventDrainGuard::new(sink, vec![event]);
+        assert!(drain.start_next());
+        let mut resumed = Box::pin(drain.record_cancellation(oplog.clone()));
+        assert!(futures::poll!(resumed.as_mut()).is_pending());
+        assert_eq!(submitted.load(Ordering::Acquire), 1);
+        release.send_replace(true);
+        resumed.await.unwrap();
+        assert_eq!(oplog.current_oplog_index().await, OplogIndex::INITIAL);
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
+        OplogEntry::Cancelled { start_index, .. } if start_index == OplogIndex::from_u64(8))
+        );
+        drop(drain);
+        let event = events.try_recv().expect("scope cleanup retains the permit");
+        assert!(matches!(
+            event,
+            DropEvent::AwaitCompletionMarker { receipt: None, .. }
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert_eq!(submitted.load(Ordering::Acquire), 1);
+        drop(event);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn replay_drop_cleanup_continues_only_an_incomplete_original_claim() {
+    use crate::durable_host::tail_work::TailWorkTracker;
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    for terminal in [
+        "end",
+        "cancelled",
+        "incomplete",
+        "error",
+        "closed-registration",
+        "closed-drop",
+    ] {
+        for teardown in [false, true] {
+            let mut entries = vec![
+                recovery_succeeded(),
+                clock_start(HostFunctionName::MonotonicClockNow),
+                OplogEntry::RemoveRetryPolicy {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index: None,
+                    invocation_id: None,
+                    name: "sibling".to_string(),
+                },
+            ];
+            match terminal {
+                "end" => entries.push(clock_end(2)),
+                "cancelled" => entries.push(OplogEntry::Cancelled {
+                    timestamp: Timestamp::now_utc(),
+                    start_index: OplogIndex::from_u64(2),
+                    partial: None,
+                    span_finished: None,
+                    awaited_rpc_binding: None,
+                }),
+                _ => {}
+            }
+            let replay = replay_state_with(entries, Default::default()).await;
+            let claim = replay
+                .claim_concurrent_start(
+                    &HostFunctionName::MonotonicClockNow,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .await
+                .unwrap();
+            let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let mut call = live_unfinished_handle::<Cancellable>(OplogIndex::from_u64(2), sink);
+            call.state = SessionState::replaying(claim);
+            let probe = call.teardown_probe();
+            let context = call.trap_context();
+            let shutdown = call.executor_shutdown.clone();
+            let tracker = TailWorkTracker::new();
+            let (send, dropped) = oneshot::channel();
+            let resolution = call
+                .state
+                .retain_replay_resolution(replay.clone(), tracker.activity(), send)
+                .unwrap();
+            let resolution = if terminal == "error" {
+                drop(resolution);
+                async { Err(WorkerExecutorError::runtime("retained resolver failed")) }
+                    .boxed()
+                    .shared()
+            } else {
+                resolution
+            };
+            let (registration, claimed) = oneshot::channel();
+            if terminal == "closed-registration" {
+                drop(registration);
+                drop(dropped);
+                drop(resolution);
+            } else {
+                assert!(registration.send((dropped, resolution)).is_ok());
+            }
+            if terminal == "closed-drop" {
+                call.abandon_for_trap();
+            }
+            drop(call);
+            if teardown {
+                shutdown.cancel();
+            }
+            let activity = tracker.activity();
+            let mut cleanup = Box::pin(ReplayDropRegistration::wait_for_incomplete_drop(
+                claimed, &activity, &probe,
+            ));
+            if !teardown && !terminal.starts_with("closed-") && terminal != "error" {
+                tokio::select! {
+                    biased;
+                    _ = cleanup.as_mut() => panic!("cleanup crossed sibling-owned history"),
+                    _ = async {
+                        while tracker.active_count() != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                assert_eq!(tracker.active_count(), 0, "sibling history is passive");
+                let (_, entry) = replay.get_oplog_entry(None).await.unwrap();
+                assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+            }
+            let result = cleanup.await;
+            if terminal == "error" && !teardown {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.source.to_string(),
+                    WorkerExecutorError::runtime("retained resolver failed").to_string()
+                );
+                assert_eq!(error.context.retry_from, context.retry_from);
+            } else {
+                let continuation = result.unwrap();
+                assert_eq!(
+                    continuation.is_some(),
+                    terminal == "incomplete" && !teardown
+                );
+                if let Some(call) = continuation {
+                    assert_eq!(call.start_idx(), OplogIndex::from_u64(2));
+                }
+            }
+            drop(activity);
+            assert!(events.try_recv().is_err());
+            assert_eq!(tracker.active_count(), 0);
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn replay_drop_handoff_follows_the_extracted_call_until_live_dispatch() {
+    use crate::durable_host::tail_work::TailWorkTracker;
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    for phase in [
+        "claimed",
+        "discarded-opening",
+        "buffered-opening",
+        "resolving",
+        "readiness",
+        "ready",
+    ] {
+        for exit in ["drop", "trap", "teardown"] {
+            let replay = replay_state_with(
+                vec![
+                    recovery_succeeded(),
+                    clock_start(HostFunctionName::MonotonicClockNow),
+                ],
+                Default::default(),
+            )
+            .await;
+            let claim = replay
+                .claim_concurrent_start(
+                    &HostFunctionName::MonotonicClockNow,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .await
+                .unwrap();
+            let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let mut call = live_unfinished_handle::<Cancellable>(OplogIndex::from_u64(2), sink);
+            call.state = SessionState::replaying(claim);
+            let (send, mut dropped) = oneshot::channel();
+            let tracker = TailWorkTracker::new();
+            let resolution = call
+                .state
+                .retain_replay_resolution(replay, tracker.activity(), send)
+                .unwrap();
+            let counter = Arc::new(AtomicUsize::new(0));
+            if exit == "teardown" {
+                call.executor_shutdown.cancel();
+            }
+            match phase {
+                "claimed" => {
+                    if exit == "trap" {
+                        call.abandon_for_trap();
+                    }
+                    drop(call);
+                }
+                "discarded-opening" | "buffered-opening" => {
+                    if exit == "trap" {
+                        call.abandon_for_trap();
+                    }
+                    let (send, receive) = oneshot::channel();
+                    if phase == "discarded-opening" {
+                        drop(receive);
+                        if let Err(call) = send.send(call) {
+                            call.discard_after_guest_drop();
+                        }
+                    } else {
+                        assert!(send.send(call).is_ok());
+                        drop(receive);
+                    }
+                }
+                _ => {
+                    let (_, pending) = call.take_replay_call().unwrap().begin_resolution();
+                    drop(call);
+                    if phase == "resolving" {
+                        if exit == "trap" {
+                            drop(pending.accept_terminal());
+                        } else {
+                            drop(pending);
+                        }
+                    } else {
+                        let pending = pending.begin_repair(LiveCallPermit::new(counter.clone()));
+                        if phase == "readiness" {
+                            if exit == "trap" {
+                                pending.fail();
+                            } else {
+                                drop(pending);
+                            }
+                        } else {
+                            let mut ready = pending.finish_readiness().into_session();
+                            if exit == "trap" {
+                                ready.abandon_for_trap();
+                            }
+                            drop(ready);
+                        }
+                    }
+                }
+            }
+            if exit == "drop" {
+                let dropped = dropped
+                    .try_recv()
+                    .expect("ordinary drop must transfer cleanup");
+                assert_eq!(dropped.start_idx(), OplogIndex::from_u64(2));
+                assert_eq!(
+                    counter.load(Ordering::Acquire),
+                    usize::from(matches!(phase, "readiness" | "ready"))
+                );
+                drop(dropped);
+            } else {
+                assert!(matches!(
+                    dropped.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+            }
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+            assert!(
+                events.try_recv().is_err(),
+                "replay cleanup must not bypass live authority through a normal drop drain"
+            );
+            drop(resolution);
+            assert_eq!(tracker.active_count(), 0);
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn tool_trap_disposal_retains_pending_upload_before_terminal() {
     for terminal_started in [false, true] {
         let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -512,7 +850,10 @@ fn tool_trap_disposal_accepted_start_survives_both_oneshot_drop_boundaries() {
         let mut session = live_unfinished_handle::<P>(OplogIndex::from_u64(8), sink.clone());
         session.entity_admission = entity_admission;
         let accepted = AcceptedAccessStart::<P> {
-            result: Some((session.start_idx, PendingUpload::already_durable())),
+            result: Some((
+                session.recorded_request_ref().unwrap(),
+                PendingUpload::already_durable(),
+            )),
             call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
             marker: Arc::new(AtomicBool::new(true)),
             sink: None,
@@ -587,9 +928,11 @@ async fn tool_trap_disposal_entity_admission_records_typed_skipped_cancellation(
         )
         .await
         .unwrap();
-        assert!(matches!(oplog.read(OplogIndex::INITIAL).await.unwrap(),
+        assert!(
+            matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
             OplogEntry::Cancelled { start_index, partial: Some(OplogPayload::Inline(payload)), span_finished: Some(_), .. }
-            if start_index == OplogIndex::from_u64(8) && *payload == expected.into()));
+            if start_index == OplogIndex::from_u64(8) && *payload == expected.into())
+        );
         assert!(events.try_recv().is_err());
     }
 }
@@ -603,7 +946,10 @@ async fn tool_trap_disposal_joins_accepted_metadata_before_cancellation_cleanup(
     let mut session =
         live_unfinished_handle::<NotCancellable>(OplogIndex::from_u64(8), sink.clone());
     let accepted = AcceptedAccessStart::<NotCancellable> {
-        result: Some((session.start_idx, PendingUpload::already_durable())),
+        result: Some((
+            session.recorded_request_ref().unwrap(),
+            PendingUpload::already_durable(),
+        )),
         call: Some(session.dropped_call_snapshot(Some(LiveCallPermit::new(counter.clone())))),
         marker: marker.clone(),
         sink: None,
@@ -799,6 +1145,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .await
             .unwrap();
         let replay_state = ReplayState::new_for_owner(
+            None,
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
                 agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -902,7 +1249,6 @@ fn a_replayed_cancellation_of_a_recorded_completion_has_the_end_as_expected_step
             end_idx: OplogIndex::from_u64(9),
             response: None,
             delivery_marker: None,
-            forced_commit: false,
         },
         Resolution::CompletedButDiscarded {
             end_idx: OplogIndex::from_u64(9),
@@ -939,6 +1285,7 @@ async fn replay_state_with(
         oplog.add(entry).await.unwrap();
     }
     crate::durable_host::replay_state::ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),

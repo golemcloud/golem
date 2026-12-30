@@ -46,6 +46,7 @@ import {
   GuestQuotaTokenHandle,
   createUntrackedGuestQuotaTokenHandle,
   peekGuestQuotaTokenHandle,
+  peekGuestQuotaTokenHandleForTransfer,
   releaseGuestQuotaTokenHandle,
   takeGuestQuotaTokenHandle,
 } from '../internal/schema-model/quotaTokenHandle';
@@ -973,7 +974,7 @@ function cloneWithSentinelHandles(
       };
     }
     case 'quota-token': {
-      const raw = peekGuestQuotaTokenHandle(QUOTA_INTERNAL, value.handle);
+      const raw = peekGuestQuotaTokenHandleForTransfer(QUOTA_INTERNAL, value.handle);
       if (raw === undefined) throw new Error('quota-token handle was already transferred');
       return {
         tag: 'quota-token',

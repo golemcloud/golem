@@ -37,7 +37,7 @@ use golem_common::model::component::ComponentName;
 use std::collections::BTreeSet;
 use std::path::Path;
 use tokio::process::Command;
-use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
+use wasm_rquickjs::{EmbeddingMode, GenerationTarget, JsModuleSpec, WrapperCrateOptions};
 
 pub async fn execute_build_command(
     ctx: &BuildContext<'_>,
@@ -162,6 +162,7 @@ async fn execute_preinitialize_js(
                     &output,
                     source,
                     Some(&ctx.application_context().js_compilation_cache_dir),
+                    true,
                 )
                 .await?;
                 if let Some(stats) = result.compilation_cache {
@@ -330,11 +331,13 @@ fn execute_quickjs_create(
                     ),
                 );
 
-                wasm_rquickjs::generate_wrapper_crate(
+                wasm_rquickjs::generate_wrapper_crate_with_options(
                     &wit,
                     &js_modules,
                     &generate_quickjs_crate,
                     command.world.as_deref(),
+                    GenerationTarget::WasiP3,
+                    &WrapperCrateOptions::default(),
                 )
             },
             || {

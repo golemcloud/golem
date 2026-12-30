@@ -11,7 +11,8 @@ The host side is `golem:quota` (`wit/deps/golem-quota/types.wit`): `new-token`, 
 amount) -> result<reservation, failed-reservation>`, `reservation.commit(used)`, `split`, `merge`.
 `reserve` and `commit` are recorded host calls (`WriteRemote` in
 `golem-worker-executor/src/durable_host/quota/mod.rs`), so replay returns the recorded result and
-never counts a completed call again. Dropping a reservation without committing commits zero.
+never counts a completed call again. Dropping a reservation without committing keeps the full
+reserved amount charged.
 
 ## Usage records
 

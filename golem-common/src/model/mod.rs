@@ -72,12 +72,13 @@ pub use agent::{
     DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, DURABLE_STREAM_SESSION_RECENT_CAPACITY,
     DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
     EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
-    InvocationEnd, InvocationOperation, InvocationRequestOperation, InvocationRequestRef,
-    InvocationResultBloom, InvocationResultMembership, InvocationResultPosition, InvocationStatus,
-    LogLevel, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope, OplogProcessorCheckpointState,
-    OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
-    RedactedAgentInvocationResult, RunningInvocation, RunningInvocations, RunningPhase, ScheduleId,
-    ScheduledAction, SnapshotFiles, StoredAgentInvocationPayload, SuccessfulUpdateRecord,
+    InvocationCancelScope, InvocationEnd, InvocationOperation, InvocationRequestOperation,
+    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, InvocationStatus, LogLevel, MAX_INVOCATION_OPERATION_BYTES,
+    OpenEntityReplayScope, OplogProcessorCheckpointState, OwnedAgentId, PendingCardEventRef,
+    PendingInvocationRef, PendingUpdateKind, PendingUpdateRef, RedactedAgentInvocationResult,
+    RunningInvocation, RunningInvocations, RunningPhase, ScheduleId, ScheduledAction,
+    SnapshotFiles, StoredAgentInvocationPayload, SuccessfulUpdateRecord,
     TimestampedAgentInvocation, UsableAutomaticSnapshot,
 };
 pub use card::{
@@ -90,9 +91,9 @@ use desert_rust::{
 };
 pub use poem::{Page, PoemMultipartTypeRequirements, PoemTypeRequirements};
 pub use retry_policy::{
-    FixedRng, NamedRetryPolicy, Predicate, PredicateValue, PredicateValueType, RetryConfig,
-    RetryContext, RetryEvaluationError, RetryPolicy, RetryPolicyState, RetryProperties,
-    RetryVerdict, RngSource, ThreadRng,
+    FixedRng, NamedRetryPolicy, Predicate, PredicateMatch, PredicateValue, PredicateValueType,
+    RetryConfig, RetryContext, RetryEvaluationError, RetryPolicy, RetryPolicyState,
+    RetryProperties, RetryVerdict, RngSource, ThreadRng,
 };
 pub use sharding::{
     NumberOfShards, Pod, RoutingTable, RoutingTableEntry, ShardAssignment, ShardDeliveryOutcome,

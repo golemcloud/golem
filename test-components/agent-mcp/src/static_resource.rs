@@ -4,7 +4,7 @@ use golem_rust::{agent_definition, agent_implementation, read_only};
 // Read-only agent methods that don't take any arguments become resources.
 // However they are static because they don't depend on the agent identity,
 // and therefore become "static resources" according to MCP.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticResource {
     // The resource is static, it doesn't depend on the agent identity
     fn new() -> Self;

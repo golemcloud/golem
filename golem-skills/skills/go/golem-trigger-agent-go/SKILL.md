@@ -1,26 +1,26 @@
 ---
 name: golem-trigger-agent-go
-description: "Triggering a fire-and-forget invocation on a Go Golem agent from the CLI. Use when the user asks to trigger, enqueue, or fire-and-forget an agent method invocation in a Go Golem project."
+description: "Triggering a fire-and-forget invocation on a Go Golem actor (agent) from the CLI. Use when the user asks to trigger, enqueue, or fire-and-forget an actor method invocation in a Go Golem project."
 ---
 
-# Triggering a Fire-and-Forget Agent Invocation
+# Triggering a Fire-and-Forget Actor Invocation
 
 ## Overview
 
-The `--trigger` (or `-t`) flag on `golem agent invoke` sends the invocation request to the agent and **returns immediately** without waiting for the result. The invocation is enqueued and executed asynchronously by the Golem runtime.
+The `--trigger` (or `-t`) flag on `golem actor invoke` sends the invocation request to the actor and **returns immediately** without waiting for the result. The invocation is enqueued and executed asynchronously by the Golem runtime.
 
 Both `golem` and `golem-cli` can be used — every command below works with either binary.
 
 ## Steps
 
-1. **Identify the agent** by its key — type name and constructor parameters (`CounterAgent("my-counter")`) — or by its agent ID (`CounterAgent[<agent-id>]`).
+1. **Identify the actor** by its key — type name and constructor parameters (`CounterAgent("my-counter")`) — or by its actor ID (`CounterAgent[<agent-id>]`).
 2. **Pick the method** to enqueue (e.g. `increment`, `add`).
-3. **Run `golem agent invoke --trigger`** — the CLI returns as soon as the invocation is accepted.
+3. **Run `golem actor invoke --trigger`** — the CLI returns as soon as the invocation is accepted.
 
 ## Usage
 
 ```shell
-golem agent invoke --trigger <AGENT_ADDRESS> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke --trigger <AGENT_ADDRESS> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
 ## When to Use Trigger
@@ -35,7 +35,7 @@ golem agent invoke --trigger <AGENT_ADDRESS> <FUNCTION_NAME> [ARGUMENTS...]
 ### Trigger a method with no wait
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```
 
 ### Trigger with an argument
@@ -43,19 +43,19 @@ golem agent invoke --trigger 'CounterAgent("my-counter")' increment
 `add` takes one parameter (the `By` field of `AddIn`), passed positionally:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' add 5
+golem actor invoke --trigger 'CounterAgent("my-counter")' add 5
 ```
 
 ### Trigger in a specific environment
 
 ```shell
-golem agent invoke --trigger 'staging/CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'staging/CounterAgent("my-counter")' increment
 ```
 
 ### Trigger with an explicit idempotency key
 
 ```shell
-golem agent invoke --trigger -i 'increment-2026-01-15' 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger -i 'increment-2026-01-15' 'CounterAgent("my-counter")' increment
 ```
 
 ## Available Options
@@ -64,12 +64,12 @@ golem agent invoke --trigger -i 'increment-2026-01-15' 'CounterAgent("my-counter
 |--------|-------------|
 | `-t, --trigger` | **Required.** Trigger the invocation without waiting |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 | `--schedule-at <DATETIME>` | Schedule the invocation at a specific time (ISO 8601 format, e.g. `2026-03-15T10:30:00Z`) |
 
 ## Difference from Regular Invoke
 
-| | `golem agent invoke` | `golem agent invoke --trigger` |
+| | `golem actor invoke` | `golem actor invoke --trigger` |
 |---|---|---|
 | Waits for result | Yes | No |
 | Returns value | Yes | Only the idempotency key |
@@ -80,7 +80,7 @@ golem agent invoke --trigger -i 'increment-2026-01-15' 'CounterAgent("my-counter
 
 Pass one Go literal per exported field of the method's input struct, in declaration order. Do not wrap all fields in a JSON object. A method whose input is `golem.Unit` takes no arguments, not `'{}'`. `--format json` controls output only. Load `golem-invoke-agent-go` for the string fallback and the different HTTP body rules. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
 
-Key parameters and method arguments use Go syntax, read against the agent's schema:
+Key parameters and method arguments use Go syntax, read against the actor's schema:
 
 - Strings `"my-counter"`, runes `'x'`, integers `5`, floats `2.5`, booleans `true` / `false`.
 - Each exported field of a Go input struct is one positional parameter, named in lowerCamelCase with each initialism as one word (`AmountCents` → `amountCents`, `UserID` → `userId`, `APIKey` → `apiKey`).
@@ -89,18 +89,18 @@ Key parameters and method arguments use Go syntax, read against the agent's sche
 - Enum constants and variant cases by their published name: `closed`, `card{number: "1"}`, `amount(42)`.
 - Rich values as constructors: `Uuid("…")`, `Datetime("2026-01-01T00:00:00Z")`, `Duration("PT30S")` (or `30 * time.Second`).
 
-For example: `golem agent invoke 'ShelfAgent({zone: "a", level: 2}, closed, {"x"})' describe '"fragile"' '{ "k" => 2 }'`.
+For example: `golem actor invoke 'ShelfAgent({zone: "a", level: 2}, closed, {"x"})' describe '"fragile"' '{ "k" => 2 }'`.
 
 This example assumes `type SendEmailIn struct{ Request EmailRequest }` with `type EmailRequest struct{ To, Subject, Body string }`. Pass the single `request` value, not a wrapper containing `request`:
 
 ```shell
-golem agent invoke --trigger 'MyAgent("user-123")' sendEmail '{to: "alice@example.com", subject: "Hello", body: "World"}'
+golem actor invoke --trigger 'MyAgent("user-123")' sendEmail '{to: "alice@example.com", subject: "Hello", body: "World"}'
 ```
 
 ## Key Constraints
 
 - Triggered invocations still use idempotency keys — the same key is not executed twice.
-- There is no way to read a return value from a triggered invocation; use plain `golem agent invoke` when you need the result.
+- There is no way to read a return value from a triggered invocation; use plain `golem actor invoke` when you need the result.
 - If the component is not deployed yet and the CLI runs from an application directory, the command auto-builds and deploys it before triggering.
 
 ### Related Skills
@@ -109,5 +109,5 @@ golem agent invoke --trigger 'MyAgent("user-123")' sendEmail '{to: "alice@exampl
 |-------|--------------|
 | `golem-invoke-agent-go` | Synchronous invocation that waits for the result |
 | `golem-schedule-agent-go` | Combine `--trigger` with `--schedule-at` for future execution |
-| `golem-fire-and-forget-go` | Fire-and-forget invocation from *agent code* (`Trigger`) |
-| `golem-create-agent-instance-go` | Pre-create an agent instance (`golem agent create`) |
+| `golem-fire-and-forget-go` | Fire-and-forget invocation from *actor code* (`Trigger`) |
+| `golem-create-agent-instance-go` | Pre-create an actor instance (`golem actor create`) |

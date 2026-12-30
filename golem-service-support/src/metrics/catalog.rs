@@ -522,7 +522,7 @@ catalog! {
             "Open incoming gRPC streams");
         metric HTTP_API_ACTIVE_STREAMS: IntGaugeVec = Metric::new(
             "golem_http_api_active_streams", NoUnit, &["kind"],
-            "Open long-lived HTTP streams of the worker service. `kind` is `connect` (agent \
+            "Open long-lived HTTP streams of the worker service. `kind` is `connect` (actor \
              connect WebSockets), `invocation_session` (invocation session WebSockets) or \
              `durable_stream_sse` (durable stream reads with `live=sse`)");
         metric INTERNAL_GRPC_SUCCESS_SECONDS: HistogramVec = Metric::histogram(
@@ -746,7 +746,7 @@ catalog! {
 
     section "Worker executor: sharding" intro "The shard lease metrics take their label values \
         from a fixed set. A label value is exported at 0 before its first event, so a query \
-        reads 0 instead of no data. To find a single agent, use the logs at the site of the \
+        reads 0 instead of no data. To find a single actor, use the logs at the site of the \
         refusal." {
         metric ASSIGNED_SHARD_COUNT: Gauge = Metric::new(
             "golem_assigned_shard_count", NoUnit, &[],
@@ -772,14 +772,14 @@ catalog! {
              and registers again");
         metric SHARD_ADMISSION_REFUSALS_TOTAL: IntCounterVec = Metric::new(
             "golem_shard_admission_refusals_total", NoUnit, &["reason"],
-            "Agent admissions refused by the shard assignment; `reason` is `not_registered`, \
-             `lease_lapsed` (the executor fenced itself) or `not_owned` (the agent is on another \
+            "Actor admissions refused by the shard assignment; `reason` is `not_registered`, \
+             `lease_lapsed` (the executor fenced itself) or `not_owned` (the actor is on another \
              executor's shard, which is normal during a rebalance)");
     }
 
-    section "Worker executor: agent resource release" intro "Process-local observations of how \
-        long an executor takes to release the resources of an agent after it accepts a stop or \
-        unloads the agent." {
+    section "Worker executor: actor resource release" intro "Process-local observations of how \
+        long an executor takes to release the resources of an actor after it accepts a stop or \
+        unloads the actor." {
         metric AGENT_RESOURCE_RELEASE_SECONDS: HistogramVec = Metric::histogram(
             "golem_agent_resource_release_seconds", Seconds,
             &["origin", "stage", "cause", "outcome"], RESOURCE_RELEASE_BUCKETS,
@@ -806,7 +806,7 @@ catalog! {
             "Oldest process-local unfinished release age in seconds");
     }
 
-    section "Worker executor: agents" {
+    section "Worker executor: actors" {
         metric WORKER_EXECUTOR_CALL_TOTAL: CounterVec = Metric::new(
             "golem_worker_executor_call_total", NoUnit, &["api"],
             "Calls to the worker layer");
@@ -840,10 +840,10 @@ catalog! {
              worker was deleted");
         metric OWNER_GROUP_ALIVE_COUNT: GaugeVec = Metric::new(
             "golem_owner_group_alive_count", NoUnit, &["executor_id"],
-            "Owner-routed active agent groups on this executor");
+            "Owner-routed active actor groups on this executor");
         metric PRIMARY_STORE_ALIVE_COUNT: GaugeVec = Metric::new(
             "golem_primary_store_alive_count", NoUnit, &["executor_id"],
-            "Live primary agent Stores on this executor");
+            "Live primary actor Stores on this executor");
         metric ENTITY_STORE_ALIVE_COUNT: GaugeVec = Metric::new(
             "golem_entity_store_alive_count", NoUnit, &["executor_id", "entity_kind"],
             "Live transient entity Stores on this executor");
@@ -877,26 +877,26 @@ catalog! {
              by the gate (out-of-memory trap, retried via reacquire)");
         metric AGENT_STATUS_FLUSH_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_flush_total", NoUnit, &["reason"],
-            "Cached agent status blob flushes by reason (background/forced)");
+            "Cached actor status blob flushes by reason (background/forced)");
         metric AGENT_STATUS_FLUSH_FAILED_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_flush_failed_total", NoUnit, &["reason"],
-            "Cached agent status blob flushes that failed, by reason (background/forced)");
+            "Cached actor status blob flushes that failed, by reason (background/forced)");
         metric AGENT_SNAPSHOT_DECLINED_TOTAL: Counter = Metric::new(
             "golem_agent_snapshot_declined_total", NoUnit, &[],
-            "Agent snapshot saves that deliberately declined with a message");
+            "Actor snapshot saves that deliberately declined with a message");
         metric REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec = Metric::new(
             "golem_replay_metadata_scan_entries_total", NoUnit, &["start"],
             "Oplog entries scanned for recovery metadata when a replay generation starts, by \
              the start of the replayed history (snapshot/initial)");
         metric AGENT_STATUS_RECOMPUTE_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_recompute_total", NoUnit, &["source"],
-            "Agent status recomputes by the baseline used (cache/checkpoint/full)");
+            "Actor status recomputes by the baseline used (cache/checkpoint/full)");
         metric AGENT_STATUS_CHECKPOINT_WRITE_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_checkpoint_write_total", NoUnit, &["reason"],
-            "Clean agent status checkpoint writes by reason (snapshot/idle)");
+            "Clean actor status checkpoint writes by reason (snapshot/idle)");
         metric AGENT_STATUS_CHECKPOINT_WRITE_FAILED_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_checkpoint_write_failed_total", NoUnit, &["reason"],
-            "Clean agent status checkpoint writes that failed, by reason (snapshot/idle)");
+            "Clean actor status checkpoint writes that failed, by reason (snapshot/idle)");
         metric INVOCATION_RESULT_RESOLUTION_TOTAL: CounterVec = Metric::new(
             "golem_invocation_result_resolution_total", NoUnit, &["outcome"],
             "Invocation-result resolutions by the lookup path and outcome");
@@ -908,13 +908,13 @@ catalog! {
             "Oplog entries processed while catching up the physical invocation-result index");
         metric INVOCATION_LISTINGS_TOTAL: Counter = Metric::new(
             "golem_invocation_listings_total", NoUnit, &[],
-            "Listings of the invocations of one agent");
+            "Listings of the invocations of one actor");
         metric INVOCATION_LISTING_RESULTS_TOTAL: Counter = Metric::new(
             "golem_invocation_listing_results_total", NoUnit, &[],
-            "Invocation results read to list the invocations of one agent");
+            "Invocation results read to list the invocations of one actor");
         metric AGENT_IDENTITY_RESOLUTION_TOTAL: CounterVec = Metric::new(
             "golem_agent_identity_resolution_total", NoUnit, &["event"],
-            "Mode-hint events observed during authoritative agent identity resolution; multiple \
+            "Mode-hint events observed during authoritative actor identity resolution; multiple \
              events may occur per resolution");
         metric STALE_RUNNING_WORKER_TOTAL: CounterVec = Metric::new(
             "golem_stale_running_worker_total", NoUnit, &["reason"],
@@ -928,7 +928,7 @@ catalog! {
             "Derived-cache publications that failed while atomically applying expiry");
         metric FOREIGN_STREAM_FINGERPRINT_MISMATCH_TOTAL: Counter = Metric::new(
             "golem_foreign_stream_fingerprint_mismatch_total", NoUnit, &[],
-            "Foreign durable-stream accesses rejected because the current agent fingerprint \
+            "Foreign durable-stream accesses rejected because the current actor fingerprint \
              differs");
     }
 
@@ -1019,10 +1019,10 @@ catalog! {
             "Ephemeral overdraft fuel consumed");
         metric STORAGE_BYTE_SECONDS_TOTAL: CounterVec = Metric::new(
             "golem_storage_byte_seconds_total", ByteSeconds, &["agent_mode"],
-            "Filesystem storage byte-seconds billed, by agent mode");
+            "Filesystem storage byte-seconds billed, by actor mode");
         metric MEMORY_BYTE_SECONDS_TOTAL: CounterVec = Metric::new(
             "golem_memory_byte_seconds_total", ByteSeconds, &["agent_mode"],
-            "Allocated linear-memory byte-seconds delivered to the registry, by agent mode. The \
+            "Allocated linear-memory byte-seconds delivered to the registry, by actor mode. The \
              registry receives them in whole GB-seconds of 2^30 byte-seconds");
         metric RESOURCE_USAGE_BATCH_UPDATE_FAILURE_TOTAL: Counter = Metric::new(
             "golem_resource_usage_batch_update_failure_total", NoUnit, &[],
@@ -1108,10 +1108,10 @@ catalog! {
              makes before it publishes a chunk or trims; `outcome` is `accepted` or `refused`");
     }
 
-    section "Ephemeral agents" {
+    section "Ephemeral actors" {
         metric EPHEMERAL_PROMISE_WAITING: Gauge = Metric::new(
             "golem_ephemeral_promise_waiting", NoUnit, &[],
-            "Outstanding host waits on promises from ephemeral agents");
+            "Outstanding host waits on promises from ephemeral actors");
         metric EPHEMERAL_NON_SUSPENDING_FAILURE_TOTAL: CounterVec = Metric::new(
             "golem_ephemeral_non_suspending_failure_total", NoUnit, &["reason"],
             "Ephemeral failures that replace suspension");
@@ -1123,10 +1123,10 @@ catalog! {
             "Rejected KnownFresh invocation requests");
         metric EPHEMERAL_LOWER_OPLOG_EXISTENCE_READ_TOTAL: Counter = Metric::new(
             "golem_ephemeral_lower_oplog_existence_read_total", NoUnit, &[],
-            "Lower oplog existence reads for ephemeral agents");
+            "Lower oplog existence reads for ephemeral actors");
         metric EPHEMERAL_INACTIVE_INVOCATION_FAILURE_TOTAL: Counter = Metric::new(
             "golem_ephemeral_inactive_invocation_failure_total", NoUnit, &[],
-            "Attempts to invoke or resume inactive ephemeral agents");
+            "Attempts to invoke or resume inactive ephemeral actors");
         metric EPHEMERAL_PHANTOM_INVOCATION_REJECTION_TOTAL: IntCounterVec = Metric::new(
             "golem_ephemeral_phantom_invocation_rejection_total", NoUnit, &["reason"],
             "Ephemeral invocation requests that the worker service rejected for an invalid \
@@ -1192,7 +1192,7 @@ catalog! {
              `duplicate`, `fenced` or `gap`");
     }
 
-    section "Agent filesystems" intro "These metrics are for the local XFS disk of the agent \
+    section "Actor filesystems" intro "These metrics are for the local XFS disk of the actor \
         filesystems of an executor. An executor exports them at 0 from the start when it uses \
         an XFS storage mode. The project metrics are only for `ManagedXfs`. For the usage of \
         the disk, use the disk metrics of your platform, for example \
@@ -1200,35 +1200,35 @@ catalog! {
         metric FILESYSTEM_PRESSURE_RECOVERY_SECONDS: HistogramVec = Metric::histogram(
             "golem_filesystem_pressure_recovery_seconds", Seconds, &["outcome"],
             DEFAULT_TIME_BUCKETS,
-            "Time of a recovery of free space on the agent filesystem disk after a write failed \
-             for space. The recovery unloads idle agents until the free space reaches the \
-             target. `outcome` is `recovered`, `target_not_reached` (no idle agent was left to \
+            "Time of a recovery of free space on the actor filesystem disk after a write failed \
+             for space. The recovery unloads idle actors until the free space reaches the \
+             target. `outcome` is `recovered`, `target_not_reached` (no idle actor was left to \
              unload), `deadline`, `observation_failed` (the free space could not be read), \
-             `cleanup_failed` (the cleanup of an unloaded agent failed), `not_under_pressure` \
+             `cleanup_failed` (the cleanup of an unloaded actor failed), `not_under_pressure` \
              (another recovery freed the space first) or `unavailable` (the disk does not \
              report its free space)");
         metric FILESYSTEM_PRESSURE_UNLOAD_ATTEMPTS_TOTAL: IntCounterVec = Metric::new(
             "golem_filesystem_pressure_unload_attempts_total", NoUnit, &["outcome"],
-            "Unloads of idle agents that a recovery of free space on the agent filesystem disk \
-             tried. `outcome` is `unloaded`, `ineligible` (the agent got new work or is being \
-             deleted before the unload ran; the recovery goes on with the next agent), \
-             `cleanup_failed` (the agent stopped, but the cleanup of its filesystem failed), \
+            "Unloads of idle actors that a recovery of free space on the actor filesystem disk \
+             tried. `outcome` is `unloaded`, `ineligible` (the actor got new work or is being \
+             deleted before the unload ran; the recovery goes on with the next actor), \
+             `cleanup_failed` (the actor stopped, but the cleanup of its filesystem failed), \
              `task_failed` (the unload task panicked) or `deadline`");
         metric FILESYSTEM_STORAGE_REFUSALS_TOTAL: IntCounterVec = Metric::new(
             "golem_filesystem_storage_refusals_total", NoUnit, &["cause"],
-            "Agent filesystem calls that failed because no space was left. `cause` is \
-             `agent_quota` (the agent used up its own quota, which is normal) or \
+            "Actor filesystem calls that failed because no space was left. `cause` is \
+             `agent_quota` (the actor used up its own quota, which is normal) or \
              `physical_capacity` (the disk is full, and a recovery did not free enough)");
         metric FILESYSTEM_PROJECT_CLEANUP_FAILURES_TOTAL: IntCounterVec = Metric::new(
             "golem_filesystem_project_cleanup_failures_total", NoUnit, &["operation"],
             "Failed cleanups of managed XFS projects. The project stays reserved, and its space \
              stays used, until a later cleanup succeeds. `operation` is `delete` (the delete of \
-             an agent filesystem), `drop` (the fallback cleanup of an agent filesystem that was \
+             an actor filesystem), `drop` (the fallback cleanup of an actor filesystem that was \
              dropped without a delete) or `stale` (the cleanup of a project left over at the \
-             path of a new agent filesystem)");
+             path of a new actor filesystem)");
         metric FILESYSTEM_PROJECT_STALE_RECLAIMS_TOTAL: IntCounter = Metric::new(
             "golem_filesystem_project_stale_reclaims_total", NoUnit, &[],
-            "Managed XFS projects that a new agent filesystem found left over at its path, for \
+            "Managed XFS projects that a new actor filesystem found left over at its path, for \
              example after a crash, and cleaned. A rate that keeps going up shows that cleanups \
              fail");
     }
@@ -1238,7 +1238,7 @@ catalog! {
         metric FILESYSTEM_SNAPSHOT_CAPTURE_SECONDS: HistogramVec = Metric::histogram(
             "golem_filesystem_snapshot_capture_seconds", Seconds, &["outcome"],
             DEFAULT_TIME_BUCKETS,
-            "Time that a capture of an agent filesystem, or a check of its initial files on an \
+            "Time that a capture of an actor filesystem, or a check of its initial files on an \
              executor without filesystem snapshots, stops the file calls, by outcome");
         metric FILESYSTEM_SNAPSHOT_UPLOAD_SECONDS: HistogramVec = Metric::histogram(
             "golem_filesystem_snapshot_upload_seconds", Seconds, &["kind", "outcome"],
@@ -1264,7 +1264,7 @@ catalog! {
              operation");
         metric FILESYSTEM_SNAPSHOT_CLEANUPS_PENDING: Gauge = Metric::new(
             "golem_filesystem_snapshot_cleanups_pending", NoUnit, &[],
-            "Agents with pending or running clean-up work of filesystem snapshots");
+            "Actors with pending or running clean-up work of filesystem snapshots");
         metric FILESYSTEM_SNAPSHOT_COPY_SECONDS: HistogramVec = Metric::histogram(
             "golem_filesystem_snapshot_copy_seconds", Seconds, &["outcome"], DEFAULT_TIME_BUCKETS,
             "Time of a copy of the filesystem snapshots of a fork source, by outcome");
@@ -1344,7 +1344,7 @@ pub fn render_docs_page() -> String {
          `/metrics` endpoint. Every metric name starts with `golem_`. A metric with a unit ends \
          with the unit of its values in base units (`_seconds`, `_bytes` or `_byte_seconds`), \
          and a counter ends with `_total`. The generated Tokio runtime metrics keep the names \
-         of their library. No label holds an agent, worker, component, environment or account \
+         of their library. No label holds an actor, worker, component, environment or account \
          identifier.\n\n\
          A service exports a metric only when it uses the feature that the metric measures.\n\n\
          <div className=\"metrics-reference\">\n",

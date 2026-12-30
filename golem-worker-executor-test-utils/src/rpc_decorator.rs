@@ -14,6 +14,10 @@
 
 use crate::WrapRpcFn;
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::worker::{
+    AwaitedRpcRelayRequest, DurableStreamMapping, InvocationAccepted, StreamInvocationIdentity,
+    awaited_rpc_relay_response,
+};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
@@ -22,15 +26,22 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
+use golem_common::model::durable_stream::{
+    DurableStreamReadRequest, StreamAttachmentControlRequest,
+};
 use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::AwaitedRpcProof;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
     OwnedInvocationId,
 };
 use golem_common::schema::SchemaValue;
+use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
-use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
+use golem_worker_executor::services::rpc::{
+    DurableRpcInvocationResult, DurableStreamRemoteError, Rpc, RpcDemand, RpcError,
+};
 use golem_worker_executor::services::rpc_waiters::RpcWaiter;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use std::sync::Arc;
@@ -39,9 +50,8 @@ use std::sync::Arc;
 /// calls the same operation of `inner` by default, so a decorator overrides only the operations
 /// it changes.
 ///
-/// The durable streaming operations of [`Rpc`] are not part of the decorator: a [`DecoratedRpc`]
-/// keeps their default definitions in [`Rpc`], which report that the implementation does not
-/// support them.
+/// Segment reads and attachment control delegate to the wrapped service, so accepted streams
+/// keep their production routing.
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait RpcDecorator: Send + Sync + 'static {
@@ -52,6 +62,42 @@ pub trait RpcDecorator: Send + Sync + 'static {
         Self: Sized,
     {
         Arc::new(move |inner| Arc::new(DecoratedRpc::new(self.clone(), inner)))
+    }
+
+    async fn admit_external_tool(
+        &self,
+        inner: &dyn Rpc,
+        request: golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> Result<golem_api_grpc::proto::golem::worker::InvocationAccepted, RpcError> {
+        inner.admit_external_tool(request).await
+    }
+
+    async fn control_durable_stream_attachment(
+        &self,
+        inner: &dyn Rpc,
+        request: StreamAttachmentControlRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<bool, DurableStreamRemoteError<RpcError>> {
+        inner
+            .control_durable_stream_attachment(request, auth_ctx)
+            .await
+    }
+
+    async fn read_durable_stream_segment(
+        &self,
+        inner: &dyn Rpc,
+        request: DurableStreamReadRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<Vec<u8>, DurableStreamRemoteError<RpcError>> {
+        inner.read_durable_stream_segment(request, auth_ctx).await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        inner: &dyn Rpc,
+        request: AwaitedRpcRelayRequest,
+    ) -> Result<awaited_rpc_relay_response::Result, WorkerExecutorError> {
+        inner.relay_awaited_rpc(request).await
     }
 
     async fn wake_waiter(
@@ -186,6 +232,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         inner
             .invoke_and_await(
@@ -204,6 +251,55 @@ pub trait RpcDecorator: Send + Sync + 'static {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
+            )
+            .await
+    }
+
+    async fn invoke_and_await_streaming(
+        &self,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
+        idempotency_key: IdempotencyKey,
+        method_name: String,
+        method_parameters: ProtoSchemaValue,
+        input_mappings: Vec<DurableStreamMapping>,
+        expected_callee_fingerprint: AgentFingerprint,
+        attempt_id: uuid::Uuid,
+        origin_invocation: StreamInvocationIdentity,
+        accepted_inputs: tokio::sync::oneshot::Sender<InvocationAccepted>,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<AwaitedRpcProof>,
+    ) -> Result<DurableRpcInvocationResult, RpcError> {
+        inner
+            .invoke_and_await_streaming(
+                target,
+                idempotency_key,
+                method_name,
+                method_parameters,
+                input_mappings,
+                expected_callee_fingerprint,
+                attempt_id,
+                origin_invocation,
+                accepted_inputs,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
             )
             .await
     }
@@ -270,6 +366,44 @@ impl<D> std::ops::Deref for DecoratedRpc<D> {
 
 #[async_trait]
 impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
+    async fn admit_external_tool(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> Result<golem_api_grpc::proto::golem::worker::InvocationAccepted, RpcError> {
+        self.decorator
+            .admit_external_tool(&*self.inner, request)
+            .await
+    }
+
+    async fn control_durable_stream_attachment(
+        &self,
+        request: StreamAttachmentControlRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<bool, DurableStreamRemoteError<RpcError>> {
+        self.decorator
+            .control_durable_stream_attachment(&*self.inner, request, auth_ctx)
+            .await
+    }
+
+    async fn read_durable_stream_segment(
+        &self,
+        request: DurableStreamReadRequest,
+        auth_ctx: &AuthCtx,
+    ) -> Result<Vec<u8>, DurableStreamRemoteError<RpcError>> {
+        self.decorator
+            .read_durable_stream_segment(&*self.inner, request, auth_ctx)
+            .await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        request: AwaitedRpcRelayRequest,
+    ) -> Result<awaited_rpc_relay_response::Result, WorkerExecutorError> {
+        self.decorator
+            .relay_awaited_rpc(&*self.inner, request)
+            .await
+    }
+
     async fn wake_waiter(&self, waiter: &RpcWaiter) -> Result<(), WorkerExecutorError> {
         self.decorator.wake_waiter(&*self.inner, waiter).await
     }
@@ -403,6 +537,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         self.decorator
             .invoke_and_await(
@@ -422,6 +557,55 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
+            )
+            .await
+    }
+
+    async fn invoke_and_await_streaming(
+        &self,
+        target: ResolvedTarget,
+        idempotency_key: IdempotencyKey,
+        method_name: String,
+        method_parameters: ProtoSchemaValue,
+        input_mappings: Vec<DurableStreamMapping>,
+        expected_callee_fingerprint: AgentFingerprint,
+        attempt_id: uuid::Uuid,
+        origin_invocation: StreamInvocationIdentity,
+        accepted_inputs: tokio::sync::oneshot::Sender<InvocationAccepted>,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<AwaitedRpcProof>,
+    ) -> Result<DurableRpcInvocationResult, RpcError> {
+        self.decorator
+            .invoke_and_await_streaming(
+                &*self.inner,
+                target,
+                idempotency_key,
+                method_name,
+                method_parameters,
+                input_mappings,
+                expected_callee_fingerprint,
+                attempt_id,
+                origin_invocation,
+                accepted_inputs,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
             )
             .await
     }

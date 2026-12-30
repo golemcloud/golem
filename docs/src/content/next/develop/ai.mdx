@@ -3,11 +3,11 @@ import { Tabs } from "@/components/tabs"
 
 # Using AI providers
 
-Golem comes with an [extensive set of libraries](https://github.com/golemcloud/golem-ai) for connecting to various AI and AI related third party providers. These libraries are available as **regular Rust crates** that can be added as dependencies to Rust-based Golem agents. They provide abstractions for various areas, and pluggable implementations for them. This way the actual third party provider can be switched any time without modifying the Golem agent's code.
+Golem comes with an [extensive set of libraries](https://github.com/golemcloud/golem-ai) for connecting to various AI and AI related third party providers. These libraries are available as **regular Rust crates** that can be added as dependencies to Rust-based Golem actors. They provide abstractions for various areas, and pluggable implementations for them. This way the actual third party provider can be switched any time without modifying the Golem actor's code.
 
 <Callout type="info">
   The Rust crates described below are **Rust-only**. TypeScript, Effect TypeScript, Scala,
-  MoonBit, and Go agents can call provider HTTP APIs directly. A third-party client library
+  MoonBit, and Go actors can call provider HTTP APIs directly. A third-party client library
   must work with the guest runtime's supported HTTP transport; libraries that require native
   sockets, JVM networking, or native Node.js extensions are not interchangeable with these APIs.
 </Callout>
@@ -15,10 +15,10 @@ Golem comes with an [extensive set of libraries](https://github.com/golemcloud/g
 ## Call a provider directly
 
 These examples send the same non-streaming OpenAI Chat Completions request. Pass `apiKey` from
-your agent's secret configuration, not from a hard-coded string or a public method parameter.
+your actor's secret configuration, not from a hard-coded string or a public method parameter.
 Use a model available to your provider account; the examples use `gpt-4o-mini`. They return the
 provider's complete JSON response rather than assuming a particular choice or tool-call shape.
-Call the helper from an agent method. See [HTTP requests](/next/develop/http) for transport details.
+Call the helper from an actor method. See [HTTP requests](/next/develop/http) for transport details.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -262,7 +262,7 @@ The Rust libraries support these areas:
 - Speech to Text
 - Video Generation
 
-To use one of these libraries in a Rust agent, add the corresponding core crate and the desired provider crate(s) as dependencies. The `golem.yaml` files coming from the agent templates include commented-out entries for each possible choice of implementations, so just uncomment the desired ones and provide any necessary configuration (usually in the form of environment variables).
+To use one of these libraries in a Rust actor, add the corresponding core crate and the desired provider crate(s) as dependencies. The `golem.yaml` files coming from the actor templates include commented-out entries for each possible choice of implementations, so just uncomment the desired ones and provide any necessary configuration (usually in the form of environment variables).
 
 The rest of the page describes these Rust libraries, their implementations, and their core traits
 (without a full documentation of every type involved).

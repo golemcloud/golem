@@ -1,7 +1,7 @@
 # Durable Streams with Effect
 
 Durable Streams is the resumable HTTP protocol for an invocation's typed stream slots. It differs
-from generic agent-to-agent streaming: `WitTypes.AgentStream(...)` and native Effect `Stream`
+from generic actor-to-actor streaming: `WitTypes.AgentStream(...)` and native Effect `Stream`
 values define RPC data; Durable Streams adds stable session/slot URLs for external append, read,
 resume, cancellation, and fork operations.
 
@@ -45,7 +45,7 @@ const Pipe = defineAgent({
 Slots are top-level stream inputs or outputs. `$result` selects a direct stream result or scalar
 result; an all-stream record result creates one slot per field. A public `name` replaces the
 canonical URL name. Only direct byte-stream slots may set `contentType`; other slots use JSON. Add
-the agent to an `httpApi` deployment in `golem.yaml`.
+the actor to an `httpApi` deployment in `golem.yaml`.
 
 The protocol paths are `<base>`, `<base>/invocations/<session>`, and
 `<base>/invocations/<session>/streams/<slot>`; forks insert `/forks/<fork>` before
@@ -63,7 +63,7 @@ entirely path/query-bound. A `<session>` ID is a canonical lowercase UUID; a cre
   returned offset and cursor. Empty or up-to-date responses are not EOF; closure is EOF only after
   buffered data has been consumed.
 - Missing, gone, cancelled, decode, and transport outcomes are failures, not clean closure. DELETE
-  tombstones a slot; session DELETE cancels streams without interrupting arbitrary agent code.
+  tombstones a slot; session DELETE cancels streams without interrupting arbitrary actor code.
 - Admission, append, body, and fork limits return 429/413. Honor `Retry-After`; never replace or
   split an uncertain pending append.
 - Create a fork by PUT with `Stream-Forked-From` and an optional offset/sub-offset, initial content,

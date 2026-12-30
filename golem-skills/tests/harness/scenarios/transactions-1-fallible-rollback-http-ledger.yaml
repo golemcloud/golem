@@ -75,7 +75,7 @@ steps:
         Implement `processOrder` as an Effect using `Saga.fallibleTransaction` and two
         `Saga.withFallibleCompensation` steps from `@golemcloud/effect-golem`. Implement every
         execute and compensation action as an actual outgoing HTTP request through `HttpClient`,
-        `HttpClientRequest`, and `HttpClientResponse` from `effect/unstable/http`, using
+        `HttpClientRequest`, and `HttpClientResponse` from `effect/http`, using
         `http://test-app.localhost:{{custom_request_port}}/orders/${encodeURIComponent(orderId)}` as the base URL. The
         first step must POST to `/reserve` and compensate by sending DELETE `/reserve`; the second
         must POST to `/charge` and compensate by sending DELETE `/charge`. Execute and await every

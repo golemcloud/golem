@@ -66,7 +66,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.2.1"
+      version: "0.3.3"
 
 components:
   my-app:consumer:
@@ -139,7 +139,7 @@ return result.stdout;
 ```
 
 The generated arguments are positional: `script`, `cwd`, and `timeout` in seconds.
-Pass all three. The empty `cwd` selects the default working directory. Bash returns
+Pass all three. The optional fourth argument supplies a standard input stream. The empty `cwd` selects the default working directory. Bash returns
 stdout and stderr as strings in the result, not output stream handles. A nonzero
 shell exit code is a result, distinct from a declared tool or RPC failure.
 

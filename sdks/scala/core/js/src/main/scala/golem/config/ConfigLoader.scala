@@ -22,6 +22,9 @@ import golem.runtime.rpc.host.AgentHostApi
 import golem.schema.{FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaTypeBody, SchemaValue, SecretSpec}
 import golem.schema.wire.{ConcreteCodec, SchemaWire, WitSchemaGraph, WitSchemaValueNode, WireValuesReader}
 import golem.host.SchemaWireInterop
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
+import scala.util.control.NonFatal
 
 private[golem] object ConfigLoader extends ConfigFieldLoader {
 
@@ -49,18 +52,23 @@ private[golem] object ConfigLoader extends ConfigFieldLoader {
         } catch {
           case error: Throwable => reader.abort(); throw error
         }
-        val revealed = SecretApi.reveal(handle, SchemaWireInterop.graphToJs(graph))
-        if (handle.take().isEmpty) throw new RuntimeException("Secret handle was already transferred")
-        codec.decode(SchemaWireInterop.valueTreeFromJs(revealed))
+        borrowAndDrop(handle)(SecretApi.reveal(_, SchemaWireInterop.graphToJs(graph)))
+          .map(revealed => codec.decode(SchemaWireInterop.valueTreeFromJs(revealed)))
       },
-      () => loadSecretHandleWire(path, handleGraph)
+      () => loadSecretHandleWire(path, handleGraph),
+      macVerifier(() => loadSecretHandleWire(path, handleGraph))
     )
 
   override def loadLocal[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): A =
     loadValue[A](path)
 
   override def loadSecret[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): Secret[A] =
-    new Secret[A](path, () => loadSecretValue[A](path), () => loadSecretHandle[A](path))
+    new Secret[A](
+      path,
+      () => loadSecretValue[A](path),
+      () => loadSecretHandle[A](path),
+      macVerifier(() => loadSecretHandle[A](path))
+    )
 
   def loadConfig[T](builder: ConfigBuilder[T]): Config[T] =
     Config.eager(builder.build(Nil, this))
@@ -110,18 +118,41 @@ private[golem] object ConfigLoader extends ConfigFieldLoader {
     }
   }
 
-  private def loadSecretValue[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): A = {
+  private def loadSecretValue[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): Future[A] = {
     val handle     = loadSecretHandle[A](path)
     val innerGraph = SchemaPayload.graphFromModel(ConfigSchema.canonicalGraph(into.graph))
-    val revealed   = SecretApi.reveal(handle, innerGraph)
-    if (handle.take().isEmpty)
-      throw new RuntimeException(s"Secret handle at path ${path.mkString(".")} was already transferred")
-    SchemaPayload.decode[A](revealed) match {
-      case Right(a)  => a
-      case Left(err) =>
-        throw new RuntimeException(s"Failed to decode revealed secret at path ${path.mkString(".")}: $err")
+    borrowAndDrop(handle)(SecretApi.reveal(_, innerGraph)).map { revealed =>
+      SchemaPayload.decode[A](revealed) match {
+        case Right(a)  => a
+        case Left(err) =>
+          throw new RuntimeException(s"Failed to decode revealed secret at path ${path.mkString(".")}: $err")
+      }
     }
   }
+
+  private def macVerifier(
+    loadHandle: () => golem.schema.GuestSecretHandle
+  ): (MacAlgorithm, Array[Byte], MacSignature) => Future[Boolean] =
+    (algorithm, message, signature) =>
+      borrowAndDrop(loadHandle())(SecretApi.verifyMac(_, algorithm, message, signature))
+
+  private def borrowAndDrop[A](
+    handle: golem.schema.GuestSecretHandle
+  )(call: golem.schema.GuestSecretHandle => Future[A]): Future[A] = {
+    val result =
+      try call(handle)
+      catch {
+        case NonFatal(error) => dropSecretHandle(handle); throw error
+      }
+    result.andThen { case _ => dropSecretHandle(handle) }
+  }
+
+  private def dropSecretHandle(handle: golem.schema.GuestSecretHandle): Unit =
+    handle.take().foreach { raw =>
+      val resource = raw.asInstanceOf[scala.scalajs.js.Dynamic]
+      val symbol   = scala.scalajs.js.Dynamic.global.Symbol.selectDynamic("dispose")
+      scala.scalajs.js.Dynamic.global.Reflect.get(resource, symbol).applyDynamic("call")(resource)
+    }
 
   private def secretGraph(inner: SchemaGraph): SchemaGraph =
     SchemaGraph(inner.defs, SchemaType(SchemaTypeBody.SecretType(SecretSpec(inner.root))))

@@ -14,6 +14,7 @@ const docs = "https://learn.golem.cloud";
 export const learn = `${docs}/v1.6`;
 
 export const urls = {
+  skill: "/skills/deploy-to-golem-cloud/SKILL.md",
   github: "https://github.com/golemcloud/golem",
   discord: "https://discord.com/invite/UjXeH8uG4x",
   quickstart: `${learn}/quickstart`,

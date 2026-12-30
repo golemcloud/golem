@@ -1,13 +1,13 @@
 ---
 name: golem-http-params-rust
-description: "Mapping HTTP request elements to Rust agent parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
+description: "Mapping HTTP request elements to Rust actor (agent) parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
 ---
 
 # HTTP Request and Response Parameter Mapping (Rust)
 
 ## Overview
 
-When an agent is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
+When an actor is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
 
 ## Path Variables
 
@@ -15,7 +15,7 @@ Path variables `{var_name}` in mount or endpoint paths map to parameters by name
 
 ```rust
 // Mount path variables → constructor parameters
-#[agent_definition(mount = "/api/tasks/{task_name}")]
+#[agent_definition(serial = true, mount = "/api/tasks/{task_name}")]
 pub trait TaskAgent {
     fn new(task_name: String) -> Self;
 
@@ -251,4 +251,4 @@ fn download(&self, id: String) -> Result<Option<UnstructuredBinary<String>>, Err
 
 ## Related Skills
 
-- Load `golem-add-http-endpoint-rust` for the high-level workflow of defining and mounting HTTP endpoints on an agent
+- Load `golem-add-http-endpoint-rust` for the high-level workflow of defining and mounting HTTP endpoints on an actor

@@ -48,19 +48,34 @@ pub enum RpcCallOutcome {
     NotFound { details: String },
     ProtocolError { details: String },
     RemoteInternalError { details: String },
+    ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
     ReentrantCall { details: String },
 }
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
 pub enum HandleAnswer {
-    Status { status: String },
-    Value { value: u64 },
+    Status {
+        status: String,
+    },
+    Value {
+        value: u64,
+    },
     Unit,
-    Cancel { withdrawn: bool },
-    Error { error: RpcCallOutcome },
+    Cancel {
+        cancelled: bool,
+    },
+    Error {
+        error: RpcCallOutcome,
+    },
+    RemoteToolError {
+        details: String,
+    },
+    ToolPayload {
+        error: Option<String>,
+        secret_id: Vec<u8>,
+    },
 }
 
 impl HandleAnswer {
@@ -93,15 +108,6 @@ impl HandleAnswer {
             self,
             Self::Error {
                 error: RpcCallOutcome::Cancelled { .. }
-            }
-        )
-    }
-
-    fn is_cannot_cancel_running(&self) -> bool {
-        matches!(
-            self,
-            Self::Error {
-                error: RpcCallOutcome::CannotCancelRunning { .. }
             }
         )
     }
@@ -385,6 +391,247 @@ fn started_invocation_ids(oplog: &[PublicOplogEntryWithIndex], method: &str) -> 
         .collect()
 }
 
+/// Substitutes only the remote terminal, after the real target authorizes the handle.
+struct ToolHandleTerminal {
+    target: Mutex<Option<OwnedInvocationId>>,
+    terminal: golem_common::model::oplog::PublicExternalToolResult,
+    await_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl RpcDecorator for ToolHandleTerminal {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn golem_worker_executor::services::rpc::Rpc,
+        id: &OwnedInvocationId,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation, invocation_handle_success,
+        };
+        let mut result = inner
+            .invocation_handle(id, caller, ancestors, operation, auth)
+            .await?;
+        if operation == InvocationHandleOperation::Await
+            && self.target.lock().unwrap().as_ref() == Some(id)
+        {
+            self.await_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(invocation_handle_success::Result::Output(output)) = &mut result.result else {
+                panic!("the real handle must authorize and return its result: {result:?}");
+            };
+            output.result = Some(invocation_session_result::Result::ToolResult(
+                self.terminal.clone().try_into().unwrap(),
+            ));
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+#[timeout("5m")]
+async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use crate::scope_cards::{ScopeCardAuthority, configure_scope_card_root, scope_card_overrides};
+    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_common::model::card::parse_polymorphic_permission;
+    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult, SerializableToolRpcError,
+    };
+    use golem_common::model::oplog::{
+        HostResponseGolemRpcInvocationAwait, PublicExternalToolResult,
+    };
+    use golem_common::schema::schema_value::SecretOwner;
+    use golem_common::schema::{SchemaGraph, SchemaType, SecretSpec, SecretValuePayload};
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+
+    for allowed in [false, true] {
+        for declared_error in [false, true] {
+            let context = TestContext::new(last_unique_id);
+            let authority = Arc::new(ScopeCardAuthority::default());
+            let environments = Arc::new(TestEnvironmentStateService::default());
+            let secret_environment = EnvironmentId::new();
+            let secret_id = uuid::Uuid::new_v4();
+            environments.set_environment_owner(
+                secret_environment,
+                EnvironmentOwnerPattern::Environment {
+                    account: "test@golem".into(),
+                    application: "secret-app".try_into().unwrap(),
+                    environment: "secret-env".try_into().unwrap(),
+                },
+            );
+            let secret = TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::tuple(vec![SchemaType::secret(SecretSpec {
+                    inner: Box::new(SchemaType::string()),
+                    category: None,
+                })])),
+                SchemaValue::Tuple {
+                    elements: vec![SchemaValue::Secret(SecretValuePayload {
+                        secret_id,
+                        environment_id: secret_environment.0.into(),
+                        owner: SecretOwner::Environment,
+                        config_key: Some(vec!["secretPath".into()]),
+                        resolved_at: jiff::Timestamp::now(),
+                        category: None,
+                    })],
+                },
+            );
+            let terminal = if declared_error {
+                PublicExternalToolResult::Failure(SerializableToolRpcError::RemoteToolError(
+                    Box::new(SerializableToolError::CustomError(Box::new(
+                        SerializableCustomToolError {
+                            name: "missing-credential".into(),
+                            payload: secret,
+                        },
+                    ))),
+                ))
+            } else {
+                PublicExternalToolResult::Success(SerializableToolInvocationResult {
+                    result: Some(Box::new(secret)),
+                })
+            };
+            let decorator = Arc::new(ToolHandleTerminal {
+                target: Mutex::new(None),
+                terminal: terminal.clone(),
+                await_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut overrides =
+                scope_card_overrides(&authority).with_environment_state(&environments);
+            overrides.wrap_rpc = Some(decorator.clone().wrap_rpc());
+            let executor = start_with_overrides(deps, &context, overrides).await?;
+            let mut component = executor
+                .component_dep(&context.default_environment_id, fixture)
+                .unique()
+                .without_default_host_permissions("HandleProbe")
+                .grant(
+                    "HandleProbe",
+                    [parse_polymorphic_permission(
+                        "agent(?component/RpcBlockingCounter(*)) @ * : invoke : *",
+                    )?],
+                );
+            if allowed {
+                component = component.grant(
+                    "HandleProbe",
+                    [parse_polymorphic_permission(
+                        "secret(test@golem/secret-app/secret-env) @ * : hold : secretPath",
+                    )?],
+                );
+            }
+            let component = component.store().await?;
+            let probe = agent_key!("HandleProbe", "tool-secret-observer");
+            configure_scope_card_root(&authority, &component, &probe)?;
+            let owner = executor.start_agent(&component.id, probe.clone()).await?;
+            let f = Fixture {
+                executor,
+                component,
+            };
+            let id: String = f
+                .call(
+                    &probe,
+                    "trigger_inc_by",
+                    data_value!("tool-secret-target", 19_u64),
+                )
+                .await?;
+            *decorator.target.lock().unwrap() = Some(id.parse().map_err(anyhow::Error::msg)?);
+            let answer: HandleAnswer = f
+                .call(&probe, "await_value", data_value!(id.clone()))
+                .await?;
+            if allowed && declared_error {
+                assert!(
+                    matches!(answer, HandleAnswer::RemoteToolError { .. }),
+                    "{answer:?}"
+                );
+            } else if allowed {
+                assert!(
+                    matches!(
+                        answer,
+                        HandleAnswer::Error {
+                            error: RpcCallOutcome::ProtocolError { .. }
+                        }
+                    ),
+                    "{answer:?}"
+                );
+            } else {
+                assert!(answer.is_denied(), "{answer:?}");
+            }
+            let answer: HandleAnswer = f
+                .call(&probe, "await_tool_payload", data_value!(id.clone()))
+                .await?;
+            if allowed {
+                assert_eq!(
+                    answer,
+                    HandleAnswer::ToolPayload {
+                        error: declared_error.then(|| "missing-credential".into()),
+                        secret_id: secret_id.as_bytes().to_vec(),
+                    }
+                );
+            } else {
+                assert!(answer.is_denied(), "{answer:?}");
+            }
+            let oplog = f.oplog(&owner).await?;
+            let starts = starts_of(&oplog, HANDLE_AWAIT);
+            assert_eq!(starts.len(), 2);
+            let response = oplog
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) if end.start_index == starts[0] => {
+                        end.response.as_ref()
+                    }
+                    _ => None,
+                })
+                .expect("the host records the await terminal before delivery");
+            let response = HostResponseGolemRpcInvocationAwait::from_value(response.value())?;
+            if allowed {
+                let expected = match terminal {
+                    PublicExternalToolResult::Success(value) => {
+                        Ok(SerializableInvocationOutput::Tool(value))
+                    }
+                    PublicExternalToolResult::Failure(
+                        SerializableToolRpcError::RemoteToolError(error),
+                    ) => Err(SerializableRpcError::RemoteToolError { error }),
+                    PublicExternalToolResult::Failure(error) => {
+                        panic!("unexpected terminal: {error:?}")
+                    }
+                };
+                assert_eq!(response.result, expected);
+            } else {
+                assert!(
+                    matches!(response.result, Err(SerializableRpcError::Denied { .. })),
+                    "{response:?}"
+                );
+            }
+            assert!(oplog.iter().any(|entry| matches!(&entry.entry,
+                PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == starts[0]
+            )), "the recorded result must reach the guest");
+            let mut overrides =
+                scope_card_overrides(&authority).with_environment_state(&environments);
+            overrides.wrap_rpc = Some(decorator.clone().wrap_rpc());
+            let f = f.restart(deps, &context, overrides).await?;
+            let _: Option<String> = f.call(&probe, "kept", data_value!()).await?;
+            assert_eq!(
+                decorator
+                    .await_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "completed replay must rebuild secret handles without querying the target again"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIndex> {
     oplog
         .iter()
@@ -403,7 +650,7 @@ pub fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIn
 /// Held and rebuilt guest handles answer the authorized caller `not-found` once their target is
 /// deleted, also for an await that was waiting when the deletion happened, and they never reach
 /// the re-created successor. Before the deletion, the handle is returned while the target still
-/// runs, a running invocation refuses cancellation, an unknown invocation of the live owner is
+/// runs, a running invocation accepts a cancel request, an unknown invocation of the live owner is
 /// not found, and a caller in another environment is denied and creates no owner there.
 #[test]
 #[timeout("3 minutes")]
@@ -438,8 +685,8 @@ async fn guest_handles_of_a_deleted_target_are_not_found(
     // The trigger answered while the target still waits for its promise.
     f.until_started(&probe, "held_status", data_value!())
         .await?;
-    let refused: HandleAnswer = f.call(&probe, "held_cancel", data_value!()).await?;
-    assert!(refused.is_cannot_cancel_running(), "{refused:?}");
+    let requested: HandleAnswer = f.call(&probe, "held_cancel", data_value!()).await?;
+    assert_eq!(requested, HandleAnswer::Cancel { cancelled: true });
     let unknown = unknown_invocation_of_the_same_owner(&id);
     for method in ["status", "await_unit", "cancel"] {
         let answer: HandleAnswer = f.call(&probe, method, data_value!(unknown.clone())).await?;
@@ -586,7 +833,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         assert!(answer.is_denied(), "{method} by another caller: {answer:?}");
     }
     let withdrawn: HandleAnswer = f.call(&probe, "cancel", data_value!(id.clone())).await?;
-    assert_eq!(withdrawn, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(withdrawn, HandleAnswer::Cancel { cancelled: true });
 
     let f = f.restart(deps, &context, no_management()).await?;
     let awaited: HandleAnswer = f
@@ -594,7 +841,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         .await?;
     assert!(awaited.is_cancelled(), "{awaited:?}");
     let repeated: HandleAnswer = f.call(&probe, "cancel", data_value!(id.clone())).await?;
-    assert_eq!(repeated, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(repeated, HandleAnswer::Cancel { cancelled: false });
     let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
     assert_eq!(status, HandleAnswer::status("Cancelled"));
     let denied: HandleAnswer = f.call(&other, "status", data_value!(id.clone())).await?;
@@ -879,12 +1126,12 @@ async fn scheduled_handle_attempt(
 }
 
 /// A cancel near a durable schedule's due time either withdraws the invocation, which then
-/// never runs and awaits as cancelled, or finds it started and is refused; it never reports a
-/// withdrawal of an invocation that runs. The first and last rounds are certain to take one
-/// side each.
+/// never runs and awaits as cancelled, or finds it started and records its cancel request, which
+/// the invocation ignores and completes. The first and last rounds are certain to take one side
+/// each.
 #[test]
 #[timeout("4 minutes")]
-async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
+async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_requests_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -913,7 +1160,7 @@ async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
         Some(400),
         None,
     ];
-    let mut refused = 0;
+    let mut ran = 0;
     for offset in rounds {
         let promise = f.promise(&counter).await?;
         let (seconds, nanoseconds, due) = due_in(LEAD);
@@ -959,37 +1206,47 @@ async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
         let awaited: HandleAnswer = f
             .call(&probe, "await_value", data_value!(id.clone()))
             .await?;
-        match &cancel {
-            HandleAnswer::Cancel { withdrawn: true } => {
-                assert!(awaited.is_cancelled(), "offset {offset:?}: {awaited:?}");
-                let status: HandleAnswer =
-                    f.call(&probe, "status", data_value!(id.clone())).await?;
-                assert_eq!(status, HandleAnswer::status("Cancelled"));
-            }
-            answer if answer.is_cannot_cancel_running() => {
-                refused += 1;
-                assert_eq!(
-                    awaited,
-                    HandleAnswer::Value { value: 7 * refused },
-                    "offset {offset:?}: a refused cancellation leaves the invocation running"
-                );
-            }
-            other => panic!("offset {offset:?}: unexpected cancel answer {other:?}"),
+        // A withdrawn invocation and a started one whose cancel request it ignores both answer
+        // `true`; only the withdrawn one ends cancelled.
+        assert_eq!(
+            cancel,
+            HandleAnswer::Cancel { cancelled: true },
+            "offset {offset:?}"
+        );
+        if awaited.is_cancelled() {
+            let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
+            assert_eq!(status, HandleAnswer::status("Cancelled"));
+        } else {
+            ran += 1;
+            assert_eq!(
+                awaited,
+                HandleAnswer::Value { value: 7 * ran },
+                "offset {offset:?}: a started invocation that ignores its cancel request completes"
+            );
         }
         if offset == Some(-1500) {
-            assert_eq!(cancel, HandleAnswer::Cancel { withdrawn: true });
+            assert!(awaited.is_cancelled(), "{awaited:?}");
         }
         if offset.is_none() {
-            assert!(cancel.is_cannot_cancel_running(), "{cancel:?}");
+            assert!(!awaited.is_cancelled(), "{awaited:?}");
         }
     }
+    let oplog = f.oplog(&target).await?;
     assert_eq!(
-        started(&f.oplog(&target).await?, "inc_after_promise").len() as u64,
-        refused,
-        "exactly the invocations whose cancellation was refused ran"
+        started(&oplog, "inc_after_promise").len() as u64,
+        ran,
+        "exactly the invocations that were not withdrawn ran"
+    );
+    let requests = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::InvocationCancelRequested(_)))
+        .count() as u64;
+    assert_eq!(
+        requests, ran,
+        "every invocation that ran got its cancel request"
     );
     let value: u64 = f.call(&counter, "get_value", data_value!()).await?;
-    assert_eq!(value, 7 * refused);
+    assert_eq!(value, 7 * ran);
     Ok(())
 }
 
@@ -1605,7 +1862,7 @@ async fn a_failed_invocation_reaches_the_guest_as_a_typed_error(
     let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
     assert_eq!(status, HandleAnswer::status("Failed"));
     let cancel: HandleAnswer = f.call(&probe, "cancel", data_value!(id)).await?;
-    assert_eq!(cancel, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(cancel, HandleAnswer::Cancel { cancelled: false });
     let oplog = f.oplog(&caller).await?;
     let awaits = starts_of(&oplog, HANDLE_AWAIT);
     assert_eq!(

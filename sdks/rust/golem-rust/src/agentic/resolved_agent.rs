@@ -15,8 +15,8 @@
 use crate::agentic::{
     AgentInvocationResult, BaseAgent, ExclusiveAgent, InvocationContext, SnapshotData,
 };
-use crate::golem_agentic::exports::golem::agent::guest::{AgentError, AgentType};
-use crate::schema::wit::wire;
+use crate::golem_agentic::exports::golem::agent::guest::AgentType;
+use crate::schema::wit::wire::{self, AgentError};
 use std::cell::RefCell;
 
 pub struct ResolvedAgent {

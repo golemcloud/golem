@@ -636,6 +636,7 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
         if self.parent_end_prepared {
             return Ok(());
         }
+        self.context.close_cancellation();
         let monitor = self.reconstruction_tasks.monitor();
         tokio::select! {
             biased;
@@ -1573,11 +1574,23 @@ mod tests {
 
     #[test]
     async fn registered_body_does_not_repeat_lane_await_after_parent_end() {
+        use golem_common::model::entity::{AgentEntity, EntityInvocationId, OwnedAgentEntityId};
+        use golem_common::model::tool::ToolName;
+
         let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
             EnvironmentId::new(),
             &AgentId::from_parts(7, 3),
         ));
-        let inactive_parent = OwnerInvocationId::Agent(OplogIndex::from_u64(1));
+        let inactive_parent = OwnerInvocationId::Entity(
+            EntityInvocationId::new(
+                OwnedAgentEntityId {
+                    owner: lane.owner_id().clone(),
+                    entity: AgentEntity::Tool(ToolName::try_from("ended").unwrap()),
+                },
+                OplogIndex::from_u64(1),
+            )
+            .unwrap(),
+        );
 
         let completion = completed_handle(lane.clone(), false)
             .await_completion(&inactive_parent)
@@ -1592,7 +1605,7 @@ mod tests {
             .await_completion(&inactive_parent)
             .await
         {
-            Ok(_) => panic!("ordinary asynchronous body must require an active caller"),
+            Ok(_) => panic!("an ended entity body must not await an ordinary asynchronous body"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("is not active"));

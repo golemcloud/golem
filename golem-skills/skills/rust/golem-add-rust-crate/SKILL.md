@@ -45,7 +45,7 @@ description: "Add a new Rust crate dependency to a Rust Golem project. Use when 
 
 These crates are already in the project's `Cargo.toml` — do NOT add them again:
 
-- `golem-rust` — Golem agent framework, durability, transactions
+- `golem-rust` — Golem actor framework, durability, transactions
 - `log` — logging
 - `serde` / `serde_json` — serialization
 

@@ -33,10 +33,12 @@ import golem.runtime.{
 import golem.runtime.http.{FileMapping, FileResponseHeader, HttpEndpointDetails, HttpMethod, HttpMountDetails}
 import golem.schema.{IntoSchema, SchemaConflictError, SchemaGraph, SchemaType, SchemaTypeBody, SchemaTypeDef}
 import golem.schema.wire.SchemaWire
+import zio.ZIO
 import zio.blocks.schema.Schema
 import zio.test._
 
 import scala.collection.immutable.ListMap
+import scala.concurrent.Future
 import scala.scalajs.js
 
 /**
@@ -403,14 +405,19 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
         global.updateDynamic("__golemScalaTestHost")(
           js.Dynamic.literal(
             "getAgentType" -> js.Any.fromFunction1((name: String) =>
-              JsRegisteredAgentType(
-                if (name == "compiled") compiled else dynamic
+              js.Promise.resolve[js.Any](
+                JsRegisteredAgentType(
+                  if (name == "compiled") compiled else dynamic
+                )
               )
             )
           )
         )
-        try {
-          val reflected = List("dynamic", "compiled").map(name => Reflection.getAgentType(name).toOption.flatten.get)
+        ZIO.fromFuture { implicit ec =>
+          Future.sequence(
+            List("dynamic", "compiled").map(name => Reflection.getAgentType(name).map(_.toOption.flatten.get))
+          )
+        }.map { reflected =>
           assertTrue(
             List(dynamic, compiled).forall(at =>
               at.config.toList
@@ -432,7 +439,8 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
             reflected.forall(_.config.map(_.source) == List("local", "local", "secret")),
             reflected.forall(_.config.map(_.schema.graph.root) == declarations.map(_.valueType.root))
           )
-        } finally global.updateDynamic("__golemScalaTestHost")(previous)
+        }
+          .ensuring(ZIO.succeed(global.updateDynamic("__golemScalaTestHost")(previous)))
       },
       test("shared defs are merged once: same type used twice has one def entry") {
         // Two constructor params of the same record type must merge to a single

@@ -26,9 +26,9 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 	"github.com/golemcloud/golem/sdks/go/golem/reflection"
 	"github.com/golemcloud/golem/sdks/go/golem/tool"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 func recordFieldNames(ref core.Ref) []string {
@@ -142,7 +142,7 @@ func TestToolInputIsTheCanonicalRecord(t *testing.T) {
 func TestReflectedToolClientCalls(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
 	result := golem.EncodeTypedValue("/tmp/a")
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.Some(witOf(result)), nil
 	})
 	client := r.Bind()
@@ -161,8 +161,8 @@ func TestReflectedToolClientCalls(t *testing.T) {
 func TestReflectedToolClientKeepsDeclaredErrorsStructured(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
 	payload := golem.EncodeTypedValue("missing.txt")
-	tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
-		e := types.MakeToolRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{
+	tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+		e := types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{
 			Name: "not-found", Payload: witOf(payload),
 		}))
 		return witTypes.None[types.TypedSchemaValue](), &e
@@ -191,7 +191,7 @@ func TestReflectedToolClientRefusesANamespace(t *testing.T) {
 
 func TestReflectedToolClientValidatesBeforeSending(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.None[types.TypedSchemaValue](), nil
 	})
 	client := r.Bind()
@@ -210,7 +210,7 @@ func TestDynamicToolClientCalls(t *testing.T) {
 	input := golem.EncodeTypedValue(addArgs{Path: "/tmp/a", Retries: 1})
 	_ = add
 	result := golem.EncodeTypedValue("/tmp/a")
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.Some(witOf(result)), nil
 	})
 	client := reflection.BindTool("files")
@@ -506,7 +506,7 @@ func TestDynamicToolClientSendsAValueOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := golem.EncodeTypedValue(struct{ Card golem.PermissionCard }{card})
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.None[types.TypedSchemaValue](), nil
 	})
 	client := reflection.BindTool("keys")

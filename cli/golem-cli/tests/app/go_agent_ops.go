@@ -213,8 +213,8 @@ func init() {
 	ops.Handle(Bounded, func(_ *golem.Context[opsState], in BoundedIn) uint32 { return in.N })
 
 	// Unstructured and multimodal content round-trips through another agent.
-	ops.Handle(Content, func(*golem.Context[opsState], golem.Unit) string {
-		out := EchoContent.MustCall(Source.Upsert(SourceID{Name: "content"}), ContentIn{
+	ops.Handle(Content, func(ctx *golem.Context[opsState], _ golem.Unit) string {
+		out := EchoContent.MustCall(ctx, Source.Upsert(SourceID{Name: "content"}), ContentIn{
 			Doc: golem.UnstructuredText[EnOrDe]{Text: "hallo", Language: "de"},
 			Media: golem.MultimodalOf[golem.Modality]{
 				golem.TextModality{Value: golem.UnstructuredText[golem.AnyLanguage]{URL: "https://example.com/a.txt"}},
@@ -227,7 +227,7 @@ func init() {
 			text.Value.URL, binary.Value.Data, binary.Value.MimeType, ok && ok2)
 	})
 
-	ops.Handle(Quota, func(*golem.Context[opsState], golem.Unit) string {
+	ops.Handle(Quota, func(ctx *golem.Context[opsState], _ golem.Unit) string {
 		tok := golem.NewQuotaToken("api-calls", 1)
 		for range 2 {
 			r, err := tok.Reserve(1)
@@ -236,15 +236,15 @@ func init() {
 			}
 			r.Commit(1)
 		}
-		child := Spend.MustCall(Source.Upsert(SourceID{Name: "quota"}), SpendIn{Token: tok.Split(1)})
+		child := Spend.MustCall(ctx, Source.Upsert(SourceID{Name: "quota"}), SpendIn{Token: tok.Split(1)})
 		_, err := tok.Reserve(1)
 		var failed *golem.FailedReservation
 		return fmt.Sprintf("%s|exhausted:%t", child, errors.As(err, &failed))
 	})
 
 	// A secret received from another agent is revealed through the host.
-	ops.Handle(SharedKey, func(*golem.Context[opsState], golem.Unit) string {
-		return "revealed:" + Share.MustCall(Greeter.Upsert(GreeterID{Name: "keeper"}), golem.Unit{}).MustGet()
+	ops.Handle(SharedKey, func(ctx *golem.Context[opsState], _ golem.Unit) string {
+		return "revealed:" + Share.MustCall(ctx, Greeter.Upsert(GreeterID{Name: "keeper"}), golem.Unit{}).MustGet()
 	})
 
 	ops.Handle(Sleepy, func(*golem.Context[opsState], golem.Unit) string {
@@ -282,7 +282,7 @@ func init() {
 
 	// A reflected caller creates a configured agent with an override, calls it
 	// both ways, and is refused an undeclared configuration path locally.
-	ops.Handle(Reflected, func(*golem.Context[opsState], golem.Unit) string {
+	ops.Handle(Reflected, func(ctx *golem.Context[opsState], _ golem.Unit) string {
 		t, found := reflection.DiscoverAgentType("ConfiguredGreeter")
 		if !found {
 			return "not discovered"
@@ -295,7 +295,7 @@ func init() {
 		if err != nil {
 			return "create: " + err.Error()
 		}
-		called, _, err := c.Call("greet", map[string]any{})
+		called, _, err := c.Call(ctx, "greet", map[string]any{})
 		if err != nil {
 			return "call: " + err.Error()
 		}
@@ -311,8 +311,8 @@ func init() {
 	})
 
 	// A failed production must not reach the reader as a clean end.
-	ops.Handle(ReadFailing, func(*golem.Context[opsState], golem.Unit) string {
-		items, err := Failing.MustCall(Source.Upsert(SourceID{Name: "s"}), golem.Unit{}).Collect()
+	ops.Handle(ReadFailing, func(ctx *golem.Context[opsState], _ golem.Unit) string {
+		items, err := Failing.MustCall(ctx, Source.Upsert(SourceID{Name: "s"}), golem.Unit{}).Collect()
 		var failure *golem.StreamError
 		if !errors.As(err, &failure) || failure.Kind != golem.StreamFailed {
 			panic(fmt.Sprintf("unexpected stream outcome: %v", err))
@@ -328,9 +328,9 @@ func init() {
 	})
 
 	// Each durable call advances the counter until it reaches the target.
-	ops.Handle(RetryUntil3, func(_ *golem.Context[opsState], in NameIn) int64 {
+	ops.Handle(RetryUntil3, func(ctx *golem.Context[opsState], in NameIn) int64 {
 		for {
-			n := Increment.MustCall(counterClient(in.Name), golem.Unit{})
+			n := Increment.MustCall(ctx, counterClient(in.Name), golem.Unit{})
 			if n >= 3 {
 				return n
 			}
@@ -350,12 +350,12 @@ func init() {
 		return "original+" + result.MustAwait()
 	})
 
-	ops.Handle(RevertOne, func(_ *golem.Context[opsState], in NameIn) int64 {
+	ops.Handle(RevertOne, func(ctx *golem.Context[opsState], in NameIn) int64 {
 		c := counterClient(in.Name)
-		Increment.MustCall(c, golem.Unit{})
-		Increment.MustCall(c, golem.Unit{})
+		Increment.MustCall(ctx, c, golem.Unit{})
+		Increment.MustCall(ctx, c, golem.Unit{})
 		golem.MustRevertAgent(c.MustAgentID(), golem.RevertLastInvocations(1))
-		return Value.MustCall(c, golem.Unit{})
+		return Value.MustCall(ctx, c, golem.Unit{})
 	})
 
 	// Listing is per agent type: it finds the keyed counters, and only agents of that type.

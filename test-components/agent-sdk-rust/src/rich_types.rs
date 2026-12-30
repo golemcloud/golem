@@ -36,7 +36,7 @@ impl QuantityUnit for Bytes {
 
 pub type ByteQuantity = Quantity<Bytes>;
 
-#[agent_definition(mount = "/rich-types/{name}")]
+#[agent_definition(serial = true, mount = "/rich-types/{name}")]
 pub trait RichTypesAgent {
     fn new(name: String) -> Self;
 
@@ -96,6 +96,7 @@ impl RichTypesAgent for RichTypesAgentImpl {
 
     async fn rpc_json(&self, value: serde_json::Value) -> serde_json::Value {
         RichTypesAgentClient::upsert("json-rpc-target".to_string())
+            .await
             .echo_json(value)
             .await
     }

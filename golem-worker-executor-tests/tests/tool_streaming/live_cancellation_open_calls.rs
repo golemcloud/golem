@@ -18,10 +18,15 @@
 use super::support::{
     CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, HeldWebSocketPeer, RESTART_CALL_TIMEOUT,
     RustProviderFixture, assert_cancelled_open_call_history, assert_no_error_entries,
-    nearest_entity_body, start_held_websocket_peer, wait_for_promise_checkpoint_to_await,
+    nearest_entity_body, reach_awaiting_promise, start_held_websocket_peer,
+    wait_for_promise_checkpoint_to_await,
 };
 use super::*;
+use crate::non_serial::await_settled;
+use golem_common::model::PromiseId;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::oplog::{HostRequest, OplogPayload};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
@@ -40,7 +45,8 @@ const BODY_TRANSMISSION_FN: &str = "http::types::request::body-transmission";
 const CALLER_RECEIVE_FN: &str = "golem:websocket/client::receive-with-timeout";
 
 /// What `cancel_run_then_receive` returns when the caller cancelled the held body.
-const CANCELLED_RESULT: &str = "open-call-held:Err(ToolRpcError::Cancelled):None";
+const CANCELLED_RESULT: &str =
+    "open-call-held:Err(RpcError::Cancelled(\"tool invocation cancelled\")):None";
 
 /// How often the test reads the oplog while it waits for the open call.
 const OPEN_CALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -139,6 +145,7 @@ async fn cancel_body_with_open_call(
         agent_type,
         mode,
         open_function,
+        TestExecutorOverrides::default(),
     )
     .await?;
     open.fixture
@@ -163,6 +170,7 @@ async fn cancel_body_with_open_call(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_body_with_open_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -171,6 +179,7 @@ async fn open_body_with_open_call(
     agent_type: &str,
     mode: &str,
     open_function: &str,
+    overrides: TestExecutorOverrides,
 ) -> anyhow::Result<OpenBody> {
     let websocket_peer = start_held_websocket_peer().await;
     let http_peer = start_held_http_peer().await;
@@ -179,7 +188,7 @@ async fn open_body_with_open_call(
         last_unique_id,
         provider,
         caller,
-        TestExecutorOverrides::default().with_agent_sockets(),
+        overrides.with_agent_sockets(),
     )
     .await?;
     fixture.deploy(fixture.provider_deployment_bound_to(agent_type));
@@ -286,10 +295,10 @@ async fn await_open_call(
 /// A Wasm tool body sends a request to a peer that answers with headers and then holds the
 /// connection, keeps the request body open, and is cancelled by its caller after its first stdout
 /// chunk. The request-body transmission is still in flight: its result can arrive only when the
-/// body's Store unwinds, so the cancellation must not wait for it. The transmission's
-/// `LeaveIncompleteOnDrop` `Start` stays without a terminal under the body's `Cancelled`. Two
-/// restarts replay the settled history without sending the request again, and a fresh invocation
-/// runs live after each restart.
+/// guest drops its writer, so cancellation must not wait for the transmission. The transmission's
+/// `LeaveIncompleteOnDrop` `Start` stays incomplete or records successful upload completion
+/// during cleanup before the body's cancelled End. Two restarts replay the settled history
+/// without sending the request again, and a fresh invocation runs live after each restart.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -360,8 +369,9 @@ async fn open_request_body_transmission_is_cancelled(
     Ok(())
 }
 
-/// The cancellation does not wait for the open transmission: the caller's receive follows the
-/// body's `Cancelled`, which follows the transmission's `Start`, and the request was sent once.
+/// The cancellation does not wait for the open transmission: the body's cancelled `End`
+/// follows the transmission's `Start`, the caller's invocation finishes after it, and the request
+/// was sent once. The caller dropped its call, so its receive does not wait for the body's `End`.
 /// Returns the live oplog.
 async fn assert_the_cancellation_did_not_wait_for_the_transmission(
     cancelled: &CancelledBody,
@@ -375,22 +385,21 @@ async fn assert_the_cancellation_did_not_wait_for_the_transmission(
         .executor
         .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_cancelled_open_call_history(&live, body, open_call);
-    let body_cancelled = live
-        .call(body)
-        .cancellations
-        .first()
-        .map(|entry| entry.oplog_index)
-        .expect("the body is cancelled");
-    let caller_receive = live
-        .starts_of(CALLER_RECEIVE_FN)
-        .first()
-        .map(|entry| entry.oplog_index)
-        .expect("the caller's receive is recorded");
+    let body_end = assert_cancelled_open_call_history(&live, body, open_call, true);
     assert!(
-        open_call < body_cancelled && body_cancelled < caller_receive,
-        "the caller's receive at {caller_receive} follows the body's Cancelled at \
-         {body_cancelled}, which follows the body's open transmission at {open_call}"
+        !live.starts_of(CALLER_RECEIVE_FN).is_empty(),
+        "the caller's receive is recorded"
+    );
+    let caller_finished = live
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .map(|entry| entry.oplog_index)
+        .expect("the caller's invocation finished");
+    assert!(
+        open_call < body_end && body_end < caller_finished,
+        "the caller's invocation finishes at {caller_finished} after the body's End at \
+         {body_end}, which follows the body's open transmission at {open_call}"
     );
     assert_eq!(cancelled.http_peer.requests.load(Ordering::SeqCst), 1);
     Ok(live)
@@ -439,7 +448,7 @@ async fn replay_the_cancelled_body_after_restarts(
             "the replay kept the recorded history (restart {restart})"
         );
         assert_no_error_entries(&oplog, &format!("the replay (restart {restart})"));
-        assert_cancelled_open_call_history(&oplog, body, open_call);
+        assert_cancelled_open_call_history(&oplog, body, open_call, true);
         assert_eq!(
             cancelled.http_peer.requests.load(Ordering::SeqCst),
             1,
@@ -451,9 +460,10 @@ async fn replay_the_cancelled_body_after_restarts(
 }
 
 /// A Wasm tool body holds a nested tool call whose stdin stays open and is cancelled by its
-/// caller after its first stdout chunk. The caller gets the cancelled result, and the
-/// cancellation gives the nested call and the body one `Cancelled` each and leaves no `Start`
-/// without a terminal.
+/// caller after its first stdout chunk. The parent returns cancellation and drops its nested
+/// call, which requests the child's cancellation. The child ignores the request; dropping its
+/// stdin lets it complete normally after the test saw the request. No Start remains without a
+/// terminal.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -464,7 +474,7 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let cancelled = cancel_body_with_open_call(
+    let mut open = open_body_with_open_call(
         last_unique_id,
         deps,
         provider,
@@ -472,28 +482,127 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
         CALLER_AGENT_TYPE,
         "open-nested-invoke-wait",
         ENTITY_INVOKE_FN,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    assert_eq!(cancelled.result, CANCELLED_RESULT);
-    let executor = &cancelled.fixture.executor;
-    let live = executor
-        .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
+    let executor = open.fixture.executor.clone();
+    let worker_id = open.worker_id.clone();
+    let OpenCall { body, call: nested } = open.open_call;
+    executor
+        .complete_promise(&worker_id.environment_id, &open.promise, vec![])
         .await?;
-    for (name, start) in [
-        ("body", cancelled.open_call.body),
-        ("nested call", cancelled.open_call.call),
-    ] {
-        let found = live.call(start);
-        assert!(
-            found.ends.is_empty() && found.cancellations.len() == 1,
-            "the {name} at {start} has one terminal, a Cancelled: {found:?}"
-        );
-    }
+    // The child holds after its stdin closed, so the parent's drop finds it running.
+    let child = reach_awaiting_promise(
+        &mut open.checkpoints,
+        &executor,
+        &worker_id.agent_id,
+        "open-call-child-held",
+    )
+    .await?;
+    poll_until(
+        SETTLE_TIMEOUT,
+        OPEN_CALL_POLL_INTERVAL,
+        "the cancellation request of the dropped child",
+        || {
+            let executor = &executor;
+            let worker_id = &worker_id;
+            async move {
+                executor.commit_oplog(&worker_id.agent_id).await?;
+                let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                let requested = oplog.count_of(|entry| {
+                    matches!(entry,
+                        PublicOplogEntry::InvocationCancelRequested(request)
+                            if request.entity_parent_start_index == Some(nested)
+                    )
+                }) > 0;
+                Ok(if requested {
+                    Ok(())
+                } else {
+                    Err("no request yet".to_string())
+                })
+            }
+        },
+    )
+    .await?;
+    executor
+        .complete_promise(
+            &worker_id.environment_id,
+            &executor.promise_id(&worker_id, child.oplog_index).await?,
+            vec![],
+        )
+        .await?;
+    let result = within(
+        RESTART_CALL_TIMEOUT,
+        "the cancelled tool call to return its result",
+        open.invocation,
+    )
+    .await???;
+    assert_eq!(result, CANCELLED_RESULT);
+    poll_until(
+        SETTLE_TIMEOUT,
+        OPEN_CALL_POLL_INTERVAL,
+        "the terminal of the child",
+        || {
+            let executor = &executor;
+            let worker_id = &worker_id;
+            async move {
+                executor.commit_oplog(&worker_id.agent_id).await?;
+                let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                Ok(if oplog.call(nested).terminal_count() > 0 {
+                    Ok(())
+                } else {
+                    Err("the child has no terminal yet".to_string())
+                })
+            }
+        },
+    )
+    .await?;
+    let live = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let body_call = live.call(body);
+    assert!(
+        body_call.ends.len() == 1 && body_call.cancellations.is_empty(),
+        "the cooperative body at {body} has one terminal, an End: {body_call:?}"
+    );
+    let terminal = body_call.end_response::<PublicToolOperationTerminal>()?;
+    assert!(
+        matches!(terminal.result, Err(SerializableToolRpcError::Cancelled)),
+        "the cooperative body at {body} returns cancellation: {terminal:?}"
+    );
+    let nested_call = live.call(nested);
+    assert!(
+        nested_call.ends.len() == 1 && nested_call.cancellations.is_empty(),
+        "the child at {nested} ignores the request and completes normally: {nested_call:?}"
+    );
+    let terminal = nested_call.end_response::<PublicToolOperationTerminal>()?;
+    let result = terminal.result.expect("the child succeeds");
+    let result = result
+        .result
+        .expect("nested stream summary")
+        .into_typed()
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        result.value(),
+        &SchemaValue::Record {
+            fields: vec![
+                SchemaValue::U32(1),
+                SchemaValue::U64(4),
+                SchemaValue::Bool(true)
+            ],
+        },
+    );
+    assert_eq!(
+        live.count_of(|entry| matches!(entry,
+            PublicOplogEntry::InvocationCancelRequested(request)
+                if request.entity_parent_start_index == Some(nested)
+        )),
+        1,
+        "the parent's drop of its nested call requests the child's cancellation once"
+    );
     OplogRules::of(&live)
         .calls(Calls::all())
         .each_has(Terminals::at_least(1))
         .check();
-    executor.delete_worker(&cancelled.worker_id).await?;
+    executor.delete_worker(&worker_id).await?;
     Ok(())
 }
 
@@ -501,8 +610,8 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
 /// replay publishes the body live at the transmission's incomplete `Start`, and the caller then
 /// cancels it after its first stdout chunk. The re-executed transmission's wait must end on the
 /// cancellation as a live one does: the original invocation gets the cancelled result, the
-/// `Start` stays without a terminal under the body's `Cancelled`, and the request is not sent
-/// again.
+/// transmission is incomplete or completes successfully during writer cleanup, and the request
+/// is not sent again.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -521,9 +630,31 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         CALLER_AGENT_TYPE,
         "open-transmit-wait",
         BODY_TRANSMISSION_FN,
+        TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1),
     )
     .await?;
     let executor = &open.fixture.executor;
+    let live = executor
+        .get_oplog(&open.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let observers = live
+        .starts_of("golem::tool::internal::await-invoke-results")
+        .into_iter()
+        .filter(|entry| live.call(entry.oplog_index).terminal_count() == 0)
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    let [observer] = observers.as_slice() else {
+        anyhow::bail!("expected one pending tool-result observer: {observers:?}");
+    };
+    // Replay already has the Start. Only the external request needs storage during validation.
+    let stored = executor.stored_oplog(&open.worker_id.agent_id).await;
+    let OplogEntry::Start {
+        request: Some(OplogPayload::External { payload_id, .. }),
+        ..
+    } = &stored[observer.previous().as_u64() as usize]
+    else {
+        anyhow::bail!("expected an external observer request at {observer}");
+    };
     within(
         SETTLE_TIMEOUT,
         "simulated_crash to return",
@@ -531,22 +662,45 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
     )
     .await??;
     open.invocation.abort();
+    let mut claimed = executor.gate_next_replay_access_admission(
+        &open.worker_id.agent_id,
+        "await-invoke-results",
+        ReplayAdmissionStage::AfterStart,
+    );
+    let replay = executor.invoke_and_await_agent_with_key(
+        &open.fixture.caller,
+        &open.agent_id,
+        &open.key,
+        "cancel_run_then_receive",
+        data_value!("open-transmit-wait".to_string(), open.websocket_url.clone()),
+    );
+    tokio::pin!(replay);
+    within(RESTART_CALL_TIMEOUT, "the replay observer to claim its Start", async {
+        tokio::select! {
+            result = &mut replay => anyhow::bail!("the invocation returned before the observer claim: {result:?}"),
+            _ = claimed.entered() => Ok(()),
+        }
+    }).await??;
+    let (validating, release_validation) =
+        executor.gate_next_oplog_payload_read(&open.worker_id.agent_id, payload_id.clone());
+    claimed.release();
+    within(
+        RESTART_CALL_TIMEOUT,
+        "the observer request validation to wait on storage",
+        validating,
+    )
+    .await??;
     executor
         .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
         .await?;
     let result: String = within(
         RESTART_CALL_TIMEOUT,
         "the original invocation to return its result after the crash",
-        executor.invoke_and_await_agent_with_key(
-            &open.fixture.caller,
-            &open.agent_id,
-            &open.key,
-            "cancel_run_then_receive",
-            data_value!("open-transmit-wait".to_string(), open.websocket_url.clone()),
-        ),
+        &mut replay,
     )
     .await??
     .into_typed()?;
+    drop(release_validation);
     drop(open.checkpoints);
     assert_eq!(result, CANCELLED_RESULT);
 
@@ -554,12 +708,258 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         .get_oplog(&open.worker_id, OplogIndex::INITIAL)
         .await?;
     assert_no_error_entries(&oplog, "the replay");
-    assert_cancelled_open_call_history(&oplog, open.open_call.body, open.open_call.call);
+    assert_cancelled_open_call_history(&oplog, open.open_call.body, open.open_call.call, true);
     assert_eq!(
         open.http_peer.requests.load(Ordering::SeqCst),
         1,
         "the replayed body sent the held request again"
     );
+    executor.simulated_crash(&open.worker_id).await?;
+    let probe: String = within(
+        RESTART_CALL_TIMEOUT,
+        "the fresh invocation to complete after replaying the repaired cancellation",
+        executor.invoke_and_await_agent(
+            &open.fixture.caller,
+            &open.agent_id,
+            "replay_probe",
+            data_value!(),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    assert_eq!(probe, "replayed");
+    let replayed = executor
+        .get_oplog(&open.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_no_error_entries(&replayed, "replaying the repaired cancellation");
+    assert_cancelled_open_call_history(&replayed, open.open_call.body, open.open_call.call, true);
+    assert_eq!(
+        open.http_peer.requests.load(Ordering::SeqCst),
+        1,
+        "replaying the repaired cancellation sent the held request again"
+    );
     executor.delete_worker(&open.worker_id).await?;
     Ok(())
+}
+
+/// Alice's invocation of the streaming tool's caller called the tool, left a task that waits on
+/// in-guest state, and settled.
+struct ParkedEcho {
+    fixture: RustProviderFixture,
+    agent: ParsedAgentKey,
+    owner: OwnedAgentId,
+}
+
+impl ParkedEcho {
+    /// The task waits for `release` once it is woken, when `holds` is set.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        holds: bool,
+    ) -> anyhow::Result<(Self, Option<PromiseId>)> {
+        let fixture = RustProviderFixture::start(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            TestExecutorOverrides::default(),
+        )
+        .await?;
+        fixture.deploy(fixture.provider_deployment_bound_to(CONCURRENT_CALLER_AGENT_TYPE));
+        let agent = agent_key!("ConcurrentStreamingCaller", "late-echo");
+        let owner = fixture
+            .executor
+            .start_agent(&fixture.caller.id, agent.clone())
+            .await?;
+        let parked = Self {
+            fixture,
+            agent,
+            owner,
+        };
+        let release = if holds {
+            Some(parked.invoke("create_release", data_value!()).await?)
+        } else {
+            None
+        };
+        let early: String = parked
+            .invoke("echo_and_leave_echo", data_value!(release.clone()))
+            .await?;
+        assert_eq!(early, "early");
+        await_settled(
+            &parked.fixture.executor,
+            &parked.owner,
+            "echo_and_leave_echo",
+        )
+        .await?;
+        Ok((parked, release))
+    }
+
+    async fn invoke<T: FromSchema + Send>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.fixture
+            .executor
+            .invoke_and_await_typed(&self.fixture.caller, &self.agent, method, params)
+            .await
+    }
+
+    async fn wake(&self, wait: bool) -> anyhow::Result<()> {
+        self.fixture
+            .executor
+            .invoke_and_await_agent(
+                &self.fixture.caller,
+                &self.agent,
+                "wake_echo",
+                data_value!(wait),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the task's tool call ended. Returns the number of invocations that had started
+    /// and not settled at the `Start` of that call. It reads the oplog, so no invocation runs on
+    /// the agent meanwhile.
+    async fn unsettled_at_late_call(&self) -> anyhow::Result<usize> {
+        let oplog = poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the end of the task's tool call".to_string(),
+            || async {
+                let executor = &self.fixture.executor;
+                // No invocation commits the entries of the idle agent's work.
+                executor.commit_oplog(&self.owner.agent_id).await?;
+                let oplog = executor.get_oplog(&self.owner, OplogIndex::INITIAL).await?;
+                let ended = oplog
+                    .starts_of(ENTITY_INVOKE_FN)
+                    .get(1)
+                    .is_some_and(|late| oplog.call(late.oplog_index).terminal_count() == 1);
+                Ok(if ended {
+                    Ok(oplog)
+                } else {
+                    Err("no second call has ended".to_string())
+                })
+            },
+        )
+        .await?;
+        let late = oplog.starts_of(ENTITY_INVOKE_FN)[1].oplog_index;
+        let before = |kind: fn(&PublicOplogEntry) -> bool| {
+            oplog
+                .iter()
+                .filter(|entry| entry.oplog_index < late && kind(&entry.entry))
+                .count()
+        };
+        Ok(
+            before(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
+                - before(|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_))),
+        )
+    }
+
+    /// Checks that the task's call is its own call: it got its own input and its own stream
+    /// session. A real restart replays both calls.
+    async fn assert_calls_are_distinct_and_replay(self) -> anyhow::Result<()> {
+        // The end of the call in the oplog comes before the task saves the result.
+        let echoes = poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the task to save the result of its tool call".to_string(),
+            || async {
+                let echoes: Vec<String> = self.invoke("late_echoes", data_value!()).await?;
+                Ok(if echoes.is_empty() {
+                    Err("no result is saved".to_string())
+                } else {
+                    Ok(echoes)
+                })
+            },
+        )
+        .await?;
+        assert_eq!(echoes, ["late"]);
+        let Self {
+            fixture,
+            agent,
+            owner,
+        } = self;
+        let mut sessions = Vec::new();
+        for entry in fixture.executor.stored_oplog(&owner.agent_id).await {
+            if let OplogEntry::Start {
+                function_name,
+                request: Some(request),
+                ..
+            } = entry
+                && function_name.to_string() == ENTITY_INVOKE_FN
+                && let HostRequest::EntityInvocation(request) = fixture
+                    .executor
+                    .stored_payload(&owner.agent_id, request)
+                    .await?
+            {
+                sessions.push(request.stream_session_idempotency_key);
+            }
+        }
+        assert_eq!(sessions.len(), 2, "the agent called the tool twice");
+        assert_ne!(
+            sessions[0], sessions[1],
+            "each call has a stream session of its own"
+        );
+
+        let executor = fixture.executor.restart(Teardown::Drop).await?;
+        let replayed: Vec<String> = executor
+            .invoke_and_await_typed(&fixture.caller, &agent, "late_echoes", data_value!())
+            .await?;
+        assert_eq!(replayed, ["late"]);
+        Ok(())
+    }
+}
+
+/// The woken task calls the tool while the invocation that woke it waits for it.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_beside_a_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (parked, _) = ParkedEcho::start(last_unique_id, deps, provider, caller, false).await?;
+    parked.wake(true).await?;
+
+    assert_eq!(
+        parked.unsettled_at_late_call().await?,
+        1,
+        "the waker runs when the task calls the tool"
+    );
+    parked.assert_calls_are_distinct_and_replay().await
+}
+
+/// The woken task calls the tool after the invocation that woke it settled.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_while_no_invocation_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (parked, release) = ParkedEcho::start(last_unique_id, deps, provider, caller, true).await?;
+    let release = release.expect("the task holds before its call");
+    parked.wake(false).await?;
+    await_settled(&parked.fixture.executor, &parked.owner, "wake_echo").await?;
+    parked
+        .fixture
+        .executor
+        .complete_promise(&parked.owner.environment_id, &release, vec![1])
+        .await?;
+
+    assert_eq!(
+        parked.unsettled_at_late_call().await?,
+        0,
+        "no invocation runs when the task calls the tool"
+    );
+    parked.assert_calls_are_distinct_and_replay().await
 }

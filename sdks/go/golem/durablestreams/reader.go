@@ -36,7 +36,7 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/golem"
 	wire "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_durable_streams"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Checkpoint is a position in a stream, as opaque server-generated tokens.

@@ -42,11 +42,12 @@ onto upstream `737dd57e`) and Golem at `builtin-bash-tool`.
   compute loop in a sibling stage is still running.
 - Golem runs a tool body as one export in a transient Store and destroys the Store when the export
   returns (`golem-worker-executor/src/worker/instance.rs`, `invoke_scoped`). No shell task can
-  outlive `run`. Admitted sibling tool calls, including fire-and-forget ones, settle before the
-  parent operation completes.
-- A sibling tool call is cancelled only by `future-invoke-result.cancel()`
-  (`golem:tool/host`); dropping the handle detaches observation and does not cancel accepted work.
-  `cancel` is effective for live and incomplete-replay calls and a no-op for completed replays.
+  outlive `run`. Admitted nested sibling tool calls settle before the parent operation completes.
+  Independently accepted top-level invocations are not children of that operation.
+- A nested sibling tool call uses native async `tool-rpc.invoke-and-await`
+  (`golem:tool/host`). Dropping its pending call cancels the nested operation. Independent
+  top-level work uses `trigger` or `schedule` instead: dropping its accepted invocation handle
+  detaches observation without cancelling the work.
 - Finite uutils run through `run_uu`, which swaps process-global cwd and stdio synchronously and
   never across an await. Concurrent jobs are therefore safe, but such a utility cannot be preempted
   or killed mid-call and buffers its whole input first.
@@ -150,11 +151,11 @@ Job inheritance follows bash for asynchronous commands without job control:
 - A background job reads `/dev/null`, unless the subshell or compound command it runs in reads a
   pipe or redirects standard input (bash's `stdin_redir`): `echo hi | { cat & wait; }` prints `hi`.
 
-A caller's stop request (failure or cancellation of `run`'s `stdin` stream) sends INT to the main
-script and every process it started, as Ctrl+C at a terminal sends it to the foreground process group. A
-command in front, such as a `sleep`, ends at once. A script that catches INT then runs its
-handler, and one that ignores it runs on until the KILL that follows a second later. Background
-jobs ignore INT as before, so the stop leaves them to the end of the run.
+A `cancel` control item (see the README's Contract) sends INT to the main script and every process
+it started, as Ctrl+C at a terminal sends it to the foreground process group. A command in front,
+such as a `sleep`, ends at once. A script that catches INT then runs its handler and goes on, and
+one that ignores it runs on until its time limit. Background jobs ignore INT as before, so the
+cancel leaves them to the end of the run.
 
 Where bash's behavior is subtle, the Bash 5 oracle in the cooperative matrix is the reference.
 
@@ -216,23 +217,26 @@ turns to finish, and then:
    `bash: stopped job [1] (pid 1043, hangup): sleep 1000` or `(pid 1043, killed)`. A job the
    script did not start itself has no job number: `bash: stopped job (pid 1044, hangup): …`.
 
-The script's own exit status is returned unchanged. Two stops replace it, whatever status the
-script ended with: the call's time limit returns 124, and the caller's stop request returns 130.
-Both stops reach a loop of commands that never wait, also one that runs a pipeline in each
-round, such as `n=0; while :; do n=$((n+1)); echo $n | while read -r x; do :; done; done`: each
-shell and each pipeline stage gives way after 64 of its own commands, and the watchdog acts when
-the call gets the completion of the limit's timer or of the stop request.
+The script's own exit status is returned unchanged, except that the call's time limit replaces
+it with 124, whatever status the script ended with. A `cancel` replaces nothing: a script that INT
+ends returns 130, as a shell reports SIGINT. The time limit and a `cancel` both reach a loop of
+commands that never wait, also one that runs a pipeline in each round, such as
+`n=0; while :; do n=$((n+1)); echo $n | while read -r x; do :; done; done`: each shell and each
+pipeline stage gives way after 64 of its own commands, so the watchdog acts when the limit's timer
+completes, and a `cancel` reaches the script when it arrives.
 A job that finished before the script ended is not reported. This deliberately differs from bash,
 whose non-interactive scripts leave background jobs running after exit, because a job cannot
 survive the transient Store.
 
 ### Bash tool: cancellable sibling tool calls
 
-`component/src/transport.rs` switches from `tool-rpc.invoke-and-await` to
-`tool-rpc.async-invoke-and-await`, keeping the `future-invoke-result` handle.
+`component/src/transport.rs` awaits native async `tool-rpc.invoke-and-await` in the
+bound-tool command's own future. It joins this wait with the stdin pump and both output drains,
+so attachment backpressure cannot prevent the call from completing.
 
-- A guard owned by the bound-tool command calls `cancel()` if the owning process is terminated by a
-  signal (a `kill`, or the end-of-run HUP/KILL) before `get()` returns.
+- Terminating the owning process by a signal (a `kill`, or the end-of-run HUP/KILL) drops the
+  pending native async call. Native cancellation cancels the nested operation; no public future
+  resource or explicit cancellation guard is needed.
 - Reader closure keeps its existing contract and never cancels accepted work. A bound tool writes
   its output only after the call completes, so a broken pipe cannot terminate a process while its
   call is pending.
@@ -242,12 +246,12 @@ survive the transient Store.
 sequenceDiagram
   participant K as kill 1043
   participant P as job process 1043
-  participant G as cancel guard
+  participant G as native async call
   participant T as sibling tool
   K->>P: mark TERM pending, wake
   P->>P: next poll: default action, terminate 143
   P->>G: future dropped
-  G->>T: future-invoke-result.cancel()
+  G->>T: native cancellation of nested operation
   T-->>G: operation settles as cancelled
 ```
 
@@ -274,8 +278,6 @@ POST or PATCH twice; a script that needs exactly-once sends its own `Idempotency
 keeps on the resent request. At this Golem version that recovery is unreliable (see the README).
 `curl -m` and `wget -T` race a durable timer against the request, and the call's own time limit
 (`run`'s `timeout`) is one durable wait, started before the script and pending alongside it.
-When the caller passes `stdin`, the read that waits for its stop request is a second pending host
-call, started after the limit's timer and before the script.
 
 ## Error Handling
 

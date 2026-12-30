@@ -27,6 +27,9 @@ import type {
   TypedSchemaValue as WireTypedSchemaValue,
 } from 'golem:tool/common@0.1.0';
 import type { ByteStreamItem, ToolOutputWriter } from 'golem:tool/streams@0.1.0';
+import { Invocation } from './bridge/agent';
+import type { InvocationId } from './invocationId';
+import type { ReadOnlyOption } from './method';
 import {
   compileToolHttp,
   compileToolMount,
@@ -38,6 +41,7 @@ import type { SchemaValueStream } from 'golem:core/types@2.0.0';
 import { unwrapSchemaValueStream } from './internal/schema-model/schemaValueStreamHandle';
 import {
   deferredStartedToolInvocation,
+  isDecodedToolError,
   mapSettledToolResult,
   resultFromSettledToolResult,
   startedToolInvocation,
@@ -84,7 +88,10 @@ import {
   type TypedSchemaValue,
 } from './internal/schema-model';
 import { ToolRegistry } from './internal/registry/toolRegistry';
-import { detachGuestPermissionCardResource } from './internal/schema-model/permissionCardHandle';
+import {
+  detachGuestPermissionCardResource,
+  restoreGuestPermissionCardHandleFromWire,
+} from './internal/schema-model/permissionCardHandle';
 import { PERMISSION_CARD_INTERNAL } from './internal/schema-model/permissionCardInternal';
 import type { ToolClientOptions } from './toolClient';
 import {
@@ -379,7 +386,11 @@ export type ToolInvocationContext<
   Stdout extends StreamPresence = StreamPresence,
   Stderr extends StreamPresence = StreamPresence,
 > = Simplify<
-  { readonly caller: Caller } & StreamContextField<'stdin', Stdin, ReadableStream<Uint8Array>> &
+  { readonly caller: Caller; readonly signal: AbortSignal } & StreamContextField<
+    'stdin',
+    Stdin,
+    ReadableStream<Uint8Array>
+  > &
     StreamContextField<'stdout', Stdout, WritableStream<Uint8Array>> &
     StreamContextField<'stderr', Stderr, WritableStream<Uint8Array>>
 >;
@@ -506,6 +517,34 @@ declare const TOOL_CLIENT_ERRORS: unique symbol;
 
 export interface ToolClientMethod<Args, Result, Errors = never> {
   (args: Simplify<Args>): Result;
+  trigger(
+    args: Simplify<Args>,
+  ): Promise<
+    Invocation<
+      Result extends Promise<infer T>
+        ? T
+        : Result extends StartedToolInvocation<infer T>
+          ? T
+          : never
+    >
+  >;
+  schedule(
+    at: import('golem:tool/host@0.1.0').Datetime,
+    args: Simplify<Omit<Args, 'stdin'>>,
+  ): Promise<
+    Invocation<
+      Result extends Promise<infer T>
+        ? T
+        : Result extends StartedToolInvocation<infer T>
+          ? T
+          : never
+    >
+  >;
+  getInvocation(
+    id: InvocationId,
+  ): Invocation<
+    Result extends Promise<infer T> ? T : Result extends StartedToolInvocation<infer T> ? T : never
+  >;
   readonly [TOOL_CLIENT_ERRORS]: Errors;
 }
 
@@ -679,6 +718,8 @@ export type ToolMiddlewareInvocationContext<
 > = Simplify<
   {
     readonly caller: Caller;
+    /** Aborts when a cancel request of the middleware call reaches the guest code. */
+    readonly signal: AbortSignal;
     readonly underlying: ToolUnderlying<UnderlyingDefinition>;
     readonly parameters: Parameters;
   } & StreamContextField<'stdin', Stdin, AsyncIterable<number>>
@@ -801,12 +842,28 @@ export interface ImplementedToolMiddleware<Name extends string = string> {
   readonly name: Name;
 }
 
+/**
+ * Behavioral hints of a command. `readOnly` is `true` or an object with a
+ * `cache` time-to-live: Golem may reuse a successful result of the same call
+ * for `ttlNanos` nanoseconds.
+ */
+export interface CommandAnnotationsOptions {
+  readonly readOnly?:
+    | boolean
+    | { readonly cache?: Extract<ReadOnlyOption['cache'], { ttlNanos: bigint }> };
+  readonly destructive?: boolean;
+  readonly idempotent?: boolean;
+  readonly openWorld?: boolean;
+}
+
 interface ToolMiddlewareMetadataOptions<Name extends string> {
   readonly name: Name;
   readonly version?: string;
   readonly aliases?: readonly string[];
   readonly doc?: DocInput;
   readonly parameterSchema?: StandardSchemaV1;
+  /** Whether a reused tool result may skip this middleware. Defaults to `false`. */
+  readonly skipOnCacheHit?: boolean;
 }
 
 export type ToolMiddlewareOptions<
@@ -879,6 +936,14 @@ export interface UniversalToolMiddlewareInvocation {
   readonly stdout?: ToolOutputWriter;
   readonly stderr?: ToolOutputWriter;
   readonly caller: Caller;
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal;
+}
+
+/** SDK-produced callback metadata, including forwarding function aliases. */
+export interface UniversalToolMiddlewareInvocationView extends UniversalToolMiddlewareInvocation {
+  readonly functionName: string;
+  readonly functionMetadata: WireTool;
 }
 
 export interface UniversalToolMiddlewareContext<Parameters = {}> {
@@ -886,21 +951,27 @@ export interface UniversalToolMiddlewareContext<Parameters = {}> {
   readonly parameters: Parameters;
 }
 
-export type UniversalToolMiddlewareInvoke<Parameters = {}> = (
-  invocation: UniversalToolMiddlewareInvocation,
+export type UniversalToolMiddlewareInvoke<
+  Parameters = {},
+  Invocation extends UniversalToolMiddlewareInvocation = UniversalToolMiddlewareInvocation,
+> = (
+  invocation: Invocation,
   context: UniversalToolMiddlewareContext<Parameters>,
 ) => WireInvocationResult | Promise<WireInvocationResult>;
 
 export interface UniversalToolMiddlewareOptions<
   Name extends string,
   ParameterSchema extends StandardSchemaV1 = StandardSchemaV1<{}, {}>,
+  Invocation extends UniversalToolMiddlewareInvocation = UniversalToolMiddlewareInvocation,
 > {
   readonly name: Name;
   readonly version?: string;
   readonly aliases?: readonly string[];
   readonly doc?: DocInput;
   readonly parameterSchema?: ParameterSchema;
-  readonly invoke: UniversalToolMiddlewareInvoke<SchemaOutput<ParameterSchema>>;
+  /** Whether a reused tool result may skip this middleware. Defaults to `false`. */
+  readonly skipOnCacheHit?: boolean;
+  readonly invoke: UniversalToolMiddlewareInvoke<SchemaOutput<ParameterSchema>, Invocation>;
 }
 
 export interface ToolClientInvocationResult {
@@ -912,6 +983,13 @@ export interface ToolClientInvocationResult {
 
 /** Raw WIT invocation seam used by typed tool clients. */
 export interface ToolClientTransport {
+  accept?(
+    commandPath: readonly string[],
+    input: WireTypedSchemaValue,
+    stdin: ToolInputStream | undefined,
+    at: import('golem:tool/host@0.1.0').Datetime | undefined,
+  ): Promise<import('golem:agent/host@2.0.0').Invocation>;
+  getInvocation?(id: InvocationId): import('golem:agent/host@2.0.0').Invocation;
   start(
     commandPath: readonly string[],
     input: WireTypedSchemaValue,
@@ -936,11 +1014,7 @@ export type ToolClientFailureMapper = (
 
 export type ToolInvokeErrorCause<Errors> =
   | Exclude<WireToolError, { readonly tag: 'custom-error' }>
-  | { readonly tag: 'protocol-error'; readonly val: string }
-  | { readonly tag: 'denied'; readonly val: string }
-  | { readonly tag: 'internal-error'; readonly val: string }
-  | { readonly tag: 'cancelled' }
-  | { readonly tag: 'resource-exhausted'; readonly val: string }
+  | Exclude<import('golem:core/types@2.0.0').RpcError, { readonly tag: 'remote-tool-error' }>
   | { readonly tag: 'tool'; readonly error: Errors }
   | {
       readonly tag: 'unknown-error';
@@ -959,6 +1033,14 @@ export class ToolInvokeError<Errors = never> extends Error {
 
   static tool<Errors>(error: Errors): ToolInvokeError<Errors> {
     return new ToolInvokeError({ tag: 'tool', error });
+  }
+
+  static function<Errors>(error: Errors): ToolInvokeError<Errors> {
+    return ToolInvokeError.tool(error);
+  }
+
+  mapFunction<Mapped>(map: (error: Errors) => Mapped): ToolInvokeError<Mapped> {
+    return this.mapTool(map);
   }
 
   mapTool<Mapped>(map: (error: Errors) => Mapped): ToolInvokeError<Mapped> {
@@ -1502,7 +1584,7 @@ export class CommandBuilder<
   }
 
   annotations(
-    annotations: Partial<CommandAnnotations>,
+    annotations: CommandAnnotationsOptions,
   ): CommandBuilder<Name, Globals, Body, Children, Root> {
     return new CommandBuilder(
       this.name,
@@ -1831,7 +1913,13 @@ export function toolDefinition<const Name extends string>(
 export function universalToolMiddleware<
   const Name extends string,
   ParameterSchema extends StandardSchemaV1 = StandardSchemaV1<{}, {}>,
->(options: UniversalToolMiddlewareOptions<Name, ParameterSchema>): ImplementedToolMiddleware<Name> {
+>(
+  options: UniversalToolMiddlewareOptions<
+    Name,
+    ParameterSchema,
+    UniversalToolMiddlewareInvocationView
+  >,
+): ImplementedToolMiddleware<Name> {
   try {
     ToolMiddlewareRegistry.registerSource(options.name, () => {
       if (typeof options.invoke !== 'function') {
@@ -1942,7 +2030,7 @@ function createToolClientMethod(
   const inputModel = tool.canonicalInputModel(node);
   const callName = [tool.toolName, ...commandPath].join(' ');
 
-  return (args: Record<string, unknown>): unknown => {
+  const invoke = (args: Record<string, unknown>): unknown => {
     if (!commandBody.stdout && !commandBody.stderr) {
       return Promise.resolve()
         .then(() => prepareInput(true))
@@ -1953,13 +2041,24 @@ function createToolClientMethod(
     }
     const prepared = prepareStartedInput();
     if (prepared instanceof Promise) {
-      return deferredStartedToolInvocation(
-        prepared.then(({ input, stdin }) => startToolClientCall(input, stdin)) as Promise<
-          StartedToolInvocation<unknown>
-        >,
+      let cancelled = false;
+      const deferred = deferredStartedToolInvocation(
+        prepared.then(({ input, stdin }) => {
+          if (cancelled)
+            return withWireValueOwnership(input, () => {
+              throw { tag: 'cancelled', val: 'tool invocation cancelled' };
+            });
+          return startToolClientCall(input, stdin);
+        }) as Promise<StartedToolInvocation<unknown>>,
         commandBody.stdout !== undefined,
         commandBody.stderr !== undefined,
       );
+      const cancel = deferred.cancel;
+      deferred.cancel = () => {
+        cancelled = true;
+        cancel();
+      };
+      return deferred;
     }
     return startToolClientCall(prepared.input, prepared.stdin);
 
@@ -2101,6 +2200,44 @@ function createToolClientMethod(
       );
     }
   };
+  const wrap = (raw: import('golem:agent/host@2.0.0').Invocation) =>
+    Invocation.fromTool(raw, async (terminal) => {
+      if (terminal.tag === 'err')
+        throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
+      try {
+        return await decodeToolClientResult(commandBody, { result: terminal.val }, callName);
+      } catch (error) {
+        throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
+      }
+    });
+  const accept = async (
+    args: Record<string, unknown>,
+    at?: import('golem:tool/host@0.1.0').Datetime,
+  ) => {
+    if (!transport.accept) throw new Error('The transport does not support invocation handles');
+    const canonical = Object.fromEntries(
+      inputModel.fields.map((field) => [field.name, args[camelCase(field.name)]]),
+    );
+    const input = await inputModel.encodeWireAsync(canonical);
+    try {
+      return wrap(
+        await transport.accept(commandPath, input, args.stdin as ToolInputStream | undefined, at),
+      );
+    } catch (error) {
+      throw await mapFailure(error, { phase: 'invoke', body: commandBody, callName });
+    }
+  };
+  Object.assign(invoke, {
+    trigger: (args: Record<string, unknown>) => accept(args),
+    schedule: (at: import('golem:tool/host@0.1.0').Datetime, args: Record<string, unknown>) =>
+      accept(args, at),
+    getInvocation: (id: InvocationId) => {
+      if (!transport.getInvocation)
+        throw new Error('The transport does not support invocation handles');
+      return wrap(transport.getInvocation(id));
+    },
+  });
+  return invoke;
 }
 
 function decodeToolClientResult(
@@ -2394,7 +2531,27 @@ function decodeWireValue(
 const closedWireStreams = new WeakSet<object>();
 const disposedWireCapabilities = new WeakSet<object>();
 
-/** @internal Own wire endpoints until synchronous validation and conversion succeed. */
+/** @internal Return movable cards and release unsent input, including live stream endpoints. */
+export async function discardUnsentToolInput(wire: WireTypedSchemaValue): Promise<void> {
+  for (const node of wire.value.valueNodes) {
+    if (
+      node.tag === 'permission-card-handle' &&
+      node.val !== undefined &&
+      restoreGuestPermissionCardHandleFromWire(PERMISSION_CARD_INTERNAL, node.val, node)
+    ) {
+      (node as { val: unknown }).val = undefined;
+    }
+  }
+  try {
+    await withWireValueOwnership(wire, () => {
+      throw new Error('tool input was not transferred');
+    });
+  } catch {
+    // Cleanup must not replace the preparation failure or interruption.
+  }
+}
+
+/** @internal Own wire endpoints through final validation and conversion. */
 export function withWireValueOwnership<T>(
   wire: WireTypedSchemaValue,
   decode: (lift: () => TypedSchemaValue) => T,
@@ -2417,9 +2574,8 @@ export function withWireValueOwnership<T>(
     }
   }
   let typed: TypedSchemaValue | undefined;
-  try {
-    return decode(() => (typed = typedSchemaValueFromWit(wire)));
-  } catch (error) {
+  const reject = (error: unknown): never | Promise<never> => {
+    if (isDecodedToolError(error)) throw error;
     if (typed !== undefined) relinquishSchemaValueCapabilities(typed.value);
     const dispose = (): never => {
       for (const [raw, nodes] of resources) {
@@ -2455,6 +2611,12 @@ export function withWireValueOwnership<T>(
       );
       return dispose();
     })();
+  };
+  try {
+    const value = decode(() => (typed = typedSchemaValueFromWit(wire)));
+    return value instanceof Promise ? (value.catch(reject) as T) : value;
+  } catch (error) {
+    return reject(error);
   }
 }
 
@@ -2492,8 +2654,14 @@ function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {
       return `protocol error: ${cause.val}`;
     case 'denied':
       return `denied: ${cause.val}`;
-    case 'internal-error':
+    case 'remote-internal-error':
       return `internal error: ${cause.val}`;
+    case 'not-found':
+    case 'conflict':
+    case 'reentrant-call':
+      return `${cause.tag}: ${cause.val}`;
+    case 'remote-agent-error':
+      return `remote agent error: ${cause.val.tag}`;
     case 'cancelled':
       return 'underlying invocation was cancelled';
     case 'resource-exhausted':
@@ -2757,6 +2925,9 @@ function appendAnnotationHelp(lines: string[], annotations: CommandAnnotations):
     `  idempotent: ${String(annotations.idempotent)}`,
     `  open-world: ${String(annotations.openWorld)}`,
   );
+  if (annotations.cacheTtlNanos !== undefined) {
+    lines.push(`  cache-ttl: ${annotations.cacheTtlNanos}ns`);
+  }
 }
 
 function appendIndentedDoc(lines: string[], doc: Doc): void {
@@ -2948,6 +3119,7 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
   readonly version: string;
   readonly aliases: readonly string[];
   readonly doc: Doc;
+  readonly skipOnCacheHit: boolean;
 } {
   if (typeof options.name !== 'string') {
     throw new Error('tool middleware name must be a string');
@@ -2956,6 +3128,10 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
   const version = options.version ?? '0.0.0';
   if (typeof version !== 'string') {
     throw new Error(`tool middleware "${options.name}" version must be a string`);
+  }
+  const skipOnCacheHit = options.skipOnCacheHit ?? false;
+  if (typeof skipOnCacheHit !== 'boolean') {
+    throw new Error(`tool middleware "${options.name}" skipOnCacheHit must be a boolean`);
   }
 
   if (options.aliases !== undefined && !Array.isArray(options.aliases)) {
@@ -3001,15 +3177,19 @@ function normalizeMiddlewareMetadata(options: ToolMiddlewareMetadataOptions<stri
     });
   }
 
-  return { name: options.name, version, aliases, doc: normalizeDoc(input) };
+  return { name: options.name, version, aliases, doc: normalizeDoc(input), skipOnCacheHit };
 }
 
-function normalizeAnnotations(input: Partial<CommandAnnotations>): CommandAnnotations {
+function normalizeAnnotations(input: CommandAnnotationsOptions): CommandAnnotations {
+  const readOnly = input.readOnly ?? false;
   return {
-    readOnly: input.readOnly ?? false,
+    readOnly: readOnly !== false,
     destructive: input.destructive ?? true,
     idempotent: input.idempotent ?? false,
     openWorld: input.openWorld ?? true,
+    ...(typeof readOnly === 'object' && readOnly.cache !== undefined
+      ? { cacheTtlNanos: readOnly.cache.ttlNanos }
+      : {}),
   };
 }
 

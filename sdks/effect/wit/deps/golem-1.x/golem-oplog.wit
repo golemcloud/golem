@@ -3,7 +3,7 @@ package golem:api@1.5.0;
 /// Host interface for enumerating and searching for agent oplogs
 interface oplog {
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
-    use golem:core/types@2.0.0.{account-id, card-id, schema-graph, schema-value-tree, typed-schema-value, tool-rpc-error};
+    use golem:core/types@2.0.0.{account-id, card-id, schema-graph, schema-value-tree, typed-schema-value, rpc-error};
 
     use host.{component-revision, oplog-index, environment-id, uuid, agent-id};
     use wasi:clocks/types@0.3.0.{duration};
@@ -263,6 +263,29 @@ interface oplog {
         timestamp: datetime,
         anchor: oplog-index,
         point: u64,
+    }
+
+    /// Parameters of an `invocation-cancel-requested` entry: a request to cancel the running
+    /// invocation `invocation-id` cooperatively was recorded. The request is a flag on the
+    /// invocation; the invocation keeps running until its code ends it.
+    record invocation-cancel-requested-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        entity-parent-start-index: option<oplog-index>,
+    }
+
+    record awaited-rpc-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        record-kind: string,
+    }
+
+    /// Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
+    /// invocation `invocation-id` was delivered to the agent at this point in the recorded
+    /// execution.
+    record invocation-cancel-delivered-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
     }
 
     record local-span-data {
@@ -655,7 +678,7 @@ interface oplog {
     }
 
     record external-tool-result-parameters {
-        %result: result<tool-invocation-result, tool-rpc-error>,
+        %result: result<tool-invocation-result, rpc-error>,
     }
 
     record tool-invocation-result {
@@ -1135,6 +1158,7 @@ interface oplog {
         start-index: oplog-index,
         partial: option<oplog-payload>,
         span-finished: option<span-finished>,
+        awaited-rpc-binding: option<oplog-index>,
     }
 
     record raw-completion-discarded-parameters {
@@ -1151,6 +1175,17 @@ interface oplog {
         timestamp: datetime,
         anchor: oplog-index,
         point: u64,
+    }
+
+    record raw-invocation-cancel-delivered-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        entity-parent-start-index: option<oplog-index>,
+    }
+
+    record raw-awaited-rpc-parameters {
+        timestamp: datetime,
+        %record: oplog-payload,
     }
 
     /// Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -1723,7 +1758,12 @@ interface oplog {
         /// A sender completed a promise of the owner
         promise-completed(raw-promise-completed-parameters),
         /// The owner opened or closed the gate of a webhook
-        webhook-gate(webhook-gate-parameters)
+        webhook-gate(webhook-gate-parameters),
+        /// A request to cancel a running invocation was recorded
+        invocation-cancel-requested(invocation-cancel-requested-parameters),
+        /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
+        invocation-cancel-delivered(raw-invocation-cancel-delivered-parameters),
+        awaited-rpc(raw-awaited-rpc-parameters)
     }
 
     variant public-oplog-entry {
@@ -1857,7 +1897,12 @@ interface oplog {
         /// A sender completed a promise of the owner
         promise-completed(promise-completed-parameters),
         /// The owner opened or closed the gate of a webhook
-        webhook-gate(webhook-gate-parameters)
+        webhook-gate(webhook-gate-parameters),
+        /// A request to cancel a running invocation was recorded
+        invocation-cancel-requested(invocation-cancel-requested-parameters),
+        /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
+        invocation-cancel-delivered(invocation-cancel-delivered-parameters),
+        awaited-rpc(awaited-rpc-parameters)
     }
 
     /// The kind of an entity that runs inside an agent
@@ -1933,7 +1978,7 @@ interface oplog {
     /// in `entries`, so the oplog grant of the caller must cover them. The call fails with the
     /// error `the agent of the oplog read was not found` when the agent was deleted, or deleted
     /// and created again under the same ID, after the grant check of the call.
-    enrich-oplog-entries: func(environment-id: environment-id, agent-id: agent-id, entries: list<tuple<oplog-index, oplog-entry>>, component-revision: component-revision) -> result<list<attributed-public-oplog-entry>, string>;
+    enrich-oplog-entries: async func(environment-id: environment-id, agent-id: agent-id, entries: list<tuple<oplog-index, oplog-entry>>, component-revision: component-revision) -> result<list<attributed-public-oplog-entry>, string>;
 
     variant oplog-read-error {
         permission-denied,
@@ -1950,13 +1995,13 @@ interface oplog {
         /// the attribution of an entry reads. A batch fails with `agent-not-found` when the
         /// agent does not exist, or when it is another incarnation than the one that the first
         /// batch read.
-        get-next: func() -> result<option<list<attributed-public-oplog-entry>>, oplog-read-error>;
+        get-next: async func() -> result<option<list<attributed-public-oplog-entry>>, oplog-read-error>;
     }
 
     resource search-oplog {
         constructor(agent-id: agent-id, text: string);
         /// A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
         /// batch of `get-oplog`.
-        get-next: func() -> result<option<list<tuple<oplog-index, attributed-public-oplog-entry>>>, oplog-read-error>;
+        get-next: async func() -> result<option<list<tuple<oplog-index, attributed-public-oplog-entry>>>, oplog-read-error>;
     }
 }

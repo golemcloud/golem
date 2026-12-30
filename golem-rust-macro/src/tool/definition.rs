@@ -844,6 +844,18 @@ fn encode_invocation_result(
 ) -> proc_macro2::TokenStream {
     let (ok, err) = split_result(output);
     if err.is_some() {
+        let call = quote! {
+            {
+                let __golem_result = #call;
+                use golem_rust::agentic::CancelledResult as _;
+                if (&&&golem_rust::agentic::CancelProbe(&__golem_result)).is_cancelled_result() {
+                    return ::std::result::Result::Err(
+                        golem_rust::golem_agentic::exports::golem::tool::guest::ToolError::Cancelled,
+                    );
+                }
+                __golem_result
+            }
+        };
         match ok {
             Some(_) => quote! {
                 match #call {
@@ -884,8 +896,11 @@ fn is_injected_context_type(ty: &Type) -> bool {
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["golem_rust", "agentic" | "tool", "InvocationContext"]
-            | ["golem_native_tool" | "crate", "Caller"]
+        [
+            "golem_rust",
+            "agentic" | "tool" | "actor" | "function",
+            "InvocationContext"
+        ] | ["golem_native_tool" | "crate", "Caller"]
     )
 }
 

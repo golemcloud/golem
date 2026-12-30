@@ -75,8 +75,6 @@ pub fn embedded_invocation_span_builder<Ctx: WorkerCtx>(
 > {
     let connection_origin = ctx
         .state
-        .invocation_state()
-        .invocation_context
         .span_origin(connection_span_id)
         .ok_or_else(|| WorkerExecutorError::runtime("RPC connection span has no trace origin"))?;
     let trace_id = ctx
@@ -179,7 +177,7 @@ pub fn install_embedded_span<Ctx: WorkerCtx>(
     let parent = started
         .parent_span_id
         .as_ref()
-        .map(|parent| ctx.state.invocation_state().invocation_context.get(parent))
+        .map(|parent| ctx.state.span(parent))
         .transpose()
         .map_err(WorkerExecutorError::runtime)?;
     let mut builder = InvocationContextSpan::local()
@@ -192,9 +190,7 @@ pub fn install_embedded_span<Ctx: WorkerCtx>(
     if !started.links.is_empty() {
         let connection = ctx
             .state
-            .invocation_state()
-            .invocation_context
-            .get(connection_span_id)
+            .span(connection_span_id)
             .map_err(WorkerExecutorError::runtime)?;
         builder = builder.with_linked_context(connection);
     }

@@ -6,10 +6,12 @@
  */
 import { Context, Effect, Exit, Layer } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
+import type * as CoreTypes from "golem:core/types@2.0.0"
 import * as InvocationContext from "golem:agent/invocation-context@2.0.0"
 import { InvocationContext as InvocationContextService } from "../InvocationContext.js"
 import {
   type EndableInvocationContext,
+  interruptOnCancellation,
   lazyInvocationContext,
   returnsStream,
 } from "../internal/invocationContext.js"
@@ -17,6 +19,8 @@ import {
 export interface InvocationContextClientShape {
   /** Mirrors `golem:agent/invocation-context.caller`. */
   readonly caller: () => AgentCommon.Caller
+  /** An invocation-scoped weak read of cancellation delivery. */
+  readonly cancelRequested: () => Promise<void>
 }
 
 export class InvocationContextClient extends Context.Service<
@@ -28,6 +32,12 @@ export const InvocationContextLive: Layer.Layer<InvocationContextClient> = Layer
   InvocationContextClient,
   InvocationContextClient.of({
     caller: () => InvocationContext.caller(),
+    cancelRequested: () => {
+      const future = InvocationContext.cancelRequested() as Promise<void> & {
+        weak(): Promise<void>
+      }
+      return future.weak()
+    },
   }),
 )
 
@@ -40,7 +50,9 @@ export const currentInvocationContext: Effect.Effect<
   InvocationContextClient
 > = Effect.gen(function* () {
   const client = yield* InvocationContextClient
-  return lazyInvocationContext(client.caller)
+  const controller = new AbortController()
+  void client.cancelRequested().then(() => controller.abort())
+  return lazyInvocationContext(client.caller, controller.signal)
 })
 
 /**
@@ -52,7 +64,12 @@ export const provideInvocationContext = <A, E, R>(
 ): Effect.Effect<A, E, Exclude<R, InvocationContextService> | InvocationContextClient> =>
   Effect.acquireUseRelease(
     currentInvocationContext,
-    (context) => Effect.provideService(self, InvocationContextService, context),
+    (context) =>
+      interruptOnCancellation(
+        Effect.provideService(self, InvocationContextService, context),
+        context.signal,
+        { tag: "cancelled" } satisfies CoreTypes.AgentError,
+      ),
     (context, exit) =>
       Effect.sync(() => context.end(Exit.isSuccess(exit) && returnsStream(exit.value))),
   )

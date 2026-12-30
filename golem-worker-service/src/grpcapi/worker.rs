@@ -56,6 +56,7 @@ use golem_common::model::{
     InvocationRequestKey, OwnedAgentId, PromiseId,
 };
 use golem_schema::proto::golem::common::Empty;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::proto_agent_id_string;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
@@ -601,6 +602,7 @@ impl GrpcWorkerService for WorkerGrpcApi {
             invocation_request::Request::Start(mut start) => {
                 if !trusted_internal_caller {
                     start.origin_invocation = None;
+                    start.awaited_rpc_proof = None;
                 }
                 start.ancestors =
                     trusted_ancestors(start.ancestors.take(), trusted_internal_caller);
@@ -664,7 +666,10 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     | WorkerServiceError::AgentAccessDenied { .. }
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     error if error.is_not_found() => InvocationRejectionReason::NotFound,
-                    WorkerServiceError::TypeChecker(_) => InvocationRejectionReason::Validation,
+                    WorkerServiceError::TypeChecker(_)
+                    | WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent { .. }) => {
+                        InvocationRejectionReason::Validation
+                    }
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };
@@ -674,6 +679,44 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     idempotency_key,
                     agent_id,
                 )))
+            }
+        }
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        request: Request<golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest>,
+    ) -> Result<Response<golem_api_grpc::proto::golem::worker::AwaitedRpcRelayResponse>, Status>
+    {
+        use golem_api_grpc::proto::golem::worker::{
+            AwaitedRpcRelayResponse, awaited_rpc_relay_response::Result as RelayResult,
+        };
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "relay_awaited_rpc",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+        let result = self
+            .worker_service
+            .relay_awaited_rpc(request)
+            .instrument(record.span.clone())
+            .await;
+        match result {
+            Ok(result) => record.succeed(Ok(Response::new(AwaitedRpcRelayResponse {
+                result: Some(result),
+            }))),
+            Err(WorkerServiceError::GolemError(mut error)) => record.fail(
+                Ok(Response::new(AwaitedRpcRelayResponse {
+                    result: Some(RelayResult::Failure(error.clone().into())),
+                })),
+                &mut error,
+            ),
+            Err(error) => {
+                let error: GrpcAgentError = error.into();
+                record.fail(
+                    Err(Status::unavailable("Awaited RPC relay routing failed")),
+                    &mut WorkerTraceErrorKind(&error),
+                )
             }
         }
     }

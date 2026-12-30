@@ -21,6 +21,43 @@ import golem.codegen.ir.AgentSurfaceIR._
 
 class RpcCodegenSpec extends munit.FunSuite {
 
+  private val signalParam = "signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never"
+
+  test("awaited cancellation parameters do not collide with remote input names") {
+    List("durable", "ephemeral").foreach { mode =>
+      val result = RpcCodegen.generate(
+        List(
+          agent(
+            "example.MyAgent",
+            "example",
+            "MyAgent",
+            mode = mode,
+            methods = List(
+              MethodSurface(
+                "call",
+                List(ParamSurface("signal", "String"), ParamSurface("signal_", "Int")),
+                "Future[String]",
+                List(false, false)
+              )
+            )
+          )
+        ),
+        Seq.empty
+      )
+      val content = result.files.head.content
+      assert(content.contains("signal__: _root_.golem.CancellationSignal"), content)
+      assert(content.contains("(_root_.scala.Vector[_root_.scala.Any](signal, signal_), signal__)"), content)
+      assert(content.contains("def trigger(signal: String, signal_: Int)"), content)
+      assert(!content.contains("def trigger(signal: String, signal_: Int, signal__"), content)
+      assertEquals(
+        content
+          .sliding("def apply(signal: String, signal_: Int, signal__:".length)
+          .count(_ == "def apply(signal: String, signal_: Int, signal__:"),
+        2
+      )
+    }
+  }
+
   private def agent(
     traitFqn: String,
     packageName: String,
@@ -183,7 +220,7 @@ class RpcCodegenSpec extends munit.FunSuite {
     assert(content.contains("final class ProcessRemoteMethod"), s"missing ProcessRemoteMethod in:\n$content")
     assert(content.contains("final class PingRemoteMethod"), s"missing PingRemoteMethod in:\n$content")
     assert(
-      content.contains("def apply(id: Int, msg: String): _root_.scala.concurrent.Future[String]"),
+      content.contains(s"def apply(id: Int, msg: String, $signalParam): _root_.scala.concurrent.Future[String]"),
       s"missing apply in:\n$content"
     )
     assert(
@@ -212,7 +249,10 @@ class RpcCodegenSpec extends munit.FunSuite {
     )
 
     val content = result.files.head.content
-    assert(content.contains("def apply(): _root_.scala.concurrent.Future[Unit]"), s"missing apply() in:\n$content")
+    assert(
+      content.contains(s"def apply($signalParam): _root_.scala.concurrent.Future[Unit]"),
+      s"missing apply() in:\n$content"
+    )
     assert(
       content.contains("def trigger(): _root_.scala.concurrent.Future[_root_.golem.runtime.rpc.Invocation[Unit]]"),
       s"missing trigger() in:\n$content"
@@ -239,7 +279,7 @@ class RpcCodegenSpec extends munit.FunSuite {
       s"missing correct method type in:\n$content"
     )
     assert(
-      content.contains("def apply(key: String): _root_.scala.concurrent.Future[String]"),
+      content.contains(s"def apply(key: String, $signalParam): _root_.scala.concurrent.Future[String]"),
       s"missing apply in:\n$content"
     )
   }
@@ -290,7 +330,7 @@ class RpcCodegenSpec extends munit.FunSuite {
     )
 
     val content = result.files.head.content
-    assert(content.contains("def apply(data: String)"), s"missing filtered apply in:\n$content")
+    assert(content.contains(s"def apply(data: String, $signalParam)"), s"missing filtered apply in:\n$content")
     assert(!content.contains("caller: InvocationContext"), s"context param should be filtered out:\n$content")
     assert(
       content.contains("AbstractWireRemoteMethod[_root_.example.MyAgent, String, String]"),
@@ -315,7 +355,7 @@ class RpcCodegenSpec extends munit.FunSuite {
 
     val content = result.files.head.content
     assert(
-      content.contains("def apply(): _root_.scala.concurrent.Future[String]"),
+      content.contains(s"def apply($signalParam): _root_.scala.concurrent.Future[String]"),
       s"missing no-arg apply in:\n$content"
     )
     assert(content.contains("_root_.scala.Unit"), s"missing Unit input type in:\n$content")
@@ -422,8 +462,11 @@ class RpcCodegenSpec extends munit.FunSuite {
         method.contains("new GolemScopeCardCall(resolved.withScopeCard(card))"),
       s"missing per-call scope card in:\n$method"
     )
-    assert(scoped.contains("def apply(id: Int, msg: String): _root_.scala.concurrent.Future[String] ="), scoped)
-    assert(scoped.contains("awaitWith(_root_.scala.Vector[_root_.scala.Any](id, msg))"), scoped)
+    assert(
+      scoped.contains(s"def apply(id: Int, msg: String, $signalParam): _root_.scala.concurrent.Future[String] ="),
+      scoped
+    )
+    assert(scoped.contains("awaitWith(_root_.scala.Vector[_root_.scala.Any](id, msg), signal)"), scoped)
     assert(!scoped.contains("cancelable"), s"scoped calls must not offer cancelable:\n$scoped")
     assert(!scoped.contains("trigger"), s"scoped calls must not offer trigger:\n$scoped")
     assert(!scoped.contains("schedule"), s"scoped calls must not offer schedule:\n$scoped")
@@ -467,7 +510,7 @@ class RpcCodegenSpec extends munit.FunSuite {
     val result  = clientWithSignature("Scoped", "Future[Scoped]")
     val content = result.files.head.content
     assert(result.errors.isEmpty, result.errors.toString)
-    assert(content.contains("def apply(s: Scoped): _root_.scala.concurrent.Future[Scoped] ="), content)
+    assert(content.contains(s"def apply(s: Scoped, $signalParam): _root_.scala.concurrent.Future[Scoped] ="), content)
     assert(!content.contains("class Scoped "), content)
   }
 
@@ -624,7 +667,10 @@ class RpcCodegenSpec extends munit.FunSuite {
 
   test("durable agent generates upsert, create and getById and no removed constructors") {
     val content = durableClient(params = List(ParamSurface("name", "String")))
-    assert(content.contains("def upsert(name: String): CounterRemote"), s"missing upsert in:\n$content")
+    assert(
+      content.contains("def upsert(name: String): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing upsert in:\n$content"
+    )
     assert(
       content.contains(
         "def create(name: String, keyed: _root_.scala.Boolean = false, env: _root_.scala.Predef.Map[_root_.scala.Predef.String, _root_.scala.Predef.String] = _root_.scala.Predef.Map.empty): _root_.scala.concurrent.Future[CounterRemote]"
@@ -632,7 +678,7 @@ class RpcCodegenSpec extends munit.FunSuite {
       s"missing create in:\n$content"
     )
     assert(
-      content.contains("def getById(agentId: _root_.golem.AgentId): CounterRemote ="),
+      content.contains("def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[CounterRemote] ="),
       s"missing getById in:\n$content"
     )
     removedConstructors.foreach { name =>
@@ -682,7 +728,10 @@ class RpcCodegenSpec extends munit.FunSuite {
     assert(content.contains("ConfigOverride[String](_root_.scala.List(\"db\", \"host\"), v)"), content)
     assert(content.contains("ConfigOverride[Int](_root_.scala.List(\"db\", \"port\"), v)"), content)
     assert(content.contains(").flatten, env)"), s"create must pass the overrides and env:\n$content")
-    assert(content.contains("def upsert(name: String): CounterRemote"), s"upsert takes no overrides:\n$content")
+    assert(
+      content.contains("def upsert(name: String): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"upsert takes no overrides:\n$content"
+    )
     assert(!content.contains("configOverrides: _root_.scala.List"), s"no raw ConfigOverride list:\n$content")
   }
 
@@ -692,7 +741,10 @@ class RpcCodegenSpec extends munit.FunSuite {
       configFields = List(ConfigFieldSurface(List("key"), "String")),
       mode = "ephemeral"
     )
-    assert(content.contains("def upsert(name: String, id: Int): CounterRemote"), s"missing upsert in:\n$content")
+    assert(
+      content.contains("def upsert(name: String, id: Int): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing upsert in:\n$content"
+    )
     assert(!content.contains("def create("), s"ephemeral agent types cannot be created:\n$content")
     assert(!content.contains("def getById("), s"ephemeral agent should not have getById:\n$content")
     assert(!content.contains("def bindSelf()"), s"ephemeral agent should not have bindSelf:\n$content")
@@ -707,7 +759,10 @@ class RpcCodegenSpec extends munit.FunSuite {
 
   test("durable agent with unit constructor generates no-param upsert") {
     val content = durableClient()
-    assert(content.contains("def upsert(): CounterRemote"), s"missing no-param upsert in:\n$content")
+    assert(
+      content.contains("def upsert(): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing no-param upsert in:\n$content"
+    )
     assert(content.contains("upsertWire[_root_.example.Counter, Id](agentType, ())"), content)
     assert(
       content.contains("def create(keyed: _root_.scala.Boolean = false, env:"),

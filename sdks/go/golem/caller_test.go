@@ -24,7 +24,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type textFormVectors struct {
@@ -218,7 +218,7 @@ func TestAContextReadsItsCallerLazily(t *testing.T) {
 	}
 	t.Cleanup(func() { currentCaller = prev })
 	read, _ := lazyCaller()
-	ctx := &Context[liveState]{caller: read}
+	ctx := &Context[liveState]{InvocationContext: &InvocationContext{caller: read}}
 	if reads != 0 {
 		t.Fatal("the host was read before the caller was used")
 	}

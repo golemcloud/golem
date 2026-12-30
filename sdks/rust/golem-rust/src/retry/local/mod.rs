@@ -325,7 +325,7 @@ impl CompiledPolicy {
             },
             Self::FilteredOn { predicate, inner } => match predicate.matches(properties) {
                 Ok(true) => inner.step(elapsed, properties, random),
-                Ok(false) => Step::GiveUp,
+                Ok(false) | Err(PredicateEvaluationError::MissingProperty) => Step::GiveUp,
                 Err(_) => Step::Error,
             },
             Self::AndThen {
@@ -390,7 +390,10 @@ enum CompiledPredicate {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PredicateEvaluationError;
+enum PredicateEvaluationError {
+    MissingProperty,
+    InvalidCoercion,
+}
 
 impl CompiledPredicate {
     fn matches(
@@ -429,7 +432,7 @@ impl CompiledPredicate {
                     }
                 }
                 if had_error {
-                    Err(PredicateEvaluationError)
+                    Err(PredicateEvaluationError::InvalidCoercion)
                 } else {
                     Ok(false)
                 }
@@ -444,8 +447,26 @@ impl CompiledPredicate {
             Contains(name, substring) => {
                 Ok(as_text(required(properties, name)?)?.contains(substring))
             }
-            And(left, right) => Ok(left.matches(properties)? && right.matches(properties)?),
-            Or(left, right) => Ok(left.matches(properties)? || right.matches(properties)?),
+            And(left, right) => match left.matches(properties) {
+                Ok(false) => Ok(false),
+                Ok(true) => right.matches(properties),
+                Err(PredicateEvaluationError::MissingProperty) => match right.matches(properties) {
+                    Ok(false) => Ok(false),
+                    Ok(true) => Err(PredicateEvaluationError::MissingProperty),
+                    error => error,
+                },
+                error => error,
+            },
+            Or(left, right) => match left.matches(properties) {
+                Ok(true) => Ok(true),
+                Ok(false) => right.matches(properties),
+                Err(PredicateEvaluationError::MissingProperty) => match right.matches(properties) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => Err(PredicateEvaluationError::MissingProperty),
+                    error => error,
+                },
+                error => error,
+            },
             Not(inner) => Ok(!inner.matches(properties)?),
             True => Ok(true),
             False => Ok(false),
@@ -732,7 +753,7 @@ fn required<'a>(
     properties: &'a [(String, retry_api::PredicateValue)],
     name: &str,
 ) -> Result<&'a retry_api::PredicateValue, PredicateEvaluationError> {
-    get_property(properties, name).ok_or(PredicateEvaluationError)
+    get_property(properties, name).ok_or(PredicateEvaluationError::MissingProperty)
 }
 
 fn compare(
@@ -747,9 +768,9 @@ fn compare(
         (Text(left), Integer(right)) => left
             .parse::<i64>()
             .map(|left| left.cmp(right))
-            .map_err(|_| PredicateEvaluationError),
+            .map_err(|_| PredicateEvaluationError::InvalidCoercion),
         (Integer(left), Text(right)) => Ok(left.to_string().cmp(right)),
-        _ => Err(PredicateEvaluationError),
+        _ => Err(PredicateEvaluationError::InvalidCoercion),
     }
 }
 
@@ -757,7 +778,7 @@ fn as_text(value: &retry_api::PredicateValue) -> Result<String, PredicateEvaluat
     match value {
         retry_api::PredicateValue::Text(value) => Ok(value.clone()),
         retry_api::PredicateValue::Integer(value) => Ok(value.to_string()),
-        retry_api::PredicateValue::Boolean(_) => Err(PredicateEvaluationError),
+        retry_api::PredicateValue::Boolean(_) => Err(PredicateEvaluationError::InvalidCoercion),
     }
 }
 

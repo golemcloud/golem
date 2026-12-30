@@ -22,6 +22,33 @@ const uuidText = '0123abcd-4567-89ef-fedc-ba9876543210';
 const uuid = new Uuid(0x0123abcd456789efn, 0xfedcba9876543210n);
 
 describe('InvocationId', () => {
+  it.each(['a', 'grep', 'git-client', 'tool2', 'a-2b', '%67rep'])(
+    'parses the valid tool owner %s',
+    (name) => {
+      const parsed = InvocationId.parse(`tool:${name}.${uuidText.toUpperCase()}`);
+      expect(parsed.owner).toEqual({ tag: 'tool', val: decodeURIComponent(name) });
+      expect(parsed.toString()).toBe(`tool:${decodeURIComponent(name)}.${uuidText}`);
+    },
+  );
+
+  it.each([
+    '',
+    'Grep',
+    'git_client',
+    '2tool',
+    'tool-',
+    'tool--x',
+    'λ',
+    'a.b',
+    'a/b',
+    'a b',
+    '%47rep',
+    'grep%0A',
+    '%xx',
+  ])('rejects the invalid tool owner %s', (name) => {
+    expect(() => InvocationId.parse(`tool:${name}.${uuidText}`)).toThrow();
+  });
+
   it('round-trips the <agent-id>.<uuid> text form', () => {
     const id = new InvocationId(agentId, uuid);
     const text = id.toString();

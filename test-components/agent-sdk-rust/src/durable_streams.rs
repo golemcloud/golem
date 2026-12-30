@@ -25,7 +25,7 @@ pub struct FramedRecord {
     pub number: u32,
 }
 
-#[agent_definition(mount = "/durable-stream-agents/{id}")]
+#[agent_definition(serial = true, mount = "/durable-stream-agents/{id}")]
 pub trait DurableStreamAgent {
     fn new(id: String) -> Self;
 
@@ -50,7 +50,7 @@ pub trait DurableStreamAgent {
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
     #[endpoint(put = "/create-output-gate")]
-    fn create_output_gate(&mut self) -> u64;
+    async fn create_output_gate(&mut self) -> u64;
 
     #[endpoint(put = "/gated-output")]
     async fn gated_output(&self) -> AgentStream<String>;
@@ -177,11 +177,10 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             let _ = writer.write_one("trap".to_string()).await;
             let _ = writer.close().await;
         });
-        spawn_local(async move {
-            while let Some(Ok(_)) = input.next().await {}
-        });
+        spawn_local(async move { while let Some(Ok(_)) = input.next().await {} });
         let callee = format!("{}-callee", golem_rust::agentic::get_agent_id().uuid);
         DurableStreamAgentClient::upsert(callee)
+            .await
             .trapped_output(callee_input)
             .await
     }
@@ -206,8 +205,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         stream
     }
 
-    fn create_output_gate(&mut self) -> u64 {
-        let gate = golem_rust::create_promise();
+    async fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise().await;
         let index = gate.oplog_idx;
         self.output_gate = Some(gate);
         index
@@ -393,7 +392,7 @@ where
     output
 }
 
-#[agent_definition(mount = "/invalid-durable-stream-agent")]
+#[agent_definition(mount = "/invalid-durable-stream-agent", serial = true)]
 pub trait InvalidDurableStreamAgent {
     fn new() -> Self;
 
@@ -417,7 +416,7 @@ impl InvalidDurableStreamAgent for InvalidDurableStreamAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents")]
+#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents", serial = true)]
 pub trait EphemeralStreamAgent {
     fn new() -> Self;
 
@@ -426,6 +425,8 @@ pub trait EphemeralStreamAgent {
 
     #[endpoint(put = "/identity/{label}")]
     fn identity(&self, label: String) -> AgentStream<String>;
+
+    async fn reserve_quota(&self, resource: String);
 }
 
 struct EphemeralStreamAgentImpl;
@@ -446,9 +447,19 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
             0,
         )
     }
+
+    async fn reserve_quota(&self, resource: String) {
+        let token = golem_rust::quota::QuotaToken::new(&resource, 1);
+        token
+            .reserve(1)
+            .await
+            .expect("reserve one unit")
+            .commit(1)
+            .await;
+    }
 }
 
-#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true)]
+#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true, serial = true)]
 pub trait PhantomStreamAgent {
     fn new() -> Self;
 

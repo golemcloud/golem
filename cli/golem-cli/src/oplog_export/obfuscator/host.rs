@@ -29,7 +29,7 @@ use golem_common::model::oplog::payload::public_egress::{
     PublicDurableStreamAppend, PublicDurableStreamRead, PublicP3HttpClientSend,
     PublicWebsocketConnect,
 };
-use golem_common::model::oplog::payload::types::PublicRpcResponse;
+use golem_common::model::oplog::payload::types::{PublicRpcResponse, PublicSecretMacVerified};
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
@@ -93,6 +93,16 @@ where
 {
     let mut graphs = pair::<P>(Bare::Request)?;
     graphs.request = try_into_schema_graph::<R>().ok();
+    Some(graphs)
+}
+
+fn projected_response<P: HostPayloadPair, R: IntoSchema>() -> Option<PairGraphs>
+where
+    P::Req: IntoSchema,
+    P::Resp: IntoSchema,
+{
+    let mut graphs = pair::<P>(Bare::Response)?;
+    graphs.response = try_into_schema_graph::<R>().ok();
     Some(graphs)
 }
 
@@ -320,11 +330,17 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemAgentGetConfigValue => {
             pair::<host_functions::GolemAgentGetConfigValue>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamReaderNew => {
-            pair::<host_functions::GolemAgentDurableStreamReaderNew>(Bare::Neither)
+        HostFunctionName::GolemAgentIsCancelRequested => {
+            pair::<host_functions::GolemAgentIsCancelRequested>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamWriterNew => {
-            pair::<host_functions::GolemAgentDurableStreamWriterNew>(Bare::Neither)
+        HostFunctionName::GolemAgentCancelRequested => {
+            pair::<host_functions::GolemAgentCancelRequested>(Bare::Neither)
+        }
+        HostFunctionName::GolemAgentDurableStreamReaderOpen => {
+            pair::<host_functions::GolemAgentDurableStreamReaderOpen>(Bare::Neither)
+        }
+        HostFunctionName::GolemAgentDurableStreamWriterOpen => {
+            pair::<host_functions::GolemAgentDurableStreamWriterOpen>(Bare::Neither)
         }
         HostFunctionName::GolemAgentDurableStreamReaderRead => projected_request::<
             host_functions::GolemAgentDurableStreamReaderRead,
@@ -386,6 +402,12 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemQuotaTokenReserve => {
             pair::<host_functions::GolemQuotaTokenReserve>(Bare::Neither)
         }
+        HostFunctionName::GolemQuotaTokenSplit => {
+            pair::<host_functions::GolemQuotaTokenSplit>(Bare::Neither)
+        }
+        HostFunctionName::GolemQuotaTokenMerge => {
+            pair::<host_functions::GolemQuotaTokenMerge>(Bare::Neither)
+        }
         HostFunctionName::GolemQuotaReservationCommit => {
             pair::<host_functions::GolemQuotaReservationCommit>(Bare::Neither)
         }
@@ -422,20 +444,38 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemContextSpanSetAttributes => {
             pair::<host_functions::GolemContextSpanSetAttributes>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheGetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheGet => {
             pair::<host_functions::P3KeyvalueCacheGet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheExistsAdmission => {
+            pair::<host_functions::P3KeyvalueCacheExistsAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheExists => {
             pair::<host_functions::P3KeyvalueCacheExists>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheSetAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheSet => {
             pair::<host_functions::P3KeyvalueCacheSet>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission => {
+            pair::<host_functions::P3KeyvalueCacheGetOrSetAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheGetOrSet => {
             pair::<host_functions::P3KeyvalueCacheGetOrSet>(Bare::Neither)
         }
+        HostFunctionName::P3KeyvalueCacheDeleteAdmission => {
+            pair::<host_functions::P3KeyvalueCacheDeleteAdmission>(Bare::Neither)
+        }
         HostFunctionName::P3KeyvalueCacheDelete => {
             pair::<host_functions::P3KeyvalueCacheDelete>(Bare::Neither)
+        }
+        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission => {
+            pair::<host_functions::P3KeyvalueCacheVacancyFillAdmission>(Bare::Neither)
         }
         HostFunctionName::P3KeyvalueCacheVacancyFill => {
             pair::<host_functions::P3KeyvalueCacheVacancyFill>(Bare::Neither)
@@ -530,6 +570,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemSecretsDisguise => {
             pair::<host_functions::GolemSecretsDisguise>(Bare::Neither)
         }
+        HostFunctionName::GolemSecretsVerifyMac => {
+            projected_response::<host_functions::GolemSecretsVerifyMac, PublicSecretMacVerified>()
+        }
         HostFunctionName::GolemApiDeriveCard => {
             pair::<host_functions::GolemApiDeriveCard>(Bare::Neither)
         }
@@ -544,9 +587,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemPermissionsCardLiveness => {
             pair::<host_functions::GolemPermissionsCardLiveness>(Bare::Neither)
-        }
-        HostFunctionName::GolemPermissionsInstallChildPersist => {
-            pair::<host_functions::GolemPermissionsInstallChildPersist>(Bare::Neither)
         }
         HostFunctionName::GolemPermissionsInstallTransfer => {
             pair::<host_functions::GolemPermissionsInstallTransfer>(Bare::Neither)
@@ -618,11 +658,14 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemToolRpcInvokeAndAwait => {
             pair::<host_functions::GolemToolRpcInvokeAndAwait>(Bare::Neither)
         }
-        HostFunctionName::GolemToolRpcInvoke => {
-            pair::<host_functions::GolemToolRpcInvoke>(Bare::Neither)
+        HostFunctionName::GolemToolStartPreparation => {
+            pair::<host_functions::GolemToolStartPreparation>(Bare::Neither)
         }
-        HostFunctionName::GolemToolRpcAsyncInvokeAndAwait => {
-            pair::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(Bare::Neither)
+        HostFunctionName::GolemToolRpcTrigger => {
+            pair::<host_functions::GolemToolRpcTrigger>(Bare::Neither)
+        }
+        HostFunctionName::GolemToolRpcSchedule => {
+            pair::<host_functions::GolemToolRpcSchedule>(Bare::Neither)
         }
         HostFunctionName::GolemApiGetAgents => {
             pair::<host_functions::GolemApiGetAgents>(Bare::Neither)
@@ -642,6 +685,7 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemToolAwaitInvokeResults => {
             pair::<host_functions::GolemToolAwaitInvokeResults>(Bare::Neither)
         }
+        HostFunctionName::GolemToolCancel => pair::<host_functions::GolemToolCancel>(Bare::Neither),
         HostFunctionName::GolemEntityInvoke => {
             pair::<host_functions::GolemEntityInvoke>(Bare::Both)
         }
@@ -806,6 +850,22 @@ fn egress_request_trust_requires_the_projected_graph() {
     );
     check::<host_functions::GolemAgentDurableStreamWriterAppend, PublicDurableStreamAppend>(
         HostFunctionName::GolemAgentDurableStreamWriterAppend,
+    );
+}
+
+#[cfg(test)]
+#[test_r::test]
+fn verify_mac_response_trust_requires_the_projected_graph() {
+    use golem_common::model::oplog::HostRequestSecretVerifyMac;
+
+    let function = HostFunctionName::GolemSecretsVerifyMac.to_string();
+    assert_eq!(
+        trusted_graph(&function, Direction::Request).unwrap(),
+        try_into_schema_graph::<HostRequestSecretVerifyMac>().unwrap()
+    );
+    assert_eq!(
+        trusted_graph(&function, Direction::Response).unwrap(),
+        try_into_schema_graph::<PublicSecretMacVerified>().unwrap()
     );
 }
 

@@ -20,6 +20,12 @@ import golem.runtime.macros.AgentClientMacro
 import golem.runtime.AgentType
 
 object AgentClient {
+  transparent inline def actorType[Trait]: AgentType[Trait, ?] =
+    AgentClientMacro.agentType[Trait]
+
+  transparent inline def actorTypeWithCtor[Trait, Constructor]: AgentType[Trait, Constructor] =
+    ${ AgentTypeMacro.agentTypeWithCtorImpl[Trait, Constructor] }
+
   transparent inline def agentType[Trait]: AgentType[Trait, ?] =
     AgentClientMacro.agentType[Trait]
 

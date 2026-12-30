@@ -341,10 +341,10 @@ Ambient tool names must not collide with application tools or selected account-o
 
 Both kinds use the normal effective binding policy. In particular, `configKeysReadable` is narrowing-only: the effective scope is the intersection of the system or environment binding and the actor binding. Calls made by a native implementation through Golem's config host helper are checked against that effective scope; running in the host does not grant unrestricted config access.
 
-Golem currently ships these component-implemented built-ins:
+The local Golem 1.6.5 server includes these component-implemented tools. Check which releases your target server provides.
 
-- `read-file@0.3.0`, `write-file@0.3.0`, and `edit-file@0.3.0` provide filesystem operations. Their actor bindings must grant `filesystemAccess: allowed`.
-- `web-fetch@0.1.0` performs read-only HTTP and HTTPS GET requests. It requires no filesystem grant and is marked open-world because it contacts external services.
+- `read-file@0.4.2`, `write-file@0.4.2`, and `edit-file@0.4.2` provide filesystem operations. Their actor bindings must grant `filesystemAccess: allowed`.
+- `web-fetch@0.1.3` performs read-only HTTP and HTTPS GET requests. It requires no filesystem grant and is marked open-world because it contacts external services.
 
 For example, select and bind `web-fetch` as follows:
 
@@ -354,7 +354,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: web-fetch
-      version: 0.1.0
+      version: 0.1.3
 
 agents:
   ResearchAgent:
@@ -370,7 +370,7 @@ Completed results and typed errors are durable and replay without another HTTP r
 
 ### Default tools
 
-`golem deploy` automatically adds the built-in `bash` tool to every deployment. It selects the release `bash@0.2.1` of `builtin-tool-owner@golem.cloud`, grants it to the environment, and binds it to every actor type with `filesystemAccess: allowed` and no `configKeysReadable`, `secretKeysReadable` or `secretKeysRevealable` scope, so the binding does not limit the actor's config keys and secrets. The `bash` tool reads neither today: it works with the actor's files and environment variables. [`golem ssh`](/v1.6/cli/ssh) connects to this tool.
+`golem deploy` automatically adds the built-in `bash` tool to every deployment. In 1.6.5 it selects the release `bash@0.3.3` of `builtin-tool-owner@golem.cloud`, grants it to the environment, and binds it to every actor type with `filesystemAccess: allowed` and no `configKeysReadable`, `secretKeysReadable` or `secretKeysRevealable` scope, so the binding does not limit the actor's config keys and secrets. The `bash` tool reads neither today: it works with the actor's files and environment variables. [`golem ssh`](/v1.6/cli/ssh) connects to this tool.
 
 With the default tools on, everyone who may invoke an actor of the environment can run shell commands on it. Those commands can read and change the actor's files, and they can read all environment variables of the actor, also a secret that is kept in one. A key scope of a binding does not hide an environment variable. To turn the default tools off for an environment, set `defaults` under its `tools` to an empty list:
 

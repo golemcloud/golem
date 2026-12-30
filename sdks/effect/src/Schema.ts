@@ -16,6 +16,7 @@ export { StreamError, type StreamFailure } from "./internal/schema-model/errors.
 /** @since 1.6.0 @category schemas */
 export {
   AgentStream,
+  ActorStream,
   Binary,
   Datetime,
   DiscriminatedUnion,

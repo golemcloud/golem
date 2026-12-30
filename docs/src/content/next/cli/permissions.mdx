@@ -11,7 +11,7 @@ Golem has three related permission-management surfaces:
 
 - **API tokens** authenticate automation that calls Golem APIs.
 - **Permission shares** grant bounded card authority from one account to another.
-- **Cards** carry authority in account and agent wallets.
+- **Cards** carry authority in account and actor wallets.
 
 For the underlying model, see [Permissions](/next/concepts/permissions) and the [cards reference](/next/develop/cards).
 
@@ -136,18 +136,18 @@ When any include flag is present, only the selected kinds are returned:
 
 ```shell copy
 golem card list --include-root --include-permission-shares
-golem card list --include-environment-defaults --include-agent-initials
+golem card list --include-environment-defaults --include-actor-initials
 ```
 
 The account scope flags `--account <email>` and `--account-id <uuid>` are mutually exclusive.
 
-To inspect an agent's active wallet instead, use an agent reference. This activates the agent if necessary:
+To inspect an actor's active wallet instead, use an actor reference. This activates the actor if necessary:
 
 ```shell copy
-golem card list --agent <agent-reference>
+golem card list --actor <agent-reference>
 ```
 
-Agent wallet listing cannot be combined with account scope or include flags.
+Actor wallet listing cannot be combined with account scope or include flags.
 
 Inspect one card:
 

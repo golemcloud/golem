@@ -1,11 +1,11 @@
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait PromiseAgent {
     fn new(name: String) -> Self;
-    fn get_promise(&self) -> PromiseId;
+    async fn get_promise(&self) -> PromiseId;
     fn await_promise(&self, promise_id: PromiseId);
-    fn complete_promise(&self, promise_id: PromiseId, payload_size: u32) -> bool;
+    async fn complete_promise(&self, promise_id: PromiseId, payload_size: u32) -> bool;
 }
 
 struct PromiseAgentImpl {
@@ -18,16 +18,16 @@ impl PromiseAgent for PromiseAgentImpl {
         Self { _name: name }
     }
 
-    fn get_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn get_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn await_promise(&self, promise_id: PromiseId) {
         let _ = golem_rust::blocking_await_promise(&promise_id);
     }
 
-    fn complete_promise(&self, promise_id: PromiseId, payload_size: u32) -> bool {
-        golem_rust::complete_promise(&promise_id, &vec![0; payload_size as usize])
+    async fn complete_promise(&self, promise_id: PromiseId, payload_size: u32) -> bool {
+        golem_rust::complete_promise(&promise_id, &vec![0; payload_size as usize]).await
     }
 }
 
@@ -62,7 +62,7 @@ fn now_millis() -> u64 {
 /// value, because the interesting case is exactly the one where the caller's
 /// connection died with the executor. A caller that got an error learns nothing;
 /// the log outlives the connection and answers anyway.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait PromiseWaiter {
     fn new(name: String) -> Self;
 
@@ -72,7 +72,7 @@ pub trait PromiseWaiter {
     /// promise id, and an invocation that blocks cannot return one. `token` is
     /// the driver's idempotency key for this round, and is what pairs a wakeup
     /// back to the completion that caused it.
-    fn arm(&mut self, token: String) -> PromiseId;
+    async fn arm(&mut self, token: String) -> PromiseId;
 
     /// Blocks until `promise_id` is completed, then records the wakeup.
     ///
@@ -108,12 +108,12 @@ impl PromiseWaiter for PromiseWaiterImpl {
         }
     }
 
-    fn arm(&mut self, token: String) -> PromiseId {
+    async fn arm(&mut self, token: String) -> PromiseId {
         if self.armed.len() >= MAX_WAKEUP_LOG {
             self.armed.remove(0);
         }
         self.armed.push((token, now_millis()));
-        golem_rust::create_promise()
+        golem_rust::create_promise().await
     }
 
     fn wait(&mut self, token: String, promise_id: PromiseId) {

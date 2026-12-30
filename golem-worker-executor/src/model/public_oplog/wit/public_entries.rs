@@ -14,6 +14,7 @@
 
 use super::*;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationReturnedParams;
+use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
 
 fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, String> {
     Ok(match error {
@@ -35,20 +36,22 @@ fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, St
     })
 }
 
-fn encode_tool_rpc_error(error: SerializableToolRpcError) -> Result<oplog::ToolRpcError, String> {
+fn encode_tool_rpc_error(error: SerializableToolRpcError) -> Result<wire::RpcError, String> {
     Ok(match error {
-        SerializableToolRpcError::ProtocolError(error) => oplog::ToolRpcError::ProtocolError(error),
-        SerializableToolRpcError::Denied(error) => oplog::ToolRpcError::Denied(error),
-        SerializableToolRpcError::NotFound(error) => oplog::ToolRpcError::NotFound(error),
+        SerializableToolRpcError::ProtocolError(error) => wire::RpcError::ProtocolError(error),
+        SerializableToolRpcError::Denied(error) => wire::RpcError::Denied(error),
+        SerializableToolRpcError::NotFound(error) => wire::RpcError::NotFound(error),
         SerializableToolRpcError::RemoteInternalError(error) => {
-            oplog::ToolRpcError::RemoteInternalError(error)
+            wire::RpcError::RemoteInternalError(error)
         }
         SerializableToolRpcError::RemoteToolError(error) => {
-            oplog::ToolRpcError::RemoteToolError(encode_tool_error(*error)?)
+            wire::RpcError::RemoteToolError(encode_tool_error(*error)?)
         }
-        SerializableToolRpcError::Cancelled => oplog::ToolRpcError::Cancelled,
+        SerializableToolRpcError::Cancelled => {
+            wire::RpcError::Cancelled("tool invocation was cancelled".to_string())
+        }
         SerializableToolRpcError::ResourceExhausted(error) => {
-            oplog::ToolRpcError::ResourceExhausted(error)
+            wire::RpcError::ResourceExhausted(error)
         }
     })
 }
@@ -454,6 +457,20 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp_to_instant(timestamp),
         anchor: anchor.into(),
         point: point,
+    } }
+    InvocationCancelRequested { record InvocationCancelRequestedParams => InvocationCancelRequestedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
+    } }
+    AwaitedRpc { record AwaitedRpcParams => AwaitedRpcParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+        record_kind: record_kind,
+    } }
+    InvocationCancelDelivered { record InvocationCancelDeliveredParams => InvocationCancelDeliveredParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
     } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp_to_instant(timestamp),

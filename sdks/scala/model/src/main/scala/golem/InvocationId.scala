@@ -19,34 +19,50 @@ package golem
 import java.util.UUID
 
 /**
- * Identifies one invocation of an agent: the agent ID and the UUID of the
- * invocation within that agent.
+ * Identifies one invocation by its agent or tool owner and UUID.
  *
- * The text form is `<agent-id>.<uuid>`, where both parts are hyphenated
- * 8-4-4-4-12 UUIDs. [[InvocationId.parse]] accepts hexadecimal digits in either
- * case and normalizes them to lower case.
+ * The text form is `<agent-id>.<uuid>` or `tool:<tool-name>.<uuid>`. UUIDs
+ * accept hexadecimal digits in either case and normalize them to lower case.
  */
-final case class InvocationId(agentId: AgentId, uuid: UUID) {
-  override def toString: String = s"$agentId.$uuid"
+final case class InvocationId(owner: InvocationId.Owner, uuid: UUID) {
+  override def toString: String = s"$owner.$uuid"
 }
 
 object InvocationId {
+  sealed trait Owner extends Product with Serializable
+  object Owner {
+    final case class Agent(agentId: AgentId) extends Owner {
+      override def toString: String = agentId.toString
+    }
+    final case class Tool(toolName: String) extends Owner {
+      require(golem.tool.ToolValidation.isValidIdentifier(toolName), s"Invalid tool name: $toolName")
+      override def toString: String = s"tool:$toolName"
+    }
+  }
+
   private val UuidLength = 36
 
-  def parse(text: String): Either[String, InvocationId] =
-    if (text.length != 2 * UuidLength + 1 || text.charAt(UuidLength) != '.')
-      Left(s"Invalid invocation ID, expected <agent-id>.<uuid>: $text")
+  def parse(text: String): Either[String, InvocationId] = {
+    val separator = text.length - UuidLength - 1
+    val invalid   = s"Invalid invocation ID, expected <agent-id>.<uuid> or tool:<tool-name>.<uuid>: $text"
+    if (separator <= 0 || text.charAt(separator) != '.')
+      Left(invalid)
     else
       for {
-        agentId <- AgentId
-                     .parse(text.substring(0, UuidLength))
-                     .left
-                     .map(_ => s"Invalid invocation ID, expected a hyphenated agent ID before the '.': $text")
+        owner <- {
+          val prefix = text.substring(0, separator)
+          if (prefix.startsWith("tool:")) {
+            val name = prefix.substring("tool:".length)
+            if (golem.tool.ToolValidation.isValidIdentifier(name)) Right(Owner.Tool(name): Owner)
+            else Left(invalid)
+          } else AgentId.parse(prefix).map(Owner.Agent(_): Owner).left.map(_ => invalid)
+        }
         uuid <- CanonicalUuid
-                  .parse(asciiLowerCase(text.substring(UuidLength + 1)))
+                  .parse(asciiLowerCase(text.substring(separator + 1)))
                   .left
-                  .map(_ => s"Invalid invocation ID, expected a hyphenated UUID after the '.': $text")
-      } yield InvocationId(agentId, uuid)
+                  .map(_ => invalid)
+      } yield InvocationId(owner, uuid)
+  }
 
   private def asciiLowerCase(text: String): String =
     text.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)

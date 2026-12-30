@@ -16,7 +16,7 @@ mode, timeout, producer identity and authentication stay in the descriptor.
 import golem.schema.AgentStream
 import golem.streams.*
 
-val events: AgentStream[Vector[Long]] = DurableStreams.json[Vector[Long]](
+val events: Future[AgentStream[Vector[Long]]] = DurableStreams.json[Vector[Long]](
   "https://streams.example/events",
   DurableStreamReadOptions(
     checkpoint = DurableStreamCheckpoint("now"),
@@ -24,13 +24,13 @@ val events: AgentStream[Vector[Long]] = DurableStreams.json[Vector[Long]](
   )
 )
 
-val first = events.pull() // Future[Option[Vector[Long]]]
+val first = events.flatMap(_.pull()) // Future[Option[Vector[Long]]]
 // Or transfer events into an agent output, nested stream, or RPC argument.
 ```
 
 JSON uses the Scala schema codec, preserving integer precision and treating a
 nested JSON array as one message. `DurableStreams.bytes(url)` returns
-`AgentStream[Byte]`: neither HTTP batches nor original append chunks are message
+`Future[AgentStream[Byte]]`: neither HTTP batches nor original append chunks are message
 boundaries. All normal affine `AgentStream` ownership rules apply.
 
 The default offset is `-1`. Every reader begins with catch-up; `now` resolves once
@@ -69,12 +69,13 @@ offset-only snapshot API that could discard buffered data.
 ## Append with one immutable pending request
 
 ```scala
-val writer = DurableStreams.jsonWriter[Vector[Long]](
-  "https://streams.example/events",
-  producer = DurableStreamProducer("orders-v1", epoch = 4)
-)
-
-val receipt = writer.append(Vector(Vector(9007199254740993L, 7L)), close = true)
+val receipt = for {
+  writer <- DurableStreams.jsonWriter[Vector[Long]](
+              "https://streams.example/events",
+              producer = DurableStreamProducer("orders-v1", epoch = 4)
+            )
+  receipt <- writer.append(Vector(Vector(9007199254740993L, 7L)), close = true)
+} yield receipt
 ```
 
 `jsonWriter[A]` encodes each supplied value separately; the host frames the

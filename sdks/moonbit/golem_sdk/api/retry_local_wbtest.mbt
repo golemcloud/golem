@@ -220,6 +220,64 @@ test "filtered policy projects properties from each failure" {
 }
 
 ///|
+test "missing predicates give up their branch and preserve compound truth" {
+  let missing = Predicate::eq(Props::custom("status"), Value::integer(503))
+  let filtered = Policy::immediate().only_when(missing)
+  for
+    policy in [
+      filtered.union(Policy::immediate()),
+      Policy::immediate().union(filtered),
+      filtered.and_then(Policy::immediate()),
+    ] {
+    debug_inspect(
+      step_delays(policy.to_raw(), [0], [no_properties()], 0.0),
+      content="[Some(0)]",
+    )
+    let compiled = parse_policy(policy.to_raw())
+    try
+      compiled.step(
+        compiled.initial_state(),
+        0,
+        [("status", PredicateValue::Boolean(false))],
+        () => 0.0,
+      )
+    catch {
+      LocalRetryError::PredicateEvaluation(_) => ()
+      _ => fail("expected coercion failure")
+    } noraise {
+      _ => fail("expected coercion failure")
+    }
+  }
+  debug_inspect(
+    step_delays(
+      filtered.intersect(Policy::immediate()).to_raw(),
+      [0],
+      [no_properties()],
+      0.0,
+    ),
+    content="[None]",
+  )
+  for
+    (predicate, expected) in [
+      (Predicate::or_(missing, Predicate::always()), Some(0UL)),
+      (Predicate::or_(Predicate::always(), missing), Some(0UL)),
+      (Predicate::and_(missing, Predicate::never()), None),
+      (Predicate::and_(Predicate::never(), missing), None),
+      (Predicate::not_(missing), None),
+    ] {
+    assert_eq(
+      step_delays(
+        Policy::immediate().only_when(predicate).to_raw(),
+        [0],
+        [no_properties()],
+        0.0,
+      ),
+      [expected],
+    )
+  }
+}
+
+///|
 test "all predicate forms evaluate with canonical coercions" {
   let props = [
     ("number", PredicateValue::Text("12")),
@@ -246,7 +304,7 @@ test "all predicate forms evaluate with canonical coercions" {
     LocalPredicate::Not(LocalPredicate::False),
   ]
   for _, predicate in predicates {
-    assert_true(try! predicate.matches(props))
+    assert_eq(try! predicate.matches(props), Some(true))
   }
   assert_true(
     try! (compare_values(

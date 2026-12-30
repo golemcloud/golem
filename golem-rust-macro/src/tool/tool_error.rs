@@ -679,7 +679,7 @@ fn find_example_attr(attrs: &[Attribute]) -> Option<&Attribute> {
 fn find_tool_error_attr(attrs: &[Attribute]) -> Result<Option<&Attribute>, Error> {
     let mut found: Option<&Attribute> = None;
     for attr in attrs {
-        if attr.path().is_ident("tool_error") {
+        if attr.path().is_ident("tool_error") || attr.path().is_ident("function_error") {
             if found.is_some() {
                 return Err(Error::new(
                     attr.span(),
@@ -991,6 +991,27 @@ mod tests {
     fn non_enum_is_error() {
         let err = parse(r#"struct S { x: u32 }"#).unwrap_err();
         assert!(err.to_string().contains("can only be applied to enums"));
+    }
+
+    #[test]
+    fn function_error_helpers_accept_mixed_spellings_and_reject_duplicates() {
+        assert!(
+            parse(
+                r#"enum E {
+            #[function_error(kind = "usage-error", exit_code = 2)] A,
+            #[tool_error(kind = "runtime-error", exit_code = 1)] B,
+        }"#
+            )
+            .is_ok()
+        );
+        let error = parse(
+            r#"enum E {
+            #[function_error(kind = "usage-error", exit_code = 2)]
+            #[tool_error(kind = "runtime-error", exit_code = 1)] A,
+        }"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate #[tool_error"));
     }
 
     #[test]

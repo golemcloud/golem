@@ -50,9 +50,9 @@ impl bindings::exports::golem::tool::guest::Guest for Component {
 #[cfg(not(feature = "tool-only"))]
 mod unified {
     use super::*;
-    use bindings::golem::agent::common::{AgentError, AgentType};
+    use bindings::golem::agent::common::AgentType;
     use bindings::golem::api::host::Snapshot;
-    use bindings::golem::core::types::SchemaValueTree;
+    use bindings::golem::core::types::{AgentError, SchemaValueTree};
     use bindings::golem::tool::{common::ToolMiddleware, underlying::UnderlyingTool};
 
     impl bindings::exports::golem::api::save_snapshot::Guest for Component {

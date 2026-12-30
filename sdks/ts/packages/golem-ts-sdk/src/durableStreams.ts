@@ -91,11 +91,14 @@ export interface DurableStreamWriter<T> {
   dispose(): Promise<void>;
 }
 
-/** Read JSON messages lazily as an ordinary affine AgentStream. */
+/**
+ * Open the stream and read JSON messages lazily as an ordinary affine AgentStream. Opening
+ * selects the pinned secret revision and reads nothing.
+ */
 export function readDurableJsonStream<T>(
   schema: StandardSchemaV1<unknown, T>,
   options: DurableStreamReadOptions & Pick<DurableStreamJsonCodec<T>, 'decode'>,
-): AgentStream<T> {
+): Promise<AgentStream<T>> {
   const codec = compileSchema(schema);
   const ref = new SchemaRef(codec.graph);
   const decode = options.decode;
@@ -115,19 +118,21 @@ export function readDurableJsonStream<T>(
   });
 }
 
-/** Read bytes, not append chunks: suitable for s.stream(s.u8()). */
-export function readDurableByteStream(options: DurableStreamReadOptions): AgentStream<number> {
+/** Open the stream and read bytes, not append chunks: suitable for s.stream(s.u8()). */
+export function readDurableByteStream(
+  options: DurableStreamReadOptions,
+): Promise<AgentStream<number>> {
   return readStream(options, 'bytes', (payload) => ({
     length: payload.length,
     at: (index) => payload[index],
   }));
 }
 
-/** Write a batch of logical JSON messages; an array-valued message remains one message. */
+/** Open a writer of batches of logical JSON messages; an array-valued message remains one message. */
 export function createDurableJsonWriter<T>(
   schema: StandardSchemaV1<unknown, T>,
   options: DurableStreamWriteOptions & Pick<DurableStreamJsonCodec<T>, 'encode'>,
-): DurableStreamWriter<readonly T[]> {
+): Promise<DurableStreamWriter<readonly T[]>> {
   const codec = compileSchema(schema);
   const ref = new SchemaRef(codec.graph);
   const encode = options.encode;
@@ -146,10 +151,10 @@ export function createDurableJsonWriter<T>(
   }));
 }
 
-/** Write exact bytes. Remote readers cannot recover these append boundaries. */
+/** Open a writer of exact bytes. Remote readers cannot recover these append boundaries. */
 export function createDurableByteWriter(
   options: DurableStreamWriteOptions,
-): DurableStreamWriter<Uint8Array> {
+): Promise<DurableStreamWriter<Uint8Array>> {
   return createWriter(
     options,
     'application/octet-stream',
@@ -158,18 +163,16 @@ export function createDurableByteWriter(
   );
 }
 
-function readStream<T>(
+async function readStream<T>(
   input: DurableStreamReadOptions,
   mode: 'json' | 'bytes',
   decode: (payload: Uint8Array) => { length: number; at(index: number): T },
-): AgentStream<T> {
+): Promise<AgentStream<T>> {
   const options = checkedOptions(input);
   const live = input.live ?? 'long-poll';
   const idleDelay = boundedInteger(input.idleDelayMs ?? 100, 1, 300000, 'idleDelayMs');
-  const reader = withAuth(
-    options.auth,
-    (auth) =>
-      new HostReader({ url: options.url, mode, timeoutMs: BigInt(options.timeoutMs) }, auth),
+  const reader = await withAuth(options.auth, (auth) =>
+    HostReader.open({ url: options.url, mode, timeoutMs: BigInt(options.timeoutMs) }, auth),
   );
   const request: DurableStreamReadRequest = {
     checkpoint: { offset: input.offset ?? '-1', cursor: input.cursor },
@@ -229,12 +232,12 @@ function readStream<T>(
   });
 }
 
-function createWriter<T>(
+async function createWriter<T>(
   input: DurableStreamWriteOptions,
   defaultContentType: string,
   empty: DurableStreamAppendPayload,
   encode: (data: T) => DurableStreamAppendPayload,
-): DurableStreamWriter<T> {
+): Promise<DurableStreamWriter<T>> {
   const options = checkedOptions(input);
   const producerId = input.producerId ?? crypto.randomUUID();
   const epoch = input.epoch ?? 0n;
@@ -242,19 +245,17 @@ function createWriter<T>(
   if (!producerId || epoch < 0n || epoch > MAX_PRODUCER_INTEGER) {
     throw new DurableStreamError('invalid-request', 'Invalid producer ID or epoch');
   }
-  const writer = withAuth(
-    options.auth,
-    (auth) =>
-      new HostWriter(
-        {
-          url: options.url,
-          contentType,
-          producerId,
-          producerEpoch: epoch,
-          timeoutMs: BigInt(options.timeoutMs),
-        },
-        auth,
-      ),
+  const writer = await withAuth(options.auth, (auth) =>
+    HostWriter.open(
+      {
+        url: options.url,
+        contentType,
+        producerId,
+        producerEpoch: epoch,
+        timeoutMs: BigInt(options.timeoutMs),
+      },
+      auth,
+    ),
   );
   let nextSequence = 0n;
   let closed = false;

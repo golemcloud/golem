@@ -17,7 +17,7 @@ use super::*;
 use crate::durable_host::IdempotencyKeyPosition;
 use crate::durable_host::LiveAuthorizationPermit;
 use crate::durable_host::durability::GuestImportIdentity;
-use crate::durable_host::replay_state::{ReplayStartClaimOutcome, StartClaim};
+use crate::durable_host::replay_state::{HostInternalCalls, ReplayStartClaimOutcome, StartClaim};
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
@@ -37,12 +37,15 @@ mod execution;
 mod start;
 mod state;
 mod terminal;
+pub use terminal::EffectRead;
+mod tool_observer;
 pub(crate) use access_start::access_invocation_id;
 pub(in crate::durable_host::concurrent) use access_start::guest_import_invocation_id;
 pub(crate) use access_start::import_invocation_id;
 pub(crate) use access_start::reserve_invocation_id_before_await;
 pub(crate) use access_start::resolve_current_observational_owner;
 pub(crate) use access_start::resolve_observational_owner;
+use cancel::ReplayDropRegistration;
 pub(crate) use claims::admission_refusal_before_start;
 pub(crate) use claims::finish_prepared_access_to_live;
 pub(crate) use claims::finish_prepared_access_to_live_at;
@@ -61,6 +64,7 @@ pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]
 use terminal::response_has_bounded_encoding_stack;
+pub(crate) use tool_observer::ToolObserverReplayWait;
 
 /// Compile-time policy describing what happens when a [`DurableCallSession`] is dropped without being
 /// explicitly finished or cancelled.
@@ -106,10 +110,12 @@ pub trait CallSpanObserver: std::fmt::Debug + Send + Sync {
 /// finished twice; an unfinished drop runs the `P` drop policy.
 pub struct DurableCallSession<Pair: HostPayloadPair, P: DropPolicy> {
     pub(super) start_idx: OplogIndex,
+    start: Option<RecordedRequest>,
     state: SessionState<P>,
     /// Span closed by a guest cancellation of this call, including a dropped host future.
     pub(super) cancellation_span_id: Option<SpanId>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
+    cancellation_recorder: Option<Arc<CancellationRecorder>>,
     /// Whether the call was started with [`AccessClaimOptions::host_internal_calls`], which
     /// [`Self::invoke_host_internal_access`] requires of the owner of a host-internal call.
     pub(super) host_internal_calls: bool,
@@ -377,6 +383,8 @@ pub(crate) struct BegunCall<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx
 pub struct AccessClaimOptions {
     /// User-defined function name for a direct native custom invocation.
     pub custom_function_name: Option<String>,
+    /// Installs deferred replay-drop ownership before an owned session can be handed over.
+    pub replay_drop: Option<ReplayDropRegistration>,
     /// The function of the `Start` a tool invocation records instead of its accepted entity
     /// invocation `Start` when it rejects the call before dispatch. Replay claims either one, as a
     /// historical reconstruction claim.
@@ -399,7 +407,7 @@ pub struct AccessClaimOptions {
     /// [`DurableCallSession::invoke_host_internal_access`]). When the call's recorded terminal is
     /// a `Cancelled` without a partial result, the replay claim drains their records, because a
     /// replayed call parks at that terminal and never makes them again.
-    pub(crate) host_internal_calls: bool,
+    pub(crate) host_internal_calls: HostInternalCalls,
     /// Opts audited host-internal observations into inert replay when completed tool
     /// reconstruction parks an outer guest call that has no recorded terminal.
     pub(crate) abandon_incomplete_host_internal_calls: bool,
@@ -411,25 +419,58 @@ pub struct AccessClaimOptions {
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
 
+/// The permission targets of a call. A denial in place of the targets is recorded as it is.
+pub(crate) enum PermissionTargets {
+    Ready(Result<Vec<PermissionTarget>, String>),
+    /// Targets that need a lookup, such as the owner of another agent. They are resolved only when
+    /// a claim resolves to new work, so a replayed or repaired call never looks them up. The
+    /// mutex makes the targets `Sync`, as statements that hold their claim options across an
+    /// await need; only the call's initiation takes the lookup out.
+    Deferred(std::sync::Mutex<DeferredPermissionTargets>),
+}
+
+type DeferredPermissionTargets =
+    BoxFuture<'static, Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>;
+
+impl PermissionTargets {
+    pub(crate) fn deferred(
+        lookup: impl Future<Output = Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Deferred(std::sync::Mutex::new(Box::pin(lookup)))
+    }
+}
+
+/// The decision of an [`AccessPermissionCheck`]: `None` when the call claimed a recorded `Start`,
+/// which keeps its recorded decision.
+pub(crate) type PermissionDecision =
+    oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>;
+
 /// Authorization owned by call initiation, evaluated only after a claim resolves to new work.
 pub(crate) struct AccessPermissionCheck {
-    targets: Result<Vec<PermissionTarget>, String>,
+    targets: PermissionTargets,
     describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
+    /// The scope card that the call lends. A live call decides the lend at a synchronized
+    /// card-event boundary before it authorizes its targets, and records a refusal as its denial.
+    lend: Option<crate::durable_host::permissions::LentScopeHandle>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
 
 impl AccessPermissionCheck {
     pub(crate) fn new(
         targets: Result<Vec<PermissionTarget>, String>,
-    ) -> (
-        Self,
-        oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>,
-    ) {
+    ) -> (Self, PermissionDecision) {
+        Self::with_targets(PermissionTargets::Ready(targets))
+    }
+
+    pub(crate) fn with_targets(targets: PermissionTargets) -> (Self, PermissionDecision) {
         let (decision, receive) = oneshot::channel();
         (
             Self {
                 targets,
                 describe_denial: None,
+                lend: None,
                 decision,
             },
             receive,
@@ -443,6 +484,16 @@ impl AccessPermissionCheck {
         describe: impl FnOnce(String) -> String + Send + Sync + 'static,
     ) -> Self {
         self.describe_denial = Some(Box::new(describe));
+        self
+    }
+
+    /// Makes the live decision also decide the lend of `lent`; see
+    /// [`crate::durable_host::permissions::decide_scope_card_lend`].
+    pub(crate) fn lending(
+        mut self,
+        lent: Option<crate::durable_host::permissions::LentScopeHandle>,
+    ) -> Self {
+        self.lend = lent;
         self
     }
 }
@@ -481,6 +532,11 @@ pub(crate) enum InvocationIdSource {
     /// [`access_invocation_id`] or [`import_invocation_id`] and passed to the task that makes the
     /// call. `None` means the import is not identified by an invocation id.
     Reserved(Option<DurableInvocationId>),
+    /// The issuing guest import ran inside the custom durable invocation whose `Start` is at this
+    /// index. The call records no id and records this index as its observational owner. A task
+    /// that the import spawns cannot read the guest's custom-invocation context, so the import
+    /// captures the owner when it is called.
+    Observed(OplogIndex),
     /// The call is made by a host task that no single guest import issued. It records no id, and
     /// replay claims it in oplog order.
     HostTask,
@@ -491,7 +547,15 @@ impl InvocationIdSource {
     pub(crate) fn reserved(self) -> Option<DurableInvocationId> {
         match self {
             Self::Reserved(invocation_id) => invocation_id,
-            Self::GuestImport | Self::HostTask => None,
+            Self::GuestImport | Self::Observed(_) | Self::HostTask => None,
+        }
+    }
+
+    /// The custom durable invocation that the issuing guest import ran inside, if it captured one.
+    pub(crate) fn observational_owner(self) -> Option<OplogIndex> {
+        match self {
+            Self::Observed(owner) => Some(owner),
+            Self::GuestImport | Self::Reserved(_) | Self::HostTask => None,
         }
     }
 }
@@ -535,9 +599,76 @@ pub(crate) enum ScopeReplayRecovery {
 #[cfg(test)]
 pub use tests::{live_unfinished_handle, live_unfinished_handle_with_counter};
 
+/// A call's own Start, retained by reconnectable resources without fetching the payload.
+#[derive(Clone, Debug)]
+pub struct RecordedRequest {
+    index: OplogIndex,
+    entry: Arc<OplogEntry>,
+}
+
+impl RecordedRequest {
+    fn new(index: OplogIndex, mut entry: OplogEntry) -> Self {
+        // Reconnectable resources can outlive the call. Keep the encoded request or blob
+        // reference without pinning the writer's decoded payload for their lifetime.
+        if let OplogEntry::Start {
+            request:
+                Some(
+                    OplogPayload::SerializedInline { cached, .. }
+                    | OplogPayload::External { cached, .. },
+                ),
+            ..
+        } = &mut entry
+        {
+            *cached = None;
+        }
+        Self {
+            index,
+            entry: Arc::new(entry),
+        }
+    }
+
+    pub fn payload_for<Pair: HostPayloadPair>(
+        &self,
+    ) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
+        if let OplogEntry::Start { function_name, .. } = &*self.entry
+            && *function_name != Pair::HOST_FUNCTION_NAME
+        {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.index,
+                function_name.to_string(),
+                Pair::FQFN,
+            ));
+        }
+        self.payload()
+    }
+
+    pub fn payload(&self) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
+        match &*self.entry {
+            OplogEntry::Start {
+                request: Some(request),
+                ..
+            } => Ok(request.clone()),
+            _ => Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.index,
+                "Start with request",
+                "missing durable call request",
+            )),
+        }
+    }
+
+    fn span(&self) -> Option<&golem_common::model::oplog::SpanStarted> {
+        match &*self.entry {
+            OplogEntry::Start { span_started, .. } => span_started.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 struct ExecutedAccessStart<Pair: HostPayloadPair, P: DropPolicy> {
     start_idx: OplogIndex,
+    start: Option<RecordedRequest>,
     state: SessionState<P>,
+    replay_drop: Option<ReplayDropRegistration>,
     requires_agent_authority: bool,
     agent_auth_ctx: Option<AuthCtx>,
     execution_scope: CallExecutionScope,
@@ -550,7 +681,7 @@ struct ExecutedAccessStart<Pair: HostPayloadPair, P: DropPolicy> {
 
 /// Owns the accepted Start across both sides of the metadata oneshot handoff.
 struct AcceptedAccessStart<P: DropPolicy> {
-    result: Option<(OplogIndex, PendingUpload)>,
+    result: Option<(RecordedRequest, PendingUpload)>,
     call: Option<DroppedCall>,
     marker: Arc<AtomicBool>,
     sink: Option<UnboundedSender<DropEvent>>,
@@ -635,6 +766,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         self.state.take_historical_reconstruction()
     }
 
+    async fn uploaded_request(&self) -> Result<RecordedRequest, WorkerExecutorError> {
+        // Live RPCs can inspect the request before the terminal waits for the blob upload.
+        self.state.request_upload().wait().await.map_err(|err| {
+            WorkerExecutorError::runtime(format!(
+                "failed to serialize and store durable call request: {err}"
+            ))
+        })?;
+        self.recorded_request_ref()
+    }
+
     pub async fn recorded_request<Ctx: WorkerCtx>(
         &self,
         ctx: &DurableWorkerCtx<Ctx>,
@@ -643,7 +784,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
         Self::load_recorded_request(
-            self.start_idx,
+            self.uploaded_request().await?,
             ctx.state.oplog.clone(),
             ctx.state.owned_agent_id.agent_id,
         )
@@ -661,11 +802,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        Self::recorded_request_at_access(self.start_idx, store, get_ctx).await
+        Self::recorded_request_at_access(self.uploaded_request().await?, store, get_ctx).await
     }
 
     pub(crate) async fn recorded_request_at_access<T, D, Ctx>(
-        start_idx: OplogIndex,
+        start: RecordedRequest,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<Pair::Req, WorkerExecutorError>
@@ -679,93 +820,64 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             let ctx = get_ctx(access.data_mut());
             (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
         });
-        Self::load_recorded_request(start_idx, oplog, agent_id).await
+        Self::load_recorded_request(start, oplog, agent_id).await
     }
 
     async fn load_recorded_request(
-        start_idx: OplogIndex,
+        start: RecordedRequest,
         oplog: Arc<dyn crate::services::oplog::Oplog>,
         agent_id: golem_common::model::AgentId,
     ) -> Result<Pair::Req, WorkerExecutorError>
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = oplog.read(start_idx).await?;
-        let OplogEntry::Start {
-            request: Some(request),
-            ..
-        } = entry
-        else {
-            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                start_idx,
-                format!("{entry:?}"),
-                format!("Start with request at {start_idx}"),
-            ));
-        };
+        let start_idx = start.index;
+        let request = start.payload()?;
         let request = download_recorded_request(&*oplog, &agent_id, start_idx, request).await?;
         Pair::Req::try_from(request).map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(start_idx, Pair::FQFN.to_string(), actual)
         })
     }
 
-    /// Returns tracing metadata carried by the claimed `Start`. This is deliberately loaded only
-    /// after the ordinary call claim has selected the operation; tracing metadata never
-    /// participates in request matching or cursor routing.
-    pub async fn recorded_span_started<Ctx: WorkerCtx>(
-        &self,
-        ctx: &DurableWorkerCtx<Ctx>,
-    ) -> Result<Option<golem_common::model::oplog::SpanStarted>, WorkerExecutorError> {
-        match ctx.state.oplog.read(self.start_idx).await? {
-            OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
-        }
+    pub fn recorded_request_ref(&self) -> Result<RecordedRequest, WorkerExecutorError> {
+        self.start.clone().ok_or_else(|| {
+            WorkerExecutorError::runtime(format!(
+                "{} has no recorded Start at {}",
+                Pair::FQFN,
+                self.start_idx
+            ))
+        })
     }
 
-    pub(crate) async fn recorded_span_started_access<T, D, Ctx>(
-        &self,
-        store: &impl DurableAccess<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<Option<golem_common::model::oplog::SpanStarted>, WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-        match oplog.read(self.start_idx).await? {
-            OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
-        }
+    pub fn recorded_span_started(&self) -> Option<golem_common::model::oplog::SpanStarted> {
+        self.start.as_ref()?.span().cloned()
     }
 
-    /// Whether the claimed `Start` records a denial: the call was refused before it did
-    /// anything.
-    pub async fn recorded_denial_access<T, D, Ctx>(
+    pub fn recorded_denial(&self) -> Result<bool, WorkerExecutorError> {
+        Ok(matches!(
+            &*self.recorded_request_ref()?.entry,
+            OplogEntry::Start {
+                denial: Some(_),
+                ..
+            }
+        ))
+    }
+
+    pub fn fork_owner(
         &self,
-        store: &Accessor<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<bool, WorkerExecutorError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-    {
-        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-        match oplog.read(self.start_idx).await? {
-            OplogEntry::Start { denial, .. } => Ok(denial.is_some()),
-            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start at {}", self.start_idx),
-            )),
+    ) -> Result<crate::services::worker_fork::ForkCallOwner, WorkerExecutorError> {
+        match &*self.recorded_request_ref()?.entry {
+            OplogEntry::Start {
+                parent_start_index,
+                invocation_id,
+                observational_owner,
+                ..
+            } => Ok(crate::services::worker_fork::ForkCallOwner {
+                parent_start_index: *parent_start_index,
+                invocation_id: *invocation_id,
+                observational_owner: *observational_owner,
+            }),
+            _ => Err(WorkerExecutorError::runtime("missing fork Start")),
         }
     }
 

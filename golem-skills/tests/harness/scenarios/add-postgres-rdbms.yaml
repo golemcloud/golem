@@ -1,7 +1,7 @@
 name: "add-postgres-rdbms"
 semanticRequirements:
   effect:
-    - The Effect implementation must resolve SqlClient.SqlClient from effect/unstable/sql and provide it with PgClient.layer; PgClient.make and adapter-specific service access are not substitutes.
+    - The Effect implementation must resolve SqlClient.SqlClient from effect/sql and provide it with PgClient.layer; PgClient.make and adapter-specific service access are not substitutes.
 prerequisites:
   services:
     - postgres
@@ -50,7 +50,7 @@ steps:
         agent key in `golem.yaml` so it can be invoked as `CounterAgent("db-test")` below. Declare
         `checkPostgres` in the methods map with `success: Schema.String`. Implement its handler as
         an Effect using `PgClient` from `@golemcloud/effect-golem/postgres`, not a native Node driver.
-        Import `SqlClient` from `effect/unstable/sql`, hardcode `{{postgres_url}}` in a
+        Import `SqlClient` from `effect/sql`, hardcode `{{postgres_url}}` in a
         `PgClient.layer`, resolve `SqlClient.SqlClient` in the outer agent implementation Effect,
         and provide the adapter layer around that outer Effect so every handler closes over and
         reuses the canonical client. Do not call `PgClient.make` or resolve the adapter-specific

@@ -1042,6 +1042,7 @@ fn dynamic_middleware_deployment(expected: Tool) -> (ToolDeploymentState, ToolBi
             version: "1.0.0".to_string(),
             aliases: Vec::new(),
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
                 presented,

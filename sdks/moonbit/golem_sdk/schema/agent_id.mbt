@@ -2,15 +2,15 @@
 /// The ID of a Golem agent: an opaque UUID that Golem issues. Its text form,
 /// printed by `Show` and `AgentId::to_string`, is the UUID.
 #derive(Eq, Compare, Hash)
-pub struct AgentId {
-  priv uuid : Uuid
+struct AgentId {
+  uuid : Uuid
 }
 
 ///|
 pub extend AgentId with Eq::{equal, not_equal}
 
 ///|
-pub extend AgentId with Compare::{compare, op_lt, op_le, op_gt, op_ge}
+pub extend AgentId with Compare::{compare, lt, le, gt, ge}
 
 ///|
 pub extend AgentId with Hash::{hash, hash_combine}

@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[agent_definition(
+    serial = true,
     mount = "/http-agents/{agent_name}",
     filesystem_bindings = [("/query-file", "/query.txt")]
 )]
@@ -379,6 +380,7 @@ impl HttpAgent for HttpAgentImpl {
 }
 
 #[agent_definition(
+    serial = true,
     mount = "/cors-agents/{agent_name}",
     cors = ["https://mount.example.com"]
 )]
@@ -425,6 +427,7 @@ impl CorsAgent for CorsAgentImpl {
 }
 
 #[agent_definition(
+    serial = true,
     mount = "/webhook-agents/{agent_name}",
     webhook_suffix = "/webhook-agent"
 )]
@@ -463,7 +466,9 @@ impl WebhookAgent for WebhookAgentImpl {
     }
 
     async fn test_webhook(&self) -> WebhookResponse {
-        let webhook = create_webhook().expect("webhook creation should be allowed");
+        let webhook = create_webhook()
+            .await
+            .expect("webhook creation should be allowed");
 
         let url = WebhookUrl {
             webhook_url: webhook.url().to_string(),

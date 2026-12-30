@@ -15,16 +15,16 @@ declare module 'golem:permissions/types@0.1.0' {
    * bare in core (matching secret/quota-token).
    * Stable identifier of this card.
    */
-  export function id(c: PermissionCard): CardId;
+  export function id(c: PermissionCard): Promise<CardId>;
   /**
    * Parent card identifiers in the derivation DAG.
    */
-  export function parents(c: PermissionCard): CardId[];
+  export function parents(c: PermissionCard): Promise<CardId[]>;
   /**
    * Expiry timestamp, if the card has a bounded lifespan. For a scope card,
    * the earliest expiry of its root cards.
    */
-  export function expiresAt(c: PermissionCard): Timestamp | undefined;
+  export function expiresAt(c: PermissionCard): Promise<Timestamp | undefined>;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type CardId = golemCore200Types.CardId;
   export type AgentId = golemCore200Types.AgentId;

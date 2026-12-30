@@ -12,6 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use self::{
+    MonomorphicToolMiddlewareScope as MonomorphicFunctionMiddlewareScope,
+    RawCustomToolError as RawCustomFunctionError, Tool as Function,
+    ToolInvokeError as FunctionInvokeError, ToolMiddleware as FunctionMiddleware,
+    ToolMiddlewareInvokeFuture as FunctionMiddlewareInvokeFuture,
+    ToolMiddlewareInvokeFutureFor as FunctionMiddlewareInvokeFutureFor,
+    ToolMiddlewareInvoker as FunctionMiddlewareInvoker,
+    ToolMiddlewareScope as FunctionMiddlewareScope, ToolOutputWriter as FunctionOutputWriter,
+    ToolUnderlying as FunctionUnderlying, UnderlyingTool as UnderlyingFunction,
+    get_all_tool_middlewares as get_all_function_middlewares,
+    get_tool_middleware_by_name as get_function_middleware_by_name,
+    get_tool_middleware_invoker_by_name as get_function_middleware_invoker_by_name,
+    register_tool_middleware as register_function_middleware,
+};
 #[cfg(not(feature = "export_golem_agentic"))]
 pub use crate::bindings::golem::tool::streams::ToolOutputWriter;
 pub use crate::caller::{
