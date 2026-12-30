@@ -841,6 +841,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card,
+                authority: Some(auth_ctx.request_authority()),
             };
 
             let admission = worker
@@ -970,7 +971,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         let start = InvocationStart {
             requires_own_record: false,
-            awaited_rpc_proof: awaited_rpc_proof.clone().map(Into::into),
+            awaited_rpc_proof: awaited_rpc_proof
+                .clone()
+                .map(golem_common::model::oplog::AwaitedRpcProof::into_dispatch_wire),
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
                     golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
@@ -1029,6 +1032,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             invocation_context: self_stack,
             caller,
             scope_card,
+            authority: Some(auth_ctx.request_authority()),
         };
         let origin = crate::grpc::capture_rpc_origin(&start)?;
         let admission = worker
@@ -1359,6 +1363,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,
+                authority: Some(auth_ctx.request_authority()),
             };
 
             let started = worker.clone().invoke_and_start(invocation, true).await;

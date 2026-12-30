@@ -56,7 +56,9 @@ fn emit_universal_tool_middleware_registration(
     emit_strings(middleware.aliases) +
     ",\n        doc: " +
     emit_doc(middleware.description, []) +
-    ",\n        scope: @toolMiddleware.ToolMiddlewareScope::Universal,\n        parameter_schema: " +
+    ",\n        scope: @toolMiddleware.ToolMiddlewareScope::Universal,\n        skip_on_cache_hit: " +
+    middleware.skip_on_cache_hit.to_string() +
+    ",\n        parameter_schema: " +
     (match middleware.parameter_type {
       Some(parameter_type) =>
         "@schema.schema_graph_of_tag((@schema.TypeTag::{  } : @schema.TypeTag[" +
@@ -487,7 +489,9 @@ fn emit_monomorphic_tool_middleware_registration(
     descriptor_name(monomorphic.presented, "middleware") +
     "().to_tool(),\n          expected: Some(" +
     descriptor_name(monomorphic.expected, "middleware") +
-    "().to_tool()),\n        }),\n        parameter_schema: " +
+    "().to_tool()),\n        }),\n        skip_on_cache_hit: " +
+    middleware.skip_on_cache_hit.to_string() +
+    ",\n        parameter_schema: " +
     (match middleware.parameter_type {
       Some(parameter_type) =>
         "@schema.schema_graph_of_tag((@schema.TypeTag::{  } : @schema.TypeTag[" +

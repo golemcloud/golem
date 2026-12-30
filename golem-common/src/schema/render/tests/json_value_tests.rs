@@ -860,6 +860,54 @@ fn permission_card_json_round_trip_matches_schema_and_redacts() {
     assert_eq!(redacted, json!("<redacted: permission-card>"));
 }
 
+/// A quota-token value always carries `transferId`, as `null` or as a UUID. The rendered schema
+/// accepts both, and the schema and the reader both reject the value when the key is missing.
+#[test]
+fn quota_token_json_round_trip_matches_schema_and_requires_transfer_id() {
+    let ty = SchemaType::quota_token(QuotaTokenSpec::default());
+    let graph = SchemaGraph::anonymous(ty.clone());
+    let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty).unwrap();
+    let compiled = jsonschema::draft202012::new(&schema).expect("compile quota-token schema");
+    let SchemaValue::QuotaToken(base) = quota_token_value() else {
+        panic!("quota_token_value must construct a quota token")
+    };
+    let transfer_id = uuid::Uuid::from_u128(7);
+
+    for (transfer, expected) in [
+        (None, json!(null)),
+        (Some(transfer_id), json!(transfer_id.to_string())),
+    ] {
+        let value = SchemaValue::QuotaToken(QuotaTokenValuePayload {
+            transfer_id: transfer,
+            ..base.clone()
+        });
+        let json = to_json_value(&graph, &ty, &value).expect("encode quota-token");
+        assert_eq!(json["transferId"], expected);
+        assert!(
+            compiled.is_valid(&json),
+            "quota-token JSON with transferId {expected} did not match rendered schema: {schema}"
+        );
+        let decoded = from_json_value(&graph, &ty, &json).expect("decode quota-token");
+        assert_eq!(decoded, value);
+
+        let mut missing = json.clone();
+        missing
+            .as_object_mut()
+            .expect("quota-token JSON is an object")
+            .remove("transferId");
+        assert!(
+            !compiled.is_valid(&missing),
+            "rendered schema must reject a quota token without transferId: {missing}"
+        );
+        assert_eq!(
+            from_json_value(&graph, &ty, &missing),
+            Err(RenderError::Canonical(
+                golem_schema::schema::canonical::ParseError::MissingField("transferId")
+            ))
+        );
+    }
+}
+
 #[test]
 fn untrusted_json_rejects_every_host_managed_capability_without_changing_trusted_decode() {
     let cases = vec![

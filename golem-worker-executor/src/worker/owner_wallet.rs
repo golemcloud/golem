@@ -238,6 +238,16 @@ impl Drop for ReplayProjectionCompletion {
 }
 
 impl WalletSnapshot {
+    /// The cards that expired and are not yet removed.
+    pub(crate) fn expired_cards(&self) -> Vec<CardId> {
+        let now = jiff::Timestamp::now();
+        self.cards
+            .iter()
+            .filter(|(_, card)| card.expires_at().is_some_and(|at| at <= now))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Store delivery changes membership independently of the physical version already observed.
     pub(crate) fn apply_delivered_membership(
         &mut self,
@@ -590,12 +600,12 @@ impl WalletBaseline {
         &self.owner_context
     }
 
-    pub(crate) async fn new<'a>(
+    pub fn new<'a>(
         owner_id: OwnedAgentId,
         owner_context: ResolvedOwnerContext,
         component_service: Arc<dyn ComponentService>,
         metadata: impl Into<Option<&'a Component>>,
-        oplog: &dyn Oplog,
+        status: &golem_common::model::AgentStatusRecord,
         snapshot_index: Option<OplogIndex>,
         initial_agent_config: Vec<TypedAgentConfigEntry>,
     ) -> Result<Self, WorkerExecutorError> {
@@ -605,18 +615,15 @@ impl WalletBaseline {
             metadata.into()
         };
         let (snapshot, through) = match snapshot_index {
-            Some(index) => match oplog.read(index).await? {
-                OplogEntry::Snapshot {
-                    active_cards,
-                    wallet_generation,
-                    ..
-                } => (
+            Some(index) => match status.history.snapshots.get(&index) {
+                Some(snapshot) => (
                     WalletSnapshot {
-                        cards: active_cards
-                            .into_iter()
-                            .map(|card| (card.card_id(), Arc::new(card)))
+                        cards: snapshot
+                            .active_cards
+                            .iter()
+                            .map(|card| (card.card_id(), Arc::new(card.clone())))
                             .collect(),
-                        generation: wallet_generation,
+                        generation: snapshot.wallet_generation,
                         metadata: metadata.cloned().map(Arc::new),
                         wallet_id_hash: CardHolder::Agent(AgentCardHolder {
                             environment_id: owner_id.environment_id,
@@ -626,10 +633,16 @@ impl WalletBaseline {
                     },
                     index,
                 ),
-                _ => (
+                None if status.history.updates.contains_key(&index) => (
                     WalletSnapshot::initial(&owner_id, &owner_context, metadata)?,
                     OplogIndex::NONE,
                 ),
+                None => {
+                    return Err(WorkerExecutorError::oplog_failed(
+                        owner_id.agent_id,
+                        format!("Missing wallet baseline at index {index}"),
+                    ));
+                }
             },
             None => (
                 WalletSnapshot::initial(&owner_id, &owner_context, metadata)?,
@@ -647,21 +660,26 @@ impl WalletBaseline {
         })
     }
 
-    pub(crate) async fn reselect(
+    pub fn reselect(
         &self,
         oplog: &dyn Oplog,
+        status: &golem_common::model::AgentStatusRecord,
         snapshot_index: Option<OplogIndex>,
     ) -> Result<Self, WorkerExecutorError> {
+        if let Some(index) = snapshot_index {
+            oplog
+                .retention()
+                .check_agent_from(&self.owner_id.agent_id, index)?;
+        }
         Self::new(
             self.owner_id.clone(),
             self.owner_context.clone(),
             self.component_service.clone(),
             self.metadata.as_deref(),
-            oplog,
+            status,
             snapshot_index,
             self.initial_agent_config.clone(),
         )
-        .await
     }
 }
 
@@ -888,14 +906,19 @@ impl OwnerWallet {
         self.replay_progress.notify_waiters();
     }
 
-    pub(crate) fn reopen_replay_prefix(&self) -> Result<(), WorkerExecutorError> {
-        let _latest = self.latest_replay.lock().unwrap();
+    pub fn check_replay_extension(&self) -> Result<(), WorkerExecutorError> {
         if self.replay_published.load(Ordering::Acquire) {
             self.retire();
             return Err(WorkerExecutorError::Interrupted {
                 kind: InterruptKind::Jump,
             });
         }
+        Ok(())
+    }
+
+    pub fn reopen_replay_prefix(&self) -> Result<(), WorkerExecutorError> {
+        let _latest = self.latest_replay.lock().unwrap();
+        self.check_replay_extension()?;
         self.replay_complete.store(false, Ordering::Release);
         Ok(())
     }
@@ -1467,17 +1490,7 @@ impl OwnerWallet {
                 .append_and_commit_wallet(worker.clone(), prepared)
                 .await?;
         }
-        let expired = self
-            .snapshot()
-            .cards
-            .iter()
-            .filter_map(|(id, card)| {
-                card.expires_at()
-                    .filter(|at| *at <= jiff::Timestamp::now())
-                    .map(|_| *id)
-            })
-            .collect::<Vec<_>>();
-        for id in expired {
+        for id in self.snapshot().expired_cards() {
             self.commit(
                 worker,
                 boundary.clone(),

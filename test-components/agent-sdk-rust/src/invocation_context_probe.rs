@@ -86,7 +86,7 @@ struct SavedState {
     after_return: Vec<Observation>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait InvocationContextProbe {
     fn new(name: String, ctx: InvocationContext) -> Self;
 

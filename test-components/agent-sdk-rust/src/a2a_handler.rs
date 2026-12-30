@@ -11,7 +11,7 @@ pub enum HandlerError {
     Unavailable(String),
 }
 
-#[agent_definition(a2a(
+#[agent_definition(serial = true, a2a(
     handler = "on_message",
     accepts = ["text/plain"],
     produces = ["text/plain", "application/json"],

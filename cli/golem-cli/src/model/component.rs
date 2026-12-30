@@ -845,6 +845,492 @@ pub(crate) fn render_output_schema(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentListView {
+    pub components: Vec<ComponentView>,
+}
+
+impl Masked for ComponentListView {
+    fn masked(mut self, config: MaskingConfig) -> anyhow::Result<Self> {
+        self.components = self
+            .components
+            .into_iter()
+            .map(|component| component.masked(config))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(self)
+    }
+}
+
+impl StructuredOutput for ComponentListView {
+    const KIND: &'static str = "component.list";
+
+    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.masked(config)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl TextOutput for ComponentListView {
+    fn log(&self) {
+        let mut table = new_table_full_condensed(vec![
+            Column::new("Name"),
+            Column::new("Revision").fixed_right(),
+            Column::new("Size").fixed_right(),
+            Column::new("Exports").fixed_right(),
+        ]);
+        for comp in &self.components {
+            table.add_row(vec![
+                comp.component_name.to_string(),
+                comp.component_revision.to_string(),
+                format_binary_size(&comp.component_size),
+                comp.exports.len().to_string(),
+            ]);
+        }
+        log_table(table);
+    }
+
+    fn log_masked(self, config: MaskingConfig) -> anyhow::Result<()> {
+        self.masked(config)?.log();
+        Ok(())
+    }
+}
+
+fn component_view_fields(view: &ComponentView) -> Vec<(String, String)> {
+    let mut fields = FieldsBuilder::new();
+
+    fields
+        .fmt_field("Component name", &view.component_name, format_main_id)
+        .fmt_field("Component ID", &view.component_id, format_id)
+        .fmt_field("Component revision", &view.component_revision, format_id)
+        .fmt_field("Environment ID", &view.environment_id, format_id)
+        .fmt_field("Component size", &view.component_size, format_binary_size)
+        .fmt_field("Created at", &view.created_at, |d| d.to_string())
+        .fmt_field("Exports", &view.exports, |e| format_exports(e.as_slice()))
+        .fmt_field_optional(
+            "Initial file system",
+            view.files.as_slice(),
+            !view.files.is_empty(),
+            format_files,
+        );
+
+    for (agent_type_name, provision_config) in &view.agent_type_provision_configs {
+        let prefix = format!("[{}] ", agent_type_name.0);
+        fields
+            .fmt_field_optional(
+                &format!("{}Environment", prefix),
+                &provision_config.env,
+                !provision_config.env.is_empty(),
+                format_env,
+            )
+            .fmt_field_optional(
+                &format!("{}Agent config", prefix),
+                provision_config.config.as_slice(),
+                !provision_config.config.is_empty(),
+                format_typed_config,
+            )
+            .fmt_field_optional(
+                &format!("{}Initial file system", prefix),
+                provision_config.files.as_slice(),
+                !provision_config.files.is_empty(),
+                format_files,
+            )
+            .fmt_field_optional(
+                &format!("{}Plugins", prefix),
+                provision_config.plugins.as_slice(),
+                !provision_config.plugins.is_empty(),
+                format_plugins,
+            )
+            .fmt_field_optional(
+                &format!("{}Initial permissions", prefix),
+                &provision_config.initial_permissions,
+                !initial_permission_is_empty(&provision_config.initial_permissions),
+                format_initial_permission,
+            );
+    }
+
+    fields
+        .fmt_field_optional("Tools", &view.tools, !view.tools.is_empty(), |tools| {
+            tools
+                .iter()
+                .map(|(name, tool)| format!("{} {}", name, tool.definition.version))
+                .join("\n")
+        })
+        .fmt_field_optional(
+            "Tool middlewares",
+            &view.tool_middlewares,
+            !view.tool_middlewares.is_empty(),
+            |middlewares| {
+                middlewares
+                    .iter()
+                    .map(|(name, middleware)| format!("{} {}", name, middleware.definition.version))
+                    .join("\n")
+            },
+        );
+    for (name, tool) in &view.tools {
+        tool_provision_fields(
+            &mut fields,
+            &format!("[tool {name}] "),
+            &tool.configuration.provision,
+        );
+    }
+    for (name, middleware) in &view.tool_middlewares {
+        tool_provision_fields(
+            &mut fields,
+            &format!("[tool middleware {name}] "),
+            &middleware.provision,
+        );
+    }
+
+    fields.build()
+}
+
+fn tool_provision_fields(
+    fields: &mut FieldsBuilder,
+    prefix: &str,
+    provision: &ToolProvisionConfig,
+) {
+    fields
+        .fmt_field_optional(
+            &format!("{prefix}Environment"),
+            &provision.env,
+            !provision.env.is_empty(),
+            format_env,
+        )
+        .fmt_field_optional(
+            &format!("{prefix}Config"),
+            &provision.config.0,
+            provision.config.0 != serde_json::json!({}),
+            |config| config.to_string(),
+        )
+        .fmt_field_optional(
+            &format!("{prefix}Initial file system"),
+            provision.files.as_slice(),
+            !provision.files.is_empty(),
+            format_files,
+        )
+        .fmt_field_optional(
+            &format!("{prefix}Plugins"),
+            provision.plugins.as_slice(),
+            !provision.plugins.is_empty(),
+            format_plugins,
+        );
+}
+
+fn initial_permission_is_empty(card: &PolymorphicCard) -> bool {
+    card.lower_positive.is_empty()
+        && card.lower_negative.is_empty()
+        && card.upper_positive.is_empty()
+        && card.upper_negative.is_empty()
+}
+
+fn format_initial_permission(card: &PolymorphicCard) -> String {
+    let mut sections = Vec::new();
+    push_initial_permission_section(&mut sections, "lower positive", &card.lower_positive);
+    push_initial_permission_section(&mut sections, "lower negative", &card.lower_negative);
+    push_initial_permission_section(&mut sections, "upper positive", &card.upper_positive);
+    push_initial_permission_section(&mut sections, "upper negative", &card.upper_negative);
+    sections.join("\n")
+}
+
+fn push_initial_permission_section(
+    sections: &mut Vec<String>,
+    name: &str,
+    permissions: &[golem_common::model::card::PolymorphicPermissionPattern],
+) {
+    if permissions.is_empty() {
+        return;
+    }
+
+    let grants = permissions
+        .iter()
+        .map(|permission| {
+            permission
+                .render()
+                .unwrap_or_else(|error| format!("<failed to render grant: {error}>"))
+        })
+        .map(|grant| format!("  - {grant}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sections.push(format!("{name}:\n{grants}"));
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentCreateView(pub ComponentView);
+
+impl Masked for ComponentCreateView {
+    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
+        Ok(Self(self.0.masked(config)?))
+    }
+}
+
+impl MessageWithFields for ComponentCreateView {
+    fn message(&self) -> String {
+        format!(
+            "Created new component {}",
+            format_message_highlight(&self.0.component_name)
+        )
+    }
+
+    fn fields(&self) -> Vec<(String, String)> {
+        component_view_fields(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentUpdateView(pub ComponentView);
+
+impl Masked for ComponentUpdateView {
+    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
+        Ok(Self(self.0.masked(config)?))
+    }
+}
+
+impl MessageWithFields for ComponentUpdateView {
+    fn message(&self) -> String {
+        format!(
+            "Updated component {} to revision {}",
+            format_message_highlight(&self.0.component_name),
+            format_message_highlight(&self.0.component_revision),
+        )
+    }
+
+    fn fields(&self) -> Vec<(String, String)> {
+        component_view_fields(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentGetView(pub ComponentView);
+
+impl Masked for ComponentGetView {
+    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
+        Ok(Self(self.0.masked(config)?))
+    }
+}
+
+impl MessageWithFields for ComponentGetView {
+    fn message(&self) -> String {
+        format!(
+            "Got metadata for component {}",
+            format_message_highlight(&self.0.component_name)
+        )
+    }
+
+    fn fields(&self) -> Vec<(String, String)> {
+        component_view_fields(&self.0)
+    }
+}
+
+impl StructuredOutput for ComponentGetView {
+    const KIND: &'static str = "component.get";
+
+    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.masked(config)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentManifestTraceView {
+    pub component_name: ComponentName,
+    pub manifest_only: bool,
+    pub properties: ComponentLayerProperties,
+    pub resolved_config: Option<Vec<StaticConfigFieldView>>,
+    /// The resolved layers of each agent type of the component. Empty in manifest-only mode.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<AgentTypeName, AgentLayerProperties>,
+}
+
+impl StructuredOutput for ComponentManifestTraceView {
+    const KIND: &'static str = "component.manifest-trace";
+
+    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.masked(config)
+            .map_err(S::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl TextOutput for ComponentManifestTraceView {
+    fn log(&self) {
+        log_manifest_trace_properties(&self.properties);
+        for (agent_type_name, properties) in &self.agents {
+            log_manifest_trace_agent_header(agent_type_name);
+            log_manifest_trace_properties(properties);
+        }
+        if let Some(resolved_config) = &self.resolved_config {
+            log_manifest_trace_properties(&serde_json::json!({"resolvedConfig": resolved_config}));
+        }
+    }
+
+    fn log_masked(self, config: MaskingConfig) -> anyhow::Result<()> {
+        self.masked(config)?.log();
+        Ok(())
+    }
+}
+
+impl Masked for ComponentManifestTraceView {
+    fn masked(mut self, config: MaskingConfig) -> anyhow::Result<Self> {
+        if !config.show_secrets {
+            self.properties
+                .config
+                .for_each_value_mut(mask_json_leaf_values);
+            self.properties
+                .env
+                .for_each_value_mut(|key, value| mask_manifest_env(key, value));
+            self.properties
+                .plugins
+                .for_each_value_mut(mask_manifest_plugin);
+            for properties in self.agents.values_mut() {
+                properties.config.for_each_value_mut(mask_json_leaf_values);
+                properties
+                    .env
+                    .for_each_value_mut(|key, value| mask_manifest_env(key, value));
+                properties.plugins.for_each_value_mut(mask_manifest_plugin);
+            }
+            if let Some(fields) = &mut self.resolved_config {
+                for field in fields {
+                    mask_json_leaf_values(&mut field.fill.0);
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+fn mask_manifest_env(key: &str, value: &mut String) {
+    if is_sensitive_key(key) {
+        *value = mask_secret();
+    }
+}
+
+fn mask_manifest_plugin(plugin: &mut app_raw::PluginInstallation) {
+    for (key, value) in &mut plugin.parameters {
+        if is_sensitive_key(key) {
+            *value = Value::String(mask_secret());
+        } else if value.is_object() || value.is_array() {
+            mask_json_leaf_values(value);
+        }
+    }
+}
+
+fn log_manifest_trace_agent_header(agent_type_name: &AgentTypeName) {
+    logln("");
+    logln(format!(
+        "Agent type {}:",
+        agent_type_name.0.log_color_highlight()
+    ));
+}
+
+fn log_manifest_trace_properties(properties: &impl Serialize) {
+    let rendered = if SHOULD_COLORIZE.should_colorize() {
+        to_colored_json(properties)
+    } else {
+        serde_json::to_string_pretty(properties).map_err(Into::into)
+    };
+
+    log_manifest_trace_rendered(rendered);
+}
+
+fn log_manifest_trace_rendered(rendered: anyhow::Result<String>) {
+    match rendered {
+        Ok(rendered) => {
+            for line in rendered.lines() {
+                logln(line);
+            }
+        }
+        Err(error) => logln(format!("<failed to render manifest trace: {error:#}>")),
+    }
+}
+
+fn format_files(files: &[InitialAgentFile]) -> String {
+    files
+        .iter()
+        .map(|file| {
+            format!(
+                "{} {} {} {}",
+                file.permissions.as_compact_str(),
+                file.path.as_path().as_str().log_color_highlight(),
+                format_binary_size(&file.size),
+                file.content_hash.0.to_string().black()
+            )
+        })
+        .join("\n")
+}
+
+fn format_plugins(plugins: &[InstalledPlugin]) -> String {
+    plugins
+        .iter()
+        .map(|plugin| {
+            let plugin_id = format!(
+                "{}: {}/{}",
+                plugin.priority,
+                plugin.plugin_name.log_color_highlight(),
+                plugin.plugin_version.log_color_highlight(),
+            );
+
+            if plugin.parameters.is_empty() {
+                plugin_id
+            } else {
+                format!(
+                    "{}:\n{}",
+                    plugin_id,
+                    plugin
+                        .parameters
+                        .iter()
+                        .map(|(k, v)| format!("  {}={}", k, v))
+                        .join("\n")
+                )
+            }
+        })
+        .join("\n")
+}
+
+fn format_typed_config(config: &[ConfigBinding]) -> String {
+    config
+        .iter()
+        .map(|entry| {
+            let key = entry.path.join(".");
+            let ConfigBindingSource::Static(value) = &entry.value_source;
+            let value = golem_schema::schema::render::to_json_value(
+                value.graph(),
+                value.root_type(),
+                value.value(),
+            )
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "<invalid>".to_string());
+            format!("{}={}", key.log_color_highlight(), value)
+        })
+        .join("\n")
+}
+
+pub fn format_component_applied_layers(
+    applied_layers: &[(ComponentLayerId, Option<String>)],
+) -> String {
+    applied_layers
+        .iter()
+        .map(|(id, selection)| match selection {
+            Some(selection) => {
+                format!("{}[{}]", id.name(), selection.as_str())
+            }
+            None => id.name().to_string(),
+        })
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1487,490 +1973,4 @@ mod tests {
 
         assert!(error.to_string().contains("a -> b -> a"), "{error}");
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComponentListView {
-    pub components: Vec<ComponentView>,
-}
-
-impl Masked for ComponentListView {
-    fn masked(mut self, config: MaskingConfig) -> anyhow::Result<Self> {
-        self.components = self
-            .components
-            .into_iter()
-            .map(|component| component.masked(config))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(self)
-    }
-}
-
-impl StructuredOutput for ComponentListView {
-    const KIND: &'static str = "component.list";
-
-    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.masked(config)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-impl TextOutput for ComponentListView {
-    fn log(&self) {
-        let mut table = new_table_full_condensed(vec![
-            Column::new("Name"),
-            Column::new("Revision").fixed_right(),
-            Column::new("Size").fixed_right(),
-            Column::new("Exports").fixed_right(),
-        ]);
-        for comp in &self.components {
-            table.add_row(vec![
-                comp.component_name.to_string(),
-                comp.component_revision.to_string(),
-                format_binary_size(&comp.component_size),
-                comp.exports.len().to_string(),
-            ]);
-        }
-        log_table(table);
-    }
-
-    fn log_masked(self, config: MaskingConfig) -> anyhow::Result<()> {
-        self.masked(config)?.log();
-        Ok(())
-    }
-}
-
-fn component_view_fields(view: &ComponentView) -> Vec<(String, String)> {
-    let mut fields = FieldsBuilder::new();
-
-    fields
-        .fmt_field("Component name", &view.component_name, format_main_id)
-        .fmt_field("Component ID", &view.component_id, format_id)
-        .fmt_field("Component revision", &view.component_revision, format_id)
-        .fmt_field("Environment ID", &view.environment_id, format_id)
-        .fmt_field("Component size", &view.component_size, format_binary_size)
-        .fmt_field("Created at", &view.created_at, |d| d.to_string())
-        .fmt_field("Exports", &view.exports, |e| format_exports(e.as_slice()))
-        .fmt_field_optional(
-            "Initial file system",
-            view.files.as_slice(),
-            !view.files.is_empty(),
-            format_files,
-        );
-
-    for (agent_type_name, provision_config) in &view.agent_type_provision_configs {
-        let prefix = format!("[{}] ", agent_type_name.0);
-        fields
-            .fmt_field_optional(
-                &format!("{}Environment", prefix),
-                &provision_config.env,
-                !provision_config.env.is_empty(),
-                format_env,
-            )
-            .fmt_field_optional(
-                &format!("{}Agent config", prefix),
-                provision_config.config.as_slice(),
-                !provision_config.config.is_empty(),
-                format_typed_config,
-            )
-            .fmt_field_optional(
-                &format!("{}Initial file system", prefix),
-                provision_config.files.as_slice(),
-                !provision_config.files.is_empty(),
-                format_files,
-            )
-            .fmt_field_optional(
-                &format!("{}Plugins", prefix),
-                provision_config.plugins.as_slice(),
-                !provision_config.plugins.is_empty(),
-                format_plugins,
-            )
-            .fmt_field_optional(
-                &format!("{}Initial permissions", prefix),
-                &provision_config.initial_permissions,
-                !initial_permission_is_empty(&provision_config.initial_permissions),
-                format_initial_permission,
-            );
-    }
-
-    fields
-        .fmt_field_optional("Tools", &view.tools, !view.tools.is_empty(), |tools| {
-            tools
-                .iter()
-                .map(|(name, tool)| format!("{} {}", name, tool.definition.version))
-                .join("\n")
-        })
-        .fmt_field_optional(
-            "Tool middlewares",
-            &view.tool_middlewares,
-            !view.tool_middlewares.is_empty(),
-            |middlewares| {
-                middlewares
-                    .iter()
-                    .map(|(name, middleware)| format!("{} {}", name, middleware.definition.version))
-                    .join("\n")
-            },
-        );
-    for (name, tool) in &view.tools {
-        tool_provision_fields(
-            &mut fields,
-            &format!("[tool {name}] "),
-            &tool.configuration.provision,
-        );
-    }
-    for (name, middleware) in &view.tool_middlewares {
-        tool_provision_fields(
-            &mut fields,
-            &format!("[tool middleware {name}] "),
-            &middleware.provision,
-        );
-    }
-
-    fields.build()
-}
-
-fn tool_provision_fields(
-    fields: &mut FieldsBuilder,
-    prefix: &str,
-    provision: &ToolProvisionConfig,
-) {
-    fields
-        .fmt_field_optional(
-            &format!("{prefix}Environment"),
-            &provision.env,
-            !provision.env.is_empty(),
-            format_env,
-        )
-        .fmt_field_optional(
-            &format!("{prefix}Config"),
-            &provision.config.0,
-            provision.config.0 != serde_json::json!({}),
-            |config| config.to_string(),
-        )
-        .fmt_field_optional(
-            &format!("{prefix}Initial file system"),
-            provision.files.as_slice(),
-            !provision.files.is_empty(),
-            format_files,
-        )
-        .fmt_field_optional(
-            &format!("{prefix}Plugins"),
-            provision.plugins.as_slice(),
-            !provision.plugins.is_empty(),
-            format_plugins,
-        );
-}
-
-fn initial_permission_is_empty(card: &PolymorphicCard) -> bool {
-    card.lower_positive.is_empty()
-        && card.lower_negative.is_empty()
-        && card.upper_positive.is_empty()
-        && card.upper_negative.is_empty()
-}
-
-fn format_initial_permission(card: &PolymorphicCard) -> String {
-    let mut sections = Vec::new();
-    push_initial_permission_section(&mut sections, "lower positive", &card.lower_positive);
-    push_initial_permission_section(&mut sections, "lower negative", &card.lower_negative);
-    push_initial_permission_section(&mut sections, "upper positive", &card.upper_positive);
-    push_initial_permission_section(&mut sections, "upper negative", &card.upper_negative);
-    sections.join("\n")
-}
-
-fn push_initial_permission_section(
-    sections: &mut Vec<String>,
-    name: &str,
-    permissions: &[golem_common::model::card::PolymorphicPermissionPattern],
-) {
-    if permissions.is_empty() {
-        return;
-    }
-
-    let grants = permissions
-        .iter()
-        .map(|permission| {
-            permission
-                .render()
-                .unwrap_or_else(|error| format!("<failed to render grant: {error}>"))
-        })
-        .map(|grant| format!("  - {grant}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    sections.push(format!("{name}:\n{grants}"));
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComponentCreateView(pub ComponentView);
-
-impl Masked for ComponentCreateView {
-    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
-        Ok(Self(self.0.masked(config)?))
-    }
-}
-
-impl MessageWithFields for ComponentCreateView {
-    fn message(&self) -> String {
-        format!(
-            "Created new component {}",
-            format_message_highlight(&self.0.component_name)
-        )
-    }
-
-    fn fields(&self) -> Vec<(String, String)> {
-        component_view_fields(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComponentUpdateView(pub ComponentView);
-
-impl Masked for ComponentUpdateView {
-    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
-        Ok(Self(self.0.masked(config)?))
-    }
-}
-
-impl MessageWithFields for ComponentUpdateView {
-    fn message(&self) -> String {
-        format!(
-            "Updated component {} to revision {}",
-            format_message_highlight(&self.0.component_name),
-            format_message_highlight(&self.0.component_revision),
-        )
-    }
-
-    fn fields(&self) -> Vec<(String, String)> {
-        component_view_fields(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComponentGetView(pub ComponentView);
-
-impl Masked for ComponentGetView {
-    fn masked(self, config: MaskingConfig) -> anyhow::Result<Self> {
-        Ok(Self(self.0.masked(config)?))
-    }
-}
-
-impl MessageWithFields for ComponentGetView {
-    fn message(&self) -> String {
-        format!(
-            "Got metadata for component {}",
-            format_message_highlight(&self.0.component_name)
-        )
-    }
-
-    fn fields(&self) -> Vec<(String, String)> {
-        component_view_fields(&self.0)
-    }
-}
-
-impl StructuredOutput for ComponentGetView {
-    const KIND: &'static str = "component.get";
-
-    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.masked(config)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComponentManifestTraceView {
-    pub component_name: ComponentName,
-    pub manifest_only: bool,
-    pub properties: ComponentLayerProperties,
-    pub resolved_config: Option<Vec<StaticConfigFieldView>>,
-    /// The resolved layers of each agent type of the component. Empty in manifest-only mode.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agents: BTreeMap<AgentTypeName, AgentLayerProperties>,
-}
-
-impl StructuredOutput for ComponentManifestTraceView {
-    const KIND: &'static str = "component.manifest-trace";
-
-    fn serialize_masked<S>(self, serializer: S, config: MaskingConfig) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.masked(config)
-            .map_err(S::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-impl TextOutput for ComponentManifestTraceView {
-    fn log(&self) {
-        log_manifest_trace_properties(&self.properties);
-        for (agent_type_name, properties) in &self.agents {
-            log_manifest_trace_agent_header(agent_type_name);
-            log_manifest_trace_properties(properties);
-        }
-        if let Some(resolved_config) = &self.resolved_config {
-            log_manifest_trace_properties(&serde_json::json!({"resolvedConfig": resolved_config}));
-        }
-    }
-
-    fn log_masked(self, config: MaskingConfig) -> anyhow::Result<()> {
-        self.masked(config)?.log();
-        Ok(())
-    }
-}
-
-impl Masked for ComponentManifestTraceView {
-    fn masked(mut self, config: MaskingConfig) -> anyhow::Result<Self> {
-        if !config.show_secrets {
-            self.properties
-                .config
-                .for_each_value_mut(mask_json_leaf_values);
-            self.properties
-                .env
-                .for_each_value_mut(|key, value| mask_manifest_env(key, value));
-            self.properties
-                .plugins
-                .for_each_value_mut(mask_manifest_plugin);
-            for properties in self.agents.values_mut() {
-                properties.config.for_each_value_mut(mask_json_leaf_values);
-                properties
-                    .env
-                    .for_each_value_mut(|key, value| mask_manifest_env(key, value));
-                properties.plugins.for_each_value_mut(mask_manifest_plugin);
-            }
-            if let Some(fields) = &mut self.resolved_config {
-                for field in fields {
-                    mask_json_leaf_values(&mut field.fill.0);
-                }
-            }
-        }
-        Ok(self)
-    }
-}
-
-fn mask_manifest_env(key: &str, value: &mut String) {
-    if is_sensitive_key(key) {
-        *value = mask_secret();
-    }
-}
-
-fn mask_manifest_plugin(plugin: &mut app_raw::PluginInstallation) {
-    for (key, value) in &mut plugin.parameters {
-        if is_sensitive_key(key) {
-            *value = Value::String(mask_secret());
-        } else if value.is_object() || value.is_array() {
-            mask_json_leaf_values(value);
-        }
-    }
-}
-
-fn log_manifest_trace_agent_header(agent_type_name: &AgentTypeName) {
-    logln("");
-    logln(format!(
-        "Agent type {}:",
-        agent_type_name.0.log_color_highlight()
-    ));
-}
-
-fn log_manifest_trace_properties(properties: &impl Serialize) {
-    let rendered = if SHOULD_COLORIZE.should_colorize() {
-        to_colored_json(properties)
-    } else {
-        serde_json::to_string_pretty(properties).map_err(Into::into)
-    };
-
-    log_manifest_trace_rendered(rendered);
-}
-
-fn log_manifest_trace_rendered(rendered: anyhow::Result<String>) {
-    match rendered {
-        Ok(rendered) => {
-            for line in rendered.lines() {
-                logln(line);
-            }
-        }
-        Err(error) => logln(format!("<failed to render manifest trace: {error:#}>")),
-    }
-}
-
-fn format_files(files: &[InitialAgentFile]) -> String {
-    files
-        .iter()
-        .map(|file| {
-            format!(
-                "{} {} {} {}",
-                file.permissions.as_compact_str(),
-                file.path.as_path().as_str().log_color_highlight(),
-                format_binary_size(&file.size),
-                file.content_hash.0.to_string().black()
-            )
-        })
-        .join("\n")
-}
-
-fn format_plugins(plugins: &[InstalledPlugin]) -> String {
-    plugins
-        .iter()
-        .map(|plugin| {
-            let plugin_id = format!(
-                "{}: {}/{}",
-                plugin.priority,
-                plugin.plugin_name.log_color_highlight(),
-                plugin.plugin_version.log_color_highlight(),
-            );
-
-            if plugin.parameters.is_empty() {
-                plugin_id
-            } else {
-                format!(
-                    "{}:\n{}",
-                    plugin_id,
-                    plugin
-                        .parameters
-                        .iter()
-                        .map(|(k, v)| format!("  {}={}", k, v))
-                        .join("\n")
-                )
-            }
-        })
-        .join("\n")
-}
-
-fn format_typed_config(config: &[ConfigBinding]) -> String {
-    config
-        .iter()
-        .map(|entry| {
-            let key = entry.path.join(".");
-            let ConfigBindingSource::Static(value) = &entry.value_source;
-            let value = golem_schema::schema::render::to_json_value(
-                value.graph(),
-                value.root_type(),
-                value.value(),
-            )
-            .map(|v| v.to_string())
-            .unwrap_or_else(|_| "<invalid>".to_string());
-            format!("{}={}", key.log_color_highlight(), value)
-        })
-        .join("\n")
-}
-
-pub fn format_component_applied_layers(
-    applied_layers: &[(ComponentLayerId, Option<String>)],
-) -> String {
-    applied_layers
-        .iter()
-        .map(|(id, selection)| match selection {
-            Some(selection) => {
-                format!("{}[{}]", id.name(), selection.as_str())
-            }
-            None => id.name().to_string(),
-        })
-        .join(", ")
 }

@@ -15,6 +15,7 @@
 use super::reading::{GuestSearchBatch, guest_search_batch, search_public_oplog};
 use super::*;
 use crate::services::golem_config::ScanBudget;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, Oplog, OplogOps, PrimaryOplogService};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -1288,6 +1289,7 @@ fn test_entity_request(
                         elements: Vec::new(),
                     },
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: test_tool_definition(),
@@ -2281,13 +2283,19 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     // Enrichment takes the entries that the guest passes in place of the oplog at their indexes,
     // and reads only the owners outside them.
     let log_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, log_index, 1)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, log_index, 1)
         .await
         .unwrap()
         .remove(&log_index)
         .unwrap();
     let tool_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, tool_start, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            tool_start,
+            1,
+        )
         .await
         .unwrap()
         .remove(&tool_start)
@@ -2454,7 +2462,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
     let mut entries = Vec::new();
     for index in [middleware_start, log_index] {
         let entry = oplog_service
-            .read_exact(&owned_agent_id, AgentMode::Durable, index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, index, 1)
             .await
             .unwrap()
             .remove(&index)
@@ -3149,6 +3157,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .unwrap();
     let raw_entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::INITIAL,
@@ -3455,6 +3464,44 @@ fn invocation_handle_public_result_retains_tool_values_and_errors() {
         .unwrap();
         assert_eq!(PublicOplogEntry::try_from(decoded).unwrap(), entry);
         let _: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry = entry.try_into().unwrap();
+    }
+}
+
+#[test]
+fn secret_verify_mac_public_result_shows_the_key_revision_and_verdict() {
+    use golem_common::model::agent_secret::AgentSecretRevision;
+    use golem_common::model::oplog::payload::HostResponseSecretMacVerified;
+    use golem_common::model::oplog::payload::types::{
+        PublicSecretMacVerdict, PublicSecretMacVerified, SecretEgressError, SecretMacVerdict,
+        SecretVerifyMacError,
+    };
+    use golem_common::schema::FromSchema;
+
+    let project = |result| {
+        let public =
+            host_response_to_public_value(HostResponseSecretMacVerified { result }.into()).unwrap();
+        PublicSecretMacVerified::from_value(public.value())
+            .unwrap()
+            .result
+    };
+    for valid in [true, false] {
+        assert_eq!(
+            project(Ok(SecretMacVerdict {
+                path: vec!["service".into(), "token".into()],
+                revision: AgentSecretRevision::new(5).unwrap(),
+                valid,
+            })),
+            Ok(PublicSecretMacVerdict {
+                key: "‹secret service.token r5›".into(),
+                valid,
+            })
+        );
+    }
+    for error in [
+        SecretVerifyMacError::Refused(SecretEgressError::HoldDenied),
+        SecretVerifyMacError::UnsupportedKey,
+    ] {
+        assert_eq!(project(Err(error)), Err(error));
     }
 }
 
@@ -5450,6 +5497,7 @@ fn invocation_payloads_with_caller(
             caller: caller.clone(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         },
         AgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId::new(),
@@ -6146,6 +6194,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
 
     let raw = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             start_index,
@@ -8035,8 +8084,8 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     assert!(skipped.entries.is_empty());
     assert_eq!(skipped.next_oplog_index, start);
     assert_eq!(skipped.current_component_revision, revision);
-    // Incarnation existence and Create, then the two tail lookups; no candidate batch.
-    assert_eq!(retained.indexed_storage.reads(), 4);
+    // Only the two tail lookups reach indexed storage, not a candidate batch.
+    assert_eq!(retained.indexed_storage.reads(), 2);
 }
 
 /// A guest search whose end is before its start reads no entry, also when the entry at the start

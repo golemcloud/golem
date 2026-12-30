@@ -16760,6 +16760,10 @@ components:
           type: boolean
         open_world:
           type: boolean
+        cache_ttl_nanos:
+          type: integer
+          format: uint64
+          nullable: true
     CommandBody:
       type: object
       required:
@@ -19708,6 +19712,7 @@ components:
       - scheme
       - hash
       - agents
+      - tools
       - webhooksPrefix
       - openapiEndpointPrefix
       - createdAt
@@ -19732,6 +19737,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
         webhooksPrefix:
           type: string
         openapiEndpointPrefix:
@@ -19812,11 +19821,39 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          default: {}
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
     HttpApiDeploymentScheme:
       type: string
       enum:
       - http
       - https
+    HttpApiDeploymentToolOptions:
+      type: object
+      title: HttpApiDeploymentToolOptions
+      properties:
+        securityScheme:
+          type: string
+        include:
+          type: array
+          items:
+            type: string
+        exclude:
+          type: array
+          items:
+            type: string
+        routes:
+          type: object
+          description: Code-declared route policy entries. These entries do not select routes.
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolRouteOptions'
+    HttpApiDeploymentToolRouteOptions:
+      type: object
+      title: HttpApiDeploymentToolRouteOptions
+      description: An empty route policy object. Route-level overrides are not supported.
     HttpApiDeploymentUpdate:
       type: object
       title: HttpApiDeploymentUpdate
@@ -19836,6 +19873,10 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/HttpApiDeploymentAgentOptions'
+        tools:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HttpApiDeploymentToolOptions'
     HttpApiReadOnlyMethodBoundToNonGetVerb:
       type: object
       title: HttpApiReadOnlyMethodBoundToNonGetVerb
@@ -24934,6 +24975,7 @@ components:
       - aliases
       - doc
       - scope
+      - skip_on_cache_hit
       - parameter_schema
       properties:
         name:
@@ -24948,6 +24990,8 @@ components:
           $ref: '#/components/schemas/Doc'
         scope:
           $ref: '#/components/schemas/ToolMiddlewareScope'
+        skip_on_cache_hit:
+          type: boolean
         parameter_schema:
           $ref: '#/components/schemas/SchemaGraph'
     ToolMiddlewareDeploymentMetadata:

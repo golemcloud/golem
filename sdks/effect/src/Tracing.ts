@@ -370,6 +370,11 @@ export const traceContextHeaders: Effect.Effect<
  * Toggle the host setting that controls whether outgoing HTTP requests
  * carry W3C Trace Context headers. Returns the previous setting.
  *
+ * The setting belongs to the current invocation and its tasks, also after
+ * the invocation returned its result. Every invocation starts with
+ * forwarding allowed: a change made in the constructor does not reach later
+ * invocations.
+ *
  * @since 1.5.0
  * @category operations
  */
@@ -387,7 +392,9 @@ export const allowForwardingTraceContextHeaders = (
 /**
  * Scoped variant of {@link allowForwardingTraceContextHeaders} — flips
  * the host setting for the surrounding `Scope`'s lifetime, then
- * restores the previous value on close.
+ * restores the previous value on close. The setting applies to the current
+ * invocation only, so a scope that the constructor opens does not reach later
+ * invocations.
  *
  * @since 1.5.0
  * @category operations

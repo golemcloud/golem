@@ -18,6 +18,8 @@ pub mod recovery_index;
 mod running_workers;
 mod status;
 mod worker_service;
+pub use identity::IdentityRead;
+pub use worker_service::IndexCatchUpRead;
 
 #[cfg(test)]
 use running_workers::{StaleReason, stale_reason};
@@ -47,7 +49,7 @@ use crate::worker::status::{
 use async_trait::async_trait;
 use desert_rust::BinarySerializer;
 use futures::future::BoxFuture;
-use golem_common::base_model::durable_stream::StreamSessionKey;
+use golem_common::base_model::durable_stream::{StreamSessionKey, StreamSessionRecord};
 use golem_common::model::InvocationEnd;
 use golem_common::model::agent::{
     AgentMode, FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord,
@@ -55,7 +57,7 @@ use golem_common::model::agent::{
 };
 use golem_common::model::card::CardTransferIndex;
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatus, AgentStatusRecord,
@@ -164,6 +166,7 @@ pub struct DurableStreamRecoveryMetadata {
 /// taken out of the record (`mem::take`) before serializing `core`, so this never clones the large
 /// fields.
 struct SplitStatusParts {
+    history: golem_common::model::agent::WorkerHistory,
     invocation_results: InvocationResultMembership,
     received_card_transfers: ReceivedCardTransferIndex,
     source_card_transfers: SourceCardTransferIndex,
@@ -180,6 +183,10 @@ struct SplitStatusParts {
     finished_targets: FinishedTargets,
     awaited_rpc_reservations:
         im::OrdMap<InvocationId, golem_common::model::oplog::AwaitedRpcReservation>,
+    awaited_rpc_binding_records:
+        im::OrdMap<OplogIndex, Arc<golem_common::model::oplog::AwaitedRpcBinding>>,
+    awaited_rpc_acknowledgements:
+        im::OrdMap<OplogIndex, golem_common::model::oplog::AwaitedRpcAcknowledgement>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,14 +231,6 @@ pub type OnStale<'a> = &'a (dyn Fn(&OwnedAgentId, AgentFingerprint) + Send + Syn
 pub trait WorkerService: Send + Sync {
     /// Persistent discovery and serialization for outbound cancellation obligations.
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex>;
-
-    /// Protects the history needed to reconstruct this incarnation's awaited RPC protocol.
-    async fn protect_awaited_rpc_history(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError>;
 
     /// Loads the worker's initial metadata and last known cached status.
     ///
@@ -334,6 +333,28 @@ pub trait WorkerService: Send + Sync {
         _keys: Vec<ProducerMetadataKey>,
     ) -> Result<(OplogIndex, Vec<Option<ProducerMetadataRow>>), SessionError> {
         Err("durable stream producer metadata is unavailable".into())
+    }
+
+    async fn durable_stream_session_payloads(
+        &self,
+        _owner: &OwnedAgentId,
+        _mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _positions: &[OplogIndex],
+    ) -> Result<Vec<OplogPayload<StreamSessionRecord>>, SessionError> {
+        Err("durable session payload references are unavailable".into())
+    }
+
+    async fn durable_stream_consumer_positions(
+        &self,
+        _owner: &OwnedAgentId,
+        _mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _key: &StreamSessionKey,
+        _reader: golem_common::model::durable_stream::LocalStreamReaderId,
+        _page: u64,
+    ) -> Result<Vec<crate::services::stream_session_index::ConsumerPosition>, SessionError> {
+        Err("durable stream consumer index is unavailable".into())
     }
 
     async fn read_durable_stream_consumer_page(

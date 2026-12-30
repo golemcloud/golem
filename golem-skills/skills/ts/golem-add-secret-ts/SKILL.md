@@ -59,6 +59,24 @@ export const MyAgentImpl = MyAgent.implement({
 
 `Secret` handles are log-safe: `JSON.stringify` / logging the whole config object throws rather than leaking the plaintext. Call `.get()` only where you actually need the value.
 
+## Verifying Webhook Signatures
+
+Use `verifyMac` to check an HMAC signature, such as a webhook's. Golem compares the signature in constant time, and the key never enters the actor: the actor needs the `hold` permission on the secret, but not `reveal`. It supports `"hmac-sha1"` and `"hmac-sha256"`. This example checks a GitHub webhook with a secret config field named `webhookKey`:
+
+```typescript
+// `X-Hub-Signature-256` of a GitHub webhook, such as `sha256=757107ea...`
+const valid = await this.config.webhookKey.verifyMac({
+  algorithm: 'hmac-sha256',
+  message: body,
+  signature: header.replace(/^sha256=/, ''),
+  encoding: 'hex',
+});
+```
+
+A text signature needs its `encoding`, `"hex"` or `"base64"`; a `Uint8Array` signature is the raw MAC. The result is `false` for a signature that does not match, does not decode, or is truncated.
+
+The key is the current value of the secret. A string secret is used as its UTF-8 bytes, including any prefix such as Stripe's `whsec_`, and an `s.bytes()` secret as its raw bytes. An empty key, or a key of another type, is an error. Pass the exact message that the sender signed, such as the unparsed request body, and remove any prefix such as `sha256=` from the signature.
+
 ## Managing Secrets via CLI
 
 ```shell

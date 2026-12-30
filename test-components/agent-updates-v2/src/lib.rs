@@ -19,7 +19,7 @@ pub struct CounterAgentConfig {
     pub var2: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Counter agent V2")]
 pub trait CounterAgent {
     // CHANGE from v1: 'name: String' replaced with a 'name: u64'
@@ -58,7 +58,7 @@ impl CounterAgent for CounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NewCaller {
     fn new() -> Self;
     async fn call(&self, name: u64) -> u32;
@@ -78,7 +78,7 @@ impl NewCaller for NewCallerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
@@ -169,7 +169,7 @@ impl UpdateTest for UpdateTestImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;
@@ -199,7 +199,7 @@ impl RevisionEnvAgent for RevisionEnvAgentImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;
@@ -333,7 +333,7 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
 /// `SnapshotUpdateTest` with a snapshot larger than the executor's default
 /// `max_payload_size`, so it is stored outside the oplog and read back through a
 /// download. Only the first byte carries information.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ExternalSnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;

@@ -79,6 +79,10 @@ impl std::error::Error for OwnerLaneError {}
 /// with the agent's invocations, and the recorded filesystem order (`durable_host::filesystem`)
 /// orders their file effects. The graph only rejects a synchronous call from a body back into
 /// an agent invocation that is blocked on that body ([`OwnerLane::ensure_synchronous_owner_call`]).
+///
+/// A task can outlive its agent invocation and still call and await bodies for it. The ended
+/// invocation is then their parent without a place in the graph: it no longer runs, so it blocks
+/// on nothing.
 #[derive(Clone)]
 pub struct OwnerLane {
     inner: Arc<OwnerLaneInner>,
@@ -163,14 +167,18 @@ impl OwnerLane {
         }
         let lineage = match &parent {
             Some(parent) => {
-                let parent_state = state
-                    .invocations
-                    .get_mut(parent)
-                    .ok_or_else(|| OwnerLaneError::InactiveInvocation(parent.clone()))?;
-                if mode == EntityCallMode::Synchronous {
-                    parent_state.blocked_on.insert(invocation.clone());
-                }
-                let mut lineage = parent_state.lineage.clone();
+                let mut lineage = match (state.invocations.get_mut(parent), parent) {
+                    (Some(parent_state), _) => {
+                        if mode == EntityCallMode::Synchronous {
+                            parent_state.blocked_on.insert(invocation.clone());
+                        }
+                        parent_state.lineage.clone()
+                    }
+                    (None, OwnerInvocationId::Agent(_)) => BTreeSet::new(),
+                    (None, OwnerInvocationId::Entity(_)) => {
+                        return Err(OwnerLaneError::InactiveInvocation(parent.clone()));
+                    }
+                };
                 lineage.insert(parent.clone());
                 lineage
             }
@@ -207,10 +215,13 @@ impl OwnerLane {
                 roots.extend(state.topmost_active_descendants(&invocation));
             }
         }
-        let Some(caller_state) = state.invocations.get_mut(caller) else {
-            return Err(OwnerLaneError::InactiveInvocation(caller.clone()));
-        };
-        caller_state.blocked_on.extend(roots.iter().cloned());
+        match (state.invocations.get_mut(caller), caller) {
+            (Some(caller_state), _) => caller_state.blocked_on.extend(roots.iter().cloned()),
+            (None, OwnerInvocationId::Agent(_)) => {}
+            (None, OwnerInvocationId::Entity(_)) => {
+                return Err(OwnerLaneError::InactiveInvocation(caller.clone()));
+            }
+        }
         Ok(OwnerLaneAwait {
             lane: self.inner.clone(),
             caller: caller.clone(),
@@ -493,6 +504,36 @@ mod tests {
         assert!(!would_deadlock(&lane, &grandchild_tool));
         drop(awaiting);
         assert!(!would_deadlock(&lane, &child_tool));
+    }
+
+    #[test]
+    fn a_body_that_an_ended_agent_invocation_calls_blocks_no_agent_invocation() {
+        let lane = lane();
+        let ended = lane.enter_primary(OplogIndex::from_u64(1)).unwrap();
+        let caller = ended.invocation().clone();
+        drop(ended);
+        let _running = lane.enter_primary(OplogIndex::from_u64(5)).unwrap();
+        let tool = entity(&lane, "late", 6);
+
+        let body = lane
+            .register_entity(caller.clone(), tool.clone(), EntityCallMode::Synchronous)
+            .unwrap();
+        let awaiting = lane
+            .await_invocations(&caller, [OwnerInvocationId::Entity(tool.clone())])
+            .unwrap();
+        assert!(!would_deadlock(&lane, &tool));
+        drop(awaiting);
+        drop(body);
+
+        let ended_body = OwnerInvocationId::Entity(tool);
+        assert!(matches!(
+            lane.register_entity(
+                ended_body.clone(),
+                entity(&lane, "child", 7),
+                EntityCallMode::Synchronous,
+            ),
+            Err(OwnerLaneError::InactiveInvocation(invocation)) if invocation == ended_body
+        ));
     }
 
     #[test]

@@ -125,11 +125,9 @@ Every implementation of an `#[agent_definition]` trait must be annotated with
 attribute is forgotten, the compiler reports a missing hidden trait item named
 `agent_implementation_annotation`; add `#[agent_implementation]` to the impl.
 
-Agents are serial by default. A serial agent's implementation may take `&mut self`; the
-macro then implements `ExclusiveAgent`, which `ResolvedAgent::exclusive` adapts to
-`BaseAgent`. `#[agent_definition(serial = false)]` agents share one agent value across
-overlapping invocations, so their methods must take `&self` and keep changing state in
-`Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error.
+- Agents are concurrent by default. Methods take `&self` and share one agent value across overlapping invocations. Keep changing state in `Cell`, `RefCell` or an async mutex. Release `RefCell` borrows before `.await`; enable Clippy's `await_holding_refcell_ref` lint.
+- Use `#[agent_definition(serial = true)]` when invocations must not overlap. Serial methods may take `&mut self`; the macro implements `ExclusiveAgent`, which `ResolvedAgent::exclusive` adapts to `BaseAgent`.
+- `spawn_local` work may outlive the method's result. Spawned futures must be `'static` and retain the invocation that spawned them.
 
 ## Integration with Main Repository
 

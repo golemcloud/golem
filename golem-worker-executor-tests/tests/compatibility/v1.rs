@@ -160,6 +160,7 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
                             aliases: vec![],
                             doc: Default::default(),
                             scope: ToolMiddlewareScope::Universal,
+                            skip_on_cache_hit: false,
                             parameter_schema: SchemaGraph::anonymous(SchemaType::string()),
                         },
                         provision: provision.clone(),

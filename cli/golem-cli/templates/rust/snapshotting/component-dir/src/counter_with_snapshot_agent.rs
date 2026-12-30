@@ -1,7 +1,7 @@
 use golem_rust::agentic::SnapshotRestoreContext;
 use golem_rust::{SchemaValue, agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(5)")]
+#[agent_definition(serial = true, mount = "/snapshot-counters/{name}", snapshotting = "every(5)")]
 pub trait CounterWithSnapshotAgent {
     // The agent constructor, it's parameters identify the agent
     fn new(name: String) -> Self;

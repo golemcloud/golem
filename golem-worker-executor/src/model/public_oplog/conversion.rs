@@ -17,12 +17,14 @@ use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
-use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
+use golem_common::model::oplog::payload::public_egress::{
+    host_request_to_public_value, secret_revision_marker,
+};
 use golem_common::model::oplog::payload::types::{
-    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
-    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
-    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
-    SerializableToolStructuredResult,
+    PublicRpcResponse, PublicSecretDisguised, PublicSecretMacVerdict, PublicSecretMacVerified,
+    PublicToolOperationTerminal, RecordedRpcResult, RecordedToolResult, RemoteResultReference,
+    SerializableCustomToolError, SerializableToolError, SerializableToolOperationTerminal,
+    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
 };
 use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
 use golem_common::schema::FromSchema;
@@ -52,6 +54,14 @@ pub(super) fn host_response_to_public_value(
             result: response
                 .result
                 .map(|reference| format!("‹secret {}›", reference.path.join("."))),
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
+        HostResponse::SecretMacVerified(response) => PublicSecretMacVerified {
+            result: response.result.map(|verdict| PublicSecretMacVerdict {
+                key: secret_revision_marker(&verdict.path, verdict.revision),
+                valid: verdict.valid,
+            }),
         }
         .into_typed_schema_value()
         .map_err(|error| error.to_string()),
@@ -148,7 +158,13 @@ async fn public_remote_result(
     }
     access.check(index).await?;
     let entry = oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(
+            &super::InspectionRead(()).into(),
+            owned_agent_id,
+            agent_mode,
+            index,
+            1,
+        )
         .await?
         .remove(&index)
         .ok_or_else(|| corrupt(format!("referenced entry {index} is missing")))?;
@@ -218,7 +234,13 @@ async fn public_host_response(
             if let RecordedRpcResult::Remote(reference) = &response.result {
                 access.check(start).await?;
                 let entry = oplog_service
-                    .read_exact(owned_agent_id, agent_mode, start, 1)
+                    .read_exact(
+                        &super::InspectionRead(()).into(),
+                        owned_agent_id,
+                        agent_mode,
+                        start,
+                        1,
+                    )
                     .await?
                     .remove(&start);
                 let Some(OplogEntry::Start {
@@ -1708,7 +1730,13 @@ pub(crate) async fn with_expected_request(
     }
     let index = divergence.oplog_index;
     let request = match oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(
+            &super::InspectionRead(()).into(),
+            owned_agent_id,
+            agent_mode,
+            index,
+            1,
+        )
         .await
         .map(|mut entries| entries.remove(&index))
     {

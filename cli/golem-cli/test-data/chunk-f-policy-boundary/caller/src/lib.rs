@@ -10,7 +10,7 @@ pub struct ChunkFPolicyConfig {
     pub outside: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ChunkFPolicyAgent {
     fn new(name: String, #[agent_config] config: Config<ChunkFPolicyConfig>) -> Self;
     async fn read_config(&self, key: String) -> String;

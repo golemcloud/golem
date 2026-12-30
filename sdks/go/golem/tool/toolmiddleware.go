@@ -64,6 +64,9 @@ type MiddlewareSpec struct {
 	Summary     string
 	Description string
 	Aliases     []string
+	// SkipOnCacheHit lets a reused tool result skip this middleware. Set it
+	// only when the middleware has no effects of its own.
+	SkipOnCacheHit bool
 }
 
 // middlewareEntry is one registered middleware.
@@ -582,6 +585,7 @@ func (d *definitions) buildToolMiddleware(e *middlewareEntry) (toolCommon.ToolMi
 		Aliases:         slices.Clone(e.spec.Aliases),
 		Doc:             toolDoc{summary: e.spec.Summary, description: e.spec.Description}.toWit(),
 		Scope:           scope,
+		SkipOnCacheHit:  e.spec.SkipOnCacheHit,
 		ParameterSchema: paramsGraph,
 	}, ok
 }

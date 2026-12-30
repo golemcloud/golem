@@ -7,7 +7,7 @@ use golem_rust::{
     PromiseId, agent_definition, agent_implementation, await_promise, create_promise, wit_stream,
 };
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait KeyValue {
     fn new(name: String) -> Self;
     async fn create_release_promise(&self) -> PromiseId;

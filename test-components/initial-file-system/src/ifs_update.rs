@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait IfsUpdate {
     fn new(name: String) -> Self;
     fn load_file(&mut self);

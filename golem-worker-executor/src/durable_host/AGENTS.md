@@ -21,6 +21,11 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   through `begin_durable_function` / `end_durable_function` (`durability/`) and a
   `DurableCallSession` (`concurrent/call/`). A trap leaves `Start` incomplete
   (`abandon_for_trap`); never write `Cancelled` for a trap.
+- **Start before the first `await`.** A guest can drop an accessor import at any `await`. Do not
+  wait in the import's own future before `start_access*`, because the oplog then depends on host
+  scheduling. Put a lookup for the permission check in `PermissionTargets::deferred`, or run the
+  whole import in a retained Store task. `reserve_invocation_id_before_await` keeps the identity of
+  the call; it does not protect its `Start`.
 - **Claim** during replay by identity (`StartClaim`, optional request-payload match). Scan-ahead
   claiming exists only to route concurrent completions to the right awaiter; a `Start` that does
   not exist in history is a divergence error, not something to skip past. Actual protocol
@@ -142,7 +147,7 @@ request, so replay and repair resend the recorded tree. There is no self-call tr
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
 stays. An import that keeps the calling invocation waiting for another agent must hold the calling
-invocation for its wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+invocation for its wait (`ResidentWork::hold`), as the creating path of `upsert` does
 (`upsert_access`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
@@ -242,6 +247,9 @@ Native SQLx transaction cursors retain the physical connection until exhaustion 
   a fresh blocked wait and share the Store's one-event-per-block gate with accessor completions,
   live and replay alike. Replay first claims every earlier retained Start of the consuming
   invocation, including host-internal descendants; import issuance alone does not release a read.
+  The exception is an import that is still open at the read and that starts with
+  `HostInternalCalls::ClaimedAfterResolution`: it claims its host-internal calls only after it
+  resolves, so the read does not wait for them.
   Host-side takes do not use this gate. Packed bytes record only the consumed portion. A crash before
   consumption leaves no record and recovery re-reads the source by offset. Host projections keep
   take-time journaling. A zero-progress native read cancellation retains the producer's receive
@@ -298,7 +306,7 @@ rather than replaced by a recorded result.
   export with its durable host calls replayed from the owner oplog, validates the claim, then
   releases the recorded terminal. Completed external effects are never performed again; the guest
   export itself does run again — unless the recorded terminal carries
-  `body_execution: Skipped` (admission rejected before the body ran), in which case
+  `body_execution: Skipped` (admission rejected before the body ran, or an earlier result reused), in which case
   `execute_recorded_skipped_tool_call` returns it without a body. Incomplete replay completes
   under the original `Start` index.
 - Trapped replay also rebuilds shared filesystem effects and partial stdout, then validates the
@@ -380,7 +388,10 @@ the return, and the anchor closes at its `AgentInvocationSettled` or at the repl
 the Store settles it live. The invocation's `Start`/`End` entries may follow its terminal, so
 abandoned-`Start` checks and the closed-anchor rule run when the anchor closes, never at the
 terminal. The walk to the recorded `AgentInvocationSettled` runs inside the Store's event loop
-(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running.
+(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running. The walk
+waits at an entry of other work, such as the resumed work of a closed invocation, until that work
+consumes it. When the agent is idle and the entry is still at the head, the walk reports a
+divergence.
 
 The return also ends the invocation's lent authority. The export call's return signal marks the
 invocation's `ExportReturned` inside `task.return`, and the Store's `CallingHost` hook applies the
@@ -395,3 +406,13 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Work that resumes after its invocation settled still belongs to that invocation. It reads the record
+that `Invocations::close` keeps: the invocation's ID, caller, ancestry, strictness, call counts,
+ordinals and retry point. Its authority is the agent's own, with no scope card, and its streams are
+agent-level streams. It never reads the entry of the invocation the loop runs. Read this state
+through `invocation_state()`, `authority()`, `streams()` and `get_current_idempotency_key()`. Do not
+add a side table of what late work keeps: put per-invocation state in `InvocationExecutionState`.
+Host work that outlives its invocation must hold a `CapturedAttribution` or be `Attributed`, because
+that keeps the record alive. Scope-card transitions of the loop write the loop's entry, and a change
+to what every authority derives from the wallet goes over `Invocations::authorities_mut()`.

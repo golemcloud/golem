@@ -920,7 +920,7 @@ mod tests {
             quote! {
                 trait CounterAgent {
                     fn new(id: String) -> Self;
-                    fn increment(&mut self) -> u32;
+                    fn increment(&self) -> u32;
                 }
             },
             AgentDefinitionKind::Regular,
@@ -950,10 +950,10 @@ mod tests {
             quote! {
                 trait SupportAgent {
                     fn new(id: String) -> Self;
-                    fn on_message(&mut self, message: golem_rust::agentic::Multimodal) -> Multimodal;
-                    fn two(&mut self, message: Multimodal, extra: String) -> Multimodal;
-                    fn list(&mut self, message: Vec<Multimodal>) -> Multimodal;
-                    fn text(&mut self, message: String) -> String;
+                    fn on_message(&self, message: golem_rust::agentic::Multimodal) -> Multimodal;
+                    fn two(&self, message: Multimodal, extra: String) -> Multimodal;
+                    fn list(&self, message: Vec<Multimodal>) -> Multimodal;
+                    fn text(&self, message: String) -> String;
                 }
             },
             AgentDefinitionKind::Regular,

@@ -11,7 +11,7 @@ trait RemoteEcho {
     fn echo(&self, value: String) -> Result<String, EchoError>;
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Caller {
     fn new() -> Self;
     async fn call(&self, value: String) -> String;

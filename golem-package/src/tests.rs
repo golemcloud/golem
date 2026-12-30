@@ -963,6 +963,7 @@ fn refuses_duplicate_middleware_exports_even_without_provisions() {
                 examples: vec![],
             },
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
         });
     }

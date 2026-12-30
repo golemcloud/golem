@@ -27,6 +27,7 @@ use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 #[path = "../../rust-caller/src/nested_call.rs"]
 mod nested_call;
+mod result_cache;
 mod wallet_recovery;
 use nested_call::{NestedRpc, Rpc as ToolRpc};
 
@@ -248,7 +249,7 @@ async fn nap_then_fetch(nap_ms: u32, authority: &str, watchdog_ms: u32) -> Strin
     (work, watchdog).race().await
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait NapFetchOwner {
     fn new(name: String) -> Self;
 
@@ -324,7 +325,7 @@ fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
 }
 
 /// An agent that reports the caller of each of its invocations and counts its bumps.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CallerReport {
     fn new(name: String) -> Self;
 

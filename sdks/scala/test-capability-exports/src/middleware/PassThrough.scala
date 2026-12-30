@@ -6,7 +6,7 @@ import golem.tool.*
 
 import scala.concurrent.Future
 
-@universalToolMiddleware(name = "pass-through")
+@universalToolMiddleware(name = "pass-through", skipOnCacheHit = true)
 final class PassThrough extends UniversalToolMiddleware {
   def invoke(
     invocation: UniversalToolMiddlewareInvocation[ToolMiddleware.NoParameters],

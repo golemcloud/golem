@@ -2986,7 +2986,7 @@ async fn test_go_bridge_e2e() {
                 pub repeat: u8,
             }
 
-            #[agent_definition(ephemeral)]
+            #[agent_definition(ephemeral, serial = true)]
             pub trait EchoAgent {
                 fn new(prefix: String, #[agent_config] config: Config<EchoConfig>) -> Self;
                 fn echo(&self, text: String) -> String;
@@ -3700,7 +3700,7 @@ async fn test_rust_tool_guest_bridge_e2e() {
             use echo_tool_guest_client::EchoClient;
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait EchoConsumerAgent {
                 fn new(name: String) -> Self;
                 async fn call_echo(&self, message: String) -> String;
@@ -3918,7 +3918,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
             use golem_rust::{agent_definition, agent_implementation};
             use native_conformance_tool_guest_client::NativeConformanceClient;
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait NativeConsumer {
                 fn new(name: String) -> Self;
                 async fn exercise(&self) -> Vec<String>;
@@ -3973,7 +3973,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
             use golem_rust::{agent_definition, agent_implementation};
             use native_conformance_tool_guest_client::NativeConformanceClient;
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait UnauthorizedNativeConsumer {
                 fn new(name: String) -> Self;
                 async fn denied(&self) -> String;
@@ -4095,7 +4095,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
             use golem_rust::{agent_definition, agent_implementation};
             use native_conformance_tool_guest_client::NativeConformanceClient;
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait NativeConsumer {
                 fn new(name: String) -> Self;
                 async fn refreshed(&self) -> u64;
@@ -4203,7 +4203,7 @@ async fn test_mixed_agent_and_tool_component_deployment_e2e() {
                 agent_definition, agent_implementation, tool_definition, tool_implementation,
             };
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait MixedAgent {
                 fn new(name: String) -> Self;
                 fn name(&self) -> String;
@@ -4304,7 +4304,7 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
             use golem_rust::tool::ProcessExitStatus;
             use golem_rust::{agent_definition, agent_implementation, tool_definition, tool_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RawHost {
                 fn new(name: String) -> Self;
                 fn name(&self) -> String;
@@ -5201,7 +5201,7 @@ async fn test_go_agent_guest_bridge_e2e() {
                 pub step: u32,
             }
 
-            #[agent_definition(mount = "/counters/{name}")]
+            #[agent_definition(serial = true, mount = "/counters/{name}")]
             pub trait CounterAgent {
                 fn new(name: String, #[agent_config] config: Config<CounterConfig>) -> Self;
 
@@ -5278,11 +5278,11 @@ async fn test_go_agent_guest_bridge_e2e() {
             var agent = consumer.Agent.Implement(func(consumer.ID) *state {{ return &state{{}} }})
 
             func init() {{
-            	agent.Handle(consumer.IncrementProvider, func(_ *golem.Context[state], in consumer.IncrementProviderIn) string {{
+            	agent.Handle(consumer.IncrementProvider, func(ctx *golem.Context[state], in consumer.IncrementProviderIn) string {{
             		counter := golem.Must(provider.UpsertCounterAgent(provider.CounterAgentID{{Name: in.ProviderName}}))
             		stepped := golem.Must(provider.CreateCounterAgent(provider.CounterAgentID{{Name: in.ProviderName + "-stepped"}},
             			golem.Keyed(), provider.WithCounterAgentConfig(provider.CounterAgentConfig{{Step: golem.Some[uint32](5)}})))
-            		return fmt.Sprintf("ok:%d:%d", golem.Must(counter.Increment()), golem.Must(stepped.Increment()))
+            		return fmt.Sprintf("ok:%d:%d", golem.Must(counter.Increment(ctx)), golem.Must(stepped.Increment(ctx)))
             	}})
             }}
         "#},
@@ -6712,7 +6712,7 @@ async fn setup_list_mode_filter_app(ctx: &mut TestContext, app_name: &str) {
     .unwrap();
 
     // Replace the generated `src/counter_agent.rs` with two agents: one durable
-    // (the `#[agent_definition]` default) and one explicitly ephemeral via
+    // (the `#[agent_definition(serial = true)]` default) and one explicitly ephemeral via
     // `mode = "ephemeral"`. `src/lib.rs` already re-exports `counter_agent::*`.
     let component_source_code_file = ctx.cwd_path_join("src/counter_agent.rs");
     fs::write_str(
@@ -6720,7 +6720,7 @@ async fn setup_list_mode_filter_app(ctx: &mut TestContext, app_name: &str) {
         indoc! { r#"
             use golem_rust::{agent_definition, agent_implementation};
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait DurableListAgent {
                 fn new(id: String) -> Self;
                 fn ping(&self) -> String;
@@ -6741,7 +6741,7 @@ async fn setup_list_mode_filter_app(ctx: &mut TestContext, app_name: &str) {
                 }
             }
 
-            #[agent_definition(mode = "ephemeral")]
+            #[agent_definition(mode = "ephemeral", serial = true)]
             pub trait EphemeralListAgent {
                 fn new(id: String) -> Self;
                 fn ping(&self) -> String;
@@ -7006,7 +7006,7 @@ fn write_update_await_agent(
             const PING_PREFIX: &str = "{ping_prefix}";
             const REJECT_SNAPSHOT: bool = {reject_snapshot};
 
-            #[agent_definition(snapshotting = "enabled")]
+            #[agent_definition(snapshotting = "enabled", serial = true)]
             pub trait UpdateAwaitAgent {{
                 fn new(id: String) -> Self;
                 fn ping(&self) -> String;

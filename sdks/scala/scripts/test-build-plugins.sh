@@ -137,6 +137,44 @@ status=$?
 echo "$log"
 expect_split_rejected Mill "$status" "$log" mill/out/dynamicImportFixture/fullLinkJS.dest "$out/mill-dynamic.js"
 
+# Each plugin writes the template's name table next to the guest runtime, and restores it when only
+# the table is missing, as in an application prepared before the plugins copied it. Restoring the
+# table keeps the modification time of the guest runtime, which the CLI compares to decide whether
+# `preinitializeJs` runs again.
+generated=test-build-plugins/single-module/.generated
+expect_name_table() {
+  local tool=$1 resources=$2
+  cmp -s "$generated/agent_guest.names.json" "$resources/agent_guest.names.json" ||
+    fail "$tool: $generated has no copy of the embedded agent_guest.names.json"
+}
+remove_name_table_only() {
+  touch -t 200001010000 "$out/old-stamp" "$generated/agent_guest.wasm"
+  rm -f "$generated/agent_guest.names.json"
+}
+expect_guest_runtime_kept() {
+  [[ ! "$generated/agent_guest.wasm" -nt "$out/old-stamp" ]] ||
+    fail "$1: restoring the name table rewrote the unchanged agent_guest.wasm"
+}
+
+echo "==> sbt: guest runtime name table"
+rm -rf "$generated"
+sbt_run "singleModuleFixture/golemWriteAgentGuestWasm" || fail "sbt: golemWriteAgentGuestWasm failed"
+expect_name_table "sbt golemWriteAgentGuestWasm" sbt/src/main/resources/golem/wasm
+remove_name_table_only
+sbt_run "singleModuleFixture/golemPrepare" || fail "sbt: golemPrepare failed"
+expect_name_table "sbt golemPrepare" sbt/src/main/resources/golem/wasm
+expect_guest_runtime_kept "sbt golemPrepare"
+
+echo "==> Mill: guest runtime name table"
+rm -rf "$generated"
+mill_run singleModuleFixture.golemPrepare || fail "Mill: golemPrepare failed"
+expect_name_table "Mill golemPrepare" mill/resources/golem/wasm
+remove_name_table_only
+mill_run singleModuleFixture.golemPrepare || fail "Mill: golemPrepare failed without the name table"
+expect_name_table "Mill golemPrepare without the table" mill/resources/golem/wasm
+expect_guest_runtime_kept "Mill golemPrepare"
+rm -rf "$generated"
+
 if ((${#failures[@]})); then
   echo "${#failures[@]} build plugin check(s) failed:" >&2
   printf '  - %s\n' "${failures[@]}" >&2

@@ -274,7 +274,7 @@ async fn invoke_with_key(
 }
 
 // RPC success and the script exit code are separate; decode the shell result from its envelope.
-fn decode_result(response: &Value) -> RunResult {
+fn decode_result<T: serde::de::DeserializeOwned>(response: &Value) -> T {
     let result = &response["result"];
     assert_eq!(result["type"], "Success", "{response:#}");
     let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone()).unwrap();
@@ -442,7 +442,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     assert!(declaration.success_or_dump());
     let declaration = declaration.stdout_json::<Value>().pop().unwrap();
     // A standalone call: the server picks the owner agent and the final invocation key.
-    let call = async |seed: &str, input: &[u8], count: usize| {
+    let call = async |seed: &str, command: &str, input: &[u8], count: usize| {
         let mut args = vec![
             flag::YES,
             "--format",
@@ -452,10 +452,24 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
             "--idempotency-key",
             seed,
         ];
-        args.extend(["bash", "run", "--timeout", "10", "--", &script]);
+        if command == "run" {
+            args.extend(["bash", "run", "--timeout", "10", "--", &script]);
+        } else {
+            args.extend(["bash", "session"]);
+        }
         let output = ctx.cli_with_input(args, input).await;
         assert!(output.success(), "{}", output.stderr_text());
-        assert_eq!(output.stdout(), format!("execution={count}\n").as_bytes());
+        if command == "run" {
+            assert_eq!(output.stdout(), format!("execution={count}\n").as_bytes());
+        } else {
+            assert!(
+                output
+                    .stdout_text()
+                    .contains(&format!("execution={count}\n")),
+                "{}",
+                output.stdout_text()
+            );
+        }
         let lookup = ctx
             .cli([
                 "--format",
@@ -465,7 +479,7 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
                 "--tool",
                 "bash",
                 "--command",
-                "run",
+                command,
                 "--idempotency-key",
                 seed,
             ])
@@ -473,15 +487,17 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
         assert!(lookup.success_or_dump());
         lookup.stdout_json::<Value>().pop().unwrap()["summary"].clone()
     };
-    for (count, seed, input) in [
+    let session_input = format!("{script}\n");
+    for (count, seed, command, input) in [
+        (1, "component-tool-final-lookup-not-a-uuid", "run", &[][..]),
         (
-            1,
-            "component-tool-final-lookup-not-a-uuid",
-            b"asymmetric-input\n".as_slice(),
+            2,
+            "component-tool-live-final-lookup-not-a-uuid",
+            "session",
+            session_input.as_bytes(),
         ),
-        (2, "component-tool-second-final-lookup-not-a-uuid", &[]),
     ] {
-        let session = call(seed, input, count).await;
+        let session = call(seed, command, input, count).await;
         let invocation_id = session["invocationId"]
             .as_str()
             .expect("the receipt has its invocation ID");
@@ -490,7 +506,8 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
         assert_eq!(invocation_id, format!("tool:bash.{key}"));
         assert_ne!(key, seed);
         let completed = await_completion_response_on(&ctx, "", invocation_id).await;
-        let result = decode_result(&completed["result"]);
+        let result: Value = decode_result(&completed["result"]);
+        assert_eq!(result["exit_code"], 0, "{result:#}");
         for _ in 0..2 {
             let found = lookup_on(&ctx, "", invocation_id).await;
             let owner: golem_common::model::AgentId =
@@ -500,11 +517,12 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
                 declaration["tool"]["typeId"]
             );
             assert_eq!(found["summary"]["invocationId"], invocation_id);
-            let recorded = decode_result(&found["result"]);
             assert_eq!(
-                (recorded.exit_code, recorded.cwd.as_str()),
-                (0, result.cwd.as_str())
+                found["summary"]["operation"],
+                format!("tool:bash/{command}")
             );
+            let recorded: Value = decode_result(&found["result"]);
+            assert_eq!(recorded, result);
             assert_eq!(calls.load(Ordering::SeqCst), count);
         }
     }
@@ -518,7 +536,7 @@ async fn await_completion(ctx: &TestContext, triggered: &Triggered) -> BashResul
 
 // The triggered call's recorded result, with the output its script wrote to its files.
 async fn await_completion_on(ctx: &TestContext, owner: &str, triggered: &Triggered) -> BashResult {
-    let result =
+    let result: RunResult =
         decode_result(&await_completion_response_on(ctx, owner, &triggered.id).await["result"]);
     let output = invoke(
         ctx,

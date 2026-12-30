@@ -303,7 +303,7 @@ test("sync deadlines reach the host and preserve bounded output and the selected
         result: { tag: "err", val: { tag: "cancelled" } },
         timedOut: true,
         stdout: { bytes: [0, 255], failure: { tag: "cancelled" } },
-        stderr: { bytes: [128], failure: { tag: "cancelled" } },
+        stderr: { bytes: [128], failure: { tag: "failed" } },
       };
     },
   });
@@ -673,7 +673,7 @@ function asyncFixture({ completeOnEof = false, blockedWrite = false } = {}) {
       complete({
         result: { tag: "err", val: { tag: "cancelled" } },
         stdout: { bytes: [], failure: { tag: "cancelled" } },
-        stderr: { bytes: [], failure: { tag: "cancelled" } },
+        stderr: { bytes: [], failure: { tag: "failed" } },
       });
     },
   };

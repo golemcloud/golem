@@ -313,6 +313,44 @@ pub enum WalletDerivationParent {
     NotPermitted,
 }
 
+/// A digest of the permissions that a request runs with. Results of read-only calls are shared
+/// only between requests with the same authority.
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, desert_rust::BinaryCodec)]
+#[desert(transparent)]
+pub struct RequestAuthority([u8; 32]);
+
+#[cfg(feature = "full")]
+impl RequestAuthority {
+    /// The authority of the platform itself, which no set of grants describes.
+    pub fn system() -> Self {
+        Self(*blake3::hash(b"golem:request-authority:system").as_bytes())
+    }
+}
+
+#[cfg(feature = "full")]
+impl EffectiveSurface {
+    /// Covers the grants, in any order of the cards that hold them, and not the IDs of these
+    /// cards. The card that an invocation derives for itself has a new ID each time, so its ID
+    /// would make every request unique.
+    pub fn request_authority(&self) -> RequestAuthority {
+        let encode = |surfaces: &[GrantSurface]| {
+            let mut encoded = surfaces
+                .iter()
+                .map(|surface| {
+                    desert_rust::serialize_to_byte_vec(surface)
+                        .expect("grant serialization is infallible")
+                })
+                .collect::<Vec<_>>();
+            encoded.sort_unstable();
+            encoded
+        };
+        let bytes = desert_rust::serialize_to_byte_vec(&(encode(&self.lower), encode(&self.upper)))
+            .expect("grant serialization is infallible");
+        RequestAuthority(*blake3::hash(&bytes).as_bytes())
+    }
+}
+
 impl EffectiveSurface {
     pub fn from_cards(cards: &[Card], holder: &RecipientPattern) -> Result<Self, CardAlgebraError> {
         let mut lower = Vec::new();

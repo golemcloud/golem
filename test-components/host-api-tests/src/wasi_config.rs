@@ -10,7 +10,7 @@ pub struct WasiConfigAgentConfig {
     pub k4: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait WasiConfig {
     fn new(name: String, #[agent_config] _config: Config<WasiConfigAgentConfig>) -> Self;
     fn get(&self, key: String) -> Option<String>;

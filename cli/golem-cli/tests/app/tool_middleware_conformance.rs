@@ -539,7 +539,7 @@ async fn structural_projection_strict_rejection_and_nominal_runtime_validation()
         ctx.cwd_path_join("caller/src/lib.rs"),
         r#"use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ToolInvocationOwner {
     fn new() -> Self;
 }
