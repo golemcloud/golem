@@ -7,7 +7,7 @@ use crate::model::text_format::{TextOutput, logln};
 use golem_client::model::NativeToolInvocationResponse;
 use golem_common::model::InvocationId;
 use golem_common::model::invocation_session_public::{
-    PublicInvocationResult, PublicNativeToolTarget,
+    PublicInvocationResult, PublicNativeToolTarget, PublicTypedValue,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -54,24 +54,34 @@ pub(crate) fn session_result_text(result: &PublicInvocationResult) -> anyhow::Re
     match result {
         PublicInvocationResult::ToolSuccess {
             result: Some(value),
+        } => typed_value_text(value),
+        PublicInvocationResult::ToolFailure {
+            code,
+            message,
+            custom_error,
         } => {
-            let value = golem_common::schema::TypedSchemaValue::try_from(value.clone())
-                .map_err(anyhow::Error::msg)?;
-            let json = golem_schema::render::json_value::to_json_value_redacted(
-                value.graph(),
-                value.root_type(),
-                value.value(),
-            )
-            .map_err(|error| anyhow::anyhow!("invalid tool result: {error:?}"))?;
-            Ok(serde_json::to_string_pretty(&json)?)
+            let mut text = format!("{code}: {}", message.as_deref().unwrap_or("tool failed"));
+            if let Some(value) = custom_error {
+                text.push('\n');
+                text.push_str(&typed_value_text(value)?);
+            }
+            Ok(text)
         }
-        PublicInvocationResult::ToolFailure { code, message, .. } => Ok(format!(
-            "{code}: {}",
-            message.as_deref().unwrap_or("tool failed")
-        )),
         PublicInvocationResult::ToolSuccess { result: None } => Ok(String::new()),
         _ => anyhow::bail!("tool invocation returned a non-tool result"),
     }
+}
+
+fn typed_value_text(value: &PublicTypedValue) -> anyhow::Result<String> {
+    let value = golem_common::schema::TypedSchemaValue::try_from(value.clone())
+        .map_err(anyhow::Error::msg)?;
+    let json = golem_schema::render::json_value::to_json_value_redacted(
+        value.graph(),
+        value.root_type(),
+        value.value(),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid tool result: {error:?}"))?;
+    Ok(serde_json::to_string_pretty(&json)?)
 }
 
 /// The help of a tool or of one of its subcommands, which `tool invoke` returns

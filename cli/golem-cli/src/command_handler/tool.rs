@@ -1259,11 +1259,28 @@ mod tests {
     #[test]
     fn observed_structured_tool_failure_uses_failure_exit_status() {
         let public_success = PublicInvocationResult::ToolSuccess { result: None };
+        let payload = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+                name: "field".into(),
+                body: SchemaType::string(),
+                metadata: Default::default(),
+            }])),
+            SchemaValue::Record {
+                fields: vec![SchemaValue::String("postal_code".into())],
+            },
+        );
         let public_failure = PublicInvocationResult::ToolFailure {
             code: "custom-error".to_string(),
-            message: Some("broken".to_string()),
-            custom_error: None,
+            message: Some("MissingField".to_string()),
+            custom_error: Some(public_typed_value(Some(payload.try_into().unwrap())).unwrap()),
         };
+        let text = crate::model::tool_invoke::session_result_text(&public_failure).unwrap();
+        let (message, payload) = text.split_once('\n').expect("typed error payload");
+        assert_eq!(message, "custom-error: MissingField");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            serde_json::json!({"field": "postal_code"})
+        );
         assert_eq!(public_tool_exit_code(&public_success, false).unwrap(), 0);
         assert_eq!(public_tool_exit_code(&public_failure, false).unwrap(), 1);
         let cancelled = PublicInvocationResult::ToolFailure {
