@@ -719,11 +719,21 @@ arbitrary pending async import; deadlines bound that interval.
 Pass a borrowed raw secret capability (for example an `s.secret(s.string())` method argument) as
 `auth`. It goes directly to the host; do not call `Secret.get()` or reveal a bearer token in the SDK.
 The configuration `Secret<T>` wrapper is not a raw capability and cannot be passed as `auth`.
-The host enforces reveal/network permissions and pins the secret revision. HTTPS is required except
-for localhost/literal loopback development URLs; URL credentials and redirects are rejected.
+The host requires Hold, network permission and a matching destination on the selected secret
+revision. Reveal and revealable-key scope do not authorize authentication. Tool/entity authentication
+is not supported yet and fails closed before a secret lookup or HTTP request. HTTPS is required
+except for localhost/literal loopback development URLs; URL credentials and redirects are rejected.
+
+Opening records its own authentication selection and stable secret identity without HTTP, plaintext
+or a retained borrowed handle. Each new read or append independently selects Current through the
+executor's existing cache policy. Rotation and deletion become visible after cache invalidation or
+refresh, not necessarily when the registry acknowledges the change. An incomplete operation keeps
+its recorded revision and exact inputs; a physical resend uses Fixed + Live and rechecks Hold,
+network permission and destinations. One attempt's timeout covers Current selection, send admission
+and HTTP together. Incomplete repair starts a new budget without changing the recorded inputs.
 
 Durability uses ordinary Golem host-call replay, without a custom wrapper. Completed replay
-performs no external HTTP. Interrupted writes retain the platform's fail-closed recovery behavior. Reader/writer
+performs no authorization, secret lookup or external HTTP. Interrupted writes retain the platform's fail-closed recovery behavior. Reader/writer
 buffers reconstruct from the oplog and deterministic execution; no snapshot export is provided,
 and existing restrictions on snapshots of active native streams remain.
 

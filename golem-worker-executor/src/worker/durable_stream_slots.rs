@@ -152,11 +152,23 @@ pub struct ReadStreamSlotResult {
 pub struct ExportStreamControlRequest {
     pub session: String,
     pub route_scope: String,
-    pub slot: Option<String>,
+    /// The slot to tombstone. Without one, the control cancels the session.
+    pub slot: Option<ExportSlotDelete>,
     pub expected_method: String,
     /// The caller of the route request, recorded as the requester of a cancel that withdraws
     /// the session's queued invocation.
     pub requester: Caller,
+}
+
+/// The delete of one export slot, with what the caller's access decision named.
+pub struct ExportSlotDelete {
+    pub name: String,
+    /// The invocation that the decision named. The delete changes nothing when the session names
+    /// another invocation.
+    pub decided_invocation: InvocationId,
+    /// Whether the decision took the slot for an input. The delete changes nothing when the
+    /// invocation's pinned schema gives the slot the other direction.
+    pub decided_writable: bool,
 }
 
 /// Stable outcome of an export stream control operation.
@@ -771,7 +783,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     /// Admits the creation of a public session. Its invocation ID is derived from the route
     /// scope, the session ID and the method, so a repeated creating request reaches the same
-    /// invocation. An expired session stays expired: no request creates it again.
+    /// invocation. An expired session keeps its invocation ID, so its session ID never starts
+    /// another invocation.
     pub async fn begin_stream_session_creation(
         self: &Arc<Self>,
         public_session_id: String,
@@ -792,7 +805,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let (expiry_policy, expiry_deadline_millis) = match status {
             Some(status) if status.expired => {
                 return Err(WorkerExecutorError::invalid_request(
-                    "NotFound: the public stream session has expired",
+                    "IdempotencyKeyExpired: the public stream session has expired",
                 ));
             }
             Some(status) => {
@@ -909,6 +922,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Commits the original invocation and route claim without selecting an execution schema.
+    ///
+    /// The result is `replayed` when another request created the session. A caller repeats a
+    /// request whose answer it lost with the same `attempt_id`, and that repeat gets the answer of
+    /// the creation.
     pub async fn create_stream_session(
         self: &Arc<Self>,
         invocation: AgentInvocation,
@@ -930,9 +947,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let expiry_policy = admission.expiry_policy;
         let expiry_deadline_millis = admission.expiry_deadline_millis;
         let (committed, _) = tokio::sync::oneshot::channel();
-        let (_, replayed) = self
+        let (attached, retained) = self
             .accept_queued_method(invocation, acceptance, attempt_id, committed, None)
             .await?;
+        let replayed = retained && attached.attempt_id != attempt_id;
         let component_revision = self
             .prepared_stream_session(&invocation_key)
             .await?
@@ -1730,6 +1748,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<ExportStreamControlResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
+        if request.slot.as_ref().is_some_and(|slot| {
+            slot.decided_invocation
+                != self.public_stream_session_key(
+                    &request.route_scope,
+                    &request.session,
+                    &request.expected_method,
+                )
+        }) {
+            return Ok(ExportStreamControlResult::NotFound);
+        }
         self.expire_public_stream_session_if_due(
             &request.route_scope,
             &request.session,
@@ -1740,7 +1768,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             || request
                 .slot
                 .as_ref()
-                .is_some_and(|slot| slot.is_empty() || slot.starts_with("__ds"))
+                .is_some_and(|slot| slot.name.is_empty() || slot.name.starts_with("__ds"))
         {
             return Err(WorkerExecutorError::invalid_request(
                 "invalid export stream control target",
@@ -1822,7 +1850,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .with_rpc(self.rpc())
         .with_consumer_journal(self.durable_stream_consumer_journal())
         .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
-        if let Some(name) = request.slot {
+        if let Some(delete) = request.slot {
             let worker = self.clone();
             let session_key = streams.session_key.clone();
             producer
@@ -1844,7 +1872,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     let Some(slot) = worker
                         .resolve_stream_slot_by_key(
                             &session_key.idempotency_key,
-                            &name,
+                            &delete.name,
                             Some(&request.expected_method),
                         )
                         .await
@@ -1852,6 +1880,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     else {
                         return Ok::<_, SessionError>(ExportStreamControlResult::NotFound);
                     };
+                    if delete.decided_writable != slot.writable {
+                        return Ok(ExportStreamControlResult::NotFound);
+                    }
                     let stream = match slot.source {
                         SlotSource::Tombstoned(_) => return Ok(ExportStreamControlResult::Gone),
                         SlotSource::Stream(handle) => Some((

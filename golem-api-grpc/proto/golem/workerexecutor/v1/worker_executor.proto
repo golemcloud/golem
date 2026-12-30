@@ -970,6 +970,14 @@ message ExportStreamControl {
   // The caller of the route request. A delete that withdraws the session's queued
   // invocation records it as the requester of the cancel.
   golem.component.Caller caller = 5;
+  // The invocation that the caller's access decision named. When the session names another
+  // invocation, the control changes nothing and answers NOT_FOUND. Required with a slot, and
+  // refused without one.
+  golem.common.UUID invocation_key = 6;
+  // Whether the caller's access decision took the slot for an input. When the invocation's pinned
+  // schema gives the slot the other direction, the control changes nothing and answers NOT_FOUND.
+  // Required with a slot, and refused without one.
+  optional bool slot_writable = 7;
 }
 
 enum ExportStreamControlResult {
@@ -1022,6 +1030,8 @@ message CreateStreamSessionRequest {
 
 message CreateStreamSessionSuccess {
   string session = 1;
+  // Another request created the session. A repeat of the creating request, which has the same
+  // invocation attempt ID, is not a replay.
   bool replayed = 2;
   optional uint64 component_revision = 3;
   golem.common.UUID invocation_key = 4;

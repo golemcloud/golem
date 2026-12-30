@@ -19,6 +19,7 @@ const OUTCOME: &str = "GolemDSInvocationOutcome";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
 const CONFLICT: &str = "GolemDSIdempotencyKeyConflict";
+const EXPIRED: &str = "GolemDSIdempotencyKeyExpired";
 
 pub(super) fn emit(
     route: &RichCompiledRoute,
@@ -173,6 +174,10 @@ pub(super) fn emit(
         false,
     );
     add_idempotency_key_conflict(&mut ensure_responses);
+    ensure_responses["409"] = json!({
+        "description": "The session expired; its session ID is never used again",
+        "content": {"application/problem+json": {"schema": reference(EXPIRED)}},
+    });
     add_invocation_response_headers(&mut ensure_responses);
     operation(
         &session_path,
@@ -303,6 +308,13 @@ pub(super) fn emit(
             ],
             false,
         );
+        if url_bound {
+            r["409"] = json!({
+                "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
+                "content": {"application/problem+json": {"schema": reference(EXPIRED)}},
+            });
+            add_idempotency_key_conflict(&mut r);
+        }
         for code in ["201", "200"] {
             r[code]["headers"] = metadata_headers(false, true);
         }
@@ -349,7 +361,7 @@ pub(super) fn emit(
             &[
                 (
                     "200",
-                    "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+                    "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
                 ),
                 ("204", "Long-poll reached EOF or timed out without items"),
                 ("304", "Closed stream matches If-None-Match"),
@@ -489,7 +501,21 @@ pub(super) fn emit(
                 }
                 let mut responses = r.clone();
                 if path != &fork_path && url_bound {
+                    responses["400"]["description"] = json!(
+                        "Invalid body or producer headers, or an expiry header on an existing session. Error responses may be bodyless."
+                    );
+                    responses["409"]["description"] = json!(
+                        "Closed stream, content type mismatch, producer sequence gap, or a lazy creation that names an expired session. Only an expired session has a body."
+                    );
+                    responses["409"]["content"] =
+                        json!({"application/problem+json": {"schema": reference(EXPIRED)}});
+                    add_idempotency_key_conflict(&mut responses);
                     add_invocation_response_headers(&mut responses);
+                } else {
+                    // Only a request that creates the session sets its expiry policy.
+                    parameters.retain(|p| {
+                        !matches!(p["name"].as_str(), Some("Stream-TTL" | "Stream-Expires-At"))
+                    });
                 }
                 operation(
                     path,
@@ -686,6 +712,13 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
             json!({"type":"object","required":["error"],"properties":{
                 "type":{"type":"string"},"status":{"type":"integer"},
                 "error":{"type":"string","const":"idempotency-key-conflict"}
+            }}),
+        ),
+        (
+            EXPIRED,
+            json!({"type":"object","required":["error"],"properties":{
+                "type":{"type":"string"},"status":{"type":"integer"},
+                "error":{"type":"string","const":"idempotency-key-expired"}
             }}),
         ),
         (
