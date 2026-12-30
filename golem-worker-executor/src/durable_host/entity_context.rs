@@ -188,14 +188,25 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// The ancestry that an outgoing call of the invocation this host call is attributed to
     /// carries to its target. A tool body's call carries what its owner invocation's calls
-    /// carry: the owner invocation's ancestry with the owner and that invocation added.
+    /// carry: the owner invocation's ancestry with the owner and that invocation added. The call
+    /// drops the agent's listed invocations that the published status shows ended and whose work
+    /// can no longer run in this Store: a settled invocation with live late work still occupies
+    /// the agent. While that status is detached from the oplog, it drops nothing.
     pub(crate) fn outgoing_ancestors(&self) -> InvocationAncestors {
         match &self.entity_invocation_scope {
             Some(scope) => scope.outgoing_ancestors().clone(),
-            None => self
-                .state
-                .invocation_state()
-                .outgoing_ancestors(*self.agent_id()),
+            None => {
+                let status = self.public_state.worker().attached_published_status();
+                let invocations = &self.state.invocations;
+                self.state
+                    .invocation_state()
+                    .outgoing_ancestors(*self.agent_id(), |invocation| {
+                        status
+                            .as_ref()
+                            .is_some_and(|status| status.has_ended(invocation))
+                            && !invocations.may_run(*invocation)
+                    })
+            }
         }
     }
 

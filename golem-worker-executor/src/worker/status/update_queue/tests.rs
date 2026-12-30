@@ -369,7 +369,8 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 caller_waits: true,
                 creation_record: None,
             },
-        ],
+        ]
+        .into(),
         ..AgentStatusRecord::default()
     };
 
