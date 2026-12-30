@@ -371,9 +371,13 @@ pub(super) async fn run_session(
             recovery.progressed();
         }
         // A resumed attachment may have persisted frames whose acknowledgements were lost.
-        if let Err(error) = inputs.attach(&current) {
-            send_error(&events, error).await;
-            return;
+        match inputs.attach(&current) {
+            Ok(true) => recovery.progressed(),
+            Ok(false) => {}
+            Err(error) => {
+                send_error(&events, error).await;
+                return;
+            }
         }
         let epoch = current.epoch;
         accepted = Some(current);

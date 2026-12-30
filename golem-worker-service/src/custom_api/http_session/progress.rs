@@ -162,8 +162,9 @@ pub struct InputStreams(BTreeMap<u64, InputProgress>);
 
 impl InputStreams {
     /// Takes the input mappings of an acceptance. The first one names the input streams; a later
-    /// one must name the same streams and says how much of each the executor has persisted.
-    pub fn attach(&mut self, accepted: &InvocationAccepted) -> Result<(), HttpSessionError> {
+    /// one must name the same streams and says how much of each the executor has persisted. Returns
+    /// whether that is more than the session knew.
+    pub fn attach(&mut self, accepted: &InvocationAccepted) -> Result<bool, HttpSessionError> {
         let mappings = || {
             accepted
                 .stream_mappings
@@ -183,6 +184,7 @@ impl InputStreams {
                 })
                 .collect();
         }
+        let mut progressed = false;
         for (stream_id, input) in &mut self.0 {
             let mapping = mappings()
                 .find(|mapping| mapping.transport_stream_id == *stream_id)
@@ -195,9 +197,9 @@ impl InputStreams {
                 ));
             }
             input.mapping = mapping.clone();
-            input.apply_high_water();
+            progressed |= input.apply_high_water();
         }
-        Ok(())
+        Ok(progressed)
     }
 
     pub fn stream_mut(&mut self, stream_id: u64) -> Result<&mut InputProgress, HttpSessionError> {
@@ -331,7 +333,11 @@ impl InputProgress {
         self.retained_bytes = 0;
     }
 
-    fn apply_high_water(&mut self) {
+    /// Applies what the executor has persisted, and returns whether it released a frame or ended the
+    /// input.
+    fn apply_high_water(&mut self) -> bool {
+        let retained = self.retained.len();
+        let ended = self.terminal;
         let high_water = self
             .mapping
             .high_water
@@ -347,6 +353,7 @@ impl InputProgress {
             }
             self.acknowledge(highest_contiguous_sequence);
         }
+        self.retained.len() < retained || (self.terminal && !ended)
     }
 }
 

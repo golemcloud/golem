@@ -408,3 +408,74 @@ async fn an_idle_connection_that_stayed_attached_survives_a_later_loss() {
     let replaced = lose_every_attachment(window, window, 4, |_| vec![]).await;
     assert_eq!(replaced, 4);
 }
+
+/// Loses each attachment of a connection before it acknowledges the input that it persisted, which
+/// only the next acceptance reports. The client sends an item to each attachment, or only to the
+/// first one. Returns the number of replacements before the session gave up, at most `max`.
+async fn lose_every_acknowledgement(window: Duration, max: usize, keeps_sending: bool) -> usize {
+    let mut h = harness(max + 1);
+    let mut session = connect_with(
+        &h,
+        start(),
+        HttpSessionLimits {
+            retry_delay: Duration::from_millis(5),
+            retry_deadline: window,
+            ..limits()
+        },
+    );
+    let Call::Start(_, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    let mut persisted = None;
+    for replaced in 0..=max {
+        let responses = h.response_txs.remove(0);
+        if replaced > 0 {
+            let resume = tokio::select! {
+                biased;
+                event = session.events.recv() => {
+                    assert!(matches!(
+                        event,
+                        Some(HttpSessionEvent::Error(HttpSessionError::ResumeExhausted))
+                    ));
+                    return replaced - 1;
+                }
+                call = call(&mut h.calls) => {
+                    let Call::Resume(resume, resumed_tail) = call else {
+                        panic!()
+                    };
+                    tail = resumed_tail;
+                    resume
+                }
+            };
+            // A session that gave up meanwhile receives no response.
+            let _ = responses
+                .send(Ok(resumed_accepted(&resume, persisted)))
+                .await;
+        }
+        if replaced == 0 || keeps_sending {
+            session
+                .input
+                .send_item(INPUT_STREAM_ID, item(7))
+                .await
+                .unwrap();
+            let (_, sequence, _) = sent_item(&mut tail).await;
+            assert!(persisted.is_none_or(|persisted| persisted < sequence));
+            persisted = Some(sequence);
+        }
+        tokio::time::sleep(window / 5).await;
+    }
+    max
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn input_that_only_an_acceptance_reports_is_progress_once() {
+    let window = Duration::from_millis(200);
+    let replaced = lose_every_acknowledgement(window, 12, true).await;
+    assert_eq!(replaced, 12);
+
+    let replaced = lose_every_acknowledgement(window, 100, false).await;
+    assert!(0 < replaced && replaced < 100, "{replaced} replacements");
+}
