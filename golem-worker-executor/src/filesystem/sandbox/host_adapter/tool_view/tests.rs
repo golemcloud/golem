@@ -633,6 +633,40 @@ fn an_alias_of_a_hidden_file_is_not_a_hard_link_of_it() {
     }
 }
 
+#[test]
+fn a_listing_hides_one_entry_unless_it_does_not_tell_which() {
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::write(storage.path().join("shell"), "agent").unwrap();
+    for link in ["linked", "second"] {
+        std::fs::hard_link(storage.path().join("shell"), storage.path().join(link)).unwrap();
+    }
+    std::fs::write(storage.path().join("other"), "agent").unwrap();
+    let directory =
+        cap_std::fs::Dir::open_ambient_dir(storage.path(), cap_std::ambient_authority()).unwrap();
+    // A listing without `shell` stands for a filesystem that finds an entry by an unlisted name.
+    for (listed, shown, hidden) in [
+        (
+            ["shell", "linked", "other"].as_slice(),
+            "shell",
+            ["shell"].as_slice(),
+        ),
+        (&["linked", "other"], "shell", &["linked"]),
+        (
+            &["linked", "second", "other"],
+            "shell",
+            &["linked", "second"],
+        ),
+        (&["shell", "linked", "other"], "missing", &[]),
+    ] {
+        let names: Vec<_> = listed.iter().map(OsString::from).collect();
+        assert_eq!(
+            hidden_names(&directory, &names, OsStr::new(shown)).unwrap(),
+            hidden,
+            "{shown} in {listed:?}"
+        );
+    }
+}
+
 /// The name of a tool can be longer than a filesystem permits for a file.
 #[test]
 #[test_r::timeout("30s")]

@@ -482,7 +482,8 @@ impl ToolView {
                     let finds_entry =
                         entry_identity(directory, name)?.is_some_and(|(found, _)| found == entry);
                     return Ok(finds_entry
-                        && (is_directory || !are_hard_links(directory, &entry, name, shown)?));
+                        && (is_directory
+                            || !self.are_hard_links(directory, &entry, name, shown)?));
                 }
                 None if !folds_equal || entry_identity(directory, name)?.is_some() => {
                     return Ok(false);
@@ -496,13 +497,42 @@ impl ToolView {
         // Neither entry is there, so the directory itself has to tell. A directory that the agent
         // does not have would get the mode of the root.
         let root = self.agent_root()?;
-        let directory = operations::reopened(directory.unwrap_or(&root))?;
+        Ok(!self.compares_names_exactly(directory.unwrap_or(&root))?)
+    }
+
+    fn compares_names_exactly(&self, directory: &cap_std::fs::Dir) -> Result<bool> {
+        let directory = operations::reopened(directory)?;
         Ok(native_name_comparison_mode(
             &directory,
             &directory_identity(&directory)?,
             self.name_mode_source,
             &self.name_mode_probe,
-        )? != NativeNameComparisonMode::Exact)
+        )? == NativeNameComparisonMode::Exact)
+    }
+
+    /// Whether `left` and `right`, which differ and both find `file` in `directory`, are two
+    /// entries of it.
+    fn are_hard_links(
+        &self,
+        directory: &cap_std::fs::Dir,
+        file: &NativeFileIdentity,
+        left: &OsStr,
+        right: &OsStr,
+    ) -> Result<bool> {
+        // Only a validated XFS volume proves that an entry has no other names. Elsewhere, the
+        // listing has to tell.
+        #[cfg(target_os = "linux")]
+        if matches!(self.name_mode_source, NativeNameModeSource::ValidatedXfs(_))
+            && self.compares_names_exactly(directory)?
+        {
+            return Ok(true);
+        }
+        let mut names = Vec::new();
+        for entry in directory.entries()? {
+            names.push(entry?.file_name());
+        }
+        let links = names_of(directory, &names, file)?;
+        Ok(find_two_entries(&links, left, right))
     }
 }
 
@@ -520,21 +550,55 @@ fn folds_equal(left: &OsStr, right: &OsStr) -> bool {
     folded(left) == folded(right)
 }
 
-/// Whether `left` and `right`, which both find `file` in `directory`, are two entries of it.
-fn are_hard_links(
+/// The names of `listed`, the names in a listing of `directory`, that find `object`.
+fn names_of(
     directory: &cap_std::fs::Dir,
-    file: &NativeFileIdentity,
+    listed: &[OsString],
+    object: &NativeFileIdentity,
+) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for name in listed {
+        if entry_identity(directory, name)?.is_some_and(|(found, _)| found == *object) {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// The names of `listed`, the names in a listing of `directory`, that a directory of the view with
+/// the name `shown` hides. When the listing does not tell which entry `shown` finds, these are all
+/// names of the object.
+fn hidden_names(
+    directory: &cap_std::fs::Dir,
+    listed: &[OsString],
+    shown: &OsStr,
+) -> Result<Vec<OsString>> {
+    if listed.iter().any(|name| name == shown) {
+        return Ok(vec![shown.to_os_string()]);
+    }
+    let Some((object, _)) = entry_identity(directory, shown)? else {
+        return Ok(Vec::new());
+    };
+    let names = names_of(directory, listed, &object)?;
+    Ok(match entry_found_by(&names, shown) {
+        Some(name) => vec![name.clone()],
+        None => names,
+    })
+}
+
+/// Whether both names find one object in `directory`.
+fn find_one_object(
+    directory: Option<&cap_std::fs::Dir>,
     left: &OsStr,
     right: &OsStr,
 ) -> Result<bool> {
-    let mut links = Vec::new();
-    for entry in directory.entries()? {
-        let name = entry?.file_name();
-        if entry_identity(directory, &name)?.is_some_and(|(found, _)| found == *file) {
-            links.push(name);
-        }
-    }
-    Ok(find_two_entries(&links, left, right))
+    let Some(directory) = directory else {
+        return Ok(false);
+    };
+    let Some((object, _)) = entry_identity(directory, right)? else {
+        return Ok(false);
+    };
+    Ok(entry_identity(directory, left)?.is_some_and(|(found, _)| found == object))
 }
 
 /// Whether `left` and `right` find two of `links`, the entries of one file in a listing. A listing
@@ -652,11 +716,12 @@ impl ViewDirectory {
     fn child(&self, name: &OsStr) -> Result<Child> {
         let view = &self.view;
         let directory = self.directory.as_deref();
-        // The entry tells first, because finding out what an unknown directory holds costs more.
+        // The cheapest check is first. The last one can list the directory, so it runs only for a
+        // directory that holds a private directory.
         if self.private().is_none()
             && (matches!(self.place, Place::Parent(_))
                 || folds_equal(name, &view.tool)
-                || view.is_same_entry(directory, name, &view.tool)?)
+                || find_one_object(directory, name, &view.tool)?)
             && let Some(private) = self.holds()?
             && view.is_same_entry(directory, name, &view.tool)?
         {
@@ -696,14 +761,14 @@ impl ViewDirectory {
         }
         let mut entries = Vec::new();
         if let Some(directory) = &self.directory {
-            for entry in directory.entries()? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let mut hidden = false;
-                for shown in &shown {
-                    hidden |= self.view.is_same_entry(Some(directory), &name, shown)?;
-                }
-                if !hidden {
+            let listed = directory.entries()?.collect::<Result<Vec<_>>>()?;
+            let names: Vec<_> = listed.iter().map(|entry| entry.file_name()).collect();
+            let mut hidden = Vec::new();
+            for shown in &shown {
+                hidden.extend(hidden_names(directory, &names, shown)?);
+            }
+            for (entry, name) in listed.iter().zip(names) {
+                if !hidden.contains(&name) {
                     entries.push((name, Some(entry.file_type()?)));
                 }
             }
