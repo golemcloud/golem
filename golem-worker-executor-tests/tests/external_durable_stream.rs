@@ -1356,6 +1356,7 @@ async fn standalone_stream_tool_fails_closed_before_secret_lookup(
         name,
     } = stream_tool_fixture(last_unique_id, deps, fixture).await?;
     let lookups_before = secrets.agent_secret_revision_calls();
+    let cache_reads_before = secrets.agent_secret_cache_calls();
     let call = executor
         .standalone_tool(
             &component,
@@ -1368,6 +1369,7 @@ async fn standalone_stream_tool_fails_closed_before_secret_lookup(
         .await?;
     assert_tool_auth_refused(call.attach(&executor).await?.result().await?)?;
     assert_eq!(secrets.agent_secret_revision_calls(), lookups_before);
+    assert_eq!(secrets.agent_secret_cache_calls(), cache_reads_before);
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
     assert!(server.peer.attempts.lock().unwrap().is_empty());
     Ok(())
@@ -1399,6 +1401,7 @@ async fn hosted_stream_tool_fails_closed_before_secret_lookup(
         .await?;
     let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
     let lookups_before = secrets.agent_secret_revision_calls();
+    let cache_reads_before = secrets.agent_secret_cache_calls();
     let call = executor
         .standalone_tool(
             &component,
@@ -1417,6 +1420,7 @@ async fn hosted_stream_tool_fails_closed_before_secret_lookup(
     request.external_tool.as_mut().unwrap().fresh_owner = false;
     assert_tool_auth_refused(executor.invoke_agent_session(request).await?)?;
     assert_eq!(secrets.agent_secret_revision_calls(), lookups_before);
+    assert_eq!(secrets.agent_secret_cache_calls(), cache_reads_before);
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
     assert!(server.peer.attempts.lock().unwrap().is_empty());
     Ok(())
