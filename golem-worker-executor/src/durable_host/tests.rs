@@ -464,22 +464,22 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
     }
 }
 
-/// A resume continues an interrupted invocation of a durable agent, so the interrupt is not its
-/// final outcome, also when the executor gives up on the Store. An ephemeral agent is never resumed,
-/// so there it is. An exit and an error that gives up are the final outcome of both.
+/// A durable agent can resume after an interrupt, so no invocation has a final outcome then, also
+/// when the executor gives up on the Store. An ephemeral agent is never resumed, so there an
+/// interrupt ends the invocations. An exit and an error that gives up fail the agent, which ends
+/// every invocation they stop. A rejection ends only its own invocation.
 #[test]
-fn an_interrupt_that_gives_up_is_the_final_outcome_only_without_a_resume() {
-    use super::invocation::give_up_call_end;
-    use crate::workerctx::GuestCallEnd;
+fn a_give_up_ends_the_invocations_that_cannot_continue() {
+    use super::invocation::{GivenUp, given_up};
 
     let interrupt = TrapType::Interrupt(InterruptKind::Interrupt(Timestamp::now_utc()));
     assert_eq!(
-        give_up_call_end(AgentMode::Durable, &interrupt),
-        GuestCallEnd::Undecided
+        given_up(AgentMode::Durable, &interrupt, false),
+        GivenUp::Nothing
     );
     assert_eq!(
-        give_up_call_end(AgentMode::Ephemeral, &interrupt),
-        GuestCallEnd::FinalOutcome
+        given_up(AgentMode::Ephemeral, &interrupt, false),
+        GivenUp::Stopped
     );
 
     let error = TrapType::Error {
@@ -490,8 +490,9 @@ fn an_interrupt_that_gives_up_is_the_final_outcome_only_without_a_resume() {
     };
     for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
         for trap in [&TrapType::Exit, &error] {
-            assert_eq!(give_up_call_end(mode, trap), GuestCallEnd::FinalOutcome);
+            assert_eq!(given_up(mode, trap, false), GivenUp::Stopped);
         }
+        assert_eq!(given_up(mode, &error, true), GivenUp::Rejected);
     }
 }
 

@@ -438,8 +438,8 @@ async fn a_refused_invocation_leaves_no_entry_and_no_payload(
 }
 
 /// The start of the streaming invocation `id` of `create_promise`, whose input has
-/// `input_streams` streams. The method has no such input, but the durable acceptance does not
-/// compare the streams with the method.
+/// `input_streams` streams with the same coordinate. The method has no such input, but the durable
+/// acceptance does not compare the streams with the method.
 fn streaming_invocation(
     agent: &OwnedAgentId,
     fingerprint: AgentFingerprint,
@@ -593,6 +593,45 @@ async fn a_malformed_streaming_invocation_does_not_reach_its_owner(
         .executor
         .accept_durable_streaming_invocation(&fixture.agent, valid)
         .await?;
+    fixture.assert_accepted_once(id).await;
+    Ok(())
+}
+
+/// Two streams of one request with the same coordinate cannot both be registered, so the request
+/// was never accepted and its owner does not learn of it. A valid retry is accepted once.
+#[test]
+#[timeout("2m")]
+async fn a_streaming_invocation_with_a_repeated_coordinate_does_not_reach_its_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = ExternalPayloadAgent::start(last_unique_id, deps, host_api_tests).await?;
+    let fingerprint = fixture
+        .executor
+        .agent_fingerprint(&fixture.agent.agent_id)
+        .await?;
+    let id = InvocationId::new();
+    let start = |input_streams| {
+        fixture.executor.accept_durable_streaming_invocation(
+            &fixture.agent,
+            streaming_invocation(&fixture.agent, fingerprint, id, input_streams),
+        )
+    };
+
+    let error = start(2).await.unwrap_err();
+    assert!(
+        error.to_string().contains("RegistrationDivergence"),
+        "the preparation compares the coordinates of the streams: {error}"
+    );
+    assert_eq!(fixture.supplier.supplied_for(&id), []);
+    assert_eq!(
+        stored_records(&fixture.executor, &fixture.agent, id).await,
+        []
+    );
+
+    start(1).await?;
     fixture.assert_accepted_once(id).await;
     Ok(())
 }

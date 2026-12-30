@@ -978,6 +978,16 @@ impl Invocations {
             .map(|(key, entry)| (*key, entry))
     }
 
+    /// Records the final outcome of the invocations that a failure of the agent stops for good
+    /// ([`Self::stopped_by_failure`]). Returns whether one of them had none yet.
+    pub fn end_stopped_by_failure(&mut self) -> bool {
+        let stopped: Vec<_> = self.stopped_by_failure().map(|(key, _)| key).collect();
+        stopped.into_iter().fold(false, |ended, key| {
+            let entry = self.entries.get_mut(&key).expect("the invocation is open");
+            entry.authority.reach_final_outcome() || ended
+        })
+    }
+
     /// Whether an open invocation other than `key` is a writer: an invocation that is not
     /// restricted to read-only side effects. A read-only method keeps its strictness until its
     /// call ends, after its drain.
@@ -1911,6 +1921,38 @@ mod tests {
         let authority = &invocations.get(None).authority;
         assert!(authority.bound_scope_card().is_none());
         assert!(!authority.is_current_at(true, 4, jiff::Timestamp::now()));
+    }
+
+    /// A waits while B, the invocation the loop acts on, fails the agent for good. Both end, each
+    /// once. C has settled its export call but is still open, so the failure does not stop it.
+    #[test]
+    fn a_failure_of_the_agent_ends_every_invocation_it_stops() {
+        let mut invocations = Invocations::default();
+        let [a, b, c] = [invocation(), invocation(), invocation()];
+        for (key, card) in [(c, 3), (a, 1), (b, 2)] {
+            invocations.focus_agent_level();
+            invocations.begin(key);
+            let _ = invocations.loop_entry_mut().authority.start(AcceptedScope {
+                card: Some(scope_card(vec![CardId(uuid::Uuid::from_u128(card))])),
+                ..Default::default()
+            });
+            invocations.set_in_flight(key, true);
+        }
+        invocations.set_in_flight(c, false);
+        invocations.focus(b);
+        let bound = |invocations: &Invocations| {
+            [a, b, c].map(|key| {
+                invocations.entries[&key]
+                    .authority
+                    .bound_scope_card()
+                    .is_some()
+            })
+        };
+        assert_eq!(bound(&invocations), [true, true, true]);
+
+        assert!(invocations.end_stopped_by_failure());
+        assert_eq!(bound(&invocations), [false, false, true]);
+        assert!(!invocations.end_stopped_by_failure(), "each ends once");
     }
 
     #[test]

@@ -34,15 +34,26 @@ pub(super) fn stream_session_failure(
     }
 }
 
-/// How the failure `trap_type`, after which the executor gives up, ends the guest call of an agent
-/// of `mode`. An interrupt only stops the Store of a durable agent: the invocation has no outcome,
-/// and a resume continues it. An ephemeral agent is never resumed, so the interrupt ends its
-/// invocation.
-pub(super) fn give_up_call_end(mode: AgentMode, trap_type: &TrapType) -> GuestCallEnd {
+/// The invocations whose final outcome is a failure after which the executor gives up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GivenUp {
+    /// None: a resume continues them.
+    Nothing,
+    /// Only the invocation that the failure rejects.
+    Rejected,
+    /// Every invocation that the failure of the agent stops.
+    Stopped,
+}
+
+/// The invocations that the failure `trap_type`, after which the executor gives up, ends on an
+/// agent of `mode`. A `rejection` fails only its own invocation. An interrupt only stops the Store
+/// of a durable agent, but an ephemeral agent is never resumed, so there it ends the invocations.
+pub(super) fn given_up(mode: AgentMode, trap_type: &TrapType, rejection: bool) -> GivenUp {
     match (mode, trap_type) {
-        (AgentMode::Durable, TrapType::Interrupt(_)) => GuestCallEnd::Undecided,
+        (AgentMode::Durable, TrapType::Interrupt(_)) => GivenUp::Nothing,
+        _ if rejection => GivenUp::Rejected,
         (AgentMode::Ephemeral, TrapType::Interrupt(_))
-        | (_, TrapType::Exit | TrapType::Error { .. }) => GuestCallEnd::FinalOutcome,
+        | (_, TrapType::Exit | TrapType::Error { .. }) => GivenUp::Stopped,
     }
 }
 
@@ -202,7 +213,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce(GuestCallEnd) -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         if let TrapType::Interrupt(kind) = trap_type {
@@ -304,7 +315,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce(GuestCallEnd) -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         let retry_policy_state = drain_give_up_retry_state(
@@ -430,7 +441,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             )
             || decision == RetryDecision::None;
         if giving_up {
-            on_give_up(give_up_call_end(self.worker.agent_mode(), trap_type)).await;
+            on_give_up(given_up(self.worker.agent_mode(), trap_type, rejection)).await;
         }
         // Persist the session failure after trap conversion and before notifying observers.
         if let Some((key, details)) = streaming_session
@@ -644,6 +655,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         {
             self.rederive_agent_effective_surface_from_wallet();
         }
+    }
+
+    /// Ends the invocations that a failure ended for good, and the guest call of the loop's
+    /// invocation. An invocation that waits while another one fails the agent never gets a turn
+    /// again, so its final outcome is recorded here.
+    async fn on_failure_given_up(&mut self, given_up: GivenUp) {
+        if given_up == GivenUp::Stopped && self.state.invocations.end_stopped_by_failure() {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
+        self.on_agent_invocation_finished(match given_up {
+            GivenUp::Nothing => GuestCallEnd::Undecided,
+            GivenUp::Rejected | GivenUp::Stopped => GuestCallEnd::FinalOutcome,
+        })
+        .await;
     }
 
     /// Called from the Store's call hook before every host call: applies the cut-off of
@@ -1806,7 +1831,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 retry_from,
                 &policies,
                 streaming_session,
-                |end| self.on_agent_invocation_finished(end),
+                |given_up| self.on_failure_given_up(given_up),
             )
             .await
     }

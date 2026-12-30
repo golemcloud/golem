@@ -824,6 +824,7 @@ impl DurableStreamStore {
                 self.producer_fingerprint,
             )?;
         }
+        let mut coordinates = HashSet::with_capacity(requests.len());
         for (_, request) in &requests {
             self.validate_registration_owner(request)?;
             if request.entity_parent_start_index != entity_parent_start_index {
@@ -838,6 +839,7 @@ impl DurableStreamStore {
                 request.coordinate,
                 StreamRegistrationCoordinate::Root { .. }
             ) || index.coordinates.contains_key(&request.coordinate)
+                || !coordinates.insert(&request.coordinate)
             {
                 return Err(StreamStoreError::RegistrationDivergence);
             }
