@@ -572,6 +572,8 @@ producer-less empty close remains idempotent. No resident dedupe state or new re
 
 ### Mutation ownership
 
+The committed status fold borrows the decoded stream-session record retained by a live append, whether its payload is `Inline`, `SerializedInline` or cached `External`. Cancellation intents and exact applied receipts fold in order, and initial `Attached` evidence joins the pending request retained by the forward history fold under the same bounds and identity checks as reconstruction. The live fold does not normalize or download stream-session payloads. Receipts with missing decoded records use bounded reconstruction that reuses the supplied entries and hydrates only missing session records. Cached records stay decoded even in a mixed receipt, and deleted records require no payloads.
+
 Each resident `DurableStreamStore` retains one local mutation task and request channel; this is the
 existing store, not a new actor or wrapper. `StreamWriteAdmission` reserves count and bytes for a
 detached operation across local writes and remote waits. The same task polls these operations

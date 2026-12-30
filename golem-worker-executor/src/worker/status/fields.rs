@@ -367,11 +367,8 @@ pub(super) fn calculate_durable_stream_sessions(
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
             // Queued methods attach before preparation. The pending entry can belong to the
             // previous checkpoint, or to this batch even when a later Start consumes it.
-            if let OplogEntry::StreamSession {
-                record: OplogPayload::Inline(record),
-                ..
-            } = entry
-                && let StreamSessionRecord::Attached(attached) = record.as_ref()
+            if let Some(StreamSessionRecord::Attached(attached)) =
+                cached_stream_session_record(entry)
                 && sessions
                     .get(&attached.session_key)
                     .is_none_or(|s| s.validated_initial_pending_invocation.is_none())
