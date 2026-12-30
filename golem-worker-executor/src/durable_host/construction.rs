@@ -629,6 +629,7 @@ impl PrivateDurableWorkerState {
             host_ends: Default::default(),
             database_operations: Default::default(),
             altered_statements: Default::default(),
+            scope_derivations: Default::default(),
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),
             resolved_names,

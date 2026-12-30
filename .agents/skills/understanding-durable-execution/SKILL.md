@@ -3974,8 +3974,13 @@ source must add a field. A
 declined capture takes no snapshot this interval. The host-side image buffers take executor memory beside the agent's
 own memory, so each part is reserved with memory admission (`ActiveAgents::try_acquire`) before
 it is allocated. Instance creation plans the kept bases with one pagemap read
-(`AgentImages::plan_initial`) and reserves what the plan copies. A capture reserves a bound of the
-state copy (the store's GC heap capacity, the table entries and a fixed allowance,
+(`AgentImages::plan_initial`) and reserves what the plan copies. A capture of work in flight first
+reserves a bound of the records of the invocations and the open streams (`suspended::copy_bound`),
+whose span chains repeat their shared ancestors, and later one of the records of the guest tasks and
+the open entries (`suspended::task_image_bound`). The grant of the image takes both over with these
+records. Each capture reserves a bound of the
+state copy (the store's GC heap capacity, the table entries, the entries of Wasmtime's table of tasks and
+waitables, and a fixed allowance,
 `state::copy_bound`) and the unread stream data of the image before it copies the state, then a bound of the encoded pages and of the pages
 a full image adds to the bases before it encodes, and shrinks to what the image holds
 (`RuntimeImage::held_bytes`); the encoder writes into a buffer of `compress_bound` plus

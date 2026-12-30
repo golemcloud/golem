@@ -16,7 +16,7 @@ use super::super::recipe::ResendSource;
 use super::*;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::InvocationKey;
-use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
+use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_bound};
 use crate::durable_host::runtime_image::codec::{
     BodySegmentImage, BodySendImage, Decline, ResponseBodyImage,
 };
@@ -106,6 +106,31 @@ impl OpenBody {
 
     pub(in crate::durable_host::p3::http) fn unread_bytes(&self) -> usize {
         self.state().buffered.len()
+    }
+
+    /// A bound of the bytes that [`Self::record`] copies, without the unread data.
+    pub(in crate::durable_host::p3::http) fn copy_bound<Ctx: WorkerCtx>(
+        &self,
+        ctx: &DurableWorkerCtx<Ctx>,
+    ) -> Result<usize, Decline> {
+        let ended = matches!(self.state().phase, BodyPhase::Ended);
+        let send = match &self.send {
+            // The record of an ended body has no send.
+            Some(send) if !ended => {
+                let resend = match &send.resend {
+                    Some(resend) => resend.copy_bound()?,
+                    None => 0,
+                };
+                span_bound(ctx, &send.span.span_id) + send.method.len() + send.uri.len() + resend
+            }
+            _ => 0,
+        };
+        // The segments are copied once more on the way to the image.
+        let segments = self.state().delivered.segment_count();
+        // The list of the bodies grows by pushes.
+        Ok(4 * size_of::<ResponseBodyImage>()
+            + 2 * (segments + 1) * size_of::<BodySegmentImage>()
+            + send)
     }
 
     /// Marks the task of the body as present until the result is dropped.

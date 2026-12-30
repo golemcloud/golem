@@ -606,13 +606,27 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
             return Err(CommandOutcome::Continue);
         };
+        let admission = recovery::admission(store.data().durable_ctx());
+        // The memory for the copies of the work in flight, which the grant of the image takes over
+        // with them.
+        let mut copies = match suspended::copy_bound(store.data_mut().durable_ctx_mut()) {
+            Ok(bytes) => match admission.try_acquire(bytes as u64).await {
+                Some(grant) => grant,
+                None => {
+                    return Err(self.declined_runtime_image(&Decline(format!(
+                        "the executor has no memory for the {bytes} bytes that copying the \
+                         invocations may take"
+                    ))));
+                }
+            },
+            Err(decline) => return Err(self.declined_runtime_image(&decline)),
+        };
         let in_flight = match suspended::InFlight::of(store.data_mut().durable_ctx_mut()) {
             Ok(in_flight) => in_flight,
             Err(decline) => return Err(self.declined_runtime_image(&decline)),
         };
         let attribution = store.data().durable_ctx().attribution.clone();
         let started = std::time::Instant::now();
-        let admission = recovery::admission(store.data().durable_ctx());
         let images = store.data_mut().durable_ctx_mut().runtime_images.take();
         let result = match (
             images.as_ref(),
@@ -680,13 +694,37 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .map_err(|error| Decline(format!("the entries cannot be read: {error}"))),
                     None => Ok(Default::default()),
                 };
+                let reserved = match &entries {
+                    Ok(entries) => match suspended::task_image_bound(
+                        &pending.guest_tasks,
+                        &pending.guest_locals,
+                        entries.len(),
+                    ) {
+                        Ok(bytes) => match admission.try_acquire(bytes as u64).await {
+                            Some(grant) => {
+                                copies.merge(grant);
+                                Ok(())
+                            }
+                            None => Err(Decline(format!(
+                                "the executor has no memory for the {bytes} bytes that the guest \
+                                 tasks take"
+                            ))),
+                        },
+                        Err(decline) => Err(decline),
+                    },
+                    Err(_) => Ok(()),
+                };
                 let outputs = in_flight.stream_outputs().await;
                 let ctx = store.data().durable_ctx();
                 entries
                     .and_then(|entries| {
+                        reserved?;
                         suspended::add_to_image(ctx, &mut pending, in_flight, outputs?, &entries)
                     })
-                    .map(|()| pending)
+                    .map(|()| {
+                        pending.grant.merge(copies);
+                        pending
+                    })
             }
             Err(decline) => Err(decline),
         };

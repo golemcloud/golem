@@ -31,7 +31,7 @@ use super::client::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Recipe, Recorded, declined, decode, delete,
+    CaptureScope, RECORD_ALLOWANCE, Recipe, Recorded, declined, decode, delete,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
@@ -62,6 +62,29 @@ enum WebSocketStateRecord {
     SessionLost,
 }
 
+/// The bytes that the record of `entry` copies.
+fn copied_bytes(entry: &WebSocketConnectionEntry) -> Result<usize, Decline> {
+    let state = match &*entry.0.state.lock().map_err(declined)? {
+        WebSocketConnectionState::Terminal(error) => match error {
+            TerminalWebSocketError::ConnectionFailure(reason) => reason.len(),
+            TerminalWebSocketError::Closed(close_info) => {
+                close_info.as_ref().map_or(0, |info| info.reason.len())
+            }
+            TerminalWebSocketError::SessionLost => 0,
+        },
+        WebSocketConnectionState::Live(_) | WebSocketConnectionState::Replay(_) => 0,
+    };
+    let request = entry.0.request.lock().map_err(declined)?;
+    let headers: usize = request
+        .request
+        .headers
+        .iter()
+        .flatten()
+        .map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len())
+        .sum();
+    Ok(state + request.request.url.len() + headers)
+}
+
 struct WebSocketRecipe;
 
 impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
@@ -71,6 +94,15 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<WebSocketConnectionEntry>()
+    }
+
+    fn record_bound(&self, ctx: &DurableWorkerCtx<Ctx>, rep: u32) -> Result<u64, Decline> {
+        let table = ctx.table.lock().map_err(declined)?;
+        let entry = table
+            .get(&Resource::<WebSocketConnectionEntry>::new_borrow(rep))
+            .map_err(declined)?;
+        // The record holds one copy of the data, and its payload a second.
+        Ok(RECORD_ALLOWANCE + 2 * copied_bytes(entry)? as u64)
     }
 
     fn record<'a>(
@@ -177,4 +209,40 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
 
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(WebSocketRecipe));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn the_copied_bytes_count_the_request_and_the_text_of_the_terminal_error() {
+        const DATA: usize = 100_000;
+        const HEADERS: usize = 1000;
+        let long = || "x".repeat(DATA);
+        for state in [
+            TerminalWebSocketError::ConnectionFailure(long()),
+            TerminalWebSocketError::Closed(Some(SerializableWebsocketCloseInfo {
+                code: 1000,
+                reason: long(),
+            })),
+        ] {
+            let request = ConnectRequest {
+                request: HostRequestWebsocketConnect {
+                    url: long(),
+                    headers: Some(vec![(String::new(), String::new()); HEADERS]),
+                    reconstruction_policy:
+                        SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
+                    substitutions: Vec::new(),
+                },
+                recorded_start: None,
+                connect_start: OplogIndex::from_u64(2),
+            };
+            let entry =
+                WebSocketConnectionEntry::new(WebSocketConnectionState::Terminal(state), request);
+            let room = HEADERS * size_of::<(String, String)>();
+            assert!(copied_bytes(&entry).unwrap() >= 2 * DATA + room);
+        }
+    }
 }

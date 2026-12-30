@@ -36,7 +36,7 @@ use super::codec::{
     Decline, GuestStream, GuestTaskImage, GuestTasks, HostCallImage, HostEndRecord, HostEndState,
     HostPart, ImageMiss, InvocationImage, InvocationReturn, LentHandle, RetryScopeImage,
     StoreImage, StreamEnd, StreamOutputImage, StreamRead, StreamWrite, TransmissionImage,
-    TransmitType, WaitableSet,
+    TransmitType, WaitableSet, policy_bytes, vec_bytes,
 };
 use super::open_entries;
 use crate::durable_host::InvocationKey;
@@ -44,7 +44,9 @@ use crate::durable_host::concurrent::LeftIncomplete;
 use crate::durable_host::durability::{GuestTaskContext, ImportNumbering, RetryPolicyScope};
 use crate::durable_host::durable_session::OpenOutput;
 use crate::durable_host::execution_state::InvocationExecutionState;
-use crate::durable_host::golem::recipe::{record_chain, restore_chain};
+use crate::durable_host::golem::recipe::{
+    SpanChainRecord, chain_bound, record_chain, restore_chain,
+};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
 use crate::durable_host::p3::http::in_flight as http;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
@@ -70,7 +72,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use wasmtime::component::{HasSelf, Instance, Resource};
-use wasmtime::snapshot::{CallImage, LendImage, ReissuedCall, SuspendedImage};
+use wasmtime::snapshot::{
+    CallImage, HostEndImage, LendImage, ReissuedCall, StreamImage, SuspendedImage, SuspendedLocals,
+    TaskImage, WaitableSetImage,
+};
 use wasmtime::{AsContextMut, StoreContextMut};
 use wasmtime_wasi::p3::bindings::clocks::monotonic_clock::HostWithStore;
 
@@ -441,11 +446,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
 ) -> Result<(), String> {
     let guest = &saved.guest_tasks;
     let image = SuspendedImage::try_from(guest)?;
-    let contexts = guest
-        .tasks
-        .iter()
-        .map(|task| task_context(task).map(|context| context as Arc<dyn Any + Send + Sync>))
-        .collect();
+    let contexts = guest.tasks.iter().map(task_context).collect::<Vec<_>>();
     let mut calls = Vec::with_capacity(recorded.len());
     for (call, recorded) in image.calls.iter().zip(recorded) {
         let task = usize::try_from(call.task)
@@ -470,7 +471,11 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             .collect::<Result<Vec<_>, _>>()?;
         calls.push(reissue(store, call, recorded, &borrowed)?);
     }
-    let host_ends = http::restore(store, &image.host_ends, saved, streams)?;
+    let host_ends = http::restore(store, &image.host_ends, saved, &contexts, streams)?;
+    let contexts = contexts
+        .into_iter()
+        .map(|context| context.map(|context| context as Arc<dyn Any + Send + Sync>))
+        .collect();
     instance
         .restore_suspended(&mut *store, &image, contexts, calls, host_ends)
         .map_err(|error| format!("{error:#}"))?;
@@ -483,7 +488,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
 }
 
 /// The context of a guest task of an image.
-pub(crate) fn task_context(task: &GuestTaskImage) -> Option<Arc<GuestTaskContext>> {
+fn task_context(task: &GuestTaskImage) -> Option<Arc<GuestTaskContext>> {
     (!task.retry_scopes.is_empty()).then(|| {
         Arc::new(GuestTaskContext {
             scopes: Vec::new(),
@@ -815,6 +820,123 @@ impl TryFrom<&GuestTasks> for SuspendedImage {
                 .collect(),
         })
     }
+}
+
+/// A bound of the bytes that a capture allocates for one entry of Wasmtime's table of tasks,
+/// waitable sets, host calls and ends of streams and futures: its record, what the embedder gets with
+/// it, and the lists and maps with which Wasmtime finds them. The lists grow by pushes. A call lends
+/// fewer than 16 handles: only `derive-scope` takes a list of borrows, and [`copy_bound`] declines
+/// while one runs.
+pub(super) const SUSPENDED_ENTRY_BYTES: usize = 2
+    * (size_of::<TaskImage>()
+        + size_of::<WaitableSetImage>()
+        + size_of::<CallImage>()
+        + 16 * size_of::<LendImage>()
+        + size_of::<StreamImage>()
+        + size_of::<HostEndImage>()
+        + 32 * size_of::<u64>());
+
+/// The bytes that the captured guest tasks hold beside the image.
+pub(super) fn suspended_bytes(guest: &SuspendedImage, locals: &SuspendedLocals) -> usize {
+    let lends: usize = guest.calls.iter().map(|call| vec_bytes(&call.lends)).sum();
+    vec_bytes(&guest.tasks)
+        + vec_bytes(&guest.sets)
+        + vec_bytes(&guest.calls)
+        + lends
+        + vec_bytes(&guest.streams)
+        + vec_bytes(&guest.host_ends)
+        + vec_bytes(&locals.contexts)
+        + vec_bytes(&locals.activities)
+        + vec_bytes(&locals.host_ends)
+        + vec_bytes(&locals.host_pairs)
+}
+
+/// A bound of the bytes that [`add_to_image`] takes for the image of the captured guest tasks, and
+/// to find and check the open entries, which are among `entries` entries.
+pub(crate) fn task_image_bound(
+    guest: &SuspendedImage,
+    locals: &SuspendedLocals,
+    entries: usize,
+) -> Result<usize, Decline> {
+    // An entry is in one of the two lists of open entries. [`CallTrees::find`] has it in one set or
+    // map, and [`open_entries::check`] in one map, or in two sets for an invocation.
+    let mut bytes = set_bound::<OplogIndex>(entries)
+        + set_bound::<(OplogIndex, &HostFunctionName)>(entries)
+        + set_bound::<(OplogIndex, InvocationId)>(entries)
+        + guest.calls.len() * (size_of::<Option<(DurableInvocationId, bool)>>() * 4)
+        + guest.sets.len() * size_of::<WaitableSet>()
+        + guest.calls.len() * size_of::<HostCallImage>()
+        + guest.streams.len() * size_of::<GuestStream>()
+        + guest.host_ends.len() * size_of::<HostEndRecord>();
+    for task in &guest.tasks {
+        bytes += size_of::<GuestTaskImage>() + size_of_val(&task.context);
+    }
+    for call in &guest.calls {
+        bytes += call.lends.len() * size_of::<LentHandle>();
+    }
+    for context in locals.contexts.iter().flatten() {
+        if let Some(context) = context.downcast_ref::<GuestTaskContext>() {
+            bytes += retry_scopes_bound(&context.retry_scopes)?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn retry_scopes_bound(scopes: &[RetryPolicyScope]) -> Result<usize, Decline> {
+    let mut bytes = 0;
+    for scope in scopes {
+        bytes += size_of::<RetryScopeImage>()
+            + policy_bytes(&scope.policy).map_err(|error| Decline(error.to_string()))?;
+    }
+    Ok(bytes)
+}
+
+/// A bound of the bytes that [`invocation_image`] takes for `entry`.
+fn invocation_bound(entry: &InvocationExecutionState) -> Result<usize, Decline> {
+    let context = &entry.invocation_context;
+    let spans: usize = context
+        .spans
+        .values()
+        .map(|span| size_of::<SpanChainRecord>() + chain_bound(context, span))
+        .sum();
+    // The tool attempt ordinals are in a map before they are in the list, and both lists grow by
+    // pushes.
+    let ordinals =
+        entry.import_ordinals.anchor_count() + 4 * entry.tool_invocation_attempt_ordinals.len();
+    Ok(2 * ordinals * size_of::<(OplogIndex, u64)>()
+        + retry_scopes_bound(&entry.trap_retry_scopes)?
+        + spans)
+}
+
+/// A bound of the memory of a `BTreeSet` or a list of `len` elements. A node of a set has room for
+/// 11 elements, and each node except the root has at least five.
+fn set_bound<K>(len: usize) -> usize {
+    4 * len * size_of::<K>().max(size_of::<u64>()) + 256
+}
+
+/// A bound of the bytes that an image copies of the state of the invocations in flight and of the
+/// host's ends of `ctx`, found without a copy of that state. The unread stream data is not in it.
+pub(crate) fn copy_bound<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> Result<usize, Decline> {
+    if Arc::strong_count(&ctx.state.scope_derivations) > 1 {
+        crate::metrics::workers::record_runtime_image_postponed(
+            &HostFunctionName::GolemPermissionsDeriveScopeDecision,
+        );
+        return Err(Decline("a call of derive-scope is in flight".to_string()));
+    }
+    let mut bytes = set_bound::<OplogIndex>(ctx.state.dropped_call_events.copied_calls())
+        + set_bound::<OplogIndex>(ctx.state.database_operations.len())
+        + set_bound::<DurableInvocationId>(ctx.state.altered_statements.len())
+        + ctx.state.host_ends.copy_bound(ctx)?;
+    for (_, entry) in ctx.state.invocations.entries() {
+        if entry.in_flight() {
+            // The list of the invocations and the map of their starts grow by pushes.
+            bytes += 4 * (size_of::<InvocationImage>() + size_of::<(InvocationKey, OplogIndex)>())
+                + invocation_bound(entry)?;
+        }
+    }
+    Ok(bytes)
 }
 
 /// The invocations in flight at a capture.
@@ -1279,6 +1401,9 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
             ));
         }
     }
+    // The image has them now, and the grant for writing it does not count them.
+    pending.guest_tasks = SuspendedImage::default();
+    pending.guest_locals = SuspendedLocals::default();
     let store = pending.image.store_mut();
     store.guest_tasks = guest_tasks;
     store.invocations = in_flight.invocations;

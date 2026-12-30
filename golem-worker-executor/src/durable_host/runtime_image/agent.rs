@@ -30,6 +30,7 @@ use super::codec::{
 };
 use super::memory::{InitialPlan, MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
+use super::suspended::suspended_bytes;
 use crate::services::active_agents::MemoryGrant;
 use golem_common::base_model::oplog::RuntimeImageOpenEntries;
 use golem_common::model::oplog::OplogIndex;
@@ -64,13 +65,14 @@ struct LastFull {
 pub struct PendingImage {
     pub image: RuntimeImage,
     pub host_handles: Vec<HandleInfo>,
-    /// The executor memory for the image and the pages that its full image adds to the bases,
-    /// and after [`Self::reserve_write`] for its stored copies while it is written.
-    pub(crate) grant: MemoryGrant,
     /// The guest tasks with the waitable sets and streams of the guest, which the caller adds to the
     /// image.
     pub guest_tasks: SuspendedImage,
     pub guest_locals: SuspendedLocals,
+    /// The executor memory for the fields above and the pages that the full image adds to the
+    /// bases, and after [`Self::reserve_write`] for the stored copies of the image while it is
+    /// written. It is the last field, so it is released after them.
+    pub(crate) grant: MemoryGrant,
 }
 
 /// The stored copies of an image that exist at once beside it while it is written: its bytes and
@@ -115,8 +117,8 @@ async fn fit(
 }
 
 impl PendingImage {
-    /// The executor memory that the image and the pages that its full image adds to the bases
-    /// take.
+    /// The executor memory that the image, the guest tasks beside it and the pages that its full
+    /// image adds to the bases take.
     fn resident_bytes(&self) -> Result<u64, Decline> {
         let held = self
             .image
@@ -133,7 +135,8 @@ impl PendingImage {
             ImageBase::Link { .. } => 0,
         };
         let handles = self.host_handles.capacity() * std::mem::size_of::<HandleInfo>();
-        Ok((held + base + handles) as u64)
+        let tasks = suspended_bytes(&self.guest_tasks, &self.guest_locals);
+        Ok((held + base + handles + tasks) as u64)
     }
 
     /// Adds `bytes` to the grant before the caller copies that much into the image, and declines
@@ -315,7 +318,7 @@ impl AgentImages {
         let captured = state::capture(store, instance, host_futures, rank).await?;
         // The allowance of the bound covers the lists whose length the capture learns only from
         // the copy, such as the handle tables; more than it must still be reserved.
-        let copied = captured.held_bytes() + candidate_lists;
+        let copied = captured.held_bytes() + candidate_lists + unread_bytes;
         if copied as u64 > grant.bytes() {
             let missing = copied as u64 - grant.bytes();
             let more = acquire(missing).await.ok_or_else(|| {
@@ -403,9 +406,20 @@ impl AgentImages {
             guest_tasks: captured.guest_tasks,
             guest_locals: captured.guest_locals,
         };
-        let resident = pending.resident_bytes()?;
-        pending.grant.shrink_to(resident + unread_bytes as u64);
-        Ok(pending)
+        // The image can hold more than the bound of the copy, which counts the guest tasks by the
+        // entries of Wasmtime's table.
+        let target = pending.resident_bytes()? + unread_bytes as u64;
+        if fit(&mut pending.grant, target, async |bytes| {
+            acquire(bytes).await
+        })
+        .await
+        {
+            Ok(pending)
+        } else {
+            Err(Decline(format!(
+                "the executor has no memory for the {target} bytes that the image holds"
+            )))
+        }
     }
 
     /// Records that the image of `pending` is written at `index`: a full image becomes the base

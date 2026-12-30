@@ -607,10 +607,12 @@ async fn a_capture_reserves_the_unread_stream_data_and_declines_without_memory_f
     let images = live.images();
     live.store_word(2 * PAGE, 2).await;
 
-    // Memory for the image, but not for the unread data.
-    let less_than_unread =
-        |bytes| std::future::ready((bytes < UNREAD as u64).then(|| MemoryGrant::inert(bytes)));
-    for unread_bytes in [0, UNREAD] {
+    // Memory for the image, but not for the unread data. It is refused at the first request, which
+    // comes before the state is copied.
+    const IDLE_CAPTURE: usize = 0;
+    const UNREAD_CAPTURE: usize = 1;
+    let mut requested = [Vec::new(), Vec::new()];
+    for (unread_bytes, requested) in [0, UNREAD].into_iter().zip(&mut requested) {
         let captured = images
             .capture(
                 &mut live.store.as_context_mut(),
@@ -621,7 +623,10 @@ async fn a_capture_reserves_the_unread_stream_data_and_declines_without_memory_f
                 |_| 0,
                 unread_bytes,
                 0,
-                less_than_unread,
+                |bytes| {
+                    requested.push(bytes);
+                    std::future::ready((bytes < UNREAD as u64).then(|| MemoryGrant::inert(bytes)))
+                },
             )
             .await;
         assert_eq!(captured.is_ok(), unread_bytes == 0);
@@ -646,4 +651,60 @@ async fn a_capture_reserves_the_unread_stream_data_and_declines_without_memory_f
         pending.grant.bytes(),
         pending.resident_bytes().unwrap() + UNREAD as u64
     );
+    assert_eq!(
+        requested[UNREAD_CAPTURE][0],
+        requested[IDLE_CAPTURE][0] + UNREAD as u64
+    );
+
+    // The guest tasks are beside the image until the caller adds them to it.
+    let mut pending = pending;
+    let before = pending.resident_bytes().unwrap();
+    pending.guest_tasks.sets = Vec::with_capacity(1000);
+    pending.guest_locals.host_pairs = Vec::with_capacity(1000);
+    let sets = 1000 * std::mem::size_of::<wasmtime::snapshot::WaitableSetImage>();
+    assert!(pending.resident_bytes().unwrap() >= before + (sets + 8000) as u64);
+}
+
+#[test]
+async fn a_capture_reserves_the_suspended_state_before_it_copies_it() {
+    const ENTRIES: usize = 100_000;
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, GUEST).unwrap();
+    let mut live = Agent::start(&engine, &component).await;
+    let images = live.images();
+
+    let mut first_requests = Vec::new();
+    for entries in [0, ENTRIES] {
+        let table = live.store.concurrent_resource_table().unwrap();
+        #[allow(clippy::disallowed_methods)]
+        for _ in 0..entries {
+            table.push(()).unwrap();
+        }
+        let mut requested = Vec::new();
+        let refused = images
+            .capture(
+                &mut live.store.as_context_mut(),
+                &live.instance,
+                binding(),
+                2,
+                0,
+                |_| 0,
+                0,
+                0,
+                |bytes| {
+                    requested.push(bytes);
+                    std::future::ready(None)
+                },
+            )
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(requested.len(), 1);
+        first_requests.push(requested[0]);
+    }
+    // The largest record of one entry, with its identifier for the embedder.
+    let record = std::mem::size_of::<wasmtime::snapshot::HostEndImage>()
+        + std::mem::size_of::<Option<u64>>();
+    assert!(first_requests[1] >= first_requests[0] + (ENTRIES * record) as u64);
 }

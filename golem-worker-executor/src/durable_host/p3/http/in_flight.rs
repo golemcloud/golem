@@ -36,6 +36,7 @@ use super::send::HttpSendAccess;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::InvocationKey;
 use crate::durable_host::concurrent::InvocationIdSource;
+use crate::durable_host::durability::GuestTaskContext;
 use crate::durable_host::durable_session::{
     OpenInput, OpenOutput, ReopenedInput, ReopenedResult, RestoredInput, RestoredResult,
     restore_results,
@@ -47,16 +48,16 @@ use crate::durable_host::p3::sockets::in_flight::{
 use crate::durable_host::p3::sockets::tcp::wait_tcp_stream_result;
 use crate::durable_host::p3::{DurableP3, durable_p3_view, durable_worker_ctx};
 use crate::durable_host::runtime_image::codec::{
-    Decline, GuestTaskImage, GuestTasks, HostEndRecord, HostEndState, HostPart, ResponseBodyImage,
-    StoreImage, StreamInputImage, TcpStreamImage, TransmissionImage,
+    Decline, GuestTasks, HostEndRecord, HostEndState, HostPart, ResponseBodyImage, StoreImage,
+    StreamInputImage, StreamOutputImage, TcpStreamImage, TransmissionImage,
 };
-use crate::durable_host::runtime_image::suspended::{FeedingCall, task_context};
+use crate::durable_host::runtime_image::suspended::FeedingCall;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use golem_common::model::oplog::{DurableInvocationId, OplogEntry, OplogIndex};
 use golem_schema::schema::wit::wire::{SchemaValueTree, StreamOutcome};
 use http_body_util::{BodyExt, Empty};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -341,6 +342,34 @@ impl HostEnds {
             .sum()
     }
 
+    /// A bound of the bytes that an image copies for the host's ends, without the unread data of
+    /// the streams.
+    pub(crate) fn copy_bound<Ctx: WorkerCtx>(
+        &self,
+        ctx: &DurableWorkerCtx<Ctx>,
+    ) -> Result<usize, Decline> {
+        // An end has at most one record, with its position, its call and the `Arc` of an output.
+        // The lists grow by pushes, so each has room for four elements, or for twice its length.
+        const RECORDS: usize = size_of::<TransmissionImage>()
+            + size_of::<StreamInputImage>()
+            + size_of::<StreamOutputImage>()
+            + size_of::<TcpStreamImage>()
+            + size_of::<Option<HostPart>>()
+            + size_of::<FeedingCall>()
+            + size_of::<[u64; 8]>();
+        let mut bytes = self.parts.len() * 4 * RECORDS;
+        let mut bodies = HashSet::new();
+        for part in self.parts.values() {
+            if let OpenPart::BodyStream(body) | OpenPart::BodyTrailers(body) = part
+                && let Some(body) = body.upgrade()
+                && bodies.insert(Arc::as_ptr(&body))
+            {
+                bytes += body.copy_bound(ctx)?;
+            }
+        }
+        Ok(bytes)
+    }
+
     /// The HTTP and TCP tasks in the Store.
     pub(crate) fn live_tasks(&self) -> usize {
         self.tasks.load(Ordering::Acquire)
@@ -540,11 +569,12 @@ pub(crate) struct ReopenedStreams {
 
 /// Makes the host's parts of the guest's ends in `saved` again. Keeps their tasks until [`start_tasks`],
 /// and the wiring of a transmission whose send runs again until [`send_again`]. `images` are the
-/// ends in the form that Wasmtime takes.
+/// ends in the form that Wasmtime takes, and `contexts` has the context of each guest task.
 pub(crate) fn restore<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     images: &[HostEndImage],
     saved: &StoreImage,
+    contexts: &[Option<Arc<GuestTaskContext>>],
     reopened: ReopenedStreams,
 ) -> Result<Vec<HostEnd>, String> {
     let StoreImage {
@@ -643,7 +673,7 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
                 let input = inputs.get_mut(position as usize).ok_or_else(|| {
                     format!("no durable stream {position} for an end of the image")
                 })?;
-                let context = waiting_task(guest, end)?.and_then(task_context);
+                let context = waiting_context(contexts, end)?;
                 let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
                 let twice = || format!("two ends of the image read the durable stream {position}");
                 if matches!(part, HostPart::InputStream(_)) {
@@ -758,21 +788,20 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
     Ok(host_ends)
 }
 
-/// The guest task whose read of `end` waits, if any.
-fn waiting_task<'a>(
-    guest: &'a GuestTasks,
+/// The context of the guest task whose read of `end` waits, if any.
+fn waiting_context(
+    contexts: &[Option<Arc<GuestTaskContext>>],
     end: &HostEndRecord,
-) -> Result<Option<&'a GuestTaskImage>, String> {
+) -> Result<Option<Arc<GuestTaskContext>>, String> {
     let HostEndState::Readable {
         pending: Some(read),
     } = &end.state
     else {
         return Ok(None);
     };
-    guest
-        .tasks
+    contexts
         .get(read.task as usize)
-        .map(Some)
+        .cloned()
         .ok_or_else(|| format!("a read of the image names the missing task {}", read.task))
 }
 
@@ -925,5 +954,40 @@ impl<U: 'static> FutureConsumer<U> for DiscardedBodyResult {
     ) -> Poll<wasmtime::Result<()>> {
         source.read(store, &mut None)?;
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable_host::runtime_image::codec::{StreamEnd, StreamRead, TransmitType};
+    use test_r::test;
+
+    #[test]
+    fn the_waiting_reads_of_a_guest_task_share_its_context() {
+        let end = |task| HostEndRecord {
+            instance: 0,
+            ty: TransmitType::Stream(0),
+            end: StreamEnd {
+                handle: 1,
+                set: None,
+            },
+            state: HostEndState::Readable {
+                pending: Some(StreamRead {
+                    task,
+                    options: 0,
+                    address: 0,
+                    count: 1,
+                }),
+            },
+            host: None,
+        };
+        let contexts = [None, Some(Arc::new(GuestTaskContext::default()))];
+        assert!(waiting_context(&contexts, &end(0)).unwrap().is_none());
+        for _ in 0..2 {
+            let context = waiting_context(&contexts, &end(1)).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&context, contexts[1].as_ref().unwrap()));
+        }
+        assert!(waiting_context(&contexts, &end(2)).is_err());
     }
 }

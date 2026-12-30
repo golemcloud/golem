@@ -957,8 +957,8 @@ impl InvocationContext {
         self.spans.insert(span.span_id().clone(), span);
     }
 
-    pub fn span_origin(&self, span_id: &SpanId) -> Option<(TraceId, Vec<String>)> {
-        self.span_traces.get(span_id).cloned()
+    pub fn span_origin(&self, span_id: &SpanId) -> Option<&(TraceId, Vec<String>)> {
+        self.span_traces.get(span_id)
     }
 
     pub fn finish_span(&mut self, span_id: &SpanId) -> Result<Option<SpanId>, String> {
@@ -1993,7 +1993,7 @@ mod tests {
         let stack1 = example_stack_1();
         let (mut ctx, _current_id) = InvocationContext::from_stack(stack1.clone()).unwrap();
         let retained_span_id = stack1.spans.last().span_id().clone();
-        let retained_origin = ctx.span_origin(&retained_span_id).unwrap();
+        let retained_origin = ctx.span_origin(&retained_span_id).unwrap().clone();
 
         let mut stack2 = InvocationContextStack::new(
             example_trace_id_2(),
@@ -2013,7 +2013,7 @@ mod tests {
         assert_eq!(ctx.trace_id, example_trace_id_2());
         assert_eq!(ctx.trace_states, vec!["state3=z".to_string()]);
         assert_eq!(ctx.root.span_id(), &example_span_id_1());
-        assert_eq!(ctx.span_origin(&retained_span_id), Some(retained_origin));
+        assert_eq!(ctx.span_origin(&retained_span_id), Some(&retained_origin));
 
         let x = ctx.get_attribute_chain(&current_id2, "x").unwrap();
         let y = ctx.get_attribute_chain(&current_id2, "y").unwrap();

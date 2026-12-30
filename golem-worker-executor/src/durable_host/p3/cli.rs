@@ -361,7 +361,7 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
             .span_origin(&ctx.state.invocation_state().current_span_id)
             .map(
                 |(trace_id, _)| golem_common::model::oplog::LogTraceContext {
-                    trace_id,
+                    trace_id: trace_id.clone(),
                     span_id: ctx.state.invocation_state().current_span_id.clone(),
                 },
             );

@@ -636,10 +636,13 @@ async fn read_chain<Ctx: WorkerCtx>(
             .map_err(|error| RestoreFailure::Miss(ImageMiss::Decode(error.to_string())))?
             as u64;
     }
-    // The restored streams copy their unread data from the last image.
-    held += chain
-        .last()
-        .map_or(0, |(_, image)| image.store().unread_bytes()) as u64;
+    if let Some((_, last)) = chain.last() {
+        held += last
+            .store()
+            .restored_bytes()
+            .map_err(|error| RestoreFailure::Miss(ImageMiss::Decode(error.to_string())))?
+            as u64;
+    }
     let missing = held.saturating_sub(grant.bytes());
     if missing > 0 {
         let more = admission.try_acquire(missing).await.ok_or_else(|| {

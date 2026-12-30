@@ -111,7 +111,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, IncomingValueEntry, Vec<u8>> {
         name: "wasi:keyvalue/incoming-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| body_len(&entry.body),
         record: |_, entry| body(&entry.body),
         recreate: |_, body| Ok(IncomingValueEntry::new(body)),
     }));
@@ -121,7 +121,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         OutgoingValueRecord,
     > {
         name: "wasi:keyvalue/outgoing-value",
-        copies: |entry| body_len(&entry.body),
+        copies: |_, entry| body_len(&entry.body),
         record: |_, entry| {
             let fill = match &entry.cache_fill {
                 None => None,
@@ -231,7 +231,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         CacheResultRecord,
     > {
         name: "wasi:keyvalue/cache.future-result",
-        copies: |entry| match &entry.operation {
+        copies: |_, entry| match &entry.operation {
             CacheFutureResultOperation::Set { value, .. } => value.len(),
             CacheFutureResultOperation::Delete { .. } => 0,
         },
