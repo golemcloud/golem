@@ -28,6 +28,7 @@ use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginInstallationId;
+use crate::model::entity::EntityCreationRecord;
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
@@ -1293,6 +1294,10 @@ pub struct AgentStatusRecord {
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
+    /// The creation records of the agent's tool invocations, by their `Start` entry. A record
+    /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
+    /// a revert of the `Start` removes it.
+    pub tool_creation_records: OrdMap<OplogIndex, EntityCreationRecord>,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
     /// raw-socket connects as in the run that recorded the lookups.
@@ -1421,6 +1426,7 @@ impl Default for AgentStatusRecord {
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
+            tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
             awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),

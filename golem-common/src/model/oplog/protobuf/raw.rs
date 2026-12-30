@@ -614,7 +614,9 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 durable_function_type: Some(durable_function_type_to_proto(durable_function_type)),
                 span_started: span_started.map(|span| raw_span_started_to_proto(*span)),
                 denial,
-                creation_record: creation_record.map(|record| record.0),
+                creation_record: creation_record
+                    .map(|record| crate::serialization::serialize(&*record))
+                    .transpose()?,
             }),
             OplogEntry::End {
                 start_index,
@@ -1465,7 +1467,8 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     denial: p.denial,
                     creation_record: p
                         .creation_record
-                        .map(|record| Box::new(InvocationCreationRecord(record))),
+                        .map(|record| crate::serialization::deserialize(&record).map(Box::new))
+                        .transpose()?,
                 })
             }
             Entry::End(p) => {

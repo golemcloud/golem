@@ -22,8 +22,8 @@ use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
 use golem_common::SafeDisplay;
-use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::card::PermissionTarget;
+use golem_common::model::entity::EntityCreationRecord;
 use golem_common::model::entity::{AgentEntity, OwnerRuntime};
 use golem_common::model::oplog::DurableInvocationId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
@@ -426,7 +426,7 @@ pub struct AccessClaimOptions {
 /// Gives the creation record of a tool invocation from its `Start` index, inside the serialized
 /// oplog step that appends the `Start`.
 pub(crate) type CreationRecordSource = Box<
-    dyn FnOnce(OplogIndex) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError>
+    dyn FnOnce(OplogIndex) -> Result<Option<EntityCreationRecord>, WorkerExecutorError>
         + Send
         + Sync,
 >;

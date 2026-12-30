@@ -53,6 +53,7 @@ use golem_common::model::durable_stream::{
     StreamForkCutRecord, StreamId, StreamInvocationId, StreamSessionAttachedRecord,
     StreamSessionExpiryPolicy, StreamSessionPreparedRecord, StreamSessionRecord,
 };
+use golem_common::model::entity::{AgentEntity, EntityCreationRecord};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::{InvocationContextStack, TraceId};
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -63,6 +64,7 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::regions::{DeletedRegions, DeletedRegionsBuilder, OplogRegion};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult,
     AgentMetadata, AgentResourceDescription, AgentStatus, AgentStatusRecord, AuthoritativeSnapshot,
@@ -5040,7 +5042,8 @@ fn revert_validation_removes_only_crossed_assisted_promotion() {
 
 /// The creation record of each acceptance stays with its invocation while it is pending, runs and
 /// ends, whatever part of the oplog a stored status already folded. A snapshot-based update skips
-/// the history of the invocations and keeps their records.
+/// the history of the invocations and keeps their records; a revert removes the record of the tool
+/// invocation that it drops.
 #[test]
 fn creation_records_stay_with_their_invocations() {
     use golem_common::base_model::InvocationCreationRecord;
@@ -5059,11 +5062,28 @@ fn creation_records_stay_with_their_invocations() {
     };
     let run = InvocationId(Uuid::from_u128(1));
     let withdrawn = InvocationId(Uuid::from_u128(2));
+    let tool_start = OplogIndex::from_u64(5);
+    let tool_record = EntityCreationRecord {
+        entity: AgentEntity::Tool(ToolName::try_from("summarize").unwrap()),
+        record: record(3),
+    };
     let entries: BTreeMap<_, _> = [
         OplogEntry::restart(),
         accepted(&run, record(1)),
         accepted(&withdrawn, record(2)),
         started_invocation(&run),
+        OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("tool".to_string()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::WriteLocal,
+            span_started: None,
+            denial: None,
+            creation_record: Some(Box::new(tool_record.clone())),
+        },
         OplogEntry::cancel_pending_invocation(withdrawn, None, None),
         finished_invocation(&run),
         OplogEntry::pending_update(
@@ -5106,7 +5126,7 @@ fn creation_records_stay_with_their_invocations() {
         [Some(record(1)), Some(record(2))]
     );
     assert_eq!(
-        prefix(4)
+        prefix(5)
             .running
             .executing()
             .map(|running| running.request().creation_record.clone())
@@ -5115,13 +5135,13 @@ fn creation_records_stay_with_their_invocations() {
     );
     // The update skips the history, so no status stored inside it folds the update.
     let after_update = [("after the update", prefix(entries.len() as u64))];
-    let before_update = (1..=6).map(|end| {
+    let before_update = (1..=7).map(|end| {
         let stored: AgentStatusRecord = golem_common::serialization::decode(
             &golem_common::serialization::serialize(&prefix(end)).unwrap(),
         )
         .unwrap();
         let tail = entries
-            .range(OplogIndex::from_u64(end + 1)..OplogIndex::from_u64(7))
+            .range(OplogIndex::from_u64(end + 1)..OplogIndex::from_u64(8))
             .map(|(i, e)| (*i, e.clone()))
             .collect();
         ("before the update", fold(stored, tail))
@@ -5137,7 +5157,32 @@ fn creation_records_stay_with_their_invocations() {
                 "{when}"
             );
         }
+        assert_eq!(
+            status.tool_creation_records.get(&tool_start),
+            Some(&tool_record),
+            "{when}"
+        );
     }
+
+    let mut reverted = entries.clone();
+    reverted.split_off(&OplogIndex::from_u64(8));
+    reverted.insert(
+        OplogIndex::from_u64(8),
+        OplogEntry::revert(
+            OplogRegion {
+                start: tool_start,
+                end: OplogIndex::from_u64(7),
+            },
+            ComponentRevision::INITIAL,
+            Box::new(Caller::anonymous()),
+        ),
+    );
+    assert!(
+        fold(AgentStatusRecord::default(), reverted)
+            .tool_creation_records
+            .is_empty(),
+        "a revert drops the tool invocation"
+    );
 }
 
 /// A snapshot-based update to revision 2 whose `PendingUpdate` entry is at 5, followed by its

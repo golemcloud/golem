@@ -102,7 +102,7 @@ before (value) {}
         durable_function_type: params.durable_function_type.into(),
         span_started: params.span_started.map(|span| raw_span_started_from_wit(span).map(Box::new)).transpose()?,
         denial: params.denial,
-        creation_record: params.creation_record.map(|record| Box::new(golem_common::base_model::InvocationCreationRecord(record))),
+        creation_record: params.creation_record.map(|record| golem_common::serialization::deserialize(&record).map(Box::new)).transpose()?,
     } }
     End { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -756,7 +756,7 @@ before (value) {}
         durable_function_type: durable_function_type.into(),
         span_started: span_started.map(|span| raw_span_started_to_wit(*span)),
         denial: denial,
-        creation_record: creation_record.map(|record| record.0),
+        creation_record: creation_record.map(|record| golem_common::serialization::serialize(&*record)).transpose()?,
     } }
     End { record () => RawEndParameters {
         timestamp: timestamp_to_instant(timestamp),

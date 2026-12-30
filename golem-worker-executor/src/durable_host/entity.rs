@@ -38,9 +38,10 @@ use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
-    AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
-    EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
-    EntityInvocationScope, EnvOverlay, InvocationExecutionMode, OwnedAgentEntityId,
+    AgentEntity, EntityCallMode, EntityCreationRecord, EntityInvocationDescriptor,
+    EntityInvocationId, EntityInvocationPlan, EntityInvocationPlanReference,
+    EntityInvocationRequest, EntityInvocationScope, EnvOverlay, InvocationExecutionMode,
+    OwnedAgentEntityId,
 };
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::{GolemEntityInvoke, GolemToolInvocationRejected};
@@ -407,7 +408,11 @@ impl EntityInvocationDurability {
                 creation_record: Some(Box::new(move |start_index| {
                     let invocation = EntityInvocationId::new(entity_id, start_index)
                         .map_err(WorkerExecutorError::runtime)?;
-                    worker.accept_tool_invocation(&invocation, &caller)
+                    let record = worker.accept_tool_invocation(&invocation, &caller)?;
+                    Ok(record.map(|record| EntityCreationRecord {
+                        entity: invocation.entity().clone(),
+                        record,
+                    }))
                 })),
                 ..AccessClaimOptions::default()
             },

@@ -10,8 +10,10 @@ use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::entity::EntityCreationRecord;
 use golem_common::model::webhook::{PendingInvocationRemovalReason, WebhookKind};
 use golem_common::model::{AgentId, InvocationCancelScope, InvocationId};
+use im::OrdMap;
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -1218,6 +1220,28 @@ pub(crate) fn fold_invocation_result_entries(
         running_after.record(*oplog_idx, !requests.running.is_empty());
     }
     running_after
+}
+
+/// The creation records of the agent's tool invocations. A skipped `Start` keeps its record, as
+/// the result of a skipped invocation stays.
+pub(super) fn calculate_tool_creation_records(
+    initial: OrdMap<OplogIndex, EntityCreationRecord>,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> OrdMap<OplogIndex, EntityCreationRecord> {
+    entries
+        .iter()
+        .filter(|(index, _)| !deleted_regions.is_in_deleted_region(**index))
+        .fold(initial, |mut records, (index, entry)| {
+            if let OplogEntry::Start {
+                creation_record: Some(record),
+                ..
+            } = entry
+            {
+                records.insert(*index, record.as_ref().clone());
+            }
+            records
+        })
 }
 
 pub(super) fn calculate_total_linear_memory_size(

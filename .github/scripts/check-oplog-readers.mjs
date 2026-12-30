@@ -31,7 +31,6 @@ const owners = new Map(Object.entries({
   'services/worker_fork/export.rs': 3,
   'services/worker_fork/lineage/mod.rs': 2,
   'services/worker_fork/publication/mod.rs': 4,
-  'worker/acceptance.rs': 1,
   'worker/cut_point/mod.rs': 3,
   'worker/lifecycle/mod.rs': 2,
   'worker/outcome/mod.rs': 4,

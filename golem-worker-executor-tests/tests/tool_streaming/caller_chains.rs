@@ -357,7 +357,7 @@ async fn stored_tool_start_records(
                 creation_record,
                 ..
             } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => {
-                Some(creation_record.map(|record| *record))
+                Some(creation_record.map(|accepted| accepted.record))
             }
             _ => None,
         })
@@ -706,7 +706,7 @@ async fn a_tool_invocation_keeps_the_creation_record_of_its_start(
             .tool_creation_record(&agent, &other_tool)
             .await?,
         None,
-        "the Start belongs to another tool"
+        "the invocation at this Start runs another tool"
     );
 
     let harness = ChainHarness {

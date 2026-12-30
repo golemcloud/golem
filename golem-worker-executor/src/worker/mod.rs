@@ -1631,7 +1631,7 @@ enum StopResult {
 #[cfg(test)]
 mod resource_release_tests;
 
-pub use acceptance::{AcceptedInvocation, CreationRecordRead, InvocationAcceptance};
+pub use acceptance::{AcceptedInvocation, InvocationAcceptance};
 pub use acquisition::merge_agent_env_with_default_env;
 pub use ingress::OwnerSend;
 pub(crate) use ingress::{

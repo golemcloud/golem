@@ -180,7 +180,14 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: Some(Box::new(started.clone())),
             denial: None,
-            creation_record: None,
+            creation_record: Some(Box::new(
+                golem_common::model::entity::EntityCreationRecord {
+                    entity: golem_common::model::entity::AgentEntity::Tool(
+                        golem_common::model::tool::ToolName::try_from("summarize").unwrap(),
+                    ),
+                    record: golem_common::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+                },
+            )),
         },
         OplogEntry::End {
             timestamp: finished_at,

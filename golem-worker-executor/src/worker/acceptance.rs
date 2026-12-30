@@ -15,26 +15,21 @@
 //! The acceptance of an invocation, and the creation record that its hook supplies.
 //!
 //! [`on_invocation_accepted`] runs right before the durable write that accepts
-//! the invocation, after deduplication, and that write stores the record. The lookups here do not
-//! start the agent: the status fold keeps the record of an agent invocation, and the `Start` of a
-//! tool invocation holds its record.
+//! the invocation, after deduplication, and that write stores the record. The status fold keeps the
+//! records, so the lookups here do not start the agent and do not read the oplog.
 //!
 //! [`on_invocation_accepted`]: crate::workerctx::ExternalOperations::on_invocation_accepted
 
 use super::Worker;
 use super::status::request_operation;
 use crate::services::All;
-use crate::services::oplog::{OplogOps, OplogReadError};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::caller::Caller;
-use golem_common::model::entity::{EntityInvocationId, EntityInvocationRequest};
-use golem_common::model::oplog::{HostRequest, OplogEntry};
+use golem_common::model::entity::EntityInvocationId;
+use golem_common::model::oplog::OplogEntry;
 use golem_common::model::{AgentFingerprint, InvocationId, InvocationOperation, OwnedAgentId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-
-/// Reads the `Start` of a tool invocation for its creation record and the identity of its entity.
-pub struct CreationRecordRead(());
 
 /// A new invocation at its acceptance.
 pub struct InvocationAcceptance<'a> {
@@ -127,9 +122,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .and_then(|entry| entry.creation_record))
     }
 
-    /// The creation record of the tool invocation `invocation`, from its `Start` and without
+    /// The creation record of the tool invocation `invocation`, from the folded status and without
     /// starting the agent. `None` when the agent has no such invocation, also because a revert
-    /// dropped it or the oplog no longer retains its `Start`, or when its acceptance has no record.
+    /// dropped it, or when its acceptance has no record.
     pub async fn tool_creation_record(
         &self,
         invocation: &EntityInvocationId,
@@ -137,48 +132,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if invocation.owner_id() != &self.owned_agent_id {
             return Ok(None);
         }
-        let start_index = invocation.start_index();
         let status = self.state_actor.try_status().await?;
-        if start_index > status.oplog_idx
-            || status.deleted_regions.is_in_deleted_region(start_index)
-        {
-            return Ok(None);
-        }
-        let entry = match self
-            .oplog
-            .read(&CreationRecordRead(()).into(), start_index)
-            .await
-        {
-            Ok(entry) => entry,
-            Err(unreadable) if matches!(unreadable.error, OplogReadError::Expired { .. }) => {
-                return Ok(None);
-            }
-            Err(unreadable) => return Err(unreadable.into()),
-        };
-        let OplogEntry::Start {
-            request: Some(request),
-            creation_record: Some(record),
-            ..
-        } = entry
-        else {
-            return Ok(None);
-        };
-        let request = self
-            .oplog
-            .download_payload(request)
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
-        let HostRequest::EntityInvocation(request) = request else {
-            return Err(WorkerExecutorError::runtime(
-                "the Start entry with a creation record is not a tool invocation",
-            ));
-        };
-        let metadata = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to decode entity invocation metadata: {error}"
-                ))
-            })?;
-        Ok((metadata.entity == *invocation.entity()).then_some(*record))
+        Ok(status
+            .tool_creation_records
+            .get(&invocation.start_index())
+            .filter(|accepted| &accepted.entity == invocation.entity())
+            .map(|accepted| accepted.record.clone()))
     }
 }

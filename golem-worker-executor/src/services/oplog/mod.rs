@@ -155,7 +155,6 @@ macro_rules! read_owners {
 }
 
 read_owners!(
-    crate::worker::CreationRecordRead,
     crate::worker::OutcomeRead,
     crate::durable_host::StderrRead,
     crate::durable_host::durable_session::InputDataRead,

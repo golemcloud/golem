@@ -53,6 +53,7 @@ mod raw_imports {
     pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
+    pub use crate::model::entity::EntityCreationRecord;
     pub use crate::model::oplog::{AwaitedRpcRecord, payload};
 
     pub use crate::model::oplog::raw_types::*;
@@ -137,7 +138,7 @@ oplog_entry! {
             durable_function_type: DurableFunctionType,
             span_started: Option<Box<SpanStarted>>,
             denial: Option<String>,
-            creation_record: Option<Box<InvocationCreationRecord>>,
+            creation_record: Option<Box<EntityCreationRecord>>,
         }
         public {
             parent_start_index: Option<OplogIndex>,

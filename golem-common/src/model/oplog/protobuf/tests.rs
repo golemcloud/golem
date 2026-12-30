@@ -277,9 +277,12 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: Some("access denied".to_string()),
-            creation_record: Some(Box::new(crate::base_model::InvocationCreationRecord(vec![
-                1, 0, 255,
-            ]))),
+            creation_record: Some(Box::new(crate::model::entity::EntityCreationRecord {
+                entity: crate::model::entity::AgentEntity::Tool(
+                    crate::model::tool::ToolName::try_from("summarize").unwrap(),
+                ),
+                record: crate::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+            })),
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();

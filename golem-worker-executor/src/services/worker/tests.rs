@@ -41,6 +41,7 @@ use golem_common::model::card::{
     Card, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::entity::{AgentEntity, EntityCreationRecord};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::{
@@ -48,6 +49,7 @@ use golem_common::model::oplog::{
     AwaitedRpcSource, DroppedRpcCancelDisposition, OplogPayload, PayloadId, RawOplogPayload,
 };
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
     PendingUpdateRef, ScanCursor, ShardEpoch,
@@ -1407,6 +1409,51 @@ fn awaited_rpc_reservations_stay_out_of_the_core() {
     let (_, dels) =
         compute_status_field_writes(None, std::slice::from_ref(&stale), &core, &parts).unwrap();
     assert_eq!(dels, vec![stale], "a rebuild removes stale reservations");
+}
+
+/// An agent keeps the creation record of every tool invocation, so each one has a field of its own:
+/// a new tool invocation writes its record only.
+#[test]
+fn tool_creation_records_are_written_once_and_survive_the_cache() {
+    let index = OplogIndex::from_u64;
+    let accepted = |tool: &str, bytes: &[u8]| EntityCreationRecord {
+        entity: AgentEntity::Tool(ToolName::try_from(tool).unwrap()),
+        record: InvocationCreationRecord(bytes.to_vec()),
+    };
+    let mut previous = sample_status();
+    previous
+        .tool_creation_records
+        .insert(index(11), accepted("one", &[1, 0, 255]));
+    previous
+        .tool_creation_records
+        .insert(index(12), accepted("two", &[]));
+    let mut store = HashMap::new();
+    let mut core = previous.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&previous)
+    );
+
+    let mut new = previous.clone();
+    new.tool_creation_records.remove(&index(11));
+    new.tool_creation_records
+        .insert(index(13), accepted("one", &[2]));
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<HashSet<_>>(),
+        HashSet::from([STATUS_CORE_FIELD, "tc:13"])
+    );
+    assert_eq!(dels, ["tc:11"]);
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&new)
+    );
 }
 
 /// The input of an open source call is unbounded, so its binding has a field of its own, which
