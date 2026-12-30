@@ -93,6 +93,13 @@ type taskState struct {
 var state *taskState = nil
 var tasks []*taskState
 
+// CurrentTaskOwner captures the component task whose host context is active.
+// The predicate permits a host read only while that same task is active.
+func CurrentTaskOwner() func() bool {
+	owner := state
+	return func() bool { return owner != nil && owner == state && !owner.closed }
+}
+
 func Run(closure func()) uint32 {
 	state = &taskState{
 		channel:    make(chan unit),
@@ -237,10 +244,9 @@ func callback(event0, event1, event2 uint32) uint32 {
 				}
 			}
 		} else {
-			timer := timerNone
-			if wasiTaskLive(state.owner) != 0 {
-				timer = armTimer()
-			}
+			// A callback timer can be the task's only remaining work after
+			// its handler returns; no goroutine exists until the timer fires.
+			timer := armTimer()
 			if timer == timerDue {
 				// The timer is already due: give the host a turn, then let
 				// the scheduler run it.
@@ -251,7 +257,7 @@ func callback(event0, event1, event2 uint32) uint32 {
 			// A sibling may remove this task's last timer after it parks.
 			state.deferredResult = !state.done && guestCanProgress()
 			missingResult = missingResult && !state.deferredResult
-			if state.pending == 0 && (wasiTaskLive(state.owner) == 0 || missingResult) {
+			if state.pending == 0 && ((wasiTaskLive(state.owner) == 0 && timer == timerNone) || missingResult) {
 				state.closed = true
 				state.closeWeak()
 				cancelTimers()
@@ -290,9 +296,6 @@ func guestCanProgress() bool {
 		}
 		// Retained host waits may outlive stopped timers. Only a current
 		// runtime deadline can still unblock guest code.
-		if wasiTaskLive(task.owner) == 0 {
-			continue
-		}
 		for i := 0; ; i++ {
 			dom, _, due, ok := wasiIdleWait(i)
 			if !ok {

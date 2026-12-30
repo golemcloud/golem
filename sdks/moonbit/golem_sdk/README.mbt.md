@@ -19,8 +19,9 @@ across awaits.
 A method's `@agents.InvocationContext` can start background work with
 `ctx.spawn(async fn() { ... })`. The task belongs to that invocation and may
 continue after its result, retaining its caller and sharing `ctx.signal()`.
-After the invocation settles, the task uses the agent's own authority without
-borrowing another invocation's scope card.
+When the result returns, new background host calls use the agent's own authority
+without the invocation's lent scope card or another invocation's scope card.
+Calls admitted before the result retain their admitted authority.
 The task may call `ctx.spawn` again after the result while its component task
 is active. A call from another component task raises `SpawnError` before reading
 the caller or starting work. Ordinary callback errors fail the owning component

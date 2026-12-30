@@ -154,6 +154,76 @@ async fn go_timer_only_wakeup_keeps_the_receiving_invocation_alive(
     Ok(())
 }
 
+/// A timer callback remains live after its handler returns without a child
+/// goroutine to keep the component task open.
+#[test]
+#[timeout("2m")]
+async fn go_timer_callback_outlives_its_handler(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let logger = go_agent(&test, "LogAgent", "timer-callback", HashMap::new()).await?;
+    test.executor
+        .invoke_and_await_agent(
+            &test.component,
+            &logger.key,
+            "start-timer-callback",
+            data_value!(),
+        )
+        .await?;
+    let result = test
+        .executor
+        .invoke_and_await_agent(
+            &test.component,
+            &logger.key,
+            "wait-timer-callback",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<String>>()?;
+    assert_eq!(result, vec!["timer-fired".to_string()]);
+    test.executor
+        .wait_for_status(&logger.id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn go_package_timer_completes_the_first_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let logger = go_agent(
+        &test,
+        "LogAgent",
+        "package-timer",
+        HashMap::from([("GOLEM_TEST_PACKAGE_TIMER".to_string(), "1".to_string())]),
+    )
+    .await?;
+    let result = test
+        .executor
+        .invoke_and_await_agent(
+            &test.component,
+            &logger.key,
+            "wait-package-timer",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    assert!(result, "the package timer must deliver its timestamp");
+    test.executor
+        .wait_for_status(&logger.id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    Ok(())
+}
+
 /// Once the awakened sibling exits without an acknowledgment, no task can
 /// satisfy the receive. The waiting invocation must fail rather than stay idle.
 #[test]

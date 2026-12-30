@@ -108,11 +108,12 @@ test "an invocation context keeps the caller it was made with" {
 ///|
 test "a context read during its call keeps that caller after the call ends" {
   let reads : Ref[Int32] = { val: 0, }
+  let owns : Ref[Bool] = { val: true, }
   let context : InvocationContext = {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
-    owns_component_task: None,
+    owns_component_task: Some(() => owns.val),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -123,6 +124,7 @@ test "a context read during its call keeps that caller after the call ends" {
     Ok(caller) => assert_eq(caller.original.kind(), PrincipalKind::Anonymous)
     Err(message) => fail(message)
   }
+  owns.val = false
   context.end()
   match context.caller_or_ended() {
     Ok(caller) => assert_eq(caller.original.kind(), PrincipalKind::Anonymous)
@@ -138,7 +140,7 @@ test "a context first read after its call ended refuses" {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
-    owns_component_task: None,
+    owns_component_task: Some(() => true),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -159,7 +161,7 @@ test "a call that returned a stream reads the caller at its end, for the produce
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
-    owns_component_task: None,
+    owns_component_task: Some(() => true),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -179,9 +181,9 @@ test "owned background work can spawn a child after task return" {
   let (wake, release) = @async_core.Future::new()
   let events : Array[String] = []
   let mut callback = @async_core.with_waitableset(async fn() {
-    @async_core.with_task_group(async fn(group) {
+    @async_core.with_task_group(async fn(_group) {
       let context = {
-        ..InvocationContext::current(background_group=group),
+        ..InvocationContext::current(),
         cached: Some(Caller::anonymous()),
       }
       context.spawn(async fn() {
@@ -218,8 +220,8 @@ test "a retired context refuses spawn from another component task without readin
   let reads : Ref[Int32] = { val: 0, }
   let context : Ref[InvocationContext?] = { val: None, }
   let mut callback = @async_core.with_waitableset(async fn() {
-    @async_core.with_task_group(async fn(group) {
-      let ctx = InvocationContext::current(background_group=group)
+    @async_core.with_task_group(async fn(_group) {
+      let ctx = InvocationContext::current()
       context.val = Some({
         ..ctx,
         read: () => {
@@ -239,12 +241,19 @@ test "a retired context refuses spawn from another component task without readin
   assert_eq(callback, 0)
   let ctx = context.val.unwrap()
   callback = @async_core.with_waitableset(async fn() {
-    @async_core.with_task_group(async fn(group) {
+    @async_core.with_task_group(async fn(_group) {
       let other = {
-        ..InvocationContext::current(background_group=group),
+        ..InvocationContext::current(),
         cached: Some(Caller::anonymous()),
       }
       other.spawn(async fn() {  })
+      match ctx.caller_or_ended() {
+        Err(message) =>
+          assert_eq(
+            message, "caller read requires this InvocationContext's component task",
+          )
+        Ok(_) => fail("a foreign task accepted a first caller read")
+      }
       try ctx.spawn(async fn() { fail("retired work must not run") }) catch {
         SpawnError(_) => ()
       } noraise {
@@ -267,9 +276,9 @@ test "a retired context refuses spawn from another component task without readin
 test "panic an owned callback error after task return is visible" {
   let (wake, release) = @async_core.Future::new()
   let mut callback = @async_core.with_waitableset(async fn() {
-    @async_core.with_task_group(async fn(group) {
+    @async_core.with_task_group(async fn(_group) {
       let context = {
-        ..InvocationContext::current(background_group=group),
+        ..InvocationContext::current(),
         cached: Some(Caller::anonymous()),
       }
       context.spawn(async fn() {

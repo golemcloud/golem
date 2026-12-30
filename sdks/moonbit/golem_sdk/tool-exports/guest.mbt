@@ -23,9 +23,9 @@ pub async fn invoke(
   ]?,
   stdout : @streams.ToolOutputWriter?,
   stderr : @streams.ToolOutputWriter?,
-  background_group : @async-core.TaskGroup[Unit],
+  _background_group : @async-core.TaskGroup[Unit],
 ) -> Result[@common.InvocationResult, @types.ToolError] {
-  let context = @tool.InvocationContext::current(background_group~)
+  let context = @tool.InvocationContext::current()
   defer context.end()
   let stdin = stdin.map(source => @tool.byte_stream(source))
   match

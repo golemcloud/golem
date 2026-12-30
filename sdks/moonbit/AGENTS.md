@@ -638,7 +638,7 @@ body started. When the body fails or is cancelled, the combinator cancels the ta
 of the scope and propagates the error at once. A producer that does not end at cancellation, such
 as a future producer that waits for a value the body never supplied, keeps the scope open until it
 ends; an agent invocation that returns while a scope is still open fails. Agent invocations
-admit concurrently by default. Use `#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission. Use `@agents.Mutex` to protect shared state across awaits. Start invocation-owned background work with `ctx.spawn`; it shares `ctx.signal()` and retains the caller after the result. After settlement it uses the agent's own authority without borrowing another invocation's scope card.
+admit concurrently by default. Use `#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission. Use `@agents.Mutex` to protect shared state across awaits. Start invocation-owned background work with `ctx.spawn`; it shares `ctx.signal()` and retains the caller after the result. When the result returns, new background host calls use the agent's own authority without the invocation's lent scope card or another invocation's scope card. Calls admitted before the result retain their admitted authority.
 
 ## Current State & What Works
 

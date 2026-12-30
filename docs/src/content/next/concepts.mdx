@@ -31,7 +31,7 @@ The actor can also call a function to do isolated work, such as processing a fil
 | What you need | Where it runs |
 | --- | --- |
 | [A database](/next/concepts/state-and-storage#sql-inside-an-actor) | An actor can run SQLite without a separate database server. |
-| [A queue](/next/concepts/agents#one-invocation-at-a-time) | Calls to a serial actor wait while it is busy. Actors are serial by default except in Rust. Other actors can work in parallel. |
+| [A queue](/next/concepts/agents#one-invocation-at-a-time) | Calls to a serial actor wait while it is busy. Rust, Go and MoonBit actors admit concurrent invocations by default. Other SDKs default to serial admission. Other actors can work in parallel. |
 | [A scheduler](/next/concepts/communication#schedule-a-call) | Golem remembers when to deliver a future call. |
 | [A background worker](/next/concepts/communication#run-a-background-job) | Another actor can finish a job after the client disconnects. |
 | [A workflow](/next/concepts/communication#waiting-for-people-and-external-events) | A durable method can pause until a person or another system replies. |

@@ -7,6 +7,7 @@ import (
 	"iter"
 	"log"
 	"log/slog"
+	"os"
 	"time"
 
 	"agent-sdk-go/agents/logger"
@@ -23,6 +24,13 @@ type state struct {
 }
 
 var agent = logger.Agent.Implement(func(logger.Id) *state { return &state{} })
+
+var packageTimer = func() *time.Timer {
+	if os.Getenv("GOLEM_TEST_PACKAGE_TIMER") == "1" {
+		return time.NewTimer(time.Second)
+	}
+	return nil
+}()
 
 func scopeCount() int {
 	n := 0
@@ -83,6 +91,17 @@ func init() {
 		when := <-timer.C
 		close(ctx.State.wake)
 		return !when.IsZero()
+	})
+	agent.Handle(logger.StartTimerCallback, func(ctx *golem.Context[state], _ golem.Unit) golem.Unit {
+		ctx.State.done = make(chan []string, 1)
+		time.AfterFunc(time.Millisecond, func() { ctx.State.done <- []string{"timer-fired"} })
+		return golem.Unit{}
+	})
+	agent.Handle(logger.WaitTimerCallback, func(ctx *golem.Context[state], _ golem.Unit) []string {
+		return <-ctx.State.done
+	})
+	agent.Handle(logger.WaitPackageTimer, func(_ *golem.Context[state], _ golem.Unit) bool {
+		return !(<-packageTimer.C).IsZero()
 	})
 	agent.Handle(logger.ParkWithoutAck, func(ctx *golem.Context[state], _ golem.Unit) golem.Unit {
 		ctx.State.wake = make(chan struct{})

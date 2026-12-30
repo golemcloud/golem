@@ -1786,6 +1786,24 @@ test "periodic snapshot metadata uses nanoseconds and rejects overflow" {
       _ => fail("expected overflowing periodic duration to fail: \{duration}")
     }
   }
+  let source =
+    #|#derive.actor
+    #|pub(all) struct Worker {
+    #|  value : String
+    #|} derive(ToJson, FromJson)
+    #|fn Worker::new() -> Worker { { value: "" } }
+  let actor = parse_agents([("worker.mbt", source)])[0]
+  let largest = { ..actor, snapshotting: Periodic(18446744073UL), }
+  let output = @formatter.impls_to_string(
+    generate_actor_registration([largest]),
+  )
+  assert_true(output.contains("Periodic(18446744073000000000UL)"))
+  let overflowing = { ..actor, snapshotting: Periodic(18446744074UL), }
+  try generate_actor_registration([overflowing]) catch {
+    AgentParseError(_) => ()
+  } noraise {
+    _ => fail("expected programmatic periodic overflow to fail")
+  }
 }
 
 ///|

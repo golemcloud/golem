@@ -4,9 +4,9 @@
 pub async fn initialize(
   agent_type : String,
   input : @types.SchemaValueTree,
-  background_group : @async-core.TaskGroup[Unit],
+  _background_group : @async-core.TaskGroup[Unit],
 ) -> Result[Unit, @types.AgentError] {
-  let context = @agents.InvocationContext::current(background_group~)
+  let context = @agents.InvocationContext::current()
   defer context.end()
   if @agents.get_agent_instance() is Some(_) {
     @agents.panic_with_message(
@@ -25,9 +25,9 @@ pub async fn initialize(
 pub async fn invoke(
   method_name : String,
   input : @types.SchemaValueTree,
-  background_group : @async-core.TaskGroup[Unit],
+  _background_group : @async-core.TaskGroup[Unit],
 ) -> Result[@types.SchemaValueTree?, @types.AgentError] {
-  let context = @agents.InvocationContext::current(background_group~)
+  let context = @agents.InvocationContext::current()
   defer context.end()
   let result = match @agents.get_agent_instance() {
     None =>

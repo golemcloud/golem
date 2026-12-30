@@ -38,7 +38,7 @@ pub async fn invoke_tool_middleware(
   let underlying = @toolMiddleware.UnderlyingTool::from_wit(
     wrapped, background_group,
   )
-  let context = @caller.InvocationContext::current(background_group~)
+  let context = @caller.InvocationContext::current()
   defer context.end()
   let result = @toolMiddleware.invoke_registered_tool_middleware_wire(
     middleware_name, tool_name, tool_metadata, parameters, command_path, input, stdin,
