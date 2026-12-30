@@ -291,7 +291,7 @@ impl AgentImages {
         })?;
         let captured = state::capture(store, instance).await?;
         // The allowance of the bound covers the lists whose length the capture learns only from
-        // the copy, such as the handle tables; more than it must still be reserved.
+        // the copy, such as the dropped segments; more than it must still be reserved.
         let copied = captured.held_bytes() + candidate_lists;
         if copied as u64 > grant.bytes() {
             let missing = copied as u64 - grant.bytes();
@@ -529,8 +529,9 @@ impl AgentImages {
 }
 
 /// A bound of the executor memory that restoring `chain` takes beside its decoded images: the
-/// pages that the full image and the last image of the chain hold, and the copy of the last
-/// image's GC heap that the restore hands to Wasmtime.
+/// pages that the full image and the last image of the chain hold, the copy of the last image's
+/// GC heap that the restore hands to Wasmtime, and two copies of the last image's handle tables
+/// in the form that Wasmtime takes, one to resolve its host handles and one to import them.
 pub fn restore_bytes(chain: &[(OplogIndex, RuntimeImage)]) -> u64 {
     let pages = |image: &RuntimeImage| -> usize {
         image.memories.iter().map(|delta| delta.pages.len()).sum()
@@ -541,7 +542,14 @@ pub fn restore_bytes(chain: &[(OplogIndex, RuntimeImage)]) -> u64 {
         .last()
         .and_then(|(_, image)| image.gc_heap.as_ref())
         .map_or(0, |heap| heap.bytes.len());
-    ((full + all) * PAGE + gc_heap) as u64
+    let slots: usize = chain.last().map_or(0, |(_, image)| {
+        image
+            .handles
+            .iter()
+            .map(|handles| handles.slots.len())
+            .sum()
+    });
+    ((full + all) * PAGE + gc_heap + 2 * slots * state::HANDLE_SLOT_BYTES) as u64
 }
 
 fn memories<T>(store: &mut StoreContextMut<'_, T>, instance: &Instance) -> Vec<(u32, u32, Memory)> {

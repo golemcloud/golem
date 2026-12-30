@@ -243,7 +243,11 @@ async fn restore_with<Ctx: WorkerCtx>(
             read_chain(store, index, &binding, &recorded, &admission).await?;
         (grant, chain, read_parts)
     };
-    let pages = restore_bytes(&chain);
+    // The fresh instance's own handle tables are resolved too, for the host resources that its
+    // core initializer opened.
+    let pages = restore_bytes(&chain)
+        + (instance.handle_table_slots(store.as_context_mut()) * super::state::HANDLE_SLOT_BYTES)
+            as u64;
     let grant = admission.try_acquire(pages).await.ok_or_else(|| {
         RestoreFailure::Unavailable(format!(
             "the executor has no memory for the {pages} bytes of the image's pages"

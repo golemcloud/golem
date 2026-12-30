@@ -51,14 +51,21 @@ pub struct StateImage<'a> {
 }
 
 /// An allowance for the parts of a capture whose length only the copy tells: the dropped
-/// segments, the handle tables, and the function and type lists of the GC heap, which hold one
-/// entry for each distinct function or type that the heap refers to. A capture reserves what the
-/// copy holds beyond the bound before it allocates anything else.
+/// segments and the function and type lists of the GC heap, which hold one entry for each
+/// distinct function or type that the heap refers to. The component bounds all of them, because
+/// it declares the segments, functions and types; guest code cannot add more. A capture reserves
+/// what the copy holds beyond the bound before it allocates anything else.
 const STATE_ALLOWANCE: usize = 4 << 20;
+
+/// The executor memory that copying one handle table slot takes at most: the slot that Wasmtime
+/// exports and its public image, the executor's copy, and the handle information of the slot and
+/// its copy in the list of host handles.
+pub const HANDLE_SLOT_BYTES: usize =
+    2 * size_of::<snapshot::HandleSlot>() + size_of::<HandleSlot>() + 2 * size_of::<HandleInfo>();
 
 /// A bound of the executor memory that [`capture`] copies from `instance`, read before the copy:
 /// the GC heap, which is at most `gc_heap_capacity` bytes, the entries of every table, the
-/// globals, and [`STATE_ALLOWANCE`] for the rest.
+/// globals, the handle table slots, and [`STATE_ALLOWANCE`] for the rest.
 pub fn copy_bound<T: Send>(
     store: &mut StoreContextMut<'_, T>,
     instance: &Instance,
@@ -75,6 +82,7 @@ pub fn copy_bound<T: Send>(
     gc_heap_capacity
         + table_entries * std::mem::size_of::<Option<FuncRef>>()
         + globals * std::mem::size_of::<GlobalImage>()
+        + instance.handle_table_slots(&mut *store) * HANDLE_SLOT_BYTES
         + STATE_ALLOWANCE
 }
 
