@@ -3085,9 +3085,11 @@ pub mod invocation {
         /// tool for the agent, which needs `agent : view` on the agent, and `tool : view` on the
         /// tool once the server answers on the 2.0 card model. The start runs only on the
         /// deployment revision of that description: a deployment in between is refused with
-        /// `DEPLOYMENT_REVISION_MISMATCH`. The server refuses a tool that provisions files,
-        /// itself or through a middleware in its chain, before it accepts anything: that start
-        /// must be decided as `invoke-tool-with-files`, which does not exist yet.
+        /// `DEPLOYMENT_REVISION_MISMATCH`. The retry is refused when the described deployment
+        /// has the name of the recorded command as an alias of another command. The server
+        /// refuses a tool that provisions files, itself or through a middleware in its chain,
+        /// before it accepts anything: that start must be decided as `invoke-tool-with-files`,
+        /// which does not exist yet.
         #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
         Retry {
             /// Invocation ID, `<agent ID>.<UUID>`.

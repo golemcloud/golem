@@ -198,6 +198,8 @@ struct Server {
     tool_provisions_files: bool,
     /// The number of next descriptions that fail as unavailable.
     describe_failures: Mutex<u32>,
+    /// The command tree of the described tool.
+    described_commands: golem_common::schema::tool::CommandTree,
     /// The agent types of the component revision that the incarnation runs.
     running: Vec<AgentTypeSchema>,
 }
@@ -220,6 +222,7 @@ impl Server {
             tool_describes: Mutex::new(vec![]),
             tool_provisions_files: false,
             describe_failures: Mutex::new(0),
+            described_commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
             running: vec![agent_type(AgentMode::Durable, false)],
         };
         server.push(PublicOplogEntry::Create(CreateParams {
@@ -765,7 +768,7 @@ impl AgentClient for Server {
                 requires_filesystem: false,
                 http_mount: None,
                 schema: golem_common::schema::SchemaGraph::empty(),
-                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+                commands: self.described_commands.clone(),
             },
             component_revision: Some(0),
             deployment_revision: DESCRIBED_REVISION,
@@ -1389,6 +1392,54 @@ async fn a_hosted_tool_retry_whose_description_fails_starts_nothing() {
         request.expected_deployment_revision,
         Some(DESCRIBED_REVISION)
     );
+}
+
+/// The original ran the command `no-stream`. A later deployment removed it and made `no-stream` an
+/// alias of `publish`, so the server would resolve the recorded path to `publish`. The retry
+/// starts nothing.
+#[test]
+async fn a_recorded_command_that_became_an_alias_of_another_is_not_retried() {
+    use golem_common::schema::tool::{
+        CommandBody, CommandIndex, CommandNode, CommandTree, Doc, Globals, Positionals,
+    };
+    let node = |name: &str, aliases: Vec<String>, subcommands, body| CommandNode {
+        name: name.to_string(),
+        aliases,
+        doc: Doc::default(),
+        http: None,
+        globals: Globals::default(),
+        subcommands,
+        body,
+    };
+    let body = CommandBody {
+        positionals: Positionals::default(),
+        options: vec![],
+        flags: vec![],
+        constraints: vec![],
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        result: None,
+        errors: vec![],
+        annotations: None,
+        prompt_hint: None,
+    };
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    server.described_commands = CommandTree {
+        nodes: vec![
+            node(TOOL, vec![], vec![CommandIndex(1)], None),
+            node("publish", vec![COMMAND.to_string()], vec![], Some(body)),
+        ],
+    };
+
+    let error = server.refusal().await;
+
+    assert!(
+        matches!(&error, RetryError::RequestUnavailable { reason, .. } if reason.contains("publish")),
+        "the retry names the command that the path now selects: {error:?}"
+    );
+    assert!(server.tool_invokes.lock().unwrap().is_empty());
 }
 
 /// A revert dropped attempt A of the original, and the same key started attempt B with the same

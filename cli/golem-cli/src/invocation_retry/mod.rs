@@ -469,6 +469,21 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient, T: RetryAgentTypes>
             )
             .await
             .map_service_error()?;
+        // The recorded path is canonical. The server resolves an alias of a command, so a
+        // deployment that made a recorded name an alias would start another command.
+        if let Some(canonical) = described.definition.canonical_command_path(&command_path)
+            && canonical != command_path
+        {
+            return Err(RetryError::RequestUnavailable {
+                invocation_id: original.to_string(),
+                reason: format!(
+                    "the current deployment of tool {tool_name} resolves its command `{}` to the command `{}`",
+                    command_path.join(" "),
+                    canonical.join(" ")
+                ),
+            }
+            .into());
+        }
         let response = self
             .agents
             .invoke_tool(
