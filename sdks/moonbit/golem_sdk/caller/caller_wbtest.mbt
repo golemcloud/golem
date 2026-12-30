@@ -108,10 +108,12 @@ test "an invocation context keeps the caller it was made with" {
 ///|
 test "a context read during its call keeps that caller after the call ends" {
   let reads : Ref[Int32] = { val: 0, }
+  let owns : Ref[Bool] = { val: true, }
   let context : InvocationContext = {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    owns_component_task: Some(() => owns.val),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -122,6 +124,7 @@ test "a context read during its call keeps that caller after the call ends" {
     Ok(caller) => assert_eq(caller.original.kind(), PrincipalKind::Anonymous)
     Err(message) => fail(message)
   }
+  owns.val = false
   context.end()
   match context.caller_or_ended() {
     Ok(caller) => assert_eq(caller.original.kind(), PrincipalKind::Anonymous)
@@ -137,6 +140,7 @@ test "a context first read after its call ended refuses" {
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    owns_component_task: Some(() => true),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -157,6 +161,7 @@ test "a call that returned a stream reads the caller at its end, for the produce
     cached: None,
     ended: false,
     cancel_signal: { requested: false, },
+    owns_component_task: Some(() => true),
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -169,6 +174,128 @@ test "a call that returned a stream reads the caller at its end, for the produce
     Err(message) => fail(message)
   }
   assert_eq(reads.val, 1)
+}
+
+///|
+test "owned background work can spawn a child after task return" {
+  let (wake, release) = @async_core.Future::new()
+  let events : Array[String] = []
+  let mut callback = @async_core.with_waitableset(async fn() {
+    @async_core.with_task_group(async fn(_group) {
+      let context = {
+        ..InvocationContext::current(),
+        cached: Some(Caller::anonymous()),
+      }
+      context.spawn(async fn() {
+        wake.get()
+        context.spawn(async fn() { events.push("child") })
+        events.push("parent")
+      })
+      context.end()
+      events.push("result")
+      @async_core.task_returned()
+    })
+  })
+  for _ in 0..<20 {
+    if events == ["result"] || callback == 0 {
+      break
+    }
+    callback = @async_core.cb(0, 0, 0)
+  }
+  assert_eq(events, ["result"])
+  assert_true(callback != 0)
+  ignore(release.complete(()))
+  for _ in 0..<20 {
+    if callback == 0 {
+      break
+    }
+    callback = @async_core.cb(0, 0, 0)
+  }
+  assert_eq(callback, 0)
+  assert_eq(events, ["result", "parent", "child"])
+}
+
+///|
+test "a retired context refuses spawn from another component task without reading the caller" {
+  let reads : Ref[Int32] = { val: 0, }
+  let context : Ref[InvocationContext?] = { val: None, }
+  let mut callback = @async_core.with_waitableset(async fn() {
+    @async_core.with_task_group(async fn(_group) {
+      let ctx = InvocationContext::current()
+      context.val = Some({
+        ..ctx,
+        read: () => {
+          reads.val += 1
+          Caller::anonymous()
+        },
+      })
+      @async_core.task_returned()
+    })
+  })
+  for _ in 0..<20 {
+    if callback == 0 {
+      break
+    }
+    callback = @async_core.cb(0, 0, 0)
+  }
+  assert_eq(callback, 0)
+  let ctx = context.val.unwrap()
+  callback = @async_core.with_waitableset(async fn() {
+    @async_core.with_task_group(async fn(_group) {
+      let other = {
+        ..InvocationContext::current(),
+        cached: Some(Caller::anonymous()),
+      }
+      other.spawn(async fn() {  })
+      match ctx.caller_or_ended() {
+        Err(message) =>
+          assert_eq(
+            message, "caller read requires this InvocationContext's component task",
+          )
+        Ok(_) => fail("a foreign task accepted a first caller read")
+      }
+      try ctx.spawn(async fn() { fail("retired work must not run") }) catch {
+        SpawnError(_) => ()
+      } noraise {
+        _ => fail("another component task accepted the retired context")
+      }
+      @async_core.task_returned()
+    })
+  })
+  for _ in 0..<20 {
+    if callback == 0 {
+      break
+    }
+    callback = @async_core.cb(0, 0, 0)
+  }
+  assert_eq(callback, 0)
+  assert_eq(reads.val, 0)
+}
+
+///|
+test "panic an owned callback error after task return is visible" {
+  let (wake, release) = @async_core.Future::new()
+  let mut callback = @async_core.with_waitableset(async fn() {
+    @async_core.with_task_group(async fn(_group) {
+      let context = {
+        ..InvocationContext::current(),
+        cached: Some(Caller::anonymous()),
+      }
+      context.spawn(async fn() {
+        wake.get()
+        fail("background failure")
+      })
+      context.end()
+      @async_core.task_returned()
+    })
+  })
+  ignore(release.complete(()))
+  for _ in 0..<20 {
+    if callback == 0 {
+      break
+    }
+    callback = @async_core.cb(0, 0, 0)
+  }
 }
 
 ///|

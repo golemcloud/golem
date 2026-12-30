@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Custom durability scopes of the MoonBit SDK across concurrent coroutines of one
-//! invocation, driven through the `agent-sdk-moonbit` guest. Mirrors the custom
-//! durability rows of `durability.rs`. The guest also exercises the MoonBit
-//! invocation handles of `trigger_*` and `schedule_*`.
+//! Invocation concurrency and custom durability scopes of the MoonBit SDK,
+//! driven through the `agent-sdk-moonbit` guest on both backends. The guest also
+//! exercises the invocation handles of `trigger_*` and `schedule_*`.
 
 use crate::Tracing;
 use crate::custom_durability_support::{
@@ -28,18 +27,20 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::Query;
 use axum::routing::{any, post};
-use golem_common::model::OwnedAgentId;
+use golem_common::model::account::AccountId;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, TestDsl};
+use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogRules, OplogView};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, callers, start,
 };
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
@@ -63,6 +64,474 @@ inherit_test_dep!(
 define_matrix_dimension!(backend: PrecompiledComponent -> "agent_sdk_moonbit", "agent_sdk_moonbit_gc");
 
 const CONSUME_BODY: &str = "http::types::response::consume-body";
+
+/// A guest-only waiter permits exact idle and the next serial invocation can
+/// wake and join it on both WebAssembly backends.
+#[test]
+#[timeout("2m")]
+async fn moonbit_parked_task_permits_idle_and_serial_wake(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitSerial", "task-idle");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+
+    test.executor
+        .invoke_and_await_agent(&test.component, &key, "park", data_value!())
+        .await?;
+    test.executor
+        .wait_for_status(&id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    test.executor
+        .invoke_and_await_agent(&test.component, &key, "wake", data_value!())
+        .await?;
+
+    let oplog = test.executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    let callers: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log) if log.context == "task-attribution" => Some(&log.message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        callers.len(),
+        2,
+        "the background task must finish after wake"
+    );
+    assert_eq!(callers[0], callers[1]);
+    Ok(())
+}
+
+/// The guest-only waiter does not keep a serial agent busy. Its next invocation
+/// wakes the waiter, which keeps its original caller without borrowing the new
+/// invocation's scope card.
+#[test]
+#[timeout("2m")]
+async fn moonbit_parked_task_retains_invocation_attribution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .grant(
+            "MoonbitSerial",
+            [parse_polymorphic_permission("card(*) @ * : inspect : *")?],
+        )
+        .store()
+        .await?;
+    let test = ExecutorTest {
+        context,
+        executor,
+        component,
+    };
+    let key = agent_key!("MoonbitSerial", "task-attribution");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    let alice = AccountId::new();
+    let bob = AccountId::new();
+    let scope = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
+
+    test.executor
+        .invoke_and_await_agent_with_scope_card(
+            &test.component,
+            &key,
+            callers::account(alice),
+            &scope,
+            "park",
+            data_value!(),
+        )
+        .await?;
+    test.executor
+        .wait_for_status(&id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    let bob_scope = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        ..scope.clone()
+    };
+    test.executor
+        .invoke_and_await_agent_with_scope_card(
+            &test.component,
+            &key,
+            callers::account(bob),
+            &bob_scope,
+            "wake",
+            data_value!(),
+        )
+        .await?;
+
+    let oplog = test.executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    let records: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log) if log.context == "task-attribution" => Some(log),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records[0].message.contains(&alice.to_string()),
+        "{:?}",
+        records[0]
+    );
+    assert_eq!(
+        records[1].message, records[0].message,
+        "the resumed task must read Alice, not Bob"
+    );
+    let authority: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log) if log.context == "task-authority" => {
+                Some(log.message.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        authority,
+        vec!["1", "0"],
+        "the returned task must not borrow Bob's attached scope card"
+    );
+    Ok(())
+}
+
+/// A default agent admits increment while wait is suspended on a host promise.
+#[test]
+#[timeout("2m")]
+async fn moonbit_default_agent_overlaps_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitConcurrent", "overlap");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    let gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    let waiting =
+        test.executor
+            .spawn_invoke_and_await(&test.component, &key, "wait", data_value!());
+    test.executor
+        .wait_for_committed_oplog(&id, GATE_TIMEOUT, "wait reached its gate", |oplog| {
+            oplog.iter().any(|entry| {
+                matches!(&entry.entry,
+            PublicOplogEntry::Log(log) if log.context == "concurrency" && log.message == "waiting")
+            })
+        })
+        .await?;
+    let rejected = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "reject_foreign_spawn", data_value!())
+        .await?
+        .into_typed::<bool>()?;
+    assert!(
+        rejected,
+        "a live context belongs to its original component task"
+    );
+    let incremented = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "increment", data_value!())
+        .await?
+        .into_typed::<i32>()?;
+    assert_eq!(incremented, 1);
+    let promise = test
+        .executor
+        .promise_id(&id, OplogIndex::from_u64(gate))
+        .await?;
+    test.executor
+        .complete_promise(
+            &test.component.environment_id,
+            &promise,
+            b"released".to_vec(),
+        )
+        .await?;
+    let completed = waiting.await??.into_typed::<i32>()?;
+
+    assert_eq!(completed, 2);
+    Ok(())
+}
+
+/// Rebuilding the executor with two invocations waiting must reconstruct both
+/// tasks. Looking up their results again must not repeat either mutation.
+#[test]
+#[timeout("2m")]
+async fn moonbit_overlapping_invocations_survive_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitConcurrent", "restart-overlap");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    let first_gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    let first = IdempotencyKey::fresh();
+    let second = IdempotencyKey::fresh();
+    test.executor
+        .invoke_agent_with_key(&test.component, &key, &first, "wait", data_value!())
+        .await?;
+    test.executor
+        .wait_for_committed_oplog(
+            &id,
+            GATE_TIMEOUT,
+            "the first invocation captured its gate",
+            |oplog| oplog.iter().any(|entry| {
+                matches!(&entry.entry,
+                    PublicOplogEntry::Log(log) if log.context == "concurrency" && log.message == "waiting")
+            }),
+        )
+        .await?;
+    let second_gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    test.executor
+        .invoke_agent_with_key(&test.component, &key, &second, "wait", data_value!())
+        .await?;
+    test.executor
+        .wait_for_committed_oplog(
+            &id,
+            GATE_TIMEOUT,
+            "both invocations reached their gate",
+            |oplog| {
+                oplog
+                    .iter()
+                    .filter(|entry| {
+                        matches!(&entry.entry,
+            PublicOplogEntry::Log(log) if log.context == "concurrency" && log.message == "waiting")
+                    })
+                    .count()
+                    == 2
+            },
+        )
+        .await?;
+
+    let executor = test.executor.restart(Teardown::Drop).await?;
+    // Complete in the opposite order to admission. Each key must keep its own result.
+    for (invocation, gate, expected) in [(&second, second_gate, 1), (&first, first_gate, 2)] {
+        let promise = executor.promise_id(&id, OplogIndex::from_u64(gate)).await?;
+        executor
+            .complete_promise(
+                &test.component.environment_id,
+                &promise,
+                b"released".to_vec(),
+            )
+            .await?;
+        let value = executor
+            .invoke_and_await_agent_with_key(
+                &test.component,
+                &key,
+                invocation,
+                "wait",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<i32>()?;
+        assert_eq!(value, expected, "the result belongs to its invocation key");
+    }
+    for (invocation, expected) in [(&first, 2), (&second, 1)] {
+        let value = executor
+            .invoke_and_await_agent_with_key(
+                &test.component,
+                &key,
+                invocation,
+                "wait",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<i32>()?;
+        assert_eq!(value, expected, "observing the key preserves its result");
+    }
+    let next = executor
+        .invoke_and_await_agent(&test.component, &key, "increment", data_value!())
+        .await?
+        .into_typed::<i32>()?;
+    assert_eq!(
+        next, 3,
+        "each recovered invocation mutates the counter once"
+    );
+    let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.method_starts("wait").len(), 2);
+    OplogRules::of(&oplog)
+        .settled_history(|shape| shape)
+        .check();
+    Ok(())
+}
+
+/// A checked callback error after the result must not be swallowed by the task group.
+#[test]
+#[timeout("2m")]
+async fn moonbit_raised_background_error_is_visible(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitConcurrent", "background-error");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    let gate = test
+        .executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    let invocation = IdempotencyKey::fresh();
+    let result = test
+        .executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &invocation,
+            "background_failure",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(result.background_failure(), None);
+    assert_eq!(result.into_typed::<i32>()?, 42);
+
+    let promise = test
+        .executor
+        .promise_id(&id, OplogIndex::from_u64(gate))
+        .await?;
+    test.executor
+        .complete_promise(&test.component.environment_id, &promise, b"raise".to_vec())
+        .await?;
+    test.executor
+        .wait_for_status(&id, AgentStatus::Failed, SETTLE_TIMEOUT)
+        .await?;
+    let result = test
+        .executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &invocation,
+            "background_failure",
+            data_value!(),
+        )
+        .await?;
+    assert!(
+        result.background_failure().is_some(),
+        "the callback error reaches the host"
+    );
+    assert_eq!(
+        result.into_typed::<i32>()?,
+        42,
+        "the recorded result stays available"
+    );
+    Ok(())
+}
+
+/// A cancellation request after the result reaches only that invocation's
+/// background task, even while another invocation has its own waiter.
+#[test]
+#[timeout("2m")]
+async fn moonbit_background_cancellation_is_per_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(backend)] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let key = agent_key!("MoonbitConcurrent", "background-cancellation");
+    let id = test
+        .executor
+        .start_agent(&test.component.id, key.clone())
+        .await?;
+    test.executor
+        .invoke_and_await_agent(&test.component, &key, "create_gate", data_value!())
+        .await?;
+    let alice = IdempotencyKey::fresh();
+    let bob = IdempotencyKey::fresh();
+    test.executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &alice,
+            "background",
+            data_value!("Alice"),
+        )
+        .await?;
+    test.executor
+        .invoke_and_await_agent_with_key(
+            &test.component,
+            &key,
+            &bob,
+            "background",
+            data_value!("Bob"),
+        )
+        .await?;
+    let alice = test
+        .executor
+        .external_invocation_key(&id.agent_id, &alice, "background")
+        .await?;
+    let bob = test
+        .executor
+        .external_invocation_key(&id.agent_id, &bob, "background")
+        .await?;
+
+    assert!(test.executor.cancel_invocation(&id, &alice).await?);
+    let first = test.executor.wait_for_oplog(&id, GATE_TIMEOUT, "Alice's background cancellation", |oplog| {
+        oplog.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Log(log) if log.context == "background-cancelled" && log.message == "Alice"))
+    }).await?;
+    assert!(!first.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Log(log) if log.context == "background-cancelled" && log.message == "Bob")));
+    assert!(test.executor.cancel_invocation(&id, &bob).await?);
+    let settled = test.executor.wait_for_oplog(&id, GATE_TIMEOUT, "Bob's background cancellation", |oplog| {
+        oplog.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Log(log) if log.context == "background-cancelled" && log.message == "Bob"))
+    }).await?;
+    let cancelled: Vec<_> = settled
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Log(log) if log.context == "background-cancelled" => {
+                Some(log.message.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled, vec!["Alice", "Bob"]);
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Params {

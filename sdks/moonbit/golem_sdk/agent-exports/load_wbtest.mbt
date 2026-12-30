@@ -64,6 +64,7 @@ fn register_load_test_agent(restored : Array[LoadTestAgent]) -> Unit raise {
     methods: [],
     dependencies: [],
     mode: DURABLE,
+    serial: false,
     http_mount: None,
     snapshotting: Disabled,
     a2a: None,
