@@ -177,6 +177,7 @@ pub(in crate::durable_host::p3::http) struct HttpConsumeBodyTask<Ctx> {
     /// The invocation id of the `consume-body` guest import that spawned the task.
     invocation_id: InvocationIdSource,
     activity: TailActivity,
+    open_body: Arc<OpenBody>,
     _phantom: PhantomData<fn() -> Ctx>,
 }
 
@@ -191,6 +192,7 @@ impl<Ctx> HttpConsumeBodyTask<Ctx> {
         response_state: Option<OpenP3HttpResponseState>,
         invocation_id: InvocationIdSource,
         activity: TailActivity,
+        open_body: Arc<OpenBody>,
     ) -> Self {
         Self {
             body,
@@ -201,6 +203,7 @@ impl<Ctx> HttpConsumeBodyTask<Ctx> {
             response_state,
             invocation_id,
             activity,
+            open_body,
             _phantom: PhantomData,
         }
     }
@@ -210,7 +213,7 @@ impl<Ctx> HttpConsumeBodyTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    pub(super) async fn run<U: Send + 'static>(
+    pub(in crate::durable_host::p3::http) async fn run<U: Send + 'static>(
         self,
         accessor: &impl HttpSendAccess<Ctx, U>,
     ) -> wasmtime::Result<()> {
@@ -223,6 +226,7 @@ where
             mut response_state,
             invocation_id,
             activity,
+            open_body,
             ..
         } = self;
 
@@ -310,11 +314,6 @@ where
                 .state
                 .get_current_idempotency_key()
         });
-        // Bytes delivered to the guest-facing stream so far (replayed chunks +
-        // live frames): the resume offset for `Range` requests, and their digest, which a
-        // re-sent full response must reproduce before its remainder may continue the stream.
-        let mut delivered_bytes: u64 = 0;
-        let mut delivered_digest = blake3::Hasher::new();
 
         // Open the parent call. Children nest under its Start index. Concurrently
         // consumed response bodies are told apart by the invocation id of each `consume-body`.
@@ -352,6 +351,7 @@ where
             }
         };
         let parent_begin = stream.start_index();
+        open_body.opened(parent_begin);
 
         // The trailers / body-error terminal, set on the live path; on replay it
         // is taken from the parent marker instead.
@@ -415,6 +415,8 @@ where
                 }
             };
 
+            open_body.producing(stream.last_child());
+
             // Produce the next item: replay the recorded child (replay) or read
             // the upstream body and persist it (live). Delivery to the guest-facing
             // stream happens afterwards, identically on both paths.
@@ -466,6 +468,9 @@ where
                     (produced, delivery)
                 }
                 DurableDemandItem::Live(mut child) => {
+                    // What the guest-facing stream delivered so far (replayed chunks + live
+                    // frames). It cannot change while this chunk is produced.
+                    let delivered = open_body.delivered();
                     // Live upstream body reads (including a re-issued request's body) can park
                     // indefinitely waiting for network bytes, so they must race the worker's
                     // interrupt signal: worker interruption / the invocation deadline can only
@@ -502,12 +507,9 @@ where
                                 .as_ref()
                                 .filter(|_| !unreconstructable.load(Ordering::Acquire))
                             {
-                                Some(resend) if delivered_bytes > 0 => {
+                                Some(resend) if delivered.bytes() > 0 => {
                                     match resume_recorded_response::<Ctx, U>(
-                                        accessor,
-                                        resend,
-                                        delivered_bytes,
-                                        &delivered_digest,
+                                        accessor, resend, &delivered,
                                     )
                                     .await
                                     {
@@ -529,7 +531,7 @@ where
                                         ResumeOutcome::Failed(code) => HttpBodyFrame::Error(code),
                                         ResumeOutcome::Interrupted(reason) => {
                                             tracing::warn!(
-                                                delivered_bytes,
+                                                delivered_bytes = delivered.bytes(),
                                                 %reason,
                                                 "p3 HTTP response body cannot continue after a \
                                                  restart; the guest observes an incomplete response"
@@ -722,7 +724,7 @@ where
                             }
                         }
 
-                        let range_headers = resume_range_headers(delivered_bytes);
+                        let range_headers = resume_range_headers(delivered.bytes());
                         match resend_recorded_request::<Ctx, U>(accessor, resend, &range_headers)
                             .await
                         {
@@ -755,7 +757,7 @@ where
                                 match classify_resume_response(
                                     status,
                                     content_range_start,
-                                    delivered_bytes,
+                                    delivered.bytes(),
                                     Some(resend.recorded_status),
                                 ) {
                                     ResumeResponseAction::Resume => {
@@ -781,12 +783,8 @@ where
                                         // byte-identical to what the guest observed, and
                                         // continue from there.
                                         let mut fresh_body = response.into_body();
-                                        let skipped = skip_body_prefix(
-                                            &mut fresh_body,
-                                            delivered_bytes,
-                                            &delivered_digest,
-                                        )
-                                        .await;
+                                        let skipped =
+                                            skip_body_prefix(&mut fresh_body, &delivered).await;
                                         if let Some(error) = io_guard.1.error() {
                                             child.abandon_for_trap();
                                             stream.abandon_for_trap();
@@ -825,7 +823,7 @@ where
                                             status,
                                             recorded_status = resend.recorded_status,
                                             ?content_range_start,
-                                            delivered_bytes,
+                                            delivered_bytes = delivered.bytes(),
                                             "p3 HTTP response-body resume: resume response not \
                                          usable, falling back"
                                         );
@@ -981,14 +979,12 @@ where
             // did live).
             match produced {
                 ProducedChunk::Data(bytes) => {
-                    let chunk_len = bytes.len() as u64;
-                    delivered_digest.update(&bytes);
                     match deliver_http_body_reply(&activity, demand, delivery, guest, |delivery| {
                         HttpBodyChunkReply::Data { bytes, delivery }
                     })
                     .await
                     {
-                        Ok(DemandDelivery::Delivered) => delivered_bytes += chunk_len,
+                        Ok(DemandDelivery::Delivered) => {}
                         Ok(DemandDelivery::Abandoned) => {
                             // The undelivered chunk finalizes the body through the
                             // normal reader-drop path: the parent closes with a
@@ -1049,6 +1045,7 @@ where
             }
         }
 
+        open_body.ending();
         // Drop the upstream body so a partially-consumed (or replayed-empty)
         // body closes its network read promptly.
         drop(body);
@@ -1108,6 +1105,7 @@ where
                 );
             }
         };
+        open_body.ended();
         let outcome = deserialize_consume_body_result(response.result);
 
         // The response body reached its terminal and the parent marker is

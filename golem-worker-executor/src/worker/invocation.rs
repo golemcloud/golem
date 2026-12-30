@@ -972,6 +972,10 @@ impl InvocationCall {
             suspended::continue_invocation(durable_ctx).map_err(WorkerExecutorError::runtime)
         });
         let key = durable_ctx.invocation_key();
+        let invocation_identity = invocation_identity.and_then(|()| {
+            crate::durable_host::p3::http::in_flight::start_tasks(store)
+                .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))
+        });
         Ok((
             Self {
                 key,

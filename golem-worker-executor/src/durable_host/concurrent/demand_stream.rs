@@ -73,6 +73,7 @@ where
     /// The parent scope re-executes its effect call-locally, so a child recorded without a
     /// terminal is completed live under its recorded `Start` instead of failing replay.
     children_repair_incomplete: bool,
+    last_child: Option<OplogIndex>,
     _child: std::marker::PhantomData<Child>,
 }
 
@@ -131,6 +132,7 @@ where
             demands,
             observational_owner,
             children_repair_incomplete,
+            last_child: None,
             _child: std::marker::PhantomData,
         })
     }
@@ -141,6 +143,11 @@ where
 
     pub(crate) fn start_index(&self) -> OplogIndex {
         self.parent.start_index()
+    }
+
+    /// The `Start` of the child that [`Self::next`] gave last.
+    pub(crate) fn last_child(&self) -> Option<OplogIndex> {
+        self.last_child
     }
 
     pub(crate) fn trap_context(&self) -> DurableCallTrapContext {
@@ -196,6 +203,7 @@ where
                 request,
             )
             .await?;
+        self.last_child = Some(child.start_index());
 
         let item = if child.is_live() {
             Ok(DurableDemandItem::Live(child))
@@ -382,6 +390,7 @@ mod tests {
                 demands: receiver,
                 observational_owner: None,
                 children_repair_incomplete: false,
+                last_child: None,
                 _child: std::marker::PhantomData,
             };
             let failure = WorkerExecutorError::runtime("queued input disposal failed");

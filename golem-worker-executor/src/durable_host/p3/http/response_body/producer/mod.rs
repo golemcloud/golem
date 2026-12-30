@@ -85,15 +85,20 @@ impl HttpBodyChunkDelivery {
             .send(());
     }
 
+    /// Settles the delivery when the read of `destination` completes, after `received`.
     fn observe_read<D>(
         self,
         store: &mut StoreContextMut<'_, D>,
         destination: &mut Destination<'_, u8, Bytes>,
+        received: impl FnOnce() + Send + Sync + 'static,
     ) -> wasmtime::Result<()> {
         if destination.remaining(&mut *store).is_some() {
             destination.register_read_observer(&mut *store, move |consumption| {
                 match consumption {
-                    TerminalConsumption::Delivered => self.observed(),
+                    TerminalConsumption::Delivered => {
+                        received();
+                        self.observed();
+                    }
                     TerminalConsumption::NotDelivered => drop(self),
                     TerminalConsumption::Superseded => {
                         // Dropping the token poisons replay rather than releasing a recorded
@@ -104,6 +109,7 @@ impl HttpBodyChunkDelivery {
                 }
             })
         } else {
+            received();
             self.observed();
             Ok(())
         }
@@ -313,7 +319,7 @@ impl Drop for HttpFutureDeliveryGuard {
 /// demand/reply protocol: when the guest needs more bytes the producer sends a
 /// demand and parks; the task reads (live) or replays (on replay) exactly one
 /// body frame, persists/claims it as a child durable call, and replies with the
-/// bytes. The producer retains the frame's suffix across read-sized buffers, so the read observer
+/// bytes. [`OpenBody`] retains the frame's suffix across read-sized buffers, so the read observer
 /// covers only the bytes accepted by that read. No further durable demand is made until the suffix
 /// is drained. A fresh demand always parks; an already recorded suffix is available inline, both
 /// live and on replay.
@@ -323,8 +329,8 @@ pub(in crate::durable_host::p3::http) struct DurableHttpBodyProducer {
     hook: Option<Arc<dyn P3HttpBodyProducerHook>>,
     pending: Option<PendingHttpBodyRead>,
     pending_cancel: Option<oneshot::Receiver<()>>,
-    buffered: Bytes,
-    finished: bool,
+    body: Arc<OpenBody>,
+    pub(super) finished: bool,
 }
 
 pub(in crate::durable_host::p3::http) struct PendingHttpBodyRead {
@@ -340,6 +346,7 @@ impl DurableHttpBodyProducer {
         demand_tx: mpsc::Sender<HttpBodyDemand>,
         demand_signal: Arc<HttpBodyDemandSignal>,
         hook: Option<Arc<dyn P3HttpBodyProducerHook>>,
+        body: Arc<OpenBody>,
     ) -> Self {
         Self {
             demand_tx,
@@ -347,7 +354,7 @@ impl DurableHttpBodyProducer {
             hook,
             pending: None,
             pending_cancel: None,
-            buffered: Bytes::new(),
+            body,
             finished: false,
         }
     }
@@ -410,6 +417,7 @@ impl DurableHttpBodyProducer {
         self.pending = None;
         match reply.map_err(|_| wasmtime::Error::msg("consume-body durable task is gone"))? {
             HttpBodyChunkReply::Data { bytes, delivery } => {
+                self.body.received(&bytes);
                 delivery.observed();
                 Ok(Some(bytes))
             }
@@ -452,10 +460,8 @@ impl<D> StreamProducer<D> for DurableHttpBodyProducer {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             }
 
-            if !self.buffered.is_empty() {
-                let capacity = dst.remaining(&mut store).unwrap_or(self.buffered.len());
-                let count = capacity.min(self.buffered.len());
-                dst.set_buffer(self.buffered.split_to(count));
+            if let Some(bytes) = self.body.take_buffered(dst.remaining(&mut store)) {
+                dst.set_buffer(bytes);
                 return Poll::Ready(Ok(StreamResult::Completed));
             }
 
@@ -530,9 +536,11 @@ impl<D> StreamProducer<D> for DurableHttpBodyProducer {
                         }
                         let capacity = dst.remaining(&mut store).unwrap_or(bytes.len());
                         let count = capacity.min(bytes.len());
-                        delivery.observe_read(&mut store, &mut dst)?;
+                        let (body, chunk) = (self.body.clone(), bytes.clone());
+                        delivery
+                            .observe_read(&mut store, &mut dst, move || body.received(&chunk))?;
                         dst.set_buffer(bytes.split_to(count));
-                        self.buffered = bytes;
+                        self.body.buffer(bytes);
                         return Poll::Ready(Ok(StreamResult::Completed));
                     }
                     Poll::Ready(Ok(HttpBodyChunkReply::End { delivery })) => {
@@ -550,7 +558,8 @@ impl<D> StreamProducer<D> for DurableHttpBodyProducer {
                             self.finished = true;
                             return Poll::Ready(Ok(StreamResult::Cancelled));
                         } else {
-                            delivery.observe_read(&mut store, &mut dst)?;
+                            let body = self.body.clone();
+                            delivery.observe_read(&mut store, &mut dst, move || body.ending())?;
                             self.finished = true;
                             return Poll::Ready(Ok(StreamResult::Dropped));
                         }
@@ -667,7 +676,9 @@ pub(in crate::durable_host::p3::http) struct HttpTrailersFutureProducer<Ctx, U> 
 }
 
 impl<Ctx, U> HttpTrailersFutureProducer<Ctx, U> {
-    pub(super) fn new(rx: oneshot::Receiver<HttpTrailersResolution>) -> Self {
+    pub(in crate::durable_host::p3::http) fn new(
+        rx: oneshot::Receiver<HttpTrailersResolution>,
+    ) -> Self {
         Self {
             rx,
             _phantom: PhantomData,

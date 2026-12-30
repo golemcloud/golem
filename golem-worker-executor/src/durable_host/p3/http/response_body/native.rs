@@ -29,7 +29,9 @@ pub async fn consume_native<Ctx: WorkerCtx>(
     let (trailers_tx, trailers_rx) = oneshot::channel();
     let delivery = HttpFutureDelivery::new();
     let delivery_guard = HttpFutureDeliveryGuard::new(delivery.clone());
-    let mut producer = DurableHttpBodyProducer::new(demand_tx, signal.clone(), None);
+    let open_body = OpenBody::new(None, None);
+    let mut producer =
+        DurableHttpBodyProducer::new(demand_tx, signal.clone(), None, open_body.clone());
     let (activity, captured) = context.shared.with_ctx(|ctx| {
         (
             ctx.tail_work_tracker().activity(),
@@ -45,6 +47,7 @@ pub async fn consume_native<Ctx: WorkerCtx>(
         state,
         invocation_id,
         activity,
+        open_body,
     );
     context.spawn_owned(|task_context| async move {
         captured

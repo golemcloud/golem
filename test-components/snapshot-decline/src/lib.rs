@@ -28,7 +28,7 @@ type HeldStream = (wit_bindgen::StreamWriter<u8>, wit_bindgen::StreamReader<u8>)
 thread_local! {
     static COUNT: Cell<u32> = const { Cell::new(0) };
     static DECLINE: Cell<bool> = const { Cell::new(true) };
-    /// The agent holds it at idle between `hold_future` and `release_future`.
+    /// The agent holds it at idle between `hold_future` and `use_future`.
     static HELD_FUTURE: RefCell<Option<HeldFuture>> = const { RefCell::new(None) };
     /// The agent holds it at idle between `hold_stream` and `use_stream`.
     static HELD_STREAM: RefCell<Option<HeldStream>> = const { RefCell::new(None) };
@@ -69,7 +69,7 @@ fn definition() -> AgentType {
             "decline",
             "get",
             "hold_future",
-            "release_future",
+            "use_future",
             "hold_stream",
             "use_stream",
         ]
@@ -134,8 +134,12 @@ impl guest::Guest for Component {
                 HELD_FUTURE.set(Some((reader, writer)));
                 COUNT.get()
             }
-            "release_future" => {
-                HELD_FUTURE.set(None);
+            // The writer learns that the reader is gone. A component cannot send a value of this
+            // type to itself.
+            "use_future" => {
+                let (reader, writer) = HELD_FUTURE.take().expect("a held future");
+                drop(reader);
+                assert!(writer.write(Err(ErrorCode::Pipe)).await.is_err());
                 COUNT.get()
             }
             "hold_stream" => {

@@ -135,6 +135,7 @@ where
     // has no guest-held transmission future wired through us, so there is
     // nothing to record — deterministically on both live and replay paths.
     let mut pending_transmission = store.prepare_request(&req)?;
+    let sent_again = store.take_sent_again(&req);
     // A never-live owner refuses a send that executes now before the read-only check, so that a
     // send in its load hook is not replayable rather than a read-only violation.
     if let Err(error) = store.with(|mut access| {
@@ -291,6 +292,9 @@ where
         .map_err(wasmtime::Error::from_anyhow)
         .map_err(HttpError::trap)?;
     let send_start_index = handle.start_index();
+    if let Some(pending) = &pending_transmission {
+        pending.open.sent(send_start_index);
+    }
     let observational_owner = handle.observational_owner();
     let decision = permission_decision.await.map_err(|_| {
         HttpError::trap(WorkerExecutorError::runtime(
@@ -415,7 +419,9 @@ where
         let replayed_request_body_drain = store
             .consume_request(
                 req,
-                Some(ReplayedRequestBodyRecording {
+                // The guest does not write the body of a request that an image sends again, so
+                // there is nothing to compare with the recording.
+                sent_again.is_none().then(|| ReplayedRequestBodyRecording {
                     send_start_index,
                     trap_context: handle.trap_context(),
                     recording_complete_at_end: false,
@@ -423,6 +429,7 @@ where
             )
             .await
             .map_err(|error| HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error))))?;
+        restored_transmission = sent_again.and_then(|again| again.transmission);
         if let Some(drain) = &replayed_request_body_drain {
             let progress = drain.progress.clone();
             handle.require_incomplete_repair_readiness(
@@ -829,9 +836,17 @@ where
             return Err(error_code.into());
         }
     };
-    let PhysicalSend::Replayable(physical) = converted;
+    let PhysicalSend::Replayable(mut physical) = converted;
+    let _pending_send = store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .host_ends
+            .send(send_start_index, physical.body.clone())
+    });
     if let Some(pending) = pending_transmission.as_mut() {
         pending.recovery = physical.body.recovery.clone();
+        physical.body.contents_writes = pending.contents_writes.clone();
+        pending.open.transmits(physical.body.ended());
     }
     let mut retry_state = InFunctionRetryState::new();
     let mut retry_task_ctx = make_p3_http_retry_task_context::<Ctx, U>(

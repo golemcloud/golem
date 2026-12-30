@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::super::in_flight::SentAgain;
 use super::*;
 use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{AccessStartContext, CompletionDelivery, DurableAccess};
@@ -36,6 +37,11 @@ pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
         &self,
         request: &Self::Request,
     ) -> HttpResult<Option<PendingHttpRequestBodyTransmission>>;
+
+    /// Whether a restored runtime image made `request` to send a recorded one again.
+    fn take_sent_again(&self, _request: &Self::Request) -> Option<SentAgain> {
+        None
+    }
 
     fn request_head(&self, request: &Self::Request) -> HttpResult<SerializableP3HttpClientSend>;
 
@@ -170,6 +176,15 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
                 .map_err(HttpError::trap)?;
         }
         Ok(pending)
+    }
+
+    fn take_sent_again(&self, request: &Self::Request) -> Option<SentAgain> {
+        self.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut())
+                .state
+                .host_ends
+                .take_sent_again(request.rep())
+        })
     }
 
     fn request_head(&self, request: &Self::Request) -> HttpResult<SerializableP3HttpClientSend> {

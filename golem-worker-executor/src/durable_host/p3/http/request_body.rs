@@ -12,11 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod open_transmission;
+
+pub(super) use open_transmission::*;
+
+use super::in_flight::LiveTask;
 use super::request_write::HttpRequestWriteInterceptor;
 use super::response_body::{HttpFutureDelivery, HttpFutureDeliveryGuard};
 use super::serialization::{
     deserialize_error_code, deserialize_headers, serialize_error_code, serialize_headers,
 };
+use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, InvocationIdSource,
@@ -52,7 +58,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
 use wasmtime::component::{
@@ -101,7 +108,8 @@ const REQUEST_BODY_TRANSPORT_DRAIN_TIMEOUT: std::time::Duration = std::time::Dur
 /// Only the oplog index of each recorded frame is kept in memory — never the
 /// bytes — so resending an arbitrarily large body needs bounded memory. A
 /// terminal frame (`End` or `Error`) is always recorded, including for
-/// bodiless sends. While a snapshot is being taken, recording is skipped: the
+/// bodiless sends, also when the HTTP client drops the body before its end. Contents or
+/// trailers that the client does not send, such as those of a `GET`, stay unrecorded. While a snapshot is being taken, recording is skipped: the
 /// body still streams, but only an unpulled body can be resent.
 #[derive(Clone)]
 pub(super) struct DurableRequestBody {
@@ -112,6 +120,10 @@ pub(super) struct DurableRequestBody {
     recording_enabled: bool,
     state: Arc<Mutex<DurableRequestBodyState>>,
     recording_tasks: Arc<crate::worker::tasks::RuntimeAppendTasks>,
+    /// How many writes of contents the guest started. Not set when the host does not see them.
+    pub(super) contents_writes: Option<Arc<AtomicUsize>>,
+    /// Whether the guest ended the body without an error.
+    ended: Arc<AtomicBool>,
 }
 
 struct DurableRequestBodyState {
@@ -136,6 +148,13 @@ struct DurableRequestBodyState {
     recording_failed: Option<OplogError>,
     live_polled: bool,
     active_live_view: bool,
+    /// The views that the HTTP client holds. It can drop one before the end of the body: it does
+    /// not read the body of a `GET` without a length, and no body beyond its length. The view of an
+    /// abandoned attempt can outlive the start of the next one.
+    views: usize,
+    /// What [`DurableRequestBody::poll_unread_end`] read instead of the end of the body: the
+    /// trailers or an error. It is not recorded, and the next read of the live body gives it.
+    next_frame: Option<Result<Frame<Bytes>, ErrorCode>>,
     /// Bumped when an attempt's view is revoked (the attempt was abandoned
     /// for a retry). Views created before the bump fail their next poll
     /// instead of serving more frames, so the HTTP client aborts the
@@ -197,6 +216,16 @@ impl DurableRequestBodyState {
         }
     }
 
+    fn poll_live_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ErrorCode>>> {
+        match self.next_frame.take() {
+            Some(frame) => Poll::Ready(Some(frame)),
+            None => self.inner.as_mut().poll_frame(cx),
+        }
+    }
+
     fn is_unpulled(&self) -> bool {
         !self.live_polled && self.slots.is_empty() && self.terminal.is_none()
     }
@@ -217,6 +246,8 @@ impl DurableRequestBody {
             parent_start_index,
             recording_enabled,
             recording_tasks,
+            contents_writes: None,
+            ended: Default::default(),
             state: Arc::new(Mutex::new(DurableRequestBodyState {
                 inner: Box::pin(body),
                 slots: Vec::new(),
@@ -228,6 +259,8 @@ impl DurableRequestBody {
                 recording_failed: None,
                 live_polled: false,
                 active_live_view: false,
+                views: 0,
+                next_frame: None,
                 revoke_epoch: 0,
                 wakers: Vec::new(),
             })),
@@ -260,6 +293,8 @@ impl DurableRequestBody {
                 ),
                 None => None,
             };
+            let ended = matches!(state.terminal, Some(RequestBodyTerminal::End));
+            body.ended.store(ended, Ordering::Release);
         }
         body.recorded_prefix = Some(Arc::new(scan));
         body.recovery = recovery;
@@ -270,7 +305,11 @@ impl DurableRequestBody {
     /// the oplog first, then claims the live guest body and continues pulling
     /// (recording as it goes). At most one view may be live at a time.
     pub(super) fn replayer(&self) -> DurableRequestBodyView {
-        let epoch = self.lock_state().revoke_epoch;
+        let epoch = {
+            let mut state = self.lock_state();
+            state.views += 1;
+            state.revoke_epoch
+        };
         DurableRequestBodyView {
             shared: self.clone(),
             prefix: self.recorded_prefix.as_ref().map(|scan| {
@@ -340,9 +379,23 @@ impl DurableRequestBody {
     /// the send, so a `false` here is not final — the recording may still
     /// complete later; a replayed drain then finds the terminal by scanning.
     pub(super) fn recording_complete(&self) -> bool {
+        self.is_recorded_until(|_| true)
+    }
+
+    /// Tells later whether the guest ended the body without an error, without keeping the body.
+    pub(super) fn ended(&self) -> Arc<AtomicBool> {
+        self.ended.clone()
+    }
+
+    /// Whether the whole body is recorded, and the guest ended it without an error.
+    pub(super) fn is_recorded_to_its_end(&self) -> bool {
+        self.is_recorded_until(|terminal| matches!(terminal, RequestBodyTerminal::End))
+    }
+
+    fn is_recorded_until(&self, terminal: impl FnOnce(&RequestBodyTerminal) -> bool) -> bool {
         let state = self.lock_state();
         self.recording_enabled
-            && state.terminal.is_some()
+            && state.terminal.as_ref().is_some_and(terminal)
             && state.pending_recordings == 0
             && state.recording_failed.is_none()
     }
@@ -385,6 +438,35 @@ impl DurableRequestBody {
         outcome
     }
 
+    /// Records the end of a body that the HTTP client released before the end, once the guest ends
+    /// it. Does not read when the guest started a write that the client did not take: the client
+    /// does not send it, and a read would let a guest that waits for it write on.
+    pub(super) fn poll_unread_end(&self, cx: &mut Context<'_>) {
+        let Some(writes) = &self.contents_writes else {
+            return;
+        };
+        // The frames of a recorded prefix do not tell how many writes the client took.
+        if !self.recording_enabled || self.recorded_prefix.is_some() {
+            return;
+        }
+        let mut state = self.lock_state();
+        if state.views > 0 || state.terminal.is_some() || state.recording_failed.is_some() {
+            state.park(cx);
+            return;
+        }
+        if state.next_frame.is_some() || writes.load(Ordering::Acquire) > state.pulled_frames {
+            return;
+        }
+        match state.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(None) => {
+                state.live_polled = true;
+                self.record_terminal(&mut state, RequestBodyTerminal::End);
+            }
+            Poll::Ready(Some(frame)) => state.next_frame = Some(frame),
+            Poll::Pending => {}
+        }
+    }
+
     fn poll_drain(&self, cx: &mut Context<'_>) -> Poll<DurableRequestBodyDrainOutcome> {
         let mut state = self.lock_state();
         loop {
@@ -412,7 +494,7 @@ impl DurableRequestBody {
                 state.park(cx);
                 return Poll::Pending;
             }
-            match state.inner.as_mut().poll_frame(cx) {
+            match state.poll_live_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     state.live_polled = true;
                     let _ = self.accept_live_frame(&mut state, frame);
@@ -491,6 +573,9 @@ impl DurableRequestBody {
                 }
             };
             self.spawn_frame_recording(state, None, frame);
+        }
+        if matches!(terminal, RequestBodyTerminal::End) {
+            self.ended.store(true, Ordering::Release);
         }
         state.terminal = Some(terminal);
         state.wake_all();
@@ -1030,13 +1115,12 @@ pub(super) struct DurableRequestBodyView {
 
 impl Drop for DurableRequestBodyView {
     fn drop(&mut self) {
-        if self.live_claimed {
-            let mut state = self.shared.lock_state();
-            if self.epoch == state.revoke_epoch {
-                state.active_live_view = false;
-                state.wake_all();
-            }
+        let mut state = self.shared.lock_state();
+        if self.epoch == state.revoke_epoch && self.live_claimed {
+            state.active_live_view = false;
         }
+        state.views -= 1;
+        state.wake_all();
     }
 }
 
@@ -1128,7 +1212,7 @@ impl HttpBody for DurableRequestBodyView {
                 state.park(cx);
                 return Poll::Pending;
             }
-            match state.inner.as_mut().poll_frame(cx) {
+            match state.poll_live_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     state.live_polled = true;
                     match shared.accept_live_frame(&mut state, frame) {
@@ -1263,9 +1347,11 @@ pub(crate) struct PendingHttpRequestBodyTransmission {
     raw_rx: oneshot::Receiver<Result<(), ErrorCode>>,
     resolution_tx: oneshot::Sender<HttpTransmissionResolution>,
     demand_rx: oneshot::Receiver<()>,
-    delivery: Arc<HttpFutureDelivery>,
+    pub(super) open: Arc<OpenTransmission>,
     contents_write: Option<(StreamAny, HttpRequestWriteInterceptor<u8>)>,
     trailers_write: Option<HttpRequestTrailersWrite>,
+    /// See [`DurableRequestBody::contents_writes`].
+    pub(super) contents_writes: Option<Arc<AtomicUsize>>,
     pub(super) recovery: RequestBodyRecovery,
 }
 
@@ -1286,103 +1372,108 @@ impl PendingHttpRequestBodyTransmission {
     }
 }
 
-/// Resident wiring and weak identity witnesses for transmission futures returned to the guest.
-/// Lifting the same future back into a consume-body import changes its destination to the host.
+/// Resident wiring of the transmission futures of the requests and responses that the guest made.
 #[derive(Default)]
 pub(crate) struct HttpTransmissionRegistry {
     pub(super) requests: HashMap<u32, PendingHttpRequestBodyTransmission>,
     pub(super) responses: HashMap<u32, PendingHttpRequestBodyTransmission>,
-    readers: Vec<(FutureAny, Weak<HttpFutureDelivery>)>,
 }
 
 pub(super) fn interpose_transmission<Ctx: WorkerCtx, U: Send + 'static>(
     store: &mut Access<U, DurableP3<Ctx>>,
-    inner: FutureReader<Result<(), ErrorCode>>,
+    mut inner: FutureReader<Result<(), ErrorCode>>,
 ) -> wasmtime::Result<(
     FutureReader<Result<(), ErrorCode>>,
     PendingHttpRequestBodyTransmission,
 )> {
     let (raw_tx, raw_rx) = oneshot::channel();
+    let open = OpenTransmission::new();
+    inner.set_host_end_id(
+        store.as_context_mut(),
+        super::in_flight::RAW_TRANSMISSION_ID,
+    )?;
     inner.pipe(
         store.as_context_mut(),
-        HttpTransmissionResultForwarder(Some(raw_tx)),
-    )?;
-    let (resolution_tx, resolution_rx) = oneshot::channel();
-    let (demand_tx, demand_rx) = oneshot::channel();
-    let delivery = HttpFutureDelivery::new();
-    let mut transmission = FutureReader::new(
-        store.as_context_mut(),
-        HttpTransmissionFutureProducer {
-            rx: resolution_rx,
-            demand_tx: Some(demand_tx),
+        HttpTransmissionResultForwarder {
+            raw_tx: Some(raw_tx),
+            open: open.clone(),
         },
     )?;
-    let guard = HttpFutureDeliveryGuard::new(delivery.clone());
+    let (producer, pending) = transmission_ends(open.clone(), raw_rx);
+    let mut transmission = FutureReader::new(store.as_context_mut(), producer)?;
+    let id = {
+        let mut access = store.as_context_mut();
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .host_ends
+            .transmission(&open)
+    };
+    transmission.set_host_end_id(store.as_context_mut(), id)?;
+    let guard = HttpFutureDeliveryGuard::new(open.delivery.clone());
     transmission.register_terminal_observer(store.as_context_mut(), move |consumption| {
         guard.observe(consumption)
     })?;
-    let identity = transmission.try_into_future_any(store.as_context_mut())?;
-    {
-        let mut access = store.as_context_mut();
-        let registry = &mut durable_worker_ctx::<Ctx, U>(access.data_mut())
-            .state
-            .p3_http_transmissions;
-        registry.readers.retain(|(_, delivery)| {
-            delivery
-                .upgrade()
-                .is_some_and(|delivery| delivery.has_reader())
-        });
-        registry
-            .readers
-            .push((identity.clone(), Arc::downgrade(&delivery)));
-    }
-    Ok((
-        FutureReader::try_from_future_any(identity)?,
+    Ok((transmission, pending))
+}
+
+/// The producer of a transmission future, and the wiring behind it.
+fn transmission_ends(
+    open: Arc<OpenTransmission>,
+    raw_rx: oneshot::Receiver<Result<(), ErrorCode>>,
+) -> (
+    HttpTransmissionFutureProducer,
+    PendingHttpRequestBodyTransmission,
+) {
+    let (resolution_tx, rx) = oneshot::channel();
+    let (demand_tx, demand_rx) = oneshot::channel();
+    (
+        HttpTransmissionFutureProducer {
+            rx,
+            demand_tx: Some(demand_tx),
+            open: open.clone(),
+        },
         PendingHttpRequestBodyTransmission {
             raw_rx,
             resolution_tx,
             demand_rx,
-            delivery,
+            open,
             contents_write: None,
             trailers_write: None,
+            contents_writes: None,
             recovery: RequestBodyRecovery::default(),
         },
-    ))
+    )
 }
 
+/// Marks `future`, which the guest passed to the host, as consumed by the host if it is one of
+/// the transmission futures. Returns whether it is one.
 pub(super) fn transfer_transmission_to_host<Ctx: WorkerCtx, U: Send + 'static>(
     store: &mut Access<U, DurableP3<Ctx>>,
-    future: FutureReader<Result<(), ErrorCode>>,
-) -> wasmtime::Result<(FutureReader<Result<(), ErrorCode>>, bool)> {
-    let identity = future.try_into_future_any(store.as_context_mut())?;
-    let delivery = {
-        let mut access = store.as_context_mut();
-        let registry = &mut durable_worker_ctx::<Ctx, U>(access.data_mut())
-            .state
-            .p3_http_transmissions;
-        registry.readers.retain(|(_, delivery)| {
-            delivery
-                .upgrade()
-                .is_some_and(|delivery| delivery.has_reader())
-        });
-        registry
-            .readers
-            .iter()
-            .position(|(reader, _)| *reader == identity)
-            .and_then(|position| registry.readers.swap_remove(position).1.upgrade())
+    future: &FutureReader<Result<(), ErrorCode>>,
+) -> wasmtime::Result<bool> {
+    let mut access = store.as_context_mut();
+    let Some(id) = future.host_end_id(&mut access)? else {
+        return Ok(false);
     };
-    let host_created = delivery.is_some();
-    if let Some(delivery) = delivery {
-        delivery.transfer_to_host()?;
-    }
-    Ok((FutureReader::try_from_future_any(identity)?, host_created))
+    let transferred = durable_worker_ctx::<Ctx, U>(access.data_mut())
+        .state
+        .host_ends
+        .take_transmission(id);
+    let Some(open) = transferred else {
+        return Ok(false);
+    };
+    open.delivery.transfer_to_host()?;
+    Ok(true)
 }
 
 /// Host-side consumer forwarding the built-in transmission future's value into
 /// the plain `raw_rx` channel of [`PendingHttpRequestBodyTransmission`]
 /// (mirroring the built-in `BodyResultConsumer`), so the durable tasks can
 /// await it without store access.
-pub(super) struct HttpTransmissionResultForwarder(Option<oneshot::Sender<Result<(), ErrorCode>>>);
+pub(super) struct HttpTransmissionResultForwarder {
+    raw_tx: Option<oneshot::Sender<Result<(), ErrorCode>>>,
+    open: Arc<OpenTransmission>,
+}
 
 impl<U> FutureConsumer<U> for HttpTransmissionResultForwarder
 where
@@ -1401,7 +1492,8 @@ where
         src.read(store, &mut result)?;
         let result = result
             .ok_or_else(|| wasmtime::Error::msg("transmission result value missing from source"))?;
-        let tx = self.0.take().ok_or_else(|| {
+        self.open.resolved(&result);
+        let tx = self.raw_tx.take().ok_or_else(|| {
             wasmtime::Error::msg("transmission result forwarder polled after completion")
         })?;
         let _ = tx.send(result);
@@ -1420,6 +1512,18 @@ where
 pub(super) struct HttpTransmissionFutureProducer {
     rx: oneshot::Receiver<HttpTransmissionResolution>,
     demand_tx: Option<oneshot::Sender<()>>,
+    open: Arc<OpenTransmission>,
+}
+
+impl HttpTransmissionFutureProducer {
+    fn demand(&mut self) {
+        if let Some(demand_tx) = self.demand_tx.take() {
+            self.open.demanded();
+            // The send fails silently when the owning task is a
+            // non-recording passthrough (which drops `demand_rx`) or is gone.
+            let _ = demand_tx.send(());
+        }
+    }
 }
 
 impl<U> FutureProducer<U> for HttpTransmissionFutureProducer
@@ -1435,10 +1539,8 @@ where
         finish: bool,
     ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
         let this = self.get_mut();
-        if !finish && let Some(demand_tx) = this.demand_tx.take() {
-            // The send fails silently when the owning task is a
-            // non-recording passthrough (which drops `demand_rx`) or is gone.
-            let _ = demand_tx.send(());
+        if !finish {
+            this.demand();
         }
         match Pin::new(&mut this.rx).poll(cx) {
             Poll::Pending if finish => Poll::Ready(Ok(None)),
@@ -1498,26 +1600,52 @@ where
     U: Send + 'static,
 {
     if let Some(pending) = pending {
-        let activity = store.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut())
-                .tail_work_tracker()
-                .activity()
+        let (task, live) = store.with(|mut access| {
+            sent_transmission_task(
+                durable_worker_ctx::<Ctx, U>(access.data_mut()),
+                pending,
+                observational_owner,
+                invocation_id,
+            )
         });
-        let task = HttpRequestBodyTransmissionTask::<Ctx>::new(
-            pending,
-            observational_owner,
-            invocation_id,
-            activity,
-            false,
-        );
         let captured = with_import_access(store, |mut access| {
             durable_worker_ctx::<Ctx, U>(access.data_mut())
                 .attribution
                 .capture()
         });
-        store.spawn(async move |store| captured.run(task.run(store)).await)?;
+        store.spawn(async move |store| {
+            let _live = live;
+            captured.run(task.run(store)).await
+        })?;
     }
     Ok(())
+}
+
+/// The durable task of the transmission of a send that has its result, and what counts the task
+/// while it is in the Store.
+pub(super) fn sent_transmission_task<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    pending: PendingHttpRequestBodyTransmission,
+    observational_owner: Option<OplogIndex>,
+    invocation_id: InvocationIdSource,
+) -> (
+    HttpRequestBodyTransmissionTask<Ctx>,
+    (LiveTask, TransmissionTaskPresence),
+) {
+    let live = (
+        ctx.state.host_ends.task(),
+        pending
+            .open
+            .task(invocation_id, observational_owner.is_some()),
+    );
+    let task = HttpRequestBodyTransmissionTask::new(
+        pending,
+        observational_owner,
+        invocation_id,
+        ctx.tail_work_tracker().activity(),
+        false,
+    );
+    (task, live)
 }
 
 /// Fail the durable transmission task loudly on a durability-machinery error,
@@ -1582,7 +1710,7 @@ pub(super) struct HttpRequestBodyTransmissionTask<Ctx> {
     observational_owner: Option<OplogIndex>,
     /// The invocation id reserved by the send or consume-body import.
     invocation_id: InvocationIdSource,
-    delivery: Arc<HttpFutureDelivery>,
+    open: Arc<OpenTransmission>,
     activity: TailActivity,
     wait_for_input: bool,
     _phantom: PhantomData<fn() -> Ctx>,
@@ -1603,7 +1731,7 @@ impl<Ctx> HttpRequestBodyTransmissionTask<Ctx> {
             recovery: pending.recovery,
             observational_owner,
             invocation_id,
-            delivery: pending.delivery,
+            open: pending.open,
             activity,
             wait_for_input,
             _phantom: PhantomData,
@@ -1615,7 +1743,10 @@ impl<Ctx> HttpRequestBodyTransmissionTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    async fn run<U: 'static>(self, accessor: &Accessor<U, DurableP3<Ctx>>) -> wasmtime::Result<()> {
+    pub(super) async fn run<U: 'static>(
+        self,
+        accessor: &Accessor<U, DurableP3<Ctx>>,
+    ) -> wasmtime::Result<()> {
         let Self {
             raw_rx,
             resolution_tx,
@@ -1623,11 +1754,12 @@ where
             recovery,
             observational_owner,
             invocation_id,
-            delivery,
+            open,
             activity,
             wait_for_input,
             ..
         } = self;
+        let delivery = &open.delivery;
 
         // Gate all durable work on the guest's demand. A closed channel means
         // the guest dropped the transmission future without ever reading it:
@@ -1682,6 +1814,7 @@ where
                 return Err(error);
             }
         };
+        open.started(handle.start_index());
 
         let trap_context = handle.trap_context();
         let replay = if handle.is_live() {
@@ -1962,6 +2095,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostRequestWithStore<U> for Durab
             Some(contents) => contents.is_guest_produced(store.as_context_mut())?,
             None => true,
         };
+        let mut contents_writes = contents.is_none().then(Default::default);
         let contents_write = if intercept_writes && guest_body && contents.is_some() {
             let interceptor = super::request_write::write_interceptor::<
                 Ctx,
@@ -1969,6 +2103,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostRequestWithStore<U> for Durab
                 golem_common::model::oplog::host_functions::P3HttpRequestContentsWrite,
                 u8,
             >(&mut store)?;
+            contents_writes = Some(interceptor.started());
             let reader = contents
                 .take()
                 .unwrap()
@@ -2014,6 +2149,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostRequestWithStore<U> for Durab
             interpose_transmission::<Ctx, U>(&mut store, inner_transmission)?;
         pending.contents_write = contents_write;
         pending.trailers_write = trailers_write;
+        pending.contents_writes = contents_writes;
 
         // Register the wiring only after every fallible construction succeeded
         // (a failure above traps and tears the store down, so no partial state
@@ -2043,7 +2179,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostRequestWithStore<U> for Durab
             "consume-body",
         );
         let _relays = super::response_body::relays::<Ctx, U>(&mut store);
-        let (fut, host_input) = transfer_transmission_to_host::<Ctx, U>(&mut store, fut)?;
+        let host_input = transfer_transmission_to_host::<Ctx, U>(&mut store, &fut)?;
         let pending = {
             let mut access = store.as_context_mut();
             durable_worker_ctx::<Ctx, U>(access.data_mut())
@@ -2268,6 +2404,168 @@ mod tests {
         let (data, trailers) = collect_view(durable.replayer()).await;
         assert!(data.is_empty());
         assert!(trailers.is_none());
+    }
+
+    /// The HTTP client does not read the body of a `GET`. The end of an empty one is recorded.
+    #[test]
+    #[timeout("10s")]
+    async fn an_empty_body_that_the_client_leaves_unread_records_its_end() {
+        let oplog = FrameTestOplog::new();
+        let mut durable = DurableRequestBody::new(
+            frame_body(vec![], None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        durable.contents_writes = Some(Default::default());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        let view = durable.replayer();
+        durable.poll_unread_end(&mut cx);
+        assert_eq!(oplog.entry_count(), 0, "the client can still read the body");
+        assert!(!view.is_end_stream());
+
+        drop(view);
+        durable.poll_unread_end(&mut cx);
+        wait_for_recordings(&durable).await;
+        assert!(matches!(
+            oplog.recorded_frames_for(OplogIndex::INITIAL).as_slice(),
+            [SerializableP3HttpRequestBodyFrame::End]
+        ));
+        assert!(durable.is_recorded_to_its_end());
+    }
+
+    /// A body whose contents the guest writes through a channel for one frame, as in Wasmtime. The
+    /// client took the first frame and dropped the body. `writes` is how many the guest started.
+    async fn body_dropped_after_one_frame(
+        oplog: Arc<FrameTestOplog>,
+        writes: usize,
+    ) -> (DurableRequestBody, tokio::sync::mpsc::Sender<&'static [u8]>) {
+        let (contents, mut written) = tokio::sync::mpsc::channel::<&'static [u8]>(1);
+        let frames = futures::stream::poll_fn(move |cx| {
+            written
+                .poll_recv(cx)
+                .map(|data| data.map(|data| Ok(Frame::data(Bytes::from_static(data)))))
+        });
+        let mut durable = DurableRequestBody::new(
+            http_body_util::StreamBody::new(frames).boxed_unsync(),
+            oplog,
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        durable.contents_writes = Some(Arc::new(AtomicUsize::new(writes)));
+        contents.try_send(b"first").unwrap();
+        let mut view = durable.replayer();
+        view.frame().await.unwrap().unwrap();
+        drop(view);
+        (durable, contents)
+    }
+
+    /// The HTTP client drops a body with a length after its last byte.
+    #[test]
+    #[timeout("10s")]
+    async fn a_body_that_the_client_took_whole_records_its_end() {
+        let oplog = FrameTestOplog::new();
+        let (durable, contents) = body_dropped_after_one_frame(oplog.clone(), 1).await;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        durable.poll_unread_end(&mut cx);
+        assert!(!durable.ended().load(Ordering::Acquire));
+
+        drop(contents);
+        durable.poll_unread_end(&mut cx);
+        wait_for_recordings(&durable).await;
+        assert!(durable.is_recorded_to_its_end());
+        assert!(durable.ended().load(Ordering::Acquire));
+        let (data, _, ends, _) = partition_frames(oplog.recorded_frames_for(OplogIndex::INITIAL));
+        assert_eq!((data, ends), (vec![(0, b"first".to_vec())], 1));
+    }
+
+    /// The guest wrote more than the client took. It waits for that write as if the host did not
+    /// look for the end.
+    #[test]
+    #[timeout("10s")]
+    async fn a_write_that_the_client_does_not_take_stays_in_the_body() {
+        let (durable, contents) = body_dropped_after_one_frame(FrameTestOplog::new(), 2).await;
+        contents.try_send(b"second").unwrap();
+
+        durable.poll_unread_end(&mut Context::from_waker(std::task::Waker::noop()));
+        assert!(
+            contents.try_send(b"third").is_err(),
+            "the body is still full"
+        );
+    }
+
+    /// Trailers that the client leaves unread are not recorded, and a later attempt still gets
+    /// them.
+    #[test]
+    #[timeout("10s")]
+    async fn trailers_that_the_client_leaves_unread_stay_for_the_next_attempt() {
+        let oplog = FrameTestOplog::new();
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", "abc123".parse().unwrap());
+        let mut durable = DurableRequestBody::new(
+            frame_body(vec![Frame::trailers(trailers.clone())], None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        durable.contents_writes = Some(Default::default());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        drop(durable.replayer());
+        durable.poll_unread_end(&mut cx);
+        durable.poll_unread_end(&mut cx);
+        assert_eq!(oplog.entry_count(), 0);
+        assert!(!durable.is_recorded_to_its_end());
+        assert!(durable.can_replay_after_send_failure());
+
+        let (_, sent) = collect_view(durable.replayer()).await;
+        assert_eq!(sent, Some(trailers));
+    }
+
+    /// The view of a failed attempt that the client drops late does not release the body that the
+    /// next attempt reads.
+    #[test]
+    #[timeout("10s")]
+    async fn a_view_dropped_late_does_not_release_the_view_of_the_next_attempt() {
+        #[derive(Default)]
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let oplog = FrameTestOplog::new();
+        let mut durable = DurableRequestBody::new(
+            frame_body(Vec::new(), None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        durable.contents_writes = Some(Default::default());
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let failed = durable.replayer();
+        let next = durable.replayer();
+        drop(failed);
+        durable.poll_unread_end(&mut cx);
+        wait_for_recordings(&durable).await;
+        assert!(!durable.is_recorded_to_its_end());
+
+        woken.0.store(false, Ordering::Release);
+        drop(next);
+        assert!(woken.0.load(Ordering::Acquire));
+        durable.poll_unread_end(&mut cx);
+        wait_for_recordings(&durable).await;
+        assert!(durable.is_recorded_to_its_end());
     }
 
     /// `frames_consumed` distinguishes the request-body-write phase: false for
@@ -2637,6 +2935,7 @@ mod tests {
         let mut producer = HttpTransmissionFutureProducer {
             rx,
             demand_tx: Some(demand_tx),
+            open: OpenTransmission::new(),
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -2681,6 +2980,7 @@ mod tests {
         let mut producer = HttpTransmissionFutureProducer {
             rx,
             demand_tx: Some(demand_tx),
+            open: OpenTransmission::new(),
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -2710,6 +3010,7 @@ mod tests {
         let mut trap_producer = HttpTransmissionFutureProducer {
             rx: trap_rx,
             demand_tx: None,
+            open: OpenTransmission::new(),
         };
         assert!(
             trap_tx
@@ -2734,6 +3035,7 @@ mod tests {
         let mut closed_producer = HttpTransmissionFutureProducer {
             rx: closed_rx,
             demand_tx: None,
+            open: OpenTransmission::new(),
         };
         assert!(
             matches!(
@@ -2768,7 +3070,13 @@ mod tests {
                                 ErrorCode::ConnectionTerminated,
                             ))
                         })?;
-                        reader.pipe(&mut store, HttpTransmissionResultForwarder(Some(raw_tx)))
+                        reader.pipe(
+                            &mut store,
+                            HttpTransmissionResultForwarder {
+                                raw_tx: Some(raw_tx),
+                                open: OpenTransmission::new(),
+                            },
+                        )
                     })?;
                     Ok(raw_rx.await.unwrap_or(Ok(())))
                 },

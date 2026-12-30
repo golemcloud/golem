@@ -29,7 +29,10 @@
 //! declines.
 
 use super::send::P3HttpSendSpan;
-use super::{OpenP3HttpResponseState, P3HttpSendRebuild};
+use super::{
+    DurableRequestBody, OpenP3HttpResponseState, P3HttpSendRebuild,
+    ReplayedRequestBodyDrainProgress,
+};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
 use crate::durable_host::runtime_image::codec::Decline;
@@ -45,6 +48,7 @@ use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::Empty;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 use wasmtime::component::{Resource, ResourceType};
 use wasmtime_wasi_http::p3::{MaybeMutable, Request, Response};
@@ -67,12 +71,80 @@ struct RequestOptionsRecord {
     mutable: bool,
 }
 
-#[derive(BinaryCodec)]
-struct ResendRecord {
+/// How to send the request of a response again after a restore.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub(crate) struct ResendRecord {
     request: SerializableP3HttpClientSend,
     injected_headers: Vec<(String, String)>,
     recorded_status: u16,
     recorded_request_body: OplogIndex,
+}
+
+/// The parts of a [`P3HttpSendRebuild`] that tell whether an image can hold it. They stay
+/// readable while the task of the response body owns the rebuild.
+#[derive(Clone)]
+pub(super) struct ResendSource {
+    record: ResendRecord,
+    body: Option<DurableRequestBody>,
+    drain: Option<Arc<ReplayedRequestBodyDrainProgress>>,
+}
+
+impl ResendSource {
+    pub(super) fn of(resend: &P3HttpSendRebuild) -> Self {
+        Self {
+            record: ResendRecord {
+                request: resend.request.clone(),
+                injected_headers: resend.injected_headers.clone(),
+                recorded_status: resend.recorded_status,
+                recorded_request_body: resend.recorded_request_body,
+            },
+            body: resend.durable_body.clone(),
+            drain: resend
+                .replayed_request_body_drain
+                .as_ref()
+                .map(|drain| drain.progress.clone()),
+        }
+    }
+
+    /// Declines while the recording of the request body is not proven complete. A body that the
+    /// guest ended with an error is complete. Its request cannot be sent again, so a read that
+    /// needs that fails as it does in a replay.
+    pub(super) fn record(self) -> Result<ResendRecord, Decline> {
+        if self
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.recording_complete())
+        {
+            return Err(Decline(
+                "the request body of the send is still being recorded".to_string(),
+            ));
+        }
+        if self
+            .drain
+            .as_ref()
+            .is_some_and(|drain| !drain.ended_cleanly())
+        {
+            return Err(Decline(
+                "the replayed request body drain of the send did not prove its recording and end \
+                 cleanly"
+                    .to_string(),
+            ));
+        }
+        Ok(self.record)
+    }
+}
+
+impl From<ResendRecord> for P3HttpSendRebuild {
+    fn from(record: ResendRecord) -> Self {
+        Self {
+            request: record.request,
+            injected_headers: record.injected_headers,
+            recorded_status: record.recorded_status,
+            recorded_request_body: record.recorded_request_body,
+            durable_body: None,
+            replayed_request_body_drain: None,
+        }
+    }
 }
 
 #[derive(BinaryCodec)]
@@ -163,37 +235,11 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                     "the closure of the response's send span is claimed".to_string(),
                 ));
             }
-            let resend = match &open.resend {
-                None => None,
-                Some(resend) => {
-                    if resend
-                        .durable_body
-                        .as_ref()
-                        .is_some_and(|body| !body.recording_complete())
-                    {
-                        return Err(Decline(
-                            "the request body of the send is still being recorded".to_string(),
-                        ));
-                    }
-                    if resend
-                        .replayed_request_body_drain
-                        .as_ref()
-                        .is_some_and(|drain| !drain.progress.ended_cleanly())
-                    {
-                        return Err(Decline(
-                            "the replayed request body drain of the send did not prove its \
-                             recording and end cleanly"
-                                .to_string(),
-                        ));
-                    }
-                    Some(ResendRecord {
-                        request: resend.request.clone(),
-                        injected_headers: resend.injected_headers.clone(),
-                        recorded_status: resend.recorded_status,
-                        recorded_request_body: resend.recorded_request_body,
-                    })
-                }
-            };
+            let resend = open
+                .resend
+                .as_ref()
+                .map(|resend| ResendSource::of(resend).record())
+                .transpose()?;
             let span = record_span(ctx, &open.span.span_id).ok_or_else(|| {
                 Decline("the invocation context does not hold the send span".to_string())
             })?;
@@ -242,14 +288,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                     ),
                     method: record.method,
                     uri: record.uri,
-                    resend: record.resend.map(|resend| P3HttpSendRebuild {
-                        request: resend.request,
-                        injected_headers: resend.injected_headers,
-                        recorded_status: resend.recorded_status,
-                        recorded_request_body: resend.recorded_request_body,
-                        durable_body: None,
-                        replayed_request_body_drain: None,
-                    }),
+                    resend: record.resend.map(P3HttpSendRebuild::from),
                     body_is_placeholder: true,
                     observational_owner: record.observational_owner,
                 },

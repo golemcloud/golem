@@ -105,6 +105,15 @@ pub(crate) struct SpanChainRecord {
     held: Vec<HeldSpan>,
 }
 
+impl SpanChainRecord {
+    /// The span whose chain this is.
+    pub(crate) fn span_id(&self) -> Option<&SpanId> {
+        self.spans.first().map(|span| match span {
+            SpanData::LocalSpan { span_id, .. } | SpanData::ExternalSpan { span_id } => span_id,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 enum HeldSpan {
     /// The context does not hold the span, for example because it finished.

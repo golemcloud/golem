@@ -111,7 +111,8 @@ pub(crate) async fn late_call(
         .map(|(index, _)| index))
 }
 
-fn check(
+/// Checks that replay can start from the entries that `open` names. `entries` holds at least them.
+pub(crate) fn check(
     open: &RuntimeImageOpenEntries,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<(), String> {

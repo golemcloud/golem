@@ -153,6 +153,7 @@ impl Agent {
                 links_per_full,
                 0,
                 |_| 0,
+                0,
                 gc_heap_capacity,
                 |bytes| std::future::ready(Some(MemoryGrant::inert(bytes))),
             )
@@ -383,6 +384,7 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
                 0,
                 |_| 0,
                 0,
+                0,
                 |bytes| {
                     calls += 1;
                     std::future::ready((calls <= granted).then(|| MemoryGrant::inert(bytes)))
@@ -402,6 +404,7 @@ async fn a_capture_without_executor_memory_declines_and_a_full_image_reserves_it
             2,
             0,
             |_| 0,
+            0,
             0,
             |bytes| {
                 requested.push(bytes);
@@ -491,6 +494,7 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             2,
             0,
             |_| 0,
+            0,
             gc_heap_capacity,
             |bytes| {
                 requested.push(bytes);
@@ -525,6 +529,7 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             0,
             |_| 0,
             0,
+            0,
             |bytes| {
                 empty_requested.push(bytes);
                 std::future::ready(Some(MemoryGrant::inert(bytes)))
@@ -545,6 +550,7 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
             2,
             0,
             |_| 0,
+            0,
             gc_heap_capacity,
             |bytes| {
                 calls += 1;
@@ -587,4 +593,57 @@ async fn the_reservations_of_a_capture_and_a_restore_cover_the_gc_heap_and_the_t
         .unwrap()
         .0;
     assert_eq!(len, 262144);
+}
+
+#[test]
+async fn a_capture_reserves_the_unread_stream_data_and_declines_without_memory_for_it() {
+    // More than the capture takes for the small state of the guest.
+    const UNREAD: usize = 64 << 20;
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, GUEST).unwrap();
+    let mut live = Agent::start(&engine, &component).await;
+    let images = live.images();
+    live.store_word(2 * PAGE, 2).await;
+
+    // Memory for the image, but not for the unread data.
+    let less_than_unread =
+        |bytes| std::future::ready((bytes < UNREAD as u64).then(|| MemoryGrant::inert(bytes)));
+    for unread_bytes in [0, UNREAD] {
+        let captured = images
+            .capture(
+                &mut live.store.as_context_mut(),
+                &live.instance,
+                binding(),
+                2,
+                0,
+                |_| 0,
+                unread_bytes,
+                0,
+                less_than_unread,
+            )
+            .await;
+        assert_eq!(captured.is_ok(), unread_bytes == 0);
+    }
+
+    let pending = images
+        .capture(
+            &mut live.store.as_context_mut(),
+            &live.instance,
+            binding(),
+            2,
+            0,
+            |_| 0,
+            UNREAD,
+            0,
+            |bytes| std::future::ready(Some(MemoryGrant::inert(bytes))),
+        )
+        .await
+        .unwrap();
+    // The caller adds the unread data after the capture, so the grant still holds memory for it.
+    assert_eq!(
+        pending.grant.bytes(),
+        pending.resident_bytes().unwrap() + UNREAD as u64
+    );
 }

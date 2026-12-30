@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod host_types;
+pub(crate) mod in_flight;
 pub mod native;
 mod owned;
 mod rebuild;
@@ -38,6 +39,7 @@ use send::*;
 #[allow(unused_imports)]
 use serialization::*;
 
+pub(crate) use recipe::ResendRecord;
 pub(crate) use request_body::HttpTransmissionRegistry;
 pub(crate) use response_body::OpenP3HttpResponseState;
 

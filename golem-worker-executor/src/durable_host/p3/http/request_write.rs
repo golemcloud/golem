@@ -22,6 +22,8 @@ use golem_common::model::oplog::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::any::Any;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::{
@@ -104,6 +106,14 @@ pub(super) struct HttpRequestWriteInterceptor<T> {
     identify: fn(&mut dyn Any, Option<&GuestTaskContext>) -> wasmtime::Result<WriteContext>,
     write_ready: fn(&mut dyn Any) -> wasmtime::Result<()>,
     issued: Option<WriteContext>,
+    started: Arc<AtomicUsize>,
+}
+
+impl<T> HttpRequestWriteInterceptor<T> {
+    /// How many writes the guest started. Each one gives the host at most one frame.
+    pub(super) fn started(&self) -> Arc<AtomicUsize> {
+        self.started.clone()
+    }
 }
 
 fn stream_result(outcome: &SerializableP3HttpWriteOutcome) -> (StreamResult, usize) {
@@ -125,6 +135,7 @@ impl<D: 'static, T: Lift + Send + Sync + Unpin + 'static> GuestWriteInterceptor<
             .as_context_mut()
             .guest_task_context::<GuestTaskContext>()?;
         let this = self.get_mut();
+        this.started.fetch_add(1, Ordering::AcqRel);
         this.issued = Some((this.identify)(store.data_mut(), task_context.as_deref())?);
         Ok(())
     }
@@ -301,6 +312,7 @@ where
         demands,
         state: WriteState::Idle,
         delivery: None,
+        started: Default::default(),
         identify: |data, task_context| {
             let ctx = data
                 .downcast_mut::<Ctx>()
