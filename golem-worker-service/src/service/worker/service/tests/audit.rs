@@ -1195,3 +1195,107 @@ async fn an_invoke_by_agent_id_of_a_hidden_registration_is_not_found_and_writes_
     assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
     assert_ne!(records[0].outcome, AuditOutcome::Allowed);
 }
+
+/// The code and text of the REST answer of `error` when it is not found, else `None`.
+fn not_found_answer(error: WorkerServiceError) -> Option<(String, String)> {
+    match crate::api::common::ApiEndpointError::from(error) {
+        crate::api::common::ApiEndpointError::NotFound(body) => Some((body.0.code, body.0.error)),
+        _ => None,
+    }
+}
+
+/// Bob may act on every agent and tool and view every environment, but he did not start
+/// Alice's standalone invocation: his get and cancel answer as for an unknown invocation, and
+/// each writes one denial on the invocation that the tool owns. Alice's own get and cancel are
+/// allowed and write no record. No card lets Alice read the request entry of her invocation, so
+/// her get with shown claims answers as for an unknown invocation and writes one denial.
+#[test]
+async fn a_standalone_tool_read_records_only_its_denial() {
+    use golem_service_base::model::auth::audit::AuditPrincipal;
+
+    let sink = TestAuditSink::keeping();
+    let mut harness = RestHarness::new(AgentMode::Durable);
+    let (alice, _, id) = standalone_invocation_of_alice(&harness).await;
+    harness.worker_service.audit = audit_into(sink.clone());
+    let bob = scoped_invocation_auth();
+    let environment_id = harness.environment_id;
+    let unknown = not_found_answer(WorkerServiceError::InvocationNotFound(id.to_string()));
+    assert!(unknown.is_some());
+    let get = |auth: AuthCtx, claims: ClaimVisibility| {
+        harness
+            .worker_service
+            .get_invocation(environment_id, &id, claims, auth, Surface::Rest)
+    };
+
+    let read = get(bob.clone(), ClaimVisibility::Hidden).await.unwrap_err();
+    assert_eq!(not_found_answer(read), unknown, "bob, get");
+    let cancel = harness
+        .worker_service
+        .cancel_invocation_by_id(environment_id, &id, bob.clone(), Surface::Rest)
+        .await
+        .unwrap_err();
+    assert_eq!(not_found_answer(cancel), unknown, "bob, cancel");
+    get(alice.clone(), ClaimVisibility::Hidden).await.unwrap();
+    harness
+        .worker_service
+        .cancel_invocation_by_id(environment_id, &id, alice.clone(), Surface::Rest)
+        .await
+        .unwrap();
+    let alice_caller = harness.worker_service.rest_caller(&alice);
+    *harness.worker_client.invocation_caller.lock().unwrap() = Some(alice_caller.clone());
+    let claims = get(alice.clone(), ClaimVisibility::Shown)
+        .await
+        .unwrap_err();
+    assert_eq!(not_found_answer(claims), unknown, "alice, get with claims");
+
+    let records = sink.records();
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.operation.as_str())
+            .collect::<Vec<_>>(),
+        [
+            CatalogOperation::ReadInvocation.name(),
+            CatalogOperation::CancelInvocation.name(),
+            CatalogOperation::ReadToolInvocationOplog.name()
+        ],
+        "{records:?}"
+    );
+    let bob_principal = AuditPrincipal::from(&harness.worker_service.rest_caller(&bob).original);
+    let alice_principal = AuditPrincipal::from(&alice_caller.original);
+    for (record, caller) in records
+        .iter()
+        .zip([&bob_principal, &bob_principal, &alice_principal])
+    {
+        assert_ne!(record.outcome, AuditOutcome::Allowed);
+        assert_eq!(&record.caller.original, caller);
+        assert_eq!(record.parts.len(), 1);
+        let target = &record.parts[0].target;
+        assert_eq!(
+            (target.kind.as_str(), target.id.clone()),
+            ("invocation", id.id().to_string())
+        );
+        let owner = target.owner.as_deref().unwrap();
+        assert_eq!(
+            (owner.kind.as_str(), owner.id.as_str()),
+            ("tool", "weather")
+        );
+        assert_eq!(record.target_environment_id(), Some(environment_id));
+    }
+
+    // A denial whose record is lost still answers as an unknown invocation, and an allowed
+    // read needs no record.
+    harness.worker_service.audit = audit_into(TestAuditSink::failing());
+    let get = |auth: AuthCtx| {
+        harness.worker_service.get_invocation(
+            environment_id,
+            &id,
+            ClaimVisibility::Hidden,
+            auth,
+            Surface::Rest,
+        )
+    };
+    let read = get(bob).await.unwrap_err();
+    assert_eq!(not_found_answer(read), unknown, "bob, get, failing sink");
+    get(alice).await.unwrap();
+}

@@ -10,7 +10,7 @@ struct MiddlewareInput {
     value: String,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait TrappedLeafObserver {
     fn new(name: String) -> Self;
 

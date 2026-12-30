@@ -45,7 +45,7 @@ pub struct Payload {
     pub field3: State,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustParent {
     fn new(name: String) -> Self;
 
@@ -100,7 +100,7 @@ impl RustParent for RustParentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustChild {
     fn new(id: Uuid) -> Self;
     fn set(&mut self, payload: Payload);
@@ -130,14 +130,14 @@ impl RustChild for RustChildImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SimpleChildAgent {
     fn new(name: String) -> Self;
     fn value(&self) -> f64;
 }
 // implemented in `golem-it-agent-rpc`
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Counter {
     fn new(id: String) -> Self;
     fn get_value(&self) -> String;
@@ -171,7 +171,7 @@ fn datetime_200ms_from_now() -> Datetime {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationServer {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -202,7 +202,7 @@ impl ScheduledInvocationServer for ScheduledInvocationServerImpl {
 }
 
 /// Schedules `inc_global_by(1)` on itself from its constructor, at `seconds` since the epoch
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConstructorSelfScheduler {
     async fn new(name: String, seconds: u64) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -284,7 +284,7 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationClient {
     fn new(name: String) -> Self;
 
@@ -460,7 +460,7 @@ async fn record_effect(key: &str) {
 }
 
 /// Counts its constructor and `inc` runs in key-value storage, which survives the agent.
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait ScheduledEphemeralTarget {
     async fn new(name: String) -> Self;
     /// Counts the run, then waits `hold_ms` before returning
@@ -540,7 +540,7 @@ pub struct ConfiguredRpcTargetConfig {
     pub count: u32,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConfiguredRpcTarget {
     fn new(name: String, #[agent_config] config: Config<ConfiguredRpcTargetConfig>) -> Self;
 
@@ -564,7 +564,7 @@ impl ConfiguredRpcTarget for ConfiguredRpcTargetImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingRpcTarget {
     fn new(name: String) -> Self;
 
@@ -1274,7 +1274,7 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
     fn noop(&self) {}
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralStreamingRpcTarget {
     fn new(name: String) -> Self;
 
@@ -1330,7 +1330,7 @@ impl EphemeralStreamingRpcTarget for EphemeralStreamingRpcTargetImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingRpcCaller {
     fn new(name: String) -> Self;
 
@@ -1873,7 +1873,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
 // -- RPC test agents (replacing old caller/counters components) --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -1935,7 +1935,7 @@ pub enum TimelineNode {
     Leaf,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcGlobalState {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -1976,7 +1976,7 @@ impl RpcGlobalState for RpcGlobalStateImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCaller {
     fn new(name: String) -> Self;
 
@@ -2104,7 +2104,7 @@ impl RpcCaller for RpcCallerImpl {
     }
 }
 
-#[actor_definition]
+#[actor_definition(serial = true)]
 pub trait RpcBlockingCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -2375,7 +2375,7 @@ impl From<RpcError> for RpcCallOutcome {
 /// Agent used to test RPC authorization parity (local vs remote path).
 /// All methods return `RpcCallOutcome` so integration tests can do typed assertions
 /// on the exact error variant rather than string matching.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcAuthTester {
     fn new(name: String) -> Self;
 
@@ -2396,7 +2396,7 @@ struct RpcAuthTesterImpl {
 
 // -- Cancel test agents --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CancelTester {
     fn new(name: String) -> Self;
 
@@ -2502,7 +2502,7 @@ struct CancelTesterImpl {
     detached: Option<golem_rust::OwnedInvocationId>,
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralRpcCaller {
     fn new(name: String) -> Self;
 
@@ -3047,7 +3047,7 @@ fn datetime_500ms_from_now() -> Datetime {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait HttpPollingSelfScheduler {
     fn new(name: String) -> Self;
 

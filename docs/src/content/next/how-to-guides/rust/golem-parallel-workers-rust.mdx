@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem actors process invocations **sequentially**. Within one invocation, async I/O and stream tasks can overlap cooperatively; this is not CPU-thread parallelism. Distribute work across **multiple actor instances** for independent invocation execution. This skill covers two approaches:
+Golem actors run invocations **concurrently by default**. Invocations, async I/O and stream tasks interleave cooperatively on one thread. Use `#[agent_definition(serial = true)]` when invocations must not overlap. Distribute CPU work across **multiple actor instances** for parallel execution. This skill covers two approaches:
 
 1. **Child actors via `AgentClient::upsert(id)`** — spawn separate actor instances, dispatch work, and collect results
 2. **`fork()`** — clone the current actor at the current execution point for lightweight parallel execution
@@ -31,7 +31,7 @@ use golem_rust::{agent_definition, agent_implementation, await_promise};
 #[agent_definition]
 pub trait Coordinator {
     fn new() -> Self;
-    async fn fan_out(&mut self, items: Vec<String>) -> Vec<String>;
+    async fn fan_out(&self, items: Vec<String>) -> Vec<String>;
 }
 
 struct CoordinatorImpl;
@@ -40,7 +40,7 @@ struct CoordinatorImpl;
 impl Coordinator for CoordinatorImpl {
     fn new() -> Self { Self }
 
-    async fn fan_out(&mut self, items: Vec<String>) -> Vec<String> {
+    async fn fan_out(&self, items: Vec<String>) -> Vec<String> {
         // Build a Vec of futures — one per child actor
         let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
             let child = WorkerClient::upsert(i as u64);
@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 #[agent_definition]
 pub trait Coordinator {
     fn new() -> Self;
-    async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String>;
+    async fn dispatch_and_collect(&self, regions: Vec<String>) -> Vec<String>;
 }
 
 struct CoordinatorImpl;
@@ -79,7 +79,7 @@ struct CoordinatorImpl;
 impl Coordinator for CoordinatorImpl {
     fn new() -> Self { Self }
 
-    async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String> {
+    async fn dispatch_and_collect(&self, regions: Vec<String>) -> Vec<String> {
         // Create one promise per child
         let mut promise_ids = Vec::with_capacity(regions.len());
         for _ in &regions {
@@ -109,7 +109,7 @@ impl Coordinator for CoordinatorImpl {
 #[agent_definition]
 pub trait RegionWorker {
     fn new(region: String) -> Self;
-    async fn run_report(&mut self, promise_id: PromiseId);
+    async fn run_report(&self, promise_id: PromiseId);
 }
 
 struct RegionWorkerImpl { region: String }
@@ -118,7 +118,7 @@ struct RegionWorkerImpl { region: String }
 impl RegionWorker for RegionWorkerImpl {
     fn new(region: String) -> Self { Self { region } }
 
-    async fn run_report(&mut self, promise_id: PromiseId) {
+    async fn run_report(&self, promise_id: PromiseId) {
         let report = format!("Report for {}: OK", self.region);
         complete_promise(&promise_id, report.as_bytes()).await;
     }
@@ -153,7 +153,7 @@ failure; `Join` does not turn those panics into domain errors or isolate them fr
 ```rust
 use futures_concurrency::prelude::*;
 
-async fn fan_out_strict(&mut self, items: Vec<String>) -> Result<Vec<String>, String> {
+async fn fan_out_strict(&self, items: Vec<String>) -> Result<Vec<String>, String> {
     let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
         let child = FallibleWorkerClient::upsert(i as u64);
         let item = item.clone();
@@ -179,7 +179,7 @@ enum WorkResult {
     Failure(String),
 }
 
-async fn fan_out_with_errors(&mut self, items: Vec<String>) -> (Vec<String>, Vec<String>) {
+async fn fan_out_with_errors(&self, items: Vec<String>) -> (Vec<String>, Vec<String>) {
     let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
         let child = FallibleWorkerClient::upsert(i as u64);
         let item = item.clone();
@@ -218,7 +218,7 @@ use golem_rust::{
     create_promise, complete_promise, await_promise,
 };
 
-async fn parallel_compute(&mut self) -> Result<String, String> {
+async fn parallel_compute(&self) -> Result<String, String> {
     let promise_id = create_promise().await;
 
     Ok(match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
@@ -249,7 +249,7 @@ use golem_rust::{
     create_promise, complete_promise, await_promise, PromiseId,
 };
 
-async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
+async fn multi_fork(&self, n: u32) -> Result<Vec<String>, String> {
     let mut promise_ids = Vec::with_capacity(n as usize);
     for _ in 0..n {
         promise_ids.push(create_promise().await);

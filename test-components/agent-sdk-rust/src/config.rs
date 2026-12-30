@@ -1,6 +1,6 @@
 use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
-use golem_rust::secrets::GuestSecretHandle;
+use golem_rust::secrets::{GuestSecretHandle, MacAlgorithm, MacSignature, verify_mac};
 use golem_rust::websocket::{
     WebSocketError, WebSocketMessage, WebSocketReconstructionPolicy, WebsocketConnection,
 };
@@ -38,7 +38,7 @@ pub struct StaticDefaultFields {
     pub omitted: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticDefaultsAgent {
     fn new(name: String, #[agent_config] config: Config<StaticDefaultFields>) -> Self;
 
@@ -191,7 +191,7 @@ pub struct StaticProjectedFields {
     pub connection_group: StaticProjectedGroup,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticProjectedAgent {
     fn new(name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self;
     fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings;
@@ -224,7 +224,7 @@ impl StaticProjectedAgent for StaticProjectedAgentImpl {
 
 macro_rules! static_config_agent {
     ($agent:ident, $implementation:ident, $config:ty) => {
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait $agent {
             fn new(name: String, #[agent_config] config: Config<$config>) -> Self;
             fn read(&self) -> String;
@@ -297,7 +297,7 @@ pub struct ConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConfigAgent {
     fn new(name: String, #[agent_config] config: Config<ConfigAgentConfig>) -> Self;
 
@@ -359,7 +359,7 @@ pub struct LocalConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<LocalConfigAgentConfig>) -> Self;
 
@@ -403,7 +403,7 @@ pub struct SharedConfigAgentConfig {
     pub complex_secret: Secret<ComplexSecret>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SharedConfigAgent {
     fn new(name: String, #[agent_config] config: Config<SharedConfigAgentConfig>) -> Self;
 
@@ -488,7 +488,7 @@ pub struct LocalCasingSharedConfigAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalCasingSharedConfigAgent {
     fn new(
         name: String,
@@ -522,12 +522,51 @@ impl LocalCasingSharedConfigAgent for LocalCasingSharedConfigAgentImpl {
 }
 
 #[derive(ConfigSchema)]
+pub struct MacVerifierConfig {
+    #[config_schema(secret)]
+    pub secret: Secret<String>,
+}
+
+#[agent_definition]
+pub trait MacVerifierAgent {
+    fn new(name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self;
+
+    /// Checks the hexadecimal HMAC-SHA256 signature of `message` with the configured key.
+    async fn verify(&self, message: String, signature: String) -> bool;
+}
+
+struct MacVerifierAgentImpl {
+    config: Config<MacVerifierConfig>,
+}
+
+#[agent_implementation]
+impl MacVerifierAgent for MacVerifierAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self {
+        Self { config }
+    }
+
+    async fn verify(&self, message: String, signature: String) -> bool {
+        self.config
+            .get()
+            .expect("config access should be allowed")
+            .secret
+            .verify_mac(
+                MacAlgorithm::HmacSha256,
+                message,
+                MacSignature::Hex(&signature),
+            )
+            .await
+            .expect("the key should be usable")
+    }
+}
+
+#[derive(ConfigSchema)]
 pub struct SecretHandleAgentConfig {
     #[config_schema(secret)]
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SecretHandleAgent {
     fn new(name: String, #[agent_config] config: Config<SecretHandleAgentConfig>) -> Self;
 
@@ -557,6 +596,17 @@ pub trait SecretHandleAgent {
     async fn disguise_secret_read_only(&mut self) -> Vec<Result<String, String>>;
 
     fn saved_secret_stand_in(&self) -> Option<String>;
+
+    /// Checks a raw HMAC-SHA256 signature with the held secret, and saves the result. The caller
+    /// masks both arguments with [`MASK`], so that the recorded arguments hold neither value.
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String>;
+
+    /// The results of the `verify_masked_mac` calls, in call order.
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>>;
 
     fn check_disguise_during_snapshots(&mut self);
 
@@ -690,10 +740,18 @@ pub struct OutgoingRequest {
     pub max_redirects: u8,
 }
 
+/// Every byte of a masked argument of `SecretHandleAgent::verify_masked_mac` is XORed with this.
+const MASK: u8 = 0x5a;
+
+fn unmask(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.into_iter().map(|byte| byte ^ MASK).collect()
+}
+
 struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
     websocket: Option<WebsocketConnection>,
     stand_in: Option<String>,
+    mac_results: Vec<Result<bool, String>>,
     snapshot_disguise: bool,
     snapshot_reveal: bool,
 }
@@ -710,6 +768,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .expect("secret handle access should be allowed"),
             websocket: None,
             stand_in: None,
+            mac_results: Vec::new(),
             snapshot_disguise: false,
             snapshot_reveal: false,
         }
@@ -827,6 +886,27 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
 
     fn saved_secret_stand_in(&self) -> Option<String> {
         self.stand_in.clone()
+    }
+
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String> {
+        let result = verify_mac(
+            &self.secret,
+            MacAlgorithm::HmacSha256,
+            unmask(message),
+            MacSignature::Raw(&unmask(signature)),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"));
+        self.mac_results.push(result.clone());
+        result
+    }
+
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>> {
+        self.mac_results.clone()
     }
 
     fn check_disguise_during_snapshots(&mut self) {
@@ -948,6 +1028,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .expect("secret handle access should be allowed"),
             websocket: None,
             stand_in,
+            mac_results: Vec::new(),
             snapshot_disguise,
             snapshot_reveal,
         };
@@ -965,7 +1046,7 @@ pub struct RpcLocalConfigAgentConfig {
     pub nested_a: Option<bool>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcLocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<RpcLocalConfigAgentConfig>) -> Self;
 

@@ -12,7 +12,7 @@ pub struct SnapshotLoadProbeConfig {
     pub marker: String,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotLoadProbe {
     fn new(mode: String, #[agent_config] config: Config<SnapshotLoadProbeConfig>) -> Self;
 

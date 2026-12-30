@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Echo {
     fn new() -> Self;
     fn echo(&self, value: String) -> String;

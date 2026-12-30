@@ -1,7 +1,7 @@
 use futures_concurrency::prelude::*;
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingClient {
     fn new() -> Self;
 

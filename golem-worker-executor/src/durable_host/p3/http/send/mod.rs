@@ -434,7 +434,7 @@ where
 
     let injected_headers = store.with(|mut access| {
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-        let trace_headers = if ctx.state.forward_trace_context_headers {
+        let trace_headers = if ctx.state.invocation_state().forward_trace_context_headers {
             let span_id = &span.span_id;
             let invocation_context = ctx
                 .state

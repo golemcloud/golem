@@ -10,7 +10,7 @@ pub struct Item {
     pub count: u64,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait Repository {
     fn new(name: String) -> Self;
 

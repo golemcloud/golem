@@ -71,6 +71,7 @@ async fn drive(
                     (2, Wait::Walk(run)),
                 ],
                 draining: vec![],
+                oldest_cancel_delivery: None,
                 walks: vec![(1, other), (2, walk.clone())],
                 awaiting_idle: None,
             };
@@ -197,6 +198,7 @@ async fn a_busy_period_ends_a_drain_before_it_decides_a_walk() {
     let waits = BusyWaits {
         waits: vec![(1, Wait::Walk(&mut run))],
         draining: vec![(0, InvocationKey::Invocation(replayed_invocation_id()), own)],
+        oldest_cancel_delivery: None,
         walks: vec![(1, walk)],
         awaiting_idle: None,
     };

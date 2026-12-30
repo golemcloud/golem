@@ -1,7 +1,7 @@
 use golem_rust::{agent_definition, agent_implementation};
 use std::fs::{metadata, read_to_string, set_permissions, write};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait FileReadWrite {
     fn new(name: String) -> Self;
     fn run(

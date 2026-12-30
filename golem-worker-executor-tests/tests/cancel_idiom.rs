@@ -1480,6 +1480,332 @@ async fn an_agent_that_waits_only_for_a_cancel_request_suspends_and_resumes_for_
     Ok(())
 }
 
+/// An agent of the hop fixture whose invocation leaves a task that waits for its cancel request.
+struct WatchingAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+impl WatchingAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        agent_sdk_rust: &PrecompiledComponent,
+        agent_type: &str,
+    ) -> anyhow::Result<Self> {
+        let executor = start(deps, context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let key = agent_key!(agent_type, format!("{}-watcher", context.redis_prefix()));
+        let id = executor.start_agent(&component.id, key.clone()).await?;
+        Ok(Self {
+            executor,
+            component,
+            key,
+            id,
+        })
+    }
+
+    async fn restart(
+        self,
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+    ) -> anyhow::Result<Self> {
+        drop(self.executor);
+        Ok(Self {
+            executor: start(deps, context).await?,
+            ..self
+        })
+    }
+
+    async fn create_release(&self) -> anyhow::Result<PromiseId> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.key, "create_release", data_value!())
+            .await?
+            .into_typed()
+    }
+
+    /// Starts the invocation that leaves the waiting task, and returns its ID.
+    async fn leave_watcher(
+        &self,
+        before: Option<PromiseId>,
+        beside: Option<PromiseId>,
+    ) -> anyhow::Result<InvocationId> {
+        let request = IdempotencyKey::fresh();
+        let method = "leave_cancel_watcher";
+        self.executor
+            .invoke_agent_with_key(
+                &self.component,
+                &self.key,
+                &request,
+                method,
+                data_value!(before, beside),
+            )
+            .await?;
+        let invocation = self
+            .executor
+            .external_invocation_key(&self.id.agent_id, &request, method)
+            .await?;
+        wait_until_started(&self.executor, &self.id, &invocation).await?;
+        Ok(invocation)
+    }
+
+    async fn outcomes(&self) -> anyhow::Result<Vec<String>> {
+        tokio::time::timeout(
+            OUTCOME_TIMEOUT,
+            self.executor.invoke_and_await_agent(
+                &self.component,
+                &self.key,
+                "outcomes",
+                data_value!(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("the next invocation did not run"))??
+        .into_typed()
+    }
+
+    /// Checks that the request reached the task once, before the invocation settled.
+    async fn assert_delivered_before_settlement(&self, invocation: &InvocationId) {
+        let oplog = self.executor.stored_oplog(&self.id.agent_id).await;
+        let deliveries = oplog
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                matches!(entry, OplogEntry::InvocationCancelDelivered { invocation_id, .. }
+                    if invocation_id == invocation)
+            })
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        let settled = oplog
+            .iter()
+            .position(|entry| is_settlement_of(entry, invocation))
+            .expect("the invocation settled");
+        assert_eq!(deliveries.len(), 1);
+        assert!(deliveries[0] < settled);
+    }
+}
+
+/// The wait for a cancel request is passive: the invocation settles beside it, the agent runs its
+/// next invocation, and replay does the same.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_task_that_waits_only_for_a_cancel_request_does_not_hold_back_the_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let invocation = agent.leave_watcher(None, None).await?;
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        assert_eq!(agent.outcomes().await?, Vec::<String>::new());
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, Vec::<String>::new());
+        assert!(
+            !agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+    }
+    Ok(())
+}
+
+/// A method that returns a stream settles at its terminal. A cancel request that commits after the
+/// method's own work ended and before the terminal reaches no guest code, and the resident agent
+/// still holds it when the Store is rebuilt. Replay then must end the method at its recorded
+/// terminal, although a task of it waits for the request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_cancel_request_beside_the_terminal_of_a_stream_method_does_not_hold_back_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let name = context.redis_prefix();
+    let tally = agent_key!("SharedTally", name.clone());
+    let id = executor.start_agent(&component.id, tally.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_agent(&component, &tally, "create_release", data_value!())
+        .await?
+        .into_typed()?;
+
+    let mut terminal = executor
+        .gate_next_invocation_finished_append(&id.agent_id)
+        .await;
+    let collected = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let caller = agent_key!("SharedTallyStreamCaller", name.clone());
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &caller,
+                    "collect_count_beside_cancel_watcher",
+                    data_value!(name, 2u64),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(OUTCOME_TIMEOUT, terminal.entered()).await?;
+    let invocation = started_invocation(&executor, &id, "count_beside_cancel_watcher")
+        .await?
+        .expect("the stream method started");
+    assert!(executor.cancel_invocation(&id, &invocation).await?);
+    terminal.release();
+    assert_eq!(
+        tokio::time::timeout(OUTCOME_TIMEOUT, collected)
+            .await???
+            .into_typed::<Vec<u64>>()?,
+        vec![1, 2]
+    );
+    wait_for_finished(&executor, &id, &invocation).await?;
+
+    let oplog = executor.stored_oplog(&id.agent_id).await;
+    let requested = oplog
+        .iter()
+        .position(|entry| {
+            matches!(entry, OplogEntry::InvocationCancelRequested { invocation_id, .. }
+                if *invocation_id == invocation)
+        })
+        .expect("the request is recorded");
+    let finished = oplog
+        .iter()
+        .position(|entry| {
+            matches!(entry, OplogEntry::AgentInvocationFinished {
+                invocation_id, awaits_settlement: false, ..
+            } if *invocation_id == invocation)
+        })
+        .expect("the method settles at its terminal");
+    assert!(requested < finished);
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::InvocationCancelDelivered { .. }))
+    );
+
+    // A crash rebuilds the Store only while an invocation runs.
+    let adding = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &tally,
+                    "add_when_released",
+                    data_value!(Some(release), 5u64),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while started_invocation(&executor, &id, "add_when_released")
+            .await?
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    executor.simulated_crash(&id).await?;
+    executor
+        .complete_promise(&context.default_environment_id, &release, vec![1])
+        .await?;
+    let total = tokio::time::timeout(OUTCOME_TIMEOUT, adding)
+        .await
+        .map_err(|_| anyhow!("replay did not end the stream method"))???;
+    assert_eq!(total.into_typed::<u64>()?, 7);
+    Ok(())
+}
+
+/// Background work that waits for a promise keeps the invocation open after its result, so a
+/// cancel request still reaches the work.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_cancel_request_after_the_result_reaches_the_background_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let beside = agent.create_release().await?;
+        let invocation = agent.leave_watcher(None, Some(beside)).await?;
+        wait_for_finished(&agent.executor, &agent.id, &invocation).await?;
+        assert!(
+            agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        agent.assert_delivered_before_settlement(&invocation).await;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+    }
+    Ok(())
+}
+
+/// The request is committed before the task begins to wait for it, and the task then waits for
+/// nothing else. The request must reach the task before the invocation settles, live and in
+/// replay.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_committed_cancel_request_reaches_a_passive_wait_before_the_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for agent_type in ["SerialHop", "SharedHop"] {
+        let context = TestContext::new(last_unique_id);
+        let agent = WatchingAgent::start(deps, &context, agent_sdk_rust, agent_type).await?;
+        let before = agent.create_release().await?;
+        let invocation = agent.leave_watcher(Some(before.clone()), None).await?;
+        assert!(
+            agent
+                .executor
+                .cancel_invocation(&agent.id, &invocation)
+                .await?
+        );
+        agent
+            .executor
+            .complete_promise(&context.default_environment_id, &before, vec![1])
+            .await?;
+        wait_for_settled(&agent.executor, &agent.id, &invocation).await?;
+        agent.assert_delivered_before_settlement(&invocation).await;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+
+        let agent = agent.restart(deps, &context).await?;
+        assert_eq!(agent.outcomes().await?, vec!["cancelled"]);
+        agent.assert_delivered_before_settlement(&invocation).await;
+    }
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -1659,6 +1985,274 @@ async fn a_request_cancels_one_invocation_of_a_non_serial_agent_and_not_the_othe
     assert_eq!(
         wait_for_outcome(&executor, &worker_id, invocation_b).await?,
         InvocationLifecycleState::Cancelled
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// A leaves a task that waits on in-guest state, and settles. B waits for its own cancel request,
+/// wakes the task and keeps running. The task still belongs to A (1.2 Rules 8 and 18), so it
+/// observes no request, neither by asking nor through the cancel future. A restart replays it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_request_to_the_waking_invocation_does_not_reach_a_task_of_a_settled_one(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SharedTally", "idiom-late-task");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "leave_worker",
+            data_value!("read-cancel", ""),
+        )
+        .await?;
+
+    let key_b = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key_b,
+            "wake_after_cancel",
+            data_value!(),
+        )
+        .await?;
+    let invocation_b = executor
+        .external_invocation_key(&worker_id.agent_id, &key_b, "wake_after_cancel")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_b).await?;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_b)
+            .await?
+    );
+    assert_eq!(
+        wait_for_outcome(&executor, &worker_id, invocation_b).await?,
+        InvocationLifecycleState::Completed,
+        "B wakes the task only after its own request reached it"
+    );
+
+    let task_reports = async |executor: &TestWorkerExecutor| {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "probe_reports", data_value!())
+            .await?
+            .into_typed::<Vec<String>>()
+    };
+    let no_request = vec!["requested=false delivered=false".to_string()];
+    assert_eq!(task_reports(&executor).await?, no_request);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(task_reports(&executor).await?, no_request);
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// Runs A, which leaves a task that waits on in-guest state, and requests its cancellation before
+/// its result is recorded. A ignores the request and settles, and no future of the cancel request
+/// waits. The task reads the request only when it is woken.
+async fn settle_cancelled_with_a_parked_reader(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let mut result = executor
+        .gate_next_invocation_finished_append(&worker_id.agent_id)
+        .await;
+    let leaving = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent_id,
+                    "leave_worker",
+                    data_value!("read-cancel", ""),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(OUTCOME_TIMEOUT, result.entered()).await?;
+    let invocation = started_invocation(executor, worker_id, "leave_worker")
+        .await?
+        .expect("A started");
+    assert!(executor.cancel_invocation(worker_id, &invocation).await?);
+    result.release();
+    tokio::time::timeout(OUTCOME_TIMEOUT, leaving).await???;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while !executor
+            .stored_oplog(&worker_id.agent_id)
+            .await
+            .iter()
+            .any(|entry| {
+                matches!(entry, OplogEntry::AgentInvocationSettled { invocation_id, .. }
+                    if *invocation_id == invocation)
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("A did not settle"))
+}
+
+/// What the woken `read-cancel` tasks of the agent reported, once one did.
+async fn wait_for_probe_reports(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+) -> anyhow::Result<Vec<String>> {
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        loop {
+            let reports = executor
+                .invoke_and_await_agent(component, agent_id, "probe_reports", data_value!())
+                .await?
+                .into_typed::<Vec<String>>()?;
+            if !reports.is_empty() {
+                break anyhow::Ok(reports);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the woken task reported nothing"))?
+}
+
+/// A is asked to cancel, ignores the request and settles. Its task still belongs to A, so its first
+/// read after the settlement observes the request. The future no longer resolves.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_late_task_of_a_cancelled_invocation_reads_its_request(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SharedTally", "idiom-late-read");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    settle_cancelled_with_a_parked_reader(&executor, &component, &agent_id, &worker_id).await?;
+
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "wake_waiters", data_value!())
+        .await?;
+
+    assert_eq!(
+        wait_for_probe_reports(&executor, &component, &agent_id).await?,
+        ["requested=true delivered=false"]
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// The task of the settled A reads the request of A also when B, which wakes it, got a cancel
+/// request of its own since.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_late_task_of_a_cancelled_invocation_reads_its_request_after_another_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SharedTally", "idiom-late-read-other-cancel");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    settle_cancelled_with_a_parked_reader(&executor, &component, &agent_id, &worker_id).await?;
+
+    let key_b = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key_b,
+            "wake_after_cancel",
+            data_value!(),
+        )
+        .await?;
+    let invocation_b = executor
+        .external_invocation_key(&worker_id.agent_id, &key_b, "wake_after_cancel")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_b).await?;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_b)
+            .await?
+    );
+    assert_eq!(
+        wait_for_outcome(&executor, &worker_id, invocation_b).await?,
+        InvocationLifecycleState::Completed
+    );
+
+    assert_eq!(
+        wait_for_probe_reports(&executor, &component, &agent_id).await?,
+        ["requested=true delivered=false"]
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// The executor restarts after A settled and before its task is woken. Replay leaves the task
+/// parked again, and its first read is live and observes the request of A.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_late_task_of_a_cancelled_invocation_reads_its_request_after_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SharedTally", "idiom-late-read-restart");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    settle_cancelled_with_a_parked_reader(&executor, &component, &agent_id, &worker_id).await?;
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "wake_waiters", data_value!())
+        .await?;
+
+    assert_eq!(
+        wait_for_probe_reports(&executor, &component, &agent_id).await?,
+        ["requested=true delivered=false"]
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
