@@ -213,13 +213,13 @@ impl StreamSession {
     }
 
     /// Marks the session as served by a transport of this process until the result is dropped.
-    pub(crate) fn hold_connection(&self) -> StreamConnection {
+    pub fn hold_connection(&self) -> StreamConnection {
         self.producer.hold_connection(&self.session_key)
     }
 
     /// The epoch of the current attachment, when the input of the session ends with its connection
     /// and no later attempt holds that attachment.
-    pub(crate) async fn lost_connection_epoch(&self) -> Result<Option<u64>, SessionError> {
+    pub async fn lost_connection_epoch(&self) -> Result<Option<u64>, SessionError> {
         let status = self
             .oplog
             .raw_durable_stream_session_status(&self.session_key)

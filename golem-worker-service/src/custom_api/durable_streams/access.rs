@@ -33,7 +33,7 @@ use http::{HeaderValue, StatusCode};
 /// missing agent names no fingerprint, so only a grant that covers every incarnation of the
 /// agent allows it, and the start then accepts whichever incarnation exists. Returns the
 /// answer of a denial.
-pub(in crate::custom_api) async fn decide_start(
+pub async fn decide_start(
     worker_service: &WorkerService,
     route_authority: &RouteAuthority,
     request: &RichRequest,

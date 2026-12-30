@@ -36,9 +36,15 @@ const RESULT_STREAM: &str = "$result";
 /// Why a client message is not an item of the route. It becomes the reason of the close frame, so
 /// it is short and holds nothing that the client sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct InvalidMessage(pub(super) &'static str);
+pub struct InvalidMessage(&'static str);
 
-pub(super) struct ItemStreams {
+impl InvalidMessage {
+    pub fn reason(self) -> &'static str {
+        self.0
+    }
+}
+
+pub struct ItemStreams {
     graph: SchemaGraph,
     streams: Vec<ItemStream>,
 }
@@ -58,7 +64,7 @@ struct Envelope {
 
 impl ItemStreams {
     /// The top-level stream inputs in declaration order.
-    pub(super) fn inputs(input: &CompiledInputSchema) -> Result<Self, String> {
+    pub fn inputs(input: &CompiledInputSchema) -> Result<Self, String> {
         Self::of_fields(
             &input.graph,
             input
@@ -71,7 +77,7 @@ impl ItemStreams {
     }
 
     /// The returned stream, or the stream fields of the returned record in declaration order.
-    pub(super) fn outputs(output: &CompiledOutputSchema) -> Result<Self, String> {
+    pub fn outputs(output: &CompiledOutputSchema) -> Result<Self, String> {
         let graph = &output.graph;
         match &output.output_schema {
             OutputSchema::Unit => Self::of_fields(graph, []),
@@ -111,12 +117,12 @@ impl ItemStreams {
         })
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.streams.len()
     }
 
     /// The stream that a data message belongs to, by position, and its item.
-    pub(super) fn decode(&self, message: Message) -> Result<(usize, SchemaValue), InvalidMessage> {
+    pub fn decode(&self, message: Message) -> Result<(usize, SchemaValue), InvalidMessage> {
         match self.streams.as_slice() {
             [] => Err(InvalidMessage("the route takes no messages")),
             [stream] => {
@@ -146,7 +152,7 @@ impl ItemStreams {
     }
 
     /// The message that carries an item of the stream at `index`.
-    pub(super) fn encode(&self, index: usize, item: SchemaValue) -> Result<Message, String> {
+    pub fn encode(&self, index: usize, item: SchemaValue) -> Result<Message, String> {
         let stream = self
             .streams
             .get(index)

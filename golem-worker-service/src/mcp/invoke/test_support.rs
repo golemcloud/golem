@@ -491,7 +491,7 @@ pub(crate) enum NativeSessions {
 }
 
 /// The answers of the executor to an invocation session, from the session's start.
-pub(crate) type SessionScript = Box<
+pub type SessionScript = Box<
     dyn FnOnce(
             &golem_api_grpc::proto::golem::worker::InvocationStart,
         ) -> Vec<golem_api_grpc::proto::golem::worker::InvocationResponse>
@@ -513,7 +513,7 @@ pub(crate) struct NativeSessionLog {
     /// The release of each session held until released, oldest first.
     pub(crate) releases: VecDeque<tokio::sync::oneshot::Sender<()>>,
     /// The answers to the next session, instead of what `mode` says. The session then stays open.
-    pub(crate) script: Option<SessionScript>,
+    pub script: Option<SessionScript>,
     /// The number of sessions received so far.
     pub(crate) opened: tokio::sync::watch::Sender<usize>,
 }

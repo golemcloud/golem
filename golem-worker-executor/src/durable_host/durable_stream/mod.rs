@@ -887,7 +887,7 @@ pub struct DurableStreamStore {
 }
 
 /// Marks a session as served by a transport of this process until it is dropped.
-pub(crate) struct StreamConnection {
+pub struct StreamConnection {
     store: Arc<DurableStreamStore>,
     session_key: StreamSessionKey,
 }

@@ -232,7 +232,7 @@ impl RawHandler {
 
 /// The identity of the invocation that `accepted` names. `route_environment` is its environment
 /// when the acceptance names none.
-pub(super) fn accepted_invocation(
+pub fn accepted_invocation(
     accepted: InvocationAccepted,
     route_environment: EnvironmentId,
 ) -> Result<AcceptedInvocation, RequestHandlerError> {
@@ -676,9 +676,7 @@ fn gate_item(state: &mut OutputState, output: GateOutput) -> Option<Result<Bytes
     }
 }
 
-pub(super) fn map_session_error(
-    error: super::http_session::HttpSessionError,
-) -> RequestHandlerError {
+pub fn map_session_error(error: super::http_session::HttpSessionError) -> RequestHandlerError {
     match error {
         super::http_session::HttpSessionError::MessageTooLarge(error) => {
             RequestHandlerError::RawMessageTooLarge(error)

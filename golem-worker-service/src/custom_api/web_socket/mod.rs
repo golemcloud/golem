@@ -46,7 +46,7 @@ use poem::web::websocket::WebSocket;
 use poem::{FromRequest, IntoResponse, RequestBody};
 use std::sync::Arc;
 
-pub(super) struct WebSocketHandler {
+pub struct WebSocketHandler {
     worker_service: Arc<WorkerService>,
     call_agent: Arc<CallAgentHandler>,
     limits: HttpSessionLimits,
@@ -64,7 +64,7 @@ struct Served {
 }
 
 impl WebSocketHandler {
-    pub(super) fn new(
+    pub fn new(
         worker_service: Arc<WorkerService>,
         call_agent: Arc<CallAgentHandler>,
         limits: HttpSessionLimits,
@@ -81,7 +81,7 @@ impl WebSocketHandler {
     }
 
     /// Serves a handshake on the `webSocket` route of an agent method.
-    pub(super) async fn handle(
+    pub async fn handle(
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,

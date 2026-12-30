@@ -82,7 +82,7 @@ enum End {
     Close(Close),
 }
 
-pub(super) async fn serve(
+pub async fn serve(
     session: HttpSession,
     socket: impl Stream<Item = io::Result<Message>> + Sink<Message, Error = io::Error>,
     inputs: ItemStreams,
@@ -159,7 +159,7 @@ async fn read_messages(
             Err(invalid) => {
                 return End::Close(Close {
                     code: CloseCode::Invalid,
-                    reason: invalid.0,
+                    reason: invalid.reason(),
                 });
             }
         };

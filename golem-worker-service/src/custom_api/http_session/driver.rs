@@ -16,11 +16,10 @@
 use futures::StreamExt;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
-    AgentId as ProtoAgentId, DurableStreamMapping, InvocationAccepted, InvocationRejectionReason,
-    InvocationRequest, InvocationSessionCompletion, InvocationStart, ResumeAttach, ResumeOperation,
-    StreamCursor, StreamDirection, StreamEnd, StreamTerminalAuthor, input_stream_item,
-    invocation_request, invocation_response, invocation_session_completion, stream_error,
-    stream_terminal,
+    AgentId as ProtoAgentId, InvocationAccepted, InvocationRejectionReason, InvocationRequest,
+    InvocationSessionCompletion, InvocationStart, ResumeAttach, ResumeOperation, StreamCursor,
+    StreamDirection, StreamEnd, StreamTerminalAuthor, input_stream_item, invocation_request,
+    invocation_response, invocation_session_completion, stream_error, stream_terminal,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_common::model::environment::EnvironmentId;
@@ -379,8 +378,7 @@ pub(super) async fn run_session(
 
         'replay: for input in inputs.values() {
             for retained_frame in &input.retained {
-                let request =
-                    with_attachment(retained_frame.request.clone(), &input.mapping, epoch);
+                let request = input.with_attachment(retained_frame.request.clone(), epoch);
                 if let Err(error) = protocol.validate_trusted_request(&request) {
                     send_error(&events, HttpSessionError::Protocol(error)).await;
                     return;
@@ -606,7 +604,7 @@ pub(super) async fn run_session(
                         }
                     };
                     let request = match inputs.of_request(&prepared.request) {
-                        Some(input) => with_attachment(prepared.request, &input.mapping, epoch),
+                        Some(input) => input.with_attachment(prepared.request, epoch),
                         // An output cancellation names its durable stream already.
                         None => prepared.request,
                     };
@@ -808,30 +806,8 @@ fn make_resume(
     }
 }
 
-fn with_attachment(
-    mut request: InvocationRequest,
-    mapping: &DurableStreamMapping,
-    epoch: u64,
-) -> InvocationRequest {
-    let durable_stream_id = mapping.handle.as_ref().and_then(|handle| handle.stream_id);
-    match request.request.as_mut() {
-        Some(invocation_request::Request::InputItem(item)) => {
-            item.durable_stream_id = durable_stream_id;
-            item.epoch = epoch;
-        }
-        Some(invocation_request::Request::StreamEnd(end))
-            if end.direction() == StreamDirection::Input =>
-        {
-            end.durable_stream_id = durable_stream_id;
-            end.epoch = epoch;
-        }
-        _ => {}
-    }
-    request
-}
-
 fn disposal_request(stream_id: u64, input: &InputProgress, epoch: u64) -> InvocationRequest {
-    InvocationRequest {
+    let request = InvocationRequest {
         request: Some(invocation_request::Request::StreamEnd(StreamEnd {
             transport_stream_id: stream_id,
             producer_sequence: input.next_sequence,
@@ -842,15 +818,12 @@ fn disposal_request(stream_id: u64, input: &InputProgress, epoch: u64) -> Invoca
                     .expect("input cancellation has no capabilities"),
             ),
             authored_by: StreamTerminalAuthor::Guest as i32,
-            durable_stream_id: input
-                .mapping
-                .handle
-                .as_ref()
-                .and_then(|handle| handle.stream_id),
-            epoch,
+            durable_stream_id: None,
+            epoch: 0,
             durable_offset: Vec::new(),
         })),
-    }
+    };
+    input.with_attachment(request, epoch)
 }
 
 pub(super) fn output_cancel_request(

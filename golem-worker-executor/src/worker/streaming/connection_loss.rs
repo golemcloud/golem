@@ -28,7 +28,26 @@ use crate::worker::*;
 use golem_common::model::ScheduledAction;
 use golem_common::model::durable_stream::{StreamRegistrationInvocation, StreamSessionKey};
 
-pub(crate) async fn schedule_connection_loss(
+/// Schedules the end of the input of `session`, whose transport closed, when its input ends with
+/// its connection and no later attempt took over.
+pub async fn schedule_detached_connection_loss(
+    scheduler: &dyn SchedulerService,
+    lease: Duration,
+    session: &StreamSession,
+) {
+    match session.lost_connection_epoch().await {
+        Ok(Some(epoch)) => {
+            schedule_connection_loss(scheduler, lease, session.session_key(), epoch).await
+        }
+        Ok(None) => {}
+        // The agent schedules the loss itself when it is loaded again.
+        Err(error) => {
+            tracing::warn!(%error, "failed to read the attachment of a closed transport");
+        }
+    }
+}
+
+async fn schedule_connection_loss(
     scheduler: &dyn SchedulerService,
     lease: Duration,
     session_key: &StreamSessionKey,
@@ -53,10 +72,7 @@ pub(crate) async fn schedule_connection_loss(
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Schedules the end of the input of every session whose attachment an earlier executor may
     /// have lost. An action for an attachment that is still live has no effect.
-    pub(in crate::worker) async fn schedule_connection_losses_after_load(
-        &self,
-        status: &AgentStatusRecord,
-    ) {
+    pub async fn schedule_connection_losses_after_load(&self, status: &AgentStatusRecord) {
         for (key, session) in status.durable_stream_sessions.iter() {
             if let Some(epoch) = session.connection_epoch() {
                 self.schedule_connection_loss(key, epoch).await;
@@ -85,7 +101,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     /// Ends the open inputs of the session as interrupted, unless another attachment replaced the
     /// one of `epoch` or a transport still holds it.
-    pub(crate) async fn deliver_connection_loss(
+    pub async fn deliver_connection_loss(
         self: &Arc<Self>,
         session_key: InvocationId,
         epoch: u64,

@@ -157,7 +157,7 @@ impl StreamSession {
 
     /// Ends every open input of the session as interrupted. The caller holds the session lock and
     /// has found that the attachment of `epoch` is lost.
-    pub(crate) async fn interrupt_inputs_owned(
+    pub async fn interrupt_inputs_owned(
         &self,
         admission: &Arc<StreamWriteAdmission>,
         epoch: u64,

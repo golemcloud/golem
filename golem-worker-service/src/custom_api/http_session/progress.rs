@@ -158,12 +158,12 @@ pub(super) struct RetainedInput {
 /// The input streams of a session by transport stream ID. The retention limits cover all of them
 /// together.
 #[derive(Default)]
-pub(super) struct InputStreams(BTreeMap<u64, InputProgress>);
+pub struct InputStreams(BTreeMap<u64, InputProgress>);
 
 impl InputStreams {
     /// Takes the input mappings of an acceptance. The first one names the input streams; a later
     /// one must name the same streams and says how much of each the executor has persisted.
-    pub(super) fn attach(&mut self, accepted: &InvocationAccepted) -> Result<(), HttpSessionError> {
+    pub fn attach(&mut self, accepted: &InvocationAccepted) -> Result<(), HttpSessionError> {
         let mappings = || {
             accepted
                 .stream_mappings
@@ -200,17 +200,14 @@ impl InputStreams {
         Ok(())
     }
 
-    pub(super) fn stream_mut(
-        &mut self,
-        stream_id: u64,
-    ) -> Result<&mut InputProgress, HttpSessionError> {
+    pub fn stream_mut(&mut self, stream_id: u64) -> Result<&mut InputProgress, HttpSessionError> {
         self.0.get_mut(&stream_id).ok_or_else(|| {
             HttpSessionError::Protocol(format!("input stream {stream_id} is unknown"))
         })
     }
 
     /// The input stream that an input frame belongs to, or `None` for any other request.
-    pub(super) fn of_request(&mut self, request: &InvocationRequest) -> Option<&mut InputProgress> {
+    pub fn of_request(&mut self, request: &InvocationRequest) -> Option<&mut InputProgress> {
         let stream_id = match request.request.as_ref()? {
             invocation_request::Request::InputItem(item) => item.transport_stream_id,
             invocation_request::Request::StreamEnd(end)
@@ -223,20 +220,20 @@ impl InputStreams {
         self.0.get_mut(&stream_id)
     }
 
-    pub(super) fn values(&self) -> btree_map::Values<'_, u64, InputProgress> {
+    pub fn values(&self) -> btree_map::Values<'_, u64, InputProgress> {
         self.0.values()
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut InputProgress)> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut InputProgress)> {
         self.0.iter_mut().map(|(id, input)| (*id, input))
     }
 
-    pub(super) fn all_terminal(&self) -> bool {
+    pub fn all_terminal(&self) -> bool {
         self.0.values().all(|input| input.terminal)
     }
 
     /// Whether every input has ended and the executor has acknowledged all of it.
-    pub(super) fn all_settled(&self) -> bool {
+    pub fn all_settled(&self) -> bool {
         self.0
             .values()
             .all(|input| input.terminal && input.retained.is_empty())
@@ -246,7 +243,7 @@ impl InputStreams {
         self.0.values().map(|input| input.retained.len()).sum()
     }
 
-    pub(super) fn can_read(&self, limits: &HttpSessionLimits) -> bool {
+    pub fn can_read(&self, limits: &HttpSessionLimits) -> bool {
         self.retained_frames() < limits.retained_input_frames
             && self
                 .0
@@ -257,7 +254,7 @@ impl InputStreams {
     }
 
     /// Keeps an input frame until the executor acknowledges it. Other requests are not kept.
-    pub(super) fn retain(
+    pub fn retain(
         &mut self,
         request: InvocationRequest,
         permit: Option<InputCredits>,
@@ -284,7 +281,7 @@ impl InputStreams {
 
 #[derive(Default)]
 pub(super) struct InputProgress {
-    pub(super) mapping: DurableStreamMapping,
+    mapping: DurableStreamMapping,
     pub(super) retained: VecDeque<RetainedInput>,
     pub(super) retained_bytes: usize,
     pub(super) next_sequence: u64,
@@ -293,6 +290,29 @@ pub(super) struct InputProgress {
 }
 
 impl InputProgress {
+    /// Addresses an input frame of this stream to the attachment of `epoch`.
+    pub fn with_attachment(&self, mut request: InvocationRequest, epoch: u64) -> InvocationRequest {
+        let durable_stream_id = self
+            .mapping
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.stream_id);
+        match request.request.as_mut() {
+            Some(invocation_request::Request::InputItem(item)) => {
+                item.durable_stream_id = durable_stream_id;
+                item.epoch = epoch;
+            }
+            Some(invocation_request::Request::StreamEnd(end))
+                if end.direction() == StreamDirection::Input =>
+            {
+                end.durable_stream_id = durable_stream_id;
+                end.epoch = epoch;
+            }
+            _ => {}
+        }
+        request
+    }
+
     pub(super) fn acknowledge(&mut self, sequence: u64) {
         while self
             .retained
@@ -385,7 +405,7 @@ pub(super) struct RecoveryProgress {
 
 impl RecoveryProgress {
     /// Ends the recovery, if one runs, because the executor accepted the attachment.
-    pub(super) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         if self.deadline.take().is_none() {
             return;
         }

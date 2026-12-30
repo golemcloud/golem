@@ -244,7 +244,7 @@ pub(super) fn validate_mode(
 
 /// The inputs of a `webSocket` route that the handshake binds. The items of its top-level stream
 /// inputs arrive as messages instead.
-pub(super) fn handshake_input(
+pub fn handshake_input(
     agent: &AgentTypeSchema,
     method: &AgentMethodSchema,
     endpoint: &HttpEndpointDetails,

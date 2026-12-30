@@ -19,11 +19,7 @@ use test_r::test;
 
 const SECOND_INPUT: u64 = 2;
 
-pub(in crate::custom_api) fn connect_with(
-    h: &Harness,
-    start: InvocationStart,
-    limits: HttpSessionLimits,
-) -> HttpSession {
+pub fn connect_with(h: &Harness, start: InvocationStart, limits: HttpSessionLimits) -> HttpSession {
     HttpSession::run(
         SessionOwner::Connection,
         proto_agent(),
@@ -54,9 +50,7 @@ async fn request(tail: &mut InvocationRequestStream) -> invocation_request::Requ
 }
 
 /// The stream, sequence and value of an input item.
-pub(in crate::custom_api) async fn sent_item(
-    tail: &mut InvocationRequestStream,
-) -> (u64, u64, SchemaValue) {
+pub async fn sent_item(tail: &mut InvocationRequestStream) -> (u64, u64, SchemaValue) {
     let invocation_request::Request::InputItem(item) = request(tail).await else {
         panic!("expected an input item")
     };
@@ -67,9 +61,7 @@ pub(in crate::custom_api) async fn sent_item(
 }
 
 /// The stream, sequence and terminal of an input end.
-pub(in crate::custom_api) async fn sent_end(
-    tail: &mut InvocationRequestStream,
-) -> (u64, u64, StreamTerminal) {
+pub async fn sent_end(tail: &mut InvocationRequestStream) -> (u64, u64, StreamTerminal) {
     let invocation_request::Request::StreamEnd(end) = request(tail).await else {
         panic!("expected a stream end")
     };
@@ -96,7 +88,7 @@ async fn assert_detached(h: &mut Harness, tail: &mut InvocationRequestStream) {
     );
 }
 
-pub(in crate::custom_api) fn edit_accepted(
+pub fn edit_accepted(
     mut response: InvocationResponse,
     edit: impl FnOnce(&mut InvocationAccepted),
 ) -> InvocationResponse {
@@ -107,7 +99,7 @@ pub(in crate::custom_api) fn edit_accepted(
     response
 }
 
-pub(super) fn queued(accepted: InvocationResponse) -> InvocationResponse {
+pub fn queued(accepted: InvocationResponse) -> InvocationResponse {
     edit_accepted(accepted, |accepted| {
         accepted.component_revision = None;
         accepted.stream_mappings.clear();

@@ -50,7 +50,7 @@ use uuid::Uuid;
 
 /// The input of the route's method. Its top-level stream fields are host endpoints whose transport
 /// IDs count up from 0 in declaration order; the other fields come from the request.
-pub(in crate::custom_api) async fn streaming_method_input(
+pub async fn streaming_method_input(
     call_agent: &CallAgentHandler,
     request: &mut RichRequest,
     route: &ResolvedRouteEntry,
