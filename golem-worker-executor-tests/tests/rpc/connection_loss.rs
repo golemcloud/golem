@@ -17,6 +17,7 @@
 
 use super::*;
 use anyhow::Context;
+use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
 use golem_common::model::durable_stream::STREAM_ATTACHMENT_LEASE_TTL_MILLIS;
 use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
 use golem_common::serialization::deserialize;
@@ -26,6 +27,9 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
 };
 use pretty_assertions::assert_eq;
 use test_r::test;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -38,6 +42,8 @@ inherit_test_dep!(
 const LEASE: Duration = Duration::from_millis(STREAM_ATTACHMENT_LEASE_TTL_MILLIS);
 /// How much later than the loss the test may observe the scheduled deadline.
 const SCHEDULING_TOLERANCE: Duration = Duration::from_secs(5);
+/// Longer than the executor needs to find that a peer does not answer its pings.
+const SILENT_PEER_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Records the deadline of every connection loss that the executor schedules, and makes the
 /// action due at once. The executor claims no action until `let_the_lease_pass`.
@@ -79,9 +85,18 @@ impl LeaseTimer {
         what: &str,
         predicate: impl Fn(&ScheduledLoss) -> bool,
     ) -> anyhow::Result<ScheduledLoss> {
+        self.wait_at_most(GATE_TIMEOUT, what, predicate).await
+    }
+
+    async fn wait_at_most(
+        &self,
+        timeout: Duration,
+        what: &str,
+        predicate: impl Fn(&ScheduledLoss) -> bool,
+    ) -> anyhow::Result<ScheduledLoss> {
         let mut losses = self.losses.subscribe();
         let losses = within(
-            GATE_TIMEOUT,
+            timeout,
             what,
             losses.wait_for(|losses| losses.iter().any(&predicate)),
         )
@@ -450,6 +465,74 @@ async fn a_restarted_executor_interrupts_the_input_of_the_connection_it_lost(
 
     open.executor = open.executor.restart(Teardown::Drop).await?;
     let loss = timer.wait_for("the scheduled loss", |_| true).await?;
+    assert_waits_for_the_lease(&loss);
+    timer.let_the_lease_pass();
+
+    assert_interrupted(open.result().await?);
+    Ok(())
+}
+
+/// Relays one TCP connection to the executor. Once it is silent, it keeps both sockets open and
+/// moves no byte, like a host that disappeared.
+struct Relay {
+    address: String,
+    silent: CancellationToken,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl Relay {
+    async fn to(executor: &TestWorkerExecutor) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("http://{}", listener.local_addr()?);
+        let silent = CancellationToken::new();
+        let task = tokio::spawn({
+            let silent = silent.clone();
+            let port = executor.grpc_port();
+            async move {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut executor = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut executor) => {}
+                    _ = silent.cancelled() => std::future::pending().await,
+                }
+            }
+        });
+        Ok(Self {
+            address,
+            silent,
+            _task: AbortOnDropHandle::new(task),
+        })
+    }
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn a_connection_whose_host_disappears_interrupts_its_input(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timer = LeaseTimer::new();
+    let mut open = OpenInput::start(deps, last_unique_id, fixture, &timer, true).await?;
+    let relay = Relay::to(&open.executor).await?;
+    let mut client = WorkerExecutorClient::connect(relay.address.clone()).await?;
+    open.session.close_requests();
+    wait_for_detached_session(&open.executor, &open.worker, open.accepted.epoch).await?;
+    let mut relayed = InvocationSession::open(
+        invocation_request::Request::ResumeAttach(resume_attach(&open.start, &open.accepted)),
+        true,
+        |requests| async move { Ok(client.invoke_agent_session(requests).await?.into_inner()) },
+    )
+    .await?;
+    let epoch = relayed.acceptance().await?.epoch;
+
+    relay.silent.cancel();
+    let loss = timer
+        .wait_at_most(SILENT_PEER_TIMEOUT, "the loss of the silent peer", |loss| {
+            loss.epoch == epoch
+        })
+        .await?;
     assert_waits_for_the_lease(&loss);
     timer.let_the_lease_pass();
 

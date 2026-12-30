@@ -536,10 +536,12 @@ stream terminal nor cancels the invocation; local input EOF requires an explicit
 
 A start with `input_ends_with_connection` is the exception, because its client cannot come back: a
 `webSocket` route sets it, and the worker service clears it for other callers. The executor turns
-it into the expiry policy `ConnectionBound`, which the session records keep. When the attachment of an epoch is lost, the executor schedules
-`EndDisconnectedSessionInput` for that epoch, due after `durable_stream.lease_ttl`
-(`worker/streaming/connection_loss.rs`). A detach schedules it. An executor that crashes writes no
-`Detached`, so loading an agent schedules it for each such session that is not finished, and
+it into the expiry policy `ConnectionBound`, which the session records keep. When the attachment
+of an epoch is lost, the executor schedules `EndDisconnectedSessionInput` for that epoch, due
+after `durable_stream.lease_ttl` (`worker/streaming/connection_loss.rs`). A detach schedules it.
+A host that disappears closes no socket, so the executor's gRPC server pings each connection
+(`GRPC_SERVER_KEEP_ALIVE_INTERVAL`) and an unanswered ping detaches. An executor that crashes
+writes no `Detached`, so loading an agent schedules it for each such session that is not finished, and
 `RunningWorkers` keeps the agent of such a session also when it is suspended. The session outlives
 its invocation's result while background work can read the input. Delivery ends the
 open inputs as `Failed(Interrupted)` with cancellation intents, and wakes the agent. It does

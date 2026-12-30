@@ -1486,6 +1486,12 @@ pub async fn bootstrap_and_run_worker_executor<
     Ok(run_details)
 }
 
+/// How often the gRPC server pings each connection, and how long it waits for the answer. A host
+/// that disappears closes no socket, and only an unanswered ping ends the calls that it holds, such
+/// as the invocation sessions of its clients.
+const GRPC_SERVER_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const GRPC_SERVER_KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn run_grpc_server<Ctx: WorkerCtx>(
     service_dependencies: All<Ctx>,
     lazy_worker_activator: Arc<LazyWorkerActivator<Ctx>>,
@@ -1530,7 +1536,9 @@ pub async fn run_grpc_server<Ctx: WorkerCtx>(
 
     join_set.spawn({
         let tls = GrpcServerTls::from_config(&golem_config.grpc.tls, "grpc server")?;
-        let server = Server::builder();
+        let server = Server::builder()
+            .http2_keepalive_interval(Some(GRPC_SERVER_KEEP_ALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(GRPC_SERVER_KEEP_ALIVE_TIMEOUT));
 
         server
             .layer(middleware::server::OtelGrpcLayer::default().filter(filters::reject_healthcheck))
