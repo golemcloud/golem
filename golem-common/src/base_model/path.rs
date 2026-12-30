@@ -82,6 +82,13 @@ impl CanonicalFilePath {
             .iter()
             .any(|root| self.0.starts_with(Utf8UnixPathBuf::from(root).join(tool)))
     }
+
+    /// Whether a file at the path is hidden from every call of `tool`. That is also a file at
+    /// `/tmp`, `/etc` or `/mnt` itself, because a call has a directory there.
+    pub fn is_file_hidden_from(&self, tool: &str) -> bool {
+        matches!(self.as_abs_str(), "/tmp" | "/etc" | "/mnt")
+            || self.is_in_private_directory_of(tool)
+    }
 }
 
 impl Serialize for CanonicalFilePath {

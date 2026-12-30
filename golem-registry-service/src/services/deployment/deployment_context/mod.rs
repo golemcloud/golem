@@ -809,7 +809,7 @@ impl DeploymentContext {
             refuse_reserved_initial_files(
                 tool.name.as_str(),
                 &tool.configuration.provision.files,
-                CanonicalFilePath::is_in_private_directory_of,
+                CanonicalFilePath::is_file_hidden_from,
                 errors,
             );
         }

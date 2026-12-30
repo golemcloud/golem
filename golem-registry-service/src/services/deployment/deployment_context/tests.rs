@@ -3923,6 +3923,9 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_reserved_directories()
                             "/etc/grep/a",
                             "/tmp/grep/a",
                             "/mnt/grep",
+                            "/tmp",
+                            "/etc",
+                            "/mnt",
                             "/etc/grepx/a",
                             "/tmp/grepx/a",
                             "/tmp/a",
@@ -3946,6 +3949,7 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_reserved_directories()
                 "/etc/AgentAB/b",
                 "/etc/grep/b",
                 "/etc/b",
+                "/tmp",
                 "/tmp/AgentA/b",
                 "/mnt/AgentA/b",
                 "/tmp/grep/b",
@@ -3997,6 +4001,9 @@ fn an_agent_and_a_tool_cannot_have_initial_files_in_their_reserved_directories()
             ("grep", "/etc/grep/a"),
             ("grep", "/tmp/grep/a"),
             ("grep", "/mnt/grep"),
+            ("grep", "/tmp"),
+            ("grep", "/etc"),
+            ("grep", "/mnt"),
         ]
     );
 }
