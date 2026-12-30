@@ -124,6 +124,12 @@ private[macros] object AgentMetadataMacroTypes {
 object AgentMetadataMacroSpec extends ZIOSpecDefault {
   import AgentMetadataMacroTypes._
 
+  @agentDefinition(serial = true)
+  trait SerialAgent {
+    class Id()
+    def ping(): Future[String]
+  }
+
   @agentDefinition()
   trait SumAgent {
     class Id()
@@ -366,6 +372,12 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
         val dynamic  = golem.runtime.WireAgentMetadata.fromModel(echoMetadata)
         assertTrue(
           compiled == dynamic,
+          !compiled.serial,
+          !echoMetadata.serial,
+          AgentMacros.agentMetadata[SerialAgent].serial,
+          AgentDefinitionMacro.generateWire[SerialAgent].serial,
+          AgentDefinitionMacro.generateWire[SerialAgent] ==
+            golem.runtime.WireAgentMetadata.fromModel(AgentMacros.agentMetadata[SerialAgent]),
           AgentDefinitionMacro
             .generateWire[EphemeralAgent] == golem.runtime.WireAgentMetadata.fromModel(ephemeralMetadata)
         )

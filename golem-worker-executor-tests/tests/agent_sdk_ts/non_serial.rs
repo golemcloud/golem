@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A TypeScript agent with `serial: false`. Exercises `TsOverlap` in
+//! A TypeScript agent with default concurrency. Exercises `TsOverlap` in
 //! `test-components/agent-sdk-ts/src/non-serial.ts`, whose invocations overlap in one instance
 //! while the timers and promise jobs of each run on that invocation's own task.
 
@@ -48,6 +48,163 @@ const WAIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// The shared value that the gate test's calls raise A's loop to.
 const GATE_TARGET: f64 = 3.0;
+
+#[derive(Debug, FromSchema)]
+struct LockState {
+    held: f64,
+    pending: f64,
+}
+
+#[test]
+#[timeout("3m")]
+async fn ts_web_locks_exclude_siblings_across_awaits(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_ts")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let probe = OverlapAgent::start(deps, &context, component, "web-locks").await?;
+    let release: PromiseId = probe.call("createRelease", data_value!()).await?;
+    let a = tokio::spawn({
+        let executor = probe.executor.clone();
+        let component = probe.component.clone();
+        let agent = probe.agent.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<String>(
+                    &component,
+                    &agent,
+                    "lock",
+                    data_value!("A", release),
+                )
+                .await
+        }
+    });
+    poll_until(WAIT, POLL_INTERVAL, "A to hold the lock", || async {
+        let state: LockState = probe.call("lockState", data_value!()).await?;
+        Ok(if state.held == 1.0 {
+            Ok(())
+        } else {
+            Err(format!("{state:?}"))
+        })
+    })
+    .await?;
+    let b = tokio::spawn({
+        let executor = probe.executor.clone();
+        let component = probe.component.clone();
+        let agent = probe.agent.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<String>(
+                    &component,
+                    &agent,
+                    "lock",
+                    data_value!("B", release),
+                )
+                .await
+        }
+    });
+    poll_until(
+        WAIT,
+        POLL_INTERVAL,
+        "B to queue behind A's held lock",
+        || async {
+            let state: LockState = probe.call("lockState", data_value!()).await?;
+            Ok(if state.held == 1.0 && state.pending == 1.0 {
+                Ok(())
+            } else {
+                Err(format!("{state:?}"))
+            })
+        },
+    )
+    .await?;
+    assert_eq!(
+        probe
+            .call::<Vec<String>>("lockEvents", data_value!())
+            .await?,
+        ["A:entered"]
+    );
+    probe
+        .executor
+        .complete_promise(&probe.component.environment_id, &release, vec![1])
+        .await?;
+    assert_eq!(
+        within(WAIT, "A to leave its critical section", a).await???,
+        "A"
+    );
+    assert_eq!(
+        within(WAIT, "B to enter and leave after A", b).await???,
+        "B"
+    );
+    let expected = [
+        "A:entered",
+        "A:left:anonymous",
+        "B:entered",
+        "B:left:anonymous",
+    ];
+    assert_eq!(
+        probe
+            .call::<Vec<String>>("lockEvents", data_value!())
+            .await?,
+        expected
+    );
+    let probe = probe.restart().await?;
+    assert_eq!(
+        probe
+            .call::<Vec<String>>("lockEvents", data_value!())
+            .await?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn ts_failed_invocation_releases_its_detached_lock(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_ts")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let probe = OverlapAgent::start(deps, &context, component, "failed-web-lock").await?;
+    let release: PromiseId = probe.call("createRelease", data_value!()).await?;
+    let failure = probe
+        .executor
+        .invoke_and_await_agent(
+            &probe.component,
+            &probe.agent,
+            "failWithLock",
+            data_value!(release.clone()),
+        )
+        .await;
+    assert!(failure.is_err_and(|error| error.to_string().contains("failed lock owner")));
+    let state: LockState = within(
+        WAIT,
+        "the failure to release its lock while detached work still waits",
+        probe.call("lockState", data_value!()),
+    )
+    .await??;
+    assert_eq!(state.held, 0.0);
+    assert_eq!(state.pending, 0.0);
+    probe
+        .executor
+        .complete_promise(&probe.component.environment_id, &release, vec![1])
+        .await?;
+    assert_eq!(
+        within(
+            WAIT,
+            "a sibling to acquire the failed owner's lock",
+            probe.call::<String>("lock", data_value!("next", release))
+        )
+        .await??,
+        "next"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, FromSchema, PartialEq)]
 struct Observation {

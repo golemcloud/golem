@@ -9,6 +9,7 @@
  * carries the token across the native Promise jobs, timers and host bridges they create.
  */
 import { Context, Deferred, Effect, type Fiber, Scheduler, type Tracer } from "effect"
+import * as TaskContext from "wasm-rquickjs:task-context"
 import {
   CustomInvocationContextClient,
   type CustomInvocationContextClientShape,
@@ -83,6 +84,7 @@ export const composeTracer = (
   client: CustomInvocationContextClientShape,
 ): Tracer.Tracer => {
   if (isComposed(inner)) return inner
+  const tasks = new WeakMap<Fiber.Fiber<any, any>, TaskContext.Token>()
   const step = <X>(primitive: Tracer.EffectPrimitive<X>, fiber: Fiber.Fiber<any, any>): X =>
     inner.context === undefined
       ? (primitive as unknown as Record<typeof evaluate, (fiber: unknown) => X>)[evaluate](fiber)
@@ -91,6 +93,25 @@ export const composeTracer = (
     [scopeClient]: client,
     span: (options) => inner.span(options),
     context: <X>(primitive: Tracer.EffectPrimitive<X>, fiber: Fiber.Fiber<any, any>): X => {
+      let task = tasks.get(fiber)
+      if (task === undefined) {
+        task = TaskContext.capture()
+        tasks.set(fiber, task)
+        const captured = task
+        fiber.addObserver(() => {
+          tasks.delete(fiber)
+          TaskContext.close(captured)
+        })
+      }
+      if (!TaskContext.isCurrent(task)) {
+        const captured = task
+        const resumeOnOwner = Effect.callback((resume) => {
+          TaskContext.enqueue(captured, () =>
+            resume(primitive as unknown as Effect.Effect<unknown>),
+          )
+        })
+        return step(resumeOnOwner as unknown as Tracer.EffectPrimitive<X>, fiber)
+      }
       const token = fiber.getRef(CurrentCustomScope)
       let frame = frames[frames.length - 1]
       if (frame === undefined || frame.fiber !== fiber) {

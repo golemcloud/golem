@@ -11,7 +11,7 @@ import {
   InvocationContextLive,
 } from "../../host/InvocationContextClient.js"
 import { withCustomScopes } from "../customScope.js"
-import { interruptOnCancellation, returnsStream } from "../invocationContext.js"
+import { interruptOnCancellation } from "../invocationContext.js"
 import { nonEnumerableAliases } from "../nonEnumerableAliases.js"
 import { schemaShapesMatch } from "../schema-model/model.js"
 import { schemaGraphFromWit } from "../schema-model/wit.js"
@@ -116,7 +116,7 @@ export type TypedUnderlying<D extends ToolDefinition<any, any>> = TypedUnderlyin
 
 /** Context passed to a definition-derived middleware command. @since 1.6.0 @category models */
 export interface TypedHandlerContext<D extends ToolDefinition<any, any>, Parameters> {
-  /** Who caused the running invocation. The host is asked on first use. */
+  /** Who caused this invocation, captured at entry. */
   readonly caller: Caller
   /** Aborts when a cancel request of the middleware call reaches the guest code. */
   readonly signal: AbortSignal
@@ -174,7 +174,7 @@ export interface MiddlewareInvocation<Parameters> {
   readonly stdin?: Stream.Stream<Uint8Array, MiddlewareError>
   readonly stdout?: StreamsWit.ToolOutputWriter
   readonly stderr?: StreamsWit.ToolOutputWriter
-  /** Who caused the running invocation. The host is asked on first use. */
+  /** Who caused this invocation, captured at entry. */
   readonly caller: Caller
   /** Aborts when a cancel request of the middleware call reaches the guest code. */
   readonly signal: AbortSignal
@@ -891,11 +891,8 @@ export const toolMiddlewareGuest = {
       )
     const closeLayer = () => runInScopes(Scope.close(invocationScope, Exit.void))
     let cleanupPromise: Promise<void> | undefined
-    // A result that holds a stream keeps the caller for its producer, which runs after the call
-    // returns. Cleanup runs before the return, while this call still holds the host's caller.
-    const cleanup = (primary?: unknown, returnedStream = false): Promise<void> =>
+    const cleanup = (primary?: unknown): Promise<void> =>
       (cleanupPromise ??= (async () => {
-        invocationContext.end(returnedStream)
         await Promise.allSettled(admitted)
         const ownershipResult = await Promise.allSettled([ownership.dispose()])
         for (const observer of observers) releaseObserver(observer)
@@ -958,7 +955,7 @@ export const toolMiddlewareGuest = {
       )
       if (pumpFailure) throw pumpFailure.reason
       await Promise.allSettled(admitted)
-      await cleanup(undefined, returnsStream(result))
+      await cleanup()
       return { result: result.result }
     } catch (cause) {
       active = false

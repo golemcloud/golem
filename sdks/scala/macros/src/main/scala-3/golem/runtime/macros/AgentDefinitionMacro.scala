@@ -256,7 +256,8 @@ object AgentDefinitionMacro {
       mount,
       configTypes.flatMap(tpe => config(tpe, Nil, root = true)),
       snapshotting,
-      if (router) None else extractA2a(sym)
+      if (router) None else extractA2a(sym),
+      !router && extractAgentDefinitionBoolArg(sym, "serial", 15).contains(true)
     )
     mount.filter(_.agentIdBinding.isEmpty).foreach { m =>
       HttpValidation
@@ -383,8 +384,9 @@ object AgentDefinitionMacro {
         '{ Snapshotting.Enabled(SnapshottingConfig.EveryN(${ Expr(count) })) }
     }
 
-    val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
-    val a2aExpr  = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
+    val kindExpr   = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
+    val a2aExpr    = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
+    val serialExpr = Expr(!router && extractAgentDefinitionBoolArg(typeSymbol, "serial", 15).contains(true))
     '{
       HttpAgentValidation.checked(
         AgentMetadata(
@@ -405,7 +407,8 @@ object AgentDefinitionMacro {
           httpMount = $httpMountExpr,
           config = $configExpr,
           snapshotting = $snapshottingExpr,
-          a2a = $a2aExpr
+          a2a = $a2aExpr,
+          serial = $serialExpr
         )
       )
     }

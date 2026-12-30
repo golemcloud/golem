@@ -18,7 +18,7 @@ Single-component applications keep `src/` and `tsconfig.json` at the application
 - Define APIs with `defineAgent`, `method`, and Effect `Schema` values.
 - Agent `id` fields define the agent key: `client.upsert(id)` reaches the keyed agent of those values, and every agent also has an agent ID, a UUID that Golem issues.
 - Implement methods as Effects and compose services with normal Effect operators.
-- Agents are durable by default and invocations are processed sequentially.
+- Agents are durable and concurrent by default. Invocations interleave at waits, without CPU-thread parallelism. Set `serial: true` on `defineAgent` for whole-agent exclusion, or use an Effect semaphore to protect state across waits.
 - Declare method inputs with `input`, mark side-effect-free methods with `readOnly`, and use
   `Snapshot.define(...)` through the agent's `snapshotting` field for schema-driven snapshots.
 - Use `WitTypes.AgentStream(...)` in schemas and native Effect `Stream` values in handlers.

@@ -38,7 +38,7 @@ export const Caller = defineAgent({
     /**
      * Exercises the invocation handles of `trigger` and `schedule` on the
      * remote Counter: status, await, cancel, rebuilding a handle from its ID,
-     * withdrawing a scheduled invocation, and the typed failure of cancelling
+     * withdrawing a scheduled invocation, and the typed cancellation result of
      * a running one. Returns the observations joined with `:`.
      */
     invocationHandles: method({ input: {}, success: Schema.String }),
@@ -121,7 +121,9 @@ export const Caller = defineAgent({
         const cancelRunning = yield* slow.cancel.pipe(
           Effect.match({ onFailure: errorTag, onSuccess: (b) => String(b) }),
         )
-        const slowValue = yield* slow.awaitResult
+        const slowOutcome = yield* slow.awaitResult.pipe(
+          Effect.match({ onFailure: errorTag, onSuccess: () => "unexpected:completed" }),
+        )
 
         return [
           triggeredStatus,
@@ -134,7 +136,7 @@ export const Caller = defineAgent({
           awaitCancelled,
           runningStatus,
           cancelRunning,
-          slowValue,
+          slowOutcome,
         ].join(":")
       }).pipe(
         Effect.catch((e) => Effect.succeed(`error: ${errorTag(e)}`)),

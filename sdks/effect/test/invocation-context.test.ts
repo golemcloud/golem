@@ -11,11 +11,7 @@ import {
   ToolPrincipal,
   UserPrincipal,
 } from "../src/InvocationContext.js"
-import {
-  callerFromHost,
-  lazyInvocationContext,
-  returnsStream,
-} from "../src/internal/invocationContext.js"
+import { callerFromHost } from "../src/internal/invocationContext.js"
 import {
   InvocationContextClient,
   provideInvocationContext,
@@ -112,36 +108,50 @@ describe("Caller", () => {
 })
 
 describe("InvocationContext", () => {
-  it("asks the host for the caller on first use only and keeps the answer", () => {
-    let reads = 0
-    const context = lazyInvocationContext(() => {
-      reads += 1
-      return host
-    }, new AbortController().signal)
-    expect(reads).toBe(0)
-    const first = context.caller
-    const second = context.caller
-    expect(reads).toBe(1)
-    expect(second).toBe(first)
+  it("keeps an unread caller when a sibling reads the shared context", async () => {
+    let enter!: () => void
+    let release!: () => void
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let current = host
+    let kept!: { readonly caller: Caller }
+    const client = InvocationContextClient.of({
+      caller: () => current,
+      cancelRequested: () => new Promise<void>(() => undefined),
+    })
+    const run = <A>(effect: Effect.Effect<A, never, InvocationContext>) =>
+      Effect.runPromise(
+        effect.pipe(
+          provideInvocationContext,
+          Effect.provideService(InvocationContextClient, client),
+        ),
+      )
+    const first = run(
+      Effect.gen(function* () {
+        kept = yield* InvocationContext
+        enter()
+        yield* Effect.promise(() => gate)
+        return kept.caller.original.kind
+      }),
+    )
+    await entered
+    current = { ...host, original: accountPrincipal() }
+    const observed = await run(
+      Effect.gen(function* () {
+        const own = yield* InvocationContext
+        return [own.caller.original.kind, kept.caller.original.kind]
+      }),
+    )
+    release()
+    expect(await first).toBe("user")
+    expect(observed).toEqual(["account", "user"])
   })
 
-  it("refuses a first read after the call has ended and keeps a value read during the call", () => {
-    let reads = 0
-    const context = lazyInvocationContext(() => {
-      reads += 1
-      return host
-    }, new AbortController().signal)
-    const first = context.caller
-    context.end()
-    expect(context.caller).toBe(first)
-    expect(reads).toBe(1)
-
-    const late = lazyInvocationContext(() => host, new AbortController().signal)
-    late.end()
-    expect(() => late.caller).toThrow(/belongs to a call that has ended/)
-  })
-
-  it.effect("ends the context when the call that provided it returns", () =>
+  it.effect("keeps the caller after the call that provided it returns", () =>
     Effect.gen(function* () {
       let kept: unknown
       let reads = 0
@@ -155,8 +165,8 @@ describe("InvocationContext", () => {
       yield* Effect.gen(function* () {
         kept = yield* InvocationContext
       }).pipe(provideInvocationContext, Effect.provideService(InvocationContextClient, client))
-      expect(reads).toBe(0)
-      expect(() => (kept as { caller: unknown }).caller).toThrow(/belongs to a call that has ended/)
+      expect(reads).toBe(1)
+      expect((kept as { caller: Caller }).caller.original.kind).toBe("user")
       const during = yield* Effect.gen(function* () {
         const ctx = yield* InvocationContext
         return ctx.caller.original.kind
@@ -177,7 +187,7 @@ describe("InvocationContext", () => {
     ),
   )
 
-  it.effect("reads the caller when a call that returns a stream ends, for its producer", () =>
+  it.effect("keeps the caller for a returned stream producer", () =>
     Effect.gen(function* () {
       let kept: { readonly caller: Caller } | undefined
       let current: typeof host = host
@@ -194,16 +204,6 @@ describe("InvocationContext", () => {
       expect(kept!.caller.original.kind).toBe("user")
     }),
   )
-
-  it("finds a stream in a method result and in a tool result, and nothing else", () => {
-    const streamTree = { root: 0, valueNodes: [{ tag: "stream-value", val: {} }] }
-    const plainTree = { root: 0, valueNodes: [{ tag: "string-value", val: "x" }] }
-    expect(returnsStream(streamTree)).toBe(true)
-    expect(returnsStream({ result: { graph: {}, value: streamTree } })).toBe(true)
-    expect(returnsStream(plainTree)).toBe(false)
-    expect(returnsStream({ result: { graph: {}, value: plainTree } })).toBe(false)
-    expect(returnsStream(undefined)).toBe(false)
-  })
 
   it.each([false, true])(
     "joins cancellation finalizers and retains their defects: %s",
