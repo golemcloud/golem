@@ -499,6 +499,7 @@ where
                 entries,
                 &this.config().retry,
                 true,
+                DeadlineOrder::Deferred,
             )
             .map_err(StatusError::from)
         }
@@ -518,6 +519,8 @@ where
             }
         };
     }
+    // The chunks leave the deadlines of their schedules unordered; one sort covers all of them.
+    baseline.pending_invocations.order_deadlines();
     Ok(Some(baseline))
 }
 
@@ -606,10 +609,13 @@ where
                 unreplayed: regions.unreplayed.clone(),
                 steps: &regions.steps,
                 promoted,
+                order: DeadlineOrder::Deferred,
             },
             pending_updates,
         )?;
     }
+    // The chunks leave the deadlines of their schedules unordered; one sort covers all of them.
+    baseline.pending_invocations.order_deadlines();
     Ok((!missing_selected_snapshot(&baseline, start.previous())).then_some(baseline))
 }
 

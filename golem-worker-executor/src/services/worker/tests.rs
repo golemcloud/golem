@@ -3346,13 +3346,17 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         &status
     ));
 
-    status.pending_invocations[0].not_before = Some(Timestamp::from(
+    let mut scheduled = status.pending_invocations.remove(0);
+    scheduled.not_before = Some(Timestamp::from(
         Timestamp::now_utc().to_millis() + 3_600_000,
     ));
+    status.pending_invocations.push(scheduled);
     assert!(!DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
-    status.pending_invocations[0].not_before = Some(Timestamp::from(0));
+    let mut due = status.pending_invocations.remove(0);
+    due.not_before = Some(Timestamp::from(0));
+    status.pending_invocations.push(due);
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
@@ -5020,7 +5024,8 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             operation: None,
             caller_waits: true,
             creation_record: None,
-        }],
+        }]
+        .into(),
         ..AgentStatusRecord::default()
     };
     service

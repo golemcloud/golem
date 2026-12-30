@@ -30,9 +30,9 @@ pub use resolved_names::{
 
 pub use invocation::{
     AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationPayload,
-    AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, PendingInvocationRef,
-    RecordedInvocationResult, RedactedAgentInvocationResult, StoredAgentInvocationPayload,
-    TimestampedAgentInvocation,
+    AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, PendingBatch,
+    PendingInvocationRef, PendingInvocations, RecordedInvocationResult,
+    RedactedAgentInvocationResult, StoredAgentInvocationPayload, TimestampedAgentInvocation,
 };
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,

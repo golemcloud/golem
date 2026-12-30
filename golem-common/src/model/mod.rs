@@ -76,10 +76,11 @@ pub use agent::{
     InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, InvocationStatus, LogLevel, MAX_INVOCATION_OPERATION_BYTES,
     OpenEntityReplayScope, OplogProcessorCheckpointState, OwnedAgentId, PendingCardEventRef,
-    PendingInvocationRef, PendingUpdateKind, PendingUpdateRef, RecordedInvocationResult,
-    RedactedAgentInvocationResult, RunningInvocation, RunningInvocations, RunningPhase, ScheduleId,
-    ScheduledAction, SnapshotFiles, StoredAgentInvocationPayload, SuccessfulUpdateRecord,
-    TimestampedAgentInvocation, ToolResultContractRef, UsableAutomaticSnapshot,
+    PendingInvocationRef, PendingInvocations, PendingUpdateKind, PendingUpdateRef,
+    RecordedInvocationResult, RedactedAgentInvocationResult, RunningInvocation, RunningInvocations,
+    RunningPhase, ScheduleId, ScheduledAction, SnapshotFiles, StoredAgentInvocationPayload,
+    SuccessfulUpdateRecord, TimestampedAgentInvocation, ToolResultContractRef,
+    UsableAutomaticSnapshot,
 };
 pub use card::{
     ReceivedCardTransferIndex, ReceivedCardTransferState, SourceCardTransferIndex,
