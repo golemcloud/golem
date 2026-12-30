@@ -96,7 +96,9 @@ rewinding a cursor.
   period then stops for a new selection (`ResidentWork::next_host_call`), and an `await()` checks
   again. The call tree, `caller_waits`, `ResidentWork` and the marked
   awaits with their call trees are the only inputs; do not add another resident input or decide
-  admission elsewhere.
+  admission elsewhere. The loop's guard (`end_reentrant_waits`) reads no entry when none of them
+  lists the agent (`PendingInvocations::any_lists_own_agent`) and no await is marked; the bound
+  reads the due count from the pending list's summary (`PendingInvocations::due_count_reaches`).
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows

@@ -36,12 +36,12 @@
 //! needs no rule here.
 
 use crate::durable_host::replay_state::InvocationOverlap;
-use golem_common::base_model::AncestorInvocation;
+use golem_common::base_model::{AncestorInvocation, LocalAncestors};
 use golem_common::model::{
     AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
     Timestamp,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,7 +130,7 @@ pub enum AppendCheck {
 #[derive(Debug, Clone, Copy)]
 pub struct AppendRequest<'a> {
     /// The invocations of this agent that the request's call tree lists.
-    pub ancestors_here: &'a BTreeSet<AncestorInvocation>,
+    pub ancestors_here: &'a LocalAncestors,
     /// What the request runs.
     pub operation: &'a InvocationOperation,
     /// Whether the caller waits for the result. A call that returns an invocation handle, such
@@ -310,7 +310,7 @@ impl AdmissionPolicy {
         &self,
         status: &AgentStatusRecord,
         key: &InvocationId,
-        ancestors_here: &BTreeSet<AncestorInvocation>,
+        ancestors_here: &LocalAncestors,
         resident: &ResidentWork,
         now: Timestamp,
     ) -> bool {
@@ -496,7 +496,7 @@ impl ResidentWork {
     }
 
     /// Whether one of `ancestors_here` waits in an import; see [`Self::hold`].
-    pub fn holds_any(&self, ancestors_here: &BTreeSet<AncestorInvocation>) -> bool {
+    pub fn holds_any(&self, ancestors_here: &LocalAncestors) -> bool {
         self.held.marks_any_after(ancestors_here, 0)
     }
 
@@ -504,7 +504,7 @@ impl ResidentWork {
     /// (it runs or settles) or settled and has live background work, or listed agent work runs.
     pub fn occupied_by(
         &self,
-        ancestors_here: &BTreeSet<AncestorInvocation>,
+        ancestors_here: &LocalAncestors,
         running: &RunningInvocations,
     ) -> bool {
         ancestors_here.iter().any(|ancestor| match ancestor {
@@ -517,7 +517,7 @@ impl ResidentWork {
     /// this call. It never completes when `ancestors_here` lists no invocation.
     pub fn next_host_call<'a>(
         &'a self,
-        ancestors_here: &'a BTreeSet<AncestorInvocation>,
+        ancestors_here: &'a LocalAncestors,
     ) -> impl Future<Output = ()> + Send + 'a {
         self.pending_host_calls.next_mark(ancestors_here)
     }
@@ -610,7 +610,7 @@ impl MarkedInvocations {
     /// Completes when one of `ancestors_here` is marked and got that mark after this call.
     fn next_mark<'a>(
         &'a self,
-        ancestors_here: &'a BTreeSet<AncestorInvocation>,
+        ancestors_here: &'a LocalAncestors,
     ) -> impl Future<Output = ()> + Send + 'a {
         let after = self.marks().sequence;
         async move {
@@ -633,7 +633,7 @@ impl MarkedInvocations {
     }
 
     /// Whether one of `ancestors_here` has a mark that shows and is newer than `after`.
-    fn marks_any_after(&self, ancestors_here: &BTreeSet<AncestorInvocation>, after: u64) -> bool {
+    fn marks_any_after(&self, ancestors_here: &LocalAncestors, after: u64) -> bool {
         let marks = self.marks();
         !marks.hidden
             && ancestors_here.iter().any(|ancestor| match ancestor {
@@ -681,7 +681,7 @@ struct AwaitersByInvocation {
 #[derive(Debug)]
 struct Awaiter {
     id: u64,
-    ancestors_here: BTreeSet<AncestorInvocation>,
+    ancestors_here: LocalAncestors,
     refuse: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -691,7 +691,7 @@ impl AwaitedInvocations {
     pub fn begin(
         self: &std::sync::Arc<Self>,
         invocation: InvocationId,
-        ancestors_here: BTreeSet<AncestorInvocation>,
+        ancestors_here: LocalAncestors,
     ) -> Awaiting {
         let (refuse, refused) = tokio::sync::oneshot::channel();
         let mut state = self.0.lock().unwrap();
@@ -710,12 +710,17 @@ impl AwaitedInvocations {
         }
     }
 
+    /// Whether no await is marked.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().awaiters.is_empty()
+    }
+
     /// Refuses each await on `invocation` whose call tree `reenters` reports as occupying the
     /// agent: the invocation waits for that call tree, which waits for the await.
     pub fn refuse_reentrant(
         &self,
         invocation: &InvocationId,
-        reenters: impl Fn(&BTreeSet<AncestorInvocation>) -> bool,
+        reenters: impl Fn(&LocalAncestors) -> bool,
     ) {
         let mut state = self.0.lock().unwrap();
         for awaiter in state.awaiters.get_mut(invocation).into_iter().flatten() {
@@ -765,15 +770,13 @@ pub fn pending_bound_full(
 ) -> bool {
     status
         .pending_invocations
-        .iter()
-        .filter(|pending| pending.is_due(now) && !pending.is_manual_update())
-        .count()
-        >= pending_bound.get()
+        .due_count_reaches(pending_bound.get(), now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::base_model::AncestorInvocation;
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::{
         InvocationEnd, InvocationId, InvocationRequestRef, InvocationResultPosition, OplogIndex,
@@ -791,8 +794,8 @@ mod tests {
         let awaited = std::sync::Arc::new(AwaitedInvocations::default());
         let key = InvocationId(Uuid::from_u128(9));
         let occupant = AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(1)));
-        let mut cyclic = awaited.begin(key, BTreeSet::from([occupant]));
-        let mut outside = awaited.begin(key, BTreeSet::new());
+        let mut cyclic = awaited.begin(key, LocalAncestors::from_iter([occupant]));
+        let mut outside = awaited.begin(key, LocalAncestors::default());
 
         awaited.refuse_reentrant(&key, |ancestors_here| ancestors_here.contains(&occupant));
         assert!(cyclic.refused().now_or_never().is_some());
@@ -803,7 +806,7 @@ mod tests {
 
         drop(outside);
         drop(cyclic);
-        let mut later = awaited.begin(key, BTreeSet::new());
+        let mut later = awaited.begin(key, LocalAncestors::default());
         awaited.refuse_reentrant(&key, |_| true);
         assert!(later.refused().now_or_never().is_some());
         drop(later);
@@ -821,7 +824,7 @@ mod tests {
             InvocationId(Uuid::from_u128(1)),
             InvocationId(Uuid::from_u128(2)),
         );
-        let ancestors = BTreeSet::from([AncestorInvocation::Invocation(listed)]);
+        let ancestors = LocalAncestors::from_iter([AncestorInvocation::Invocation(listed)]);
         let earlier = resident.begin_host_call(listed);
         let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
         assert!(next.as_mut().now_or_never().is_none());
@@ -849,7 +852,7 @@ mod tests {
 
         let resident = ResidentWork::default();
         let listed = InvocationId(Uuid::from_u128(1));
-        let ancestors = BTreeSet::from([AncestorInvocation::Invocation(listed)]);
+        let ancestors = LocalAncestors::from_iter([AncestorInvocation::Invocation(listed)]);
         let running = RunningInvocations::default();
         let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
 
@@ -882,8 +885,8 @@ mod tests {
 
         let resident = ResidentWork::default();
         for ancestors in [
-            BTreeSet::new(),
-            BTreeSet::from([AncestorInvocation::AgentWork]),
+            LocalAncestors::default(),
+            LocalAncestors::from_iter([AncestorInvocation::AgentWork]),
         ] {
             let mut next = std::pin::pin!(resident.next_host_call(&ancestors));
             let _work = resident.begin_agent_work();
@@ -1209,7 +1212,7 @@ mod tests {
             AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(index as u128)))
         }
 
-        fn listing(ancestors: &[AncestorInvocation]) -> BTreeSet<AncestorInvocation> {
+        fn listing(ancestors: &[AncestorInvocation]) -> LocalAncestors {
             ancestors.iter().cloned().collect()
         }
 
@@ -1217,7 +1220,7 @@ mod tests {
         fn status(pending: Vec<PendingInvocationRef>) -> AgentStatusRecord {
             AgentStatusRecord {
                 running: started_invocations(&[method()]),
-                pending_invocations: pending,
+                pending_invocations: pending.into(),
                 ..Default::default()
             }
         }

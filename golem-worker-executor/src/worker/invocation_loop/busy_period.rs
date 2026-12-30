@@ -35,7 +35,6 @@ use super::*;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, Waited, run_busy_period, run_until_guest_blocks,
 };
-use std::collections::BTreeSet;
 use wasmtime::AsContextMut;
 
 /// The invocations of the busy period of an agent that is not serial, in the order they started,
@@ -130,7 +129,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     .iter()
                     .filter(|pending| pending.caller_waits)
                     .flat_map(|pending| pending.ancestors_here.iter().copied())
-                    .collect::<BTreeSet<_>>();
+                    .collect::<golem_common::base_model::LocalAncestors>();
                 let reoccupied = self.parent.resident_work().next_host_call(&awaited_from);
                 let mut store = self.store.lock().await;
                 let mut in_flight = self

@@ -1571,7 +1571,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub async fn pending_invocations(&self) -> Vec<PendingInvocationRef> {
-        self.state_actor.status().await.pending_invocations.clone()
+        self.state_actor.status().await.pending_invocations.to_vec()
     }
 
     pub async fn has_due_invocations(&self) -> bool {
@@ -1780,22 +1780,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                 })
                 .map(|operation| {
-                    let ancestors_here = invocation
-                        .ancestors()
-                        .on(&self.owned_agent_id.agent_id)
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>();
-                    (ancestors_here, operation)
+                    (
+                        invocation.ancestors().on(&self.owned_agent_id.agent_id),
+                        operation,
+                    )
                 });
             // Advisory: refuses a request to a full agent before its payload is uploaded, so
-            // retries against a full agent upload nothing. The append job decides. A request
-            // whose call tree lists the agent is never refused for the bound.
+            // retries against a full agent upload nothing. The append job decides, so the
+            // published status is enough here, and reading it adds no wait for the state actor.
+            // Every method or tool request carries its invocation ID and already read the
+            // recorded result of that ID from the state actor above, so it still queues once
+            // behind the commits in flight: the recorded result of its ID comes before a
+            // refusal. A request whose call tree lists the agent is never refused for the bound.
             if let Some((ancestors_here, _)) = &admission_request
                 && ancestors_here.is_empty()
             {
                 let limits = &self.deps.config().limits;
                 if super::invocation_loop::pending_bound_full(
-                    &*self.state_actor.try_status().await?,
+                    &self.last_known_status.load(),
                     limits.max_pending_invocations_per_agent,
                     Timestamp::now_utc(),
                 ) {
@@ -1962,7 +1964,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     async fn append_admission(
         &self,
         component_revision: ComponentRevision,
-        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        ancestors_here: golem_common::base_model::LocalAncestors,
         operation: golem_common::model::InvocationOperation,
         caller_waits: bool,
     ) -> Result<super::state_actor::AppendAdmission, WorkerExecutorError> {
@@ -1995,7 +1997,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(super) async fn await_reenters(
         &self,
         key: &InvocationId,
-        ancestors_here: &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        ancestors_here: &golem_common::base_model::LocalAncestors,
     ) -> Result<bool, WorkerExecutorError> {
         if ancestors_here.is_empty() {
             return Ok(false);

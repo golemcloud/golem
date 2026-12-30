@@ -3002,7 +3002,7 @@ pub(in crate::worker) struct AppendAdmission {
         golem_common::model::component::ComponentRevision,
     )>,
     /// The invocations of this agent that the request's call tree lists.
-    pub ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+    pub ancestors_here: golem_common::base_model::LocalAncestors,
     pub operation: golem_common::model::InvocationOperation,
     /// Whether the caller waits for the result: false for a call that returns an invocation
     /// handle, such as a trigger.
@@ -3730,7 +3730,7 @@ mod tests {
         let key = InvocationId(Uuid::new_v4());
         let mut status = AgentStatusRecord {
             oplog_idx: OplogIndex::from_u64(100),
-            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))],
+            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))].into(),
             ..AgentStatusRecord::default()
         };
         let result_generation = status.invocation_results.change_generation();
@@ -3775,7 +3775,7 @@ mod tests {
         let result_generation = status.invocation_results.change_generation();
         let revert_generation = status.invocation_results.revert_generation();
 
-        status.pending_invocations = vec![pending_invocation(key)];
+        status.pending_invocations = vec![pending_invocation(key)].into();
         assert!(!can_append_invocation(
             &status,
             &key,

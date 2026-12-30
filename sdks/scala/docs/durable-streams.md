@@ -125,11 +125,22 @@ its normal fail-closed recovery behavior for interrupted writes.
 ## Authentication
 
 Both readers and writers accept `auth = Some(config.token)`, where `token` is a
-declared `golem.config.Secret[String]`. The SDK borrows the pinned capability,
+declared `golem.config.Secret[String]`. The SDK borrows the capability,
 never calls `Secret.get`, and never sees a plaintext bearer token. The constructor
-captures the secret's identity, and the SDK releases its temporary secret handle
-after construction, including if construction fails. Later methods do not load
-or borrow another secret handle. The host
-requires reveal permission and network authorization. Use HTTPS; HTTP is only
-allowed for loopback development servers. Redirects and URL userinfo are not
-supported.
+records its own authentication selection and the secret's stable identity without
+HTTP. The SDK releases its temporary secret handle after construction, including
+if construction fails. Later methods do not load or borrow another secret handle.
+The host requires Hold, network permission and a matching destination on the
+selected revision. Reveal and revealable-key scope do not authorize authentication.
+Tool/entity authentication is not supported yet and fails closed before a secret
+lookup or HTTP request. Use HTTPS; HTTP is only allowed for loopback development
+servers. Redirects and URL userinfo are not supported.
+
+Each new read or append independently selects Current through the executor's
+existing cache policy. Rotation and deletion become visible after cache
+invalidation or refresh, not necessarily when the registry acknowledges the change.
+An incomplete operation retains its recorded revision and exact inputs. A physical
+resend uses Fixed + Live and rechecks Hold, network permission and destinations.
+Completed replay performs no authorization, secret lookup or HTTP. One attempt's
+timeout covers Current selection, send admission and HTTP together. Incomplete
+repair starts a new budget without changing the recorded inputs.

@@ -80,7 +80,8 @@ pub use durable_stream::*;
 pub use interrupt::InterruptKind;
 pub use invocation_id::{
     AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationCreationRecord,
-    InvocationOwner, InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
+    InvocationOwner, InvocationRequestKey, LocalAncestors, OwnedInvocationId,
+    StandaloneToolInvocation,
 };
 pub use worker_filter::*;
 
