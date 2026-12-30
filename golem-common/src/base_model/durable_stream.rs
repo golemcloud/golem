@@ -737,12 +737,16 @@ pub enum StreamSessionExpiryPolicy {
     Absolute {
         expires_at_millis: u64,
     },
+    /// The session has one client connection, which no later client can replace. It has no
+    /// deadline, but its open input streams end as interrupted when a lost attachment is not
+    /// replaced in time.
+    ConnectionBound,
 }
 
 impl StreamSessionExpiryPolicy {
     pub fn accepts_deadline(self, deadline_millis: Option<u64>) -> bool {
         match (self, deadline_millis) {
-            (Self::None, None) => true,
+            (Self::None | Self::ConnectionBound, None) => true,
             (Self::Sliding { .. }, Some(_)) => true,
             (Self::Absolute { expires_at_millis }, Some(deadline_millis)) => {
                 expires_at_millis == deadline_millis
@@ -762,8 +766,6 @@ pub struct StreamSessionPreparedRecord {
     pub route_scope: Option<String>,
     pub expiry_policy: StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
-    /// The input streams end as interrupted when a lost attachment is not replaced in time.
-    pub input_ends_with_connection: bool,
     pub attempt: StartAttemptDescriptor,
     pub stream_mappings: Vec<StreamBindingRecord>,
 }
@@ -1107,8 +1109,6 @@ pub struct StreamSessionAcceptance {
     pub route_scope: Option<String>,
     pub expiry_policy: StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
-    /// The input streams end as interrupted when a lost attachment is not replaced in time.
-    pub input_ends_with_connection: bool,
     pub effective_identity: Vec<u8>,
     pub execution_config: Vec<u8>,
     pub live_join_buffer_events: u32,
@@ -1123,7 +1123,6 @@ impl StreamSessionPreparedRecord {
             route_scope: self.route_scope.clone(),
             expiry_policy: self.expiry_policy,
             expiry_deadline_millis: self.expiry_deadline_millis,
-            input_ends_with_connection: self.input_ends_with_connection,
             effective_identity: self.attempt.effective_identity.clone(),
             execution_config: self.attempt.invocation.execution_config.clone(),
             live_join_buffer_events: self.attempt.live_join_buffer_events,
@@ -2535,7 +2534,6 @@ mod tests {
             route_scope: None,
             expiry_policy: StreamSessionExpiryPolicy::None,
             expiry_deadline_millis: None,
-            input_ends_with_connection: false,
             attempt: StartAttemptDescriptor {
                 format_version: 1,
                 session_key: session_key.clone(),
@@ -2600,7 +2598,6 @@ mod tests {
             route_scope: None,
             expiry_policy: StreamSessionExpiryPolicy::None,
             expiry_deadline_millis: None,
-            input_ends_with_connection: false,
             attempt: StartAttemptDescriptor {
                 format_version: 1,
                 session_key: session_key.clone(),

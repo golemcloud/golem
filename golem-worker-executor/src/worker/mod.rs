@@ -453,7 +453,6 @@ pub struct DurableStreamingInvocationRequest {
     pub public_session_id: String,
     pub expiry_policy: StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
-    pub input_ends_with_connection: bool,
     pub registrations: Vec<(u64, ProducerRegistrationRequest)>,
     pub foreign_mappings: Vec<StreamSessionMappingRecord>,
     pub input_schema: Arc<golem_schema::schema::SchemaGraph>,

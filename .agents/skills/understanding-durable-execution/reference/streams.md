@@ -535,8 +535,8 @@ A clean WebSocket close or a dropped connection only detaches the session. Neith
 stream terminal nor cancels the invocation; local input EOF requires an explicit `stream-end`.
 
 A start with `input_ends_with_connection` is the exception, because its client cannot come back: a
-`webSocket` route sets it, and the worker service clears it for other callers. Its `Prepared` and
-`Attached` records keep the flag. When the attachment of an epoch is lost, the executor schedules
+`webSocket` route sets it, and the worker service clears it for other callers. The executor turns
+it into the expiry policy `ConnectionBound`, which the session records keep. When the attachment of an epoch is lost, the executor schedules
 `EndDisconnectedSessionInput` for that epoch, due after `durable_stream.lease_ttl`
 (`worker/streaming/connection_loss.rs`). A detach schedules it. An executor that crashes writes no
 `Detached`, so loading an agent schedules it for each such session that is not finished, and

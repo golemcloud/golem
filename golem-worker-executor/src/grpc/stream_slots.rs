@@ -42,7 +42,10 @@ fn expiry_policy_to_proto(value: StreamSessionExpiryPolicy) -> proto::StreamSess
     use proto::stream_session_expiry_policy::Kind;
     proto::StreamSessionExpiryPolicy {
         kind: Some(match value {
-            StreamSessionExpiryPolicy::None => Kind::None(Empty {}),
+            // A connection bounds the input of the session, not the session itself.
+            StreamSessionExpiryPolicy::None | StreamSessionExpiryPolicy::ConnectionBound => {
+                Kind::None(Empty {})
+            }
             StreamSessionExpiryPolicy::Sliding { ttl_seconds } => Kind::TtlSeconds(ttl_seconds),
             StreamSessionExpiryPolicy::Absolute { expires_at_millis } => {
                 Kind::ExpiresAtMillis(expires_at_millis)

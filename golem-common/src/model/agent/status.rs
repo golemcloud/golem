@@ -1588,7 +1588,6 @@ pub struct DurableStreamSessionStatus {
     pub expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
     pub expired: bool,
-    pub input_ends_with_connection: bool,
     pub export_fork_initialized: bool,
     pub export_source_invocation: Option<crate::model::durable_stream::StreamInvocationId>,
 }
@@ -1599,7 +1598,8 @@ impl DurableStreamSessionStatus {
     /// the session finishes. An invocation that ended before it was prepared never had an input.
     pub fn connection_epoch(&self) -> Option<u64> {
         self.attachment_epoch.filter(|_| {
-            self.input_ends_with_connection
+            self.expiry_policy
+                == crate::model::durable_stream::StreamSessionExpiryPolicy::ConnectionBound
                 && (self.prepared.is_some() || !self.invocation_ended)
                 && self.finished.is_none()
                 && self.lifecycle_error.is_none()
@@ -1695,7 +1695,13 @@ impl DurableStreamSessionStatus {
                     self.public_session_id = None;
                     self.route_scope = None;
                 }
-                self.expiry_policy = crate::model::durable_stream::StreamSessionExpiryPolicy::None;
+                // The client of a connection-bound session cannot reach the fork either.
+                if self.expiry_policy
+                    != crate::model::durable_stream::StreamSessionExpiryPolicy::ConnectionBound
+                {
+                    self.expiry_policy =
+                        crate::model::durable_stream::StreamSessionExpiryPolicy::None;
+                }
                 self.expiry_deadline_millis = None;
                 self.expired = false;
             }
@@ -1799,7 +1805,6 @@ impl DurableStreamSessionStatus {
                     self.route_scope = v.acceptance.route_scope.clone();
                     self.expiry_policy = v.acceptance.expiry_policy;
                     self.expiry_deadline_millis = v.acceptance.expiry_deadline_millis;
-                    self.input_ends_with_connection = v.acceptance.input_ends_with_connection;
                     self.initial_attachment_epoch = Some(v.epoch);
                     self.initial_attachment_attempt_id = Some(v.attempt_id);
                     self.initial_pending_invocation_oplog_index =

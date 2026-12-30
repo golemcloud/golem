@@ -238,6 +238,8 @@ fn durable_stream_fork_status_resets_retained_sessions_and_preserves_results() {
         attachment_epoch: Some(9),
         attachment_attempt_id: Some(AttemptId::fresh()),
         attachment_attached: Some(true),
+        // The connection cannot reach the fork, whose copy of the input then has to end too.
+        expiry_policy: StreamSessionExpiryPolicy::ConnectionBound,
         invocation_result: Some(OplogIndex::from_u64(11)),
         tombstoned_slots: ["output".to_string()].into_iter().collect(),
         ..Default::default()
@@ -801,7 +803,7 @@ fn a_connection_bound_input_can_outlive_its_invocation_until_the_session_finishe
             DurableStreamSessionStatus {
                 session_key: Some(key),
                 attachment_epoch: Some(1),
-                input_ends_with_connection: true,
+                expiry_policy: StreamSessionExpiryPolicy::ConnectionBound,
                 prepared,
                 invocation_ended: ended,
                 finished,
@@ -877,7 +879,6 @@ fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamS
         route_scope: None,
         expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
-        input_ends_with_connection: false,
         effective_identity: Vec::new(),
         execution_config: Vec::new(),
         live_join_buffer_events: 1,
@@ -935,7 +936,6 @@ fn durable_stream_initial_attachment_requires_exact_pending_evidence() {
             session_key: key,
             expiry_policy: StreamSessionExpiryPolicy::None,
             expiry_deadline_millis: None,
-            input_ends_with_connection: false,
             attempt: StartAttemptDescriptor {
                 format_version: 1,
                 session_key: session_key.clone(),

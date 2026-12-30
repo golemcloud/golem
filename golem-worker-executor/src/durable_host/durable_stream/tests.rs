@@ -6436,7 +6436,6 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                         session_key: session_key.idempotency_key,
                         expiry_policy: StreamSessionExpiryPolicy::None,
                         expiry_deadline_millis: None,
-                        input_ends_with_connection: false,
                         attempt: StartAttemptDescriptor {
                             format_version: DURABLE_STREAM_FORMAT_VERSION,
                             session_key: session_key.clone(),
@@ -6586,7 +6585,6 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
         session_key: identity.invocation.idempotency_key,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
-        input_ends_with_connection: false,
         attempt: StartAttemptDescriptor {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: identity.invocation.clone(),
