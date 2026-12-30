@@ -412,7 +412,7 @@ You can retry a completed, background-failed or failed invocation of an actor me
 
 The retry needs `invocation : read` on the original and every check of the new request, such as `agent : invoke` on the method. The CLI reads the recorded request from the oplog of the actor, so it also needs `oplog : read` on the actor. The request is what the original received when it started: input that was streamed to it after it started is not part of the request.
 
-You cannot retry a pending, scheduled or running invocation, the constructor run of an actor, or a standalone function invocation.
+You cannot retry a pending, scheduled or running invocation, the constructor run of an actor, or a standalone function invocation. You also cannot retry an invocation of an ephemeral actor, of a method or of a function that it hosts (`retry-ephemeral-unsupported`): an ephemeral actor runs one invocation only, and GOL-1085 removes ephemeral actors. The retry refuses it before it describes or starts anything.
 
 The record of an invocation does not keep the values of permission cards, secrets, quota tokens and stream inputs. So before it sends anything, the retry refuses a request that carried permission cards (`retry-needs-cards`), secrets or quota tokens (`retry-needs-host-values`), or stream inputs (`retry-needs-stream-input`). The record keeps such a value as a placeholder string, such as `<redacted: secret>`, so a request with a string argument equal to a placeholder is refused too. The retry also refuses an idempotency key that names the original (`retry-reuses-original-key`), because the invoke would return the original instead of making a new invocation. This check reads the invocations of the actor under the key, so it needs `agent : view` on the actor.
 

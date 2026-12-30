@@ -3056,7 +3056,9 @@ pub mod invocation {
         /// Retries a completed, background-failed, failed or cancelled invocation of an agent
         /// method. The retry is a new invocation with its own ID, under your own authority and
         /// the idempotency key of `--idempotency-key`, or a fresh key; it never uses the key of
-        /// the original. The original keeps its state and result.
+        /// the original. The original keeps its state and result. An ephemeral agent runs one
+        /// invocation only, so the retry refuses every invocation of an ephemeral agent before it
+        /// describes or starts anything; GOL-1085 removes ephemeral agents.
         ///
         /// The retry needs `invocation : read` on the original and every check of the new
         /// request, such as `agent : invoke` on the method. The CLI also reads the recorded

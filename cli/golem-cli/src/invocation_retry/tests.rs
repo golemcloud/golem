@@ -242,6 +242,14 @@ impl Server {
         server
     }
 
+    /// Makes the agent ephemeral.
+    fn set_ephemeral(&mut self) {
+        let PublicOplogEntry::Create(create) = &mut self.entries[0].entry else {
+            unreachable!("the first entry is the Create entry")
+        };
+        create.agent_mode = AgentMode::Ephemeral;
+    }
+
     /// Adds the start of the method invocation `invocation_id`.
     fn push_start(&mut self, invocation_id: Uuid, method: &str, function_input: TypedSchemaValue) {
         self.push(PublicOplogEntry::AgentInvocationStarted(
@@ -1476,4 +1484,33 @@ async fn a_root_tool_start_larger_than_the_limit_is_not_read() {
             "the retry does not fetch the body of an entity start larger than the limit"
         );
     }
+}
+
+/// An ephemeral agent runs one invocation only, and GOL-1085 removes ephemeral agents, so the
+/// retry refuses the invocation of a method of an ephemeral agent before it sends anything.
+#[test]
+async fn a_method_of_an_ephemeral_agent_is_not_retried() {
+    let mut server = Server::with_start(0, native(record(vec![SchemaValue::S64(5)])));
+    server.set_ephemeral();
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::EphemeralUnsupported { .. }
+    ));
+}
+
+/// The retry refuses an invocation of a tool that an ephemeral agent hosts before it describes or
+/// starts the tool.
+#[test]
+async fn a_tool_hosted_by_an_ephemeral_agent_is_not_retried() {
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    server.set_ephemeral();
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::EphemeralUnsupported { .. }
+    ));
+    assert!(server.tool_describes.lock().unwrap().is_empty());
+    assert!(server.tool_invokes.lock().unwrap().is_empty());
 }

@@ -26,6 +26,9 @@
 //! 2.0 card model, `tool : view`, and sends the deployment revision of the description: a
 //! deployment that changes before admission gives the server's revision mismatch. The server
 //! refuses a tool that provisions files before it accepts anything.
+//!
+//! An ephemeral agent runs one invocation only, and GOL-1085 removes ephemeral agents, so the
+//! retry refuses every invocation of an ephemeral agent before it describes or starts anything.
 
 use crate::error::service::MapServiceError;
 use golem_client::ErrorInfo;
@@ -36,7 +39,7 @@ use golem_client::model::{
     NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
 };
 use golem_common::base_model::api::error_code;
-use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
+use golem_common::model::agent::{AgentMode, AgentTypeName, PublicMethodInput};
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicEntityInvocation, PublicEntityInvocationOperation,
     PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogPageEntry,
@@ -62,6 +65,10 @@ pub enum RetryError {
     StandaloneTool,
     #[error("the run of an agent's constructor cannot be retried")]
     Constructor,
+    #[error(
+        "invocation {invocation_id} belongs to an ephemeral agent, which runs one invocation only, so it cannot be retried (GOL-1085 removes ephemeral agents)"
+    )]
+    EphemeralUnsupported { invocation_id: String },
     #[error("invocation {invocation_id} is {state}; only a finished invocation can be retried")]
     NotFinished {
         invocation_id: String,
@@ -111,6 +118,7 @@ impl RetryError {
         match self {
             RetryError::StandaloneTool => "retry-standalone-tool",
             RetryError::Constructor => "retry-constructor",
+            RetryError::EphemeralUnsupported { .. } => "retry-ephemeral-unsupported",
             RetryError::NotFinished { .. } => "retry-not-finished",
             RetryError::NotStarted { .. } => "retry-not-started",
             RetryError::RequestUnavailable { .. } => "retry-request-unavailable",
@@ -174,6 +182,7 @@ enum Operation<'a> {
 struct Incarnation {
     fingerprint: Uuid,
     agent_type_name: AgentTypeName,
+    ephemeral: bool,
 }
 
 impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I, W, A> {
@@ -208,6 +217,12 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
             .into());
         }
         let incarnation = self.incarnation(agent_id).await?;
+        if incarnation.ephemeral {
+            return Err(RetryError::EphemeralUnsupported {
+                invocation_id: original.to_string(),
+            }
+            .into());
+        }
         let (start_index, recorded) = recorded_request(
             self.oplog_reads,
             &self.environment_id,
@@ -499,6 +514,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         Ok(Incarnation {
             fingerprint: create.instance_id,
             agent_type_name,
+            ephemeral: create.agent_mode == AgentMode::Ephemeral,
         })
     }
 }

@@ -79,6 +79,7 @@ inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
 const PAGE_SIZE: u64 = 100;
+const EPHEMERAL_TYPE: &str = "RustEphemeralMethodFailure";
 /// The argument of `fail_once`, which its successful run returns.
 const FAIL_ONCE_VALUE: i64 = 5;
 /// The argument of `fail_once` in its run after a revert of the first run.
@@ -323,6 +324,71 @@ async fn a_retry_after_a_revert_sends_the_request_that_survived(
 #[derive(IntoSchema)]
 struct StreamingInput {
     value: String,
+}
+
+/// An ephemeral agent runs one invocation only, and GOL-1085 removes ephemeral agents, so the
+/// retry refuses the invocation of a method of an ephemeral agent before it sends anything.
+#[test]
+#[timeout("4m")]
+async fn the_invocation_of_an_ephemeral_method_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    user.component(&env.id, "golem_it_agent_sdk_rust_release")
+        .store()
+        .await?;
+    let accepted = deps
+        .worker_service()
+        .agent_http_client(&user.token)
+        .await
+        .invoke_agent(
+            &env.id.0,
+            EPHEMERAL_TYPE,
+            Some(&IdempotencyKey::fresh().value),
+            &AgentInvocationRequest {
+                agent_id: None,
+                parameters: Some(
+                    ExternalSchemaValue::try_from(SchemaValue::Record {
+                        fields: vec![SchemaValue::String("retry-ephemeral".to_string())],
+                    })
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                method: "increment".to_string(),
+                method_parameters: ExternalSchemaValue::try_from(SchemaValue::Record {
+                    fields: vec![],
+                })
+                .map_err(anyhow::Error::msg)?,
+                mode: AgentInvocationMode::Await,
+                schedule_at: None,
+                expected_fingerprint: None,
+            },
+        )
+        .await?;
+    let original = OwnedInvocationId::new(
+        AgentId(accepted.agent_id),
+        InvocationId(accepted.idempotency_key),
+    );
+
+    let refused = retry(deps, &env, &user.token, &original, &IdempotencyKey::fresh())
+        .await
+        .expect_err("the retry of an ephemeral method is refused");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::EphemeralUnsupported { .. }),
+        "the retry refuses an ephemeral agent",
+    );
+    let agent = OwnedAgentId::new(env.id, &AgentId(accepted.agent_id));
+    assert_eq!(
+        invocations_of(deps, &user.token, &env, &agent, Some("increment"), None)
+            .await?
+            .len(),
+        1,
+        "the refused retry submits nothing to the agent"
+    );
+    Ok(())
 }
 
 /// A finished invocation of the `streaming` tool hosted by a `ToolStreamingCaller` agent.
