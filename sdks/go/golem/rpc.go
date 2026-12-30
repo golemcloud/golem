@@ -116,9 +116,8 @@ func (s ScopedMethod[Id, In, Out]) MustCall(ctx context.Context, c Client[Id], i
 //
 // While it waits, other goroutines of the same invocation may run: Call is a
 // yield point. To have several calls in flight at once, make each in its own
-// goroutine. A single target instance handles one invocation at a time, so
-// calls to the same agent instance do not run in parallel; concurrency is
-// across different targets.
+// goroutine. A concurrent target can admit another invocation while one waits.
+// A target declared with Serial: true admits one invocation at a time.
 //
 // Cancelling ctx drops the awaited call and requests cooperative cancellation
 // at its target. The call joins native cleanup before returning cancellation.

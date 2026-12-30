@@ -56,6 +56,7 @@ fn fork_requires_a_terminal_of_each_copied_awaited_call() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     };
     let mut entries = BTreeMap::from([
@@ -428,6 +429,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
                 caller_waits: true,
+                creation_record: None,
             },
         ),
         (
@@ -474,6 +476,7 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
         caller_waits: true,
+        creation_record: None,
     };
     let without = BTreeMap::from([
         (

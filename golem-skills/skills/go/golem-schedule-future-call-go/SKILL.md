@@ -9,7 +9,7 @@ description: "Scheduling a one-off future actor (agent) call from Go actor code,
 
 `Method.Schedule(client, at, in)` enqueues a **one-off** invocation of a method to run at a specific future time. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle whose `Cancel()` withdraws the invocation if it has not started yet, or an error if the invocation was not accepted; `MustSchedule` panics instead.
 
-Like `Trigger`, `Schedule` does not wait for a result — so it is safe to target **another** actor or the **same** instance (a synchronous self-`Call` fails with a `reentrant-call` RPC error). The scheduled time is recorded durably and survives restarts.
+Like `Trigger`, `Schedule` does not wait for a result, so it can target **another** actor or the **same** instance, including a serial actor. A synchronous self-call on a serial actor fails with `reentrant-call`. The scheduled time is recorded durably and survives restarts.
 
 For a task that **reschedules itself** on an interval (a periodic / cron-like loop), see `golem-recurring-task-go`; this skill covers scheduling a single future call and canceling it.
 
@@ -94,7 +94,7 @@ counter.Increment.MustSchedule(self, time.Now().Add(time.Minute), golem.Unit{})
 
 - `Schedule(c, at, in) (*Invocation[Out], error)` — run once at a future `time.Time`; cancelable via `Cancel()` until it starts. `MustSchedule` panics on the error.
 - `Trigger(c, in) (*Invocation[Out], error)` — enqueue immediately, no delay. Its handle can also cancel the invocation while it waits in the queue. Use it to advance to the next step now.
-- Never self-`Call` — a synchronous call into the same instance fails with `reentrant-call`; self-messaging must use `Schedule` or `Trigger`.
+- Use `Schedule` or `Trigger` for self-messaging that must not wait for a result. A synchronous self-call fails with `reentrant-call` on a serial actor.
 
 ## Key Constraints
 

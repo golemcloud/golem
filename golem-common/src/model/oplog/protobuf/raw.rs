@@ -29,8 +29,8 @@ use super::{
     decode_attachment_control, decode_attachment_observation, host_stream_kind_from_proto,
     host_stream_kind_to_proto, oplog_error_kind_from_proto, oplog_error_kind_to_proto,
 };
-use crate::base_model::OplogIndex;
 use crate::base_model::agent::AgentMode;
+use crate::base_model::{InvocationCreationRecord, OplogIndex};
 use crate::model::card::CardId;
 use crate::model::invocation_context::TraceId;
 use crate::model::oplog::payload::OplogPayload;
@@ -603,6 +603,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 durable_function_type,
                 span_started,
                 denial,
+                creation_record,
                 tool_contract,
                 ..
             } => Entry::Start(RawStartParameters {
@@ -614,7 +615,10 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 durable_function_type: Some(durable_function_type_to_proto(durable_function_type)),
                 span_started: span_started.map(|span| raw_span_started_to_proto(*span)),
                 denial,
-                tool_contract: tool_contract.map(Into::into),
+                creation_record: creation_record
+                    .map(|record| crate::serialization::serialize(&*record))
+                    .transpose()?,
+                tool_contract: tool_contract.map(|index| (*index).into()),
             }),
             OplogEntry::End {
                 start_index,
@@ -789,6 +793,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 invocation_context,
                 ancestors,
                 caller_waits,
+                creation_record,
                 ..
             } => Entry::PendingAgentInvocation(RawPendingAgentInvocationParameters {
                 not_before: not_before.map(Into::into),
@@ -803,6 +808,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     .collect(),
                 ancestors: Some(ancestors.as_ref().into()),
                 caller_waits,
+                creation_record: creation_record.map(|record| record.0),
             }),
             OplogEntry::PendingUpdate {
                 timestamp: _,
@@ -1477,7 +1483,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .transpose()?
                         .map(Box::new),
                     denial: p.denial,
-                    tool_contract: p.tool_contract.map(OplogIndex::from_u64),
+                    creation_record: p
+                        .creation_record
+                        .map(|record| crate::serialization::deserialize(&record).map(Box::new))
+                        .transpose()?,
+                    tool_contract: p.tool_contract.map(OplogIndex::from_u64).map(Box::new),
                 })
             }
             Entry::End(p) => {
@@ -1666,6 +1676,9 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     invocation_context,
                     ancestors: Box::new(p.ancestors.ok_or("Missing ancestors")?.try_into()?),
                     caller_waits: p.caller_waits,
+                    creation_record: p
+                        .creation_record
+                        .map(|record| Box::new(InvocationCreationRecord(record))),
                 })
             }
             Entry::PendingUpdate(p) => {

@@ -42,6 +42,7 @@ fn opening() -> OplogEntry {
             kind: SpanKind::Client,
         })),
         denial: None,
+        creation_record: None,
         tool_contract: None,
     }
 }
@@ -356,6 +357,7 @@ async fn send_observer_records_only_positive_guest_consumption() {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             })
             .await

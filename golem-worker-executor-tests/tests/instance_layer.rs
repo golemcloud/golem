@@ -823,6 +823,7 @@ async fn record_entity_call(
             durable_function_type,
             span_started: None,
             denial,
+            creation_record: None,
             tool_contract: None,
         })
         .await?;
@@ -2379,6 +2380,7 @@ async fn stage_entity_boundary(
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await?;

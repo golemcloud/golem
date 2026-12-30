@@ -674,6 +674,28 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     }
 }
 
+/// Calls the streaming tool from an agent that runs one invocation and is never resumed.
+#[agent_definition(mode = "ephemeral", serial = true)]
+pub trait EphemeralStreamingCaller {
+    fn new() -> Self;
+
+    /// Echoes `text` through the streaming tool.
+    async fn echo(&self, text: String) -> String;
+}
+
+struct EphemeralStreamingCallerImpl;
+
+#[agent_implementation]
+impl EphemeralStreamingCaller for EphemeralStreamingCallerImpl {
+    fn new() -> Self {
+        Self
+    }
+
+    async fn echo(&self, text: String) -> String {
+        echo_through_tool(&text).await
+    }
+}
+
 /// Sends `text` to the stdin of the streaming tool and returns what it wrote to stdout.
 async fn echo_through_tool(text: &str) -> String {
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");

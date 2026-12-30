@@ -1111,6 +1111,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                         durable_function_type: DurableFunctionType::ReadLocal,
                         span_started: None,
                         denial: None,
+                        creation_record: None,
                         tool_contract: None,
                     })
                     .await
@@ -1130,6 +1131,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             })
             .await
@@ -1320,6 +1322,7 @@ fn clock_start(
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     }
 }

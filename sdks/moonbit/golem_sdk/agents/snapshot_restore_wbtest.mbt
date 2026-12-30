@@ -47,6 +47,7 @@ fn restore_test_agent_type() -> @common.AgentType raise {
     methods: [],
     dependencies: [],
     mode: DURABLE,
+    serial: false,
     http_mount: None,
     snapshotting: Disabled,
     config: [],

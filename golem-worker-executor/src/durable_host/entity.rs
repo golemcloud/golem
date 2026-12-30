@@ -27,6 +27,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durable_session::strip_typed_streams;
 use crate::durable_host::replay_state::ReplayState;
+use crate::services::HasWorker;
 use crate::services::oplog::{OplogOps, OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, EntityInvocationResources,
@@ -36,9 +37,10 @@ use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
-    AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
-    EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
-    EntityInvocationScope, EnvOverlay, InvocationExecutionMode, OwnedAgentEntityId,
+    AgentEntity, EntityCallMode, EntityCreationRecord, EntityInvocationDescriptor,
+    EntityInvocationId, EntityInvocationPlan, EntityInvocationPlanReference,
+    EntityInvocationRequest, EntityInvocationScope, EnvOverlay, InvocationExecutionMode,
+    OwnedAgentEntityId,
 };
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::{GolemEntityInvoke, GolemToolInvocationRejected};
@@ -344,6 +346,15 @@ impl EntityInvocationDurability {
             stream_session_idempotency_key: key_context.stream_session_idempotency_key,
         };
         let started_input = request.input.clone();
+        let (worker, owner) = store.with(|mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (ctx.public_state.worker(), ctx.state.owned_agent_id.clone())
+        });
+        let entity_id = OwnedAgentEntityId {
+            owner,
+            entity: entity.clone(),
+        };
+        let caller = metadata.caller.clone();
         let (trace_id, trace_states, parent_span_id) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
             (
@@ -375,6 +386,15 @@ impl EntityInvocationDurability {
                 parent_start_index: Some(parent_start_index),
                 incomplete_repair_authorized_by_scope: true,
                 invocation_id,
+                creation_record: Some(Box::new(move |start_index| {
+                    let invocation = EntityInvocationId::new(entity_id, start_index)
+                        .map_err(WorkerExecutorError::runtime)?;
+                    let record = worker.accept_tool_invocation(&invocation, &caller)?;
+                    Ok(record.map(|record| EntityCreationRecord {
+                        entity: invocation.entity().clone(),
+                        record,
+                    }))
+                })),
                 ..AccessClaimOptions::default()
             },
             request,

@@ -41,6 +41,7 @@ async fn seed_persisted_data_child(oplog: &FrameTestOplog, bytes: &[u8]) -> Oplo
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -58,6 +59,7 @@ async fn seed_persisted_data_child(oplog: &FrameTestOplog, bytes: &[u8]) -> Oplo
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await

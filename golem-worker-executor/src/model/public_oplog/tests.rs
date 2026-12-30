@@ -612,7 +612,8 @@ fn tool_result_contracts_and_references_survive_wit_roundtrip() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
-            tool_contract,
+            tool_contract: tool_contract.map(Box::new),
+            creation_record: None,
         },
         OplogEntry::End {
             timestamp,
@@ -1648,6 +1649,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1677,6 +1679,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1705,6 +1708,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1770,6 +1774,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
                 kind: SpanKind::Internal,
             })),
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1871,6 +1876,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1910,6 +1916,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -1992,6 +1999,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -2534,6 +2542,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     };
     let middleware_start = oplog
@@ -2654,6 +2663,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -2677,6 +2687,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -3224,6 +3235,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -4015,6 +4027,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             })
             .await
@@ -4263,6 +4276,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 })
                 .await
@@ -4429,6 +4443,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         context.to_oplog_data(),
         Default::default(),
         true,
+        None,
     );
     let started = OplogEntry::AgentInvocationStarted {
         ancestors: Default::default(),
@@ -5913,6 +5928,7 @@ async fn add_invocation_entries(
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
                 caller_waits: true,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -6154,6 +6170,7 @@ async fn pending_update_public_form_shows_the_requester() {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -6526,6 +6543,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -7681,6 +7699,7 @@ impl RetainedAttribution {
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             })
             .await
@@ -8496,6 +8515,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -9214,6 +9234,7 @@ async fn add_referred_result(
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 })
                 .await

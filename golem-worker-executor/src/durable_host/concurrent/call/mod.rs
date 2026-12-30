@@ -24,6 +24,7 @@ use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
 use golem_common::SafeDisplay;
 use golem_common::model::card::PermissionTarget;
+use golem_common::model::entity::EntityCreationRecord;
 use golem_common::model::entity::{AgentEntity, OwnerRuntime};
 use golem_common::model::oplog::DurableInvocationId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
@@ -419,10 +420,21 @@ pub struct AccessClaimOptions {
     /// The denial a live call records in its `Start` (see [`OplogEntry::Start`]). A call that
     /// claims a recorded `Start` ignores it and uses the recorded denial.
     pub(crate) denial: Option<String>,
+    /// Supplies the creation record that a live tool invocation records in its `Start`. A call
+    /// that claims a recorded `Start` never runs it.
+    pub(crate) creation_record: Option<CreationRecordSource>,
     /// The contract of the tool result in the request of a live call.
     pub(crate) tool_contract: Option<ToolContractUse>,
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
+
+/// Gives the creation record of a tool invocation from its `Start` index, inside the serialized
+/// oplog step that appends the `Start`.
+pub(crate) type CreationRecordSource = Box<
+    dyn FnOnce(OplogIndex) -> Result<Option<EntityCreationRecord>, WorkerExecutorError>
+        + Send
+        + Sync,
+>;
 
 /// The permission targets of a call. A denial in place of the targets is recorded as it is.
 pub(crate) enum PermissionTargets {
@@ -659,6 +671,16 @@ impl RecordedRequest {
                 "missing durable call request",
             )),
         }
+    }
+
+    fn has_creation_record(&self) -> bool {
+        matches!(
+            &*self.entry,
+            OplogEntry::Start {
+                creation_record: Some(_),
+                ..
+            }
+        )
     }
 
     fn span(&self) -> Option<&golem_common::model::oplog::SpanStarted> {

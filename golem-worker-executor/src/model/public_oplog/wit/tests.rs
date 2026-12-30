@@ -89,6 +89,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
             trace_states: vec![],
             invocation_context: vec![],
             caller_waits: true,
+            creation_record: None,
         };
         let encoded = oplog::OplogEntry::try_from(raw.clone()).unwrap();
         assert_eq!(
@@ -179,7 +180,15 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: Some(Box::new(started.clone())),
             denial: None,
-            tool_contract: None,
+            creation_record: Some(Box::new(
+                golem_common::model::entity::EntityCreationRecord {
+                    entity: golem_common::model::entity::AgentEntity::Tool(
+                        golem_common::model::tool::ToolName::try_from("summarize").unwrap(),
+                    ),
+                    record: golem_common::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+                },
+            )),
+            tool_contract: Some(Box::new(OplogIndex::from_u64(7))),
         },
         OplogEntry::End {
             timestamp: finished_at,

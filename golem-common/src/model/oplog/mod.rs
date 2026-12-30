@@ -87,8 +87,8 @@ impl OplogEntry {
     /// The `ToolResultContract` entry with the schema of the tool result that this entry holds.
     pub fn tool_contract(&self) -> Option<OplogIndex> {
         match self {
-            OplogEntry::Start { tool_contract, .. }
-            | OplogEntry::End { tool_contract, .. }
+            OplogEntry::Start { tool_contract, .. } => tool_contract.as_deref().copied(),
+            OplogEntry::End { tool_contract, .. }
             | OplogEntry::AgentInvocationFinished { tool_contract, .. }
             | OplogEntry::StreamSession { tool_contract, .. } => *tool_contract,
             _ => None,

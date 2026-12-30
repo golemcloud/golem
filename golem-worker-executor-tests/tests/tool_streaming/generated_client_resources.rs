@@ -722,7 +722,7 @@ async fn check_secret_admissions(
             ..
         } = entry
         {
-            assert_eq!(tool_contract, Some(*contract));
+            assert_eq!(tool_contract.as_deref(), Some(contract));
             admissions.push(OplogIndex::from_u64(offset as u64 + 1));
         }
     }

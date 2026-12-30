@@ -257,6 +257,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         };
 
@@ -277,7 +278,13 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: Some("access denied".to_string()),
-            tool_contract: None,
+            creation_record: Some(Box::new(crate::model::entity::EntityCreationRecord {
+                entity: crate::model::entity::AgentEntity::Tool(
+                    crate::model::tool::ToolName::try_from("summarize").unwrap(),
+                ),
+                record: crate::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+            })),
+            tool_contract: Some(Box::new(OplogIndex::from_u64(7))),
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -324,6 +331,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: Some(Box::new(started)),
             denial: None,
+            creation_record: None,
             tool_contract: None,
         }
         .rounded();

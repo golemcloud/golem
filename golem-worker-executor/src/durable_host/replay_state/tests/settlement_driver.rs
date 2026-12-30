@@ -17,9 +17,7 @@
 use super::*;
 use crate::durable_host::tail_work::TailWorkTracker;
 use crate::durable_host::{InvocationAttribution, InvocationKey, SettlementWalk};
-use crate::worker::invocation::{
-    BusyWaits, RecordedTerminal, Stop, Wait, WaitFor, Waited, walked_or_idle,
-};
+use crate::worker::invocation::{BusyWaits, Stop, Wait, WaitFor, Waited, walked_or_idle};
 use crate::worker::suspension::tests::drive_to_blocks;
 use crate::worker::suspension::{OwnerSuspension, RuntimeStore};
 
@@ -54,7 +52,9 @@ async fn drive(
         }
         Driver::BusyPeriod => {
             let mut other_run: Run = Box::pin(std::future::pending());
-            let mut terminal: WaitFor<RecordedTerminal> = Box::pin(std::future::pending());
+            let mut terminal: WaitFor<
+                Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>,
+            > = Box::pin(std::future::pending());
             let other = SettlementWalk::new(
                 replay_state_over(vec![
                     OplogEntry::recovery_succeeded(),

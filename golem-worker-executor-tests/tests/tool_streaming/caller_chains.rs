@@ -20,19 +20,23 @@ use super::external_tool_stdio::{
     ExternalToolSession, start_external_tool_command, stdout_of_a_successful_run,
 };
 use super::support::{
-    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
-    merge_deployment, reach_awaiting_promise, set_filesystem_access,
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, RustProviderFixture, StreamEvidence,
+    extracted_metadata, merge_deployment, reach_awaiting_promise, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
-use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
+use golem_common::base_model::InvocationCreationRecord;
+use golem_common::model::agent::{
+    AgentConfigEntryDto, InvocationFreshnessDisposition, RevertLastInvocations,
+};
 use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::entity::{AgentEntity, EntityInvocationId, OwnedAgentEntityId};
 use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
@@ -46,7 +50,8 @@ use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, WorkerLogEventStream,
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
-use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::creation_records::{CreationRecordSupplier, REFUSAL};
+use golem_worker_executor_test_utils::{Teardown, assert_worker_error};
 use std::sync::Mutex;
 use test_r::{test, timeout};
 
@@ -312,6 +317,14 @@ impl ChainHarness {
         Ok(String::from_utf8(evidence.output)?)
     }
 
+    /// The [`stored_tool_start_records`] of the durable agent `agent`.
+    async fn tool_start_records(
+        &self,
+        agent: &OwnedAgentId,
+    ) -> Vec<Option<InvocationCreationRecord>> {
+        stored_tool_start_records(&self.executor, agent, AgentMode::Durable).await
+    }
+
     /// The `count` of the agent `CallerReport(name)` of the provider component.
     async fn report_count(&self, name: &str) -> anyhow::Result<u32> {
         self.executor
@@ -324,6 +337,30 @@ impl ChainHarness {
             .await?
             .into_typed::<u32>()
     }
+}
+
+/// The creation records in the stored `Start` entries of the tool invocations of `agent`, one per
+/// entry.
+async fn stored_tool_start_records(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    mode: AgentMode,
+) -> Vec<Option<InvocationCreationRecord>> {
+    executor
+        .stored_oplog_in_mode(&agent.agent_id, mode)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::Start {
+                function_name,
+                creation_record,
+                ..
+            } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => {
+                Some(creation_record.map(|accepted| accepted.record))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The callers that the tool invocations of `streaming` recorded in their `Start`, in order.
@@ -613,6 +650,277 @@ async fn a_chain_keeps_the_original_caller(
     for (name, recorded) in recorded {
         assert_eq!(recorded, agent_caller, "{name}");
     }
+    Ok(())
+}
+
+/// The `Start` of a tool invocation stores the record that the acceptance supplied. The agent
+/// finds it by the ID of the tool invocation, also after a restart, whose replay runs the tool's
+/// body again without a second acceptance. A revert of the tool invocation removes its record.
+#[test]
+#[timeout("3m")]
+async fn a_tool_invocation_keeps_the_creation_record_of_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+    let agent = harness.agent("record-a");
+    let before = harness.run_mode("record-a", &user, "caller").await?;
+
+    let accepted = supplier.tool_invocations();
+    let [(invocation, record)] = &accepted[..] else {
+        panic!("the agent runs one tool invocation: {accepted:?}");
+    };
+    assert_eq!(invocation.owner_id(), &agent);
+    assert_eq!(
+        harness.tool_start_records(&agent).await,
+        [Some(record.clone())]
+    );
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, invocation)
+            .await?
+            .as_ref(),
+        Some(record)
+    );
+    let other_tool = EntityInvocationId::new(
+        OwnedAgentEntityId {
+            owner: agent.clone(),
+            entity: AgentEntity::Tool(
+                ToolName::try_from("another-tool").map_err(anyhow::Error::msg)?,
+            ),
+        },
+        invocation.start_index(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, &other_tool)
+            .await?,
+        None,
+        "the invocation at this Start runs another tool"
+    );
+
+    let harness = ChainHarness {
+        executor: harness.executor.restart(Teardown::Drop).await?,
+        ..harness
+    };
+    let after = harness.run_mode("record-a", &user, "caller").await?;
+    assert_eq!(after, before);
+    let accepted = supplier.tool_invocations();
+    assert_eq!(
+        accepted.len(),
+        2,
+        "only the tool invocation after the restart is a new acceptance: {accepted:?}"
+    );
+    for (invocation, record) in &accepted {
+        assert_eq!(
+            harness
+                .executor
+                .tool_creation_record(&agent, invocation)
+                .await?
+                .as_ref(),
+            Some(record)
+        );
+    }
+
+    harness
+        .executor
+        .revert(
+            &agent,
+            RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                number_of_invocations: 1,
+            }),
+        )
+        .await?;
+    let [(kept, record), (reverted, _)] = &accepted[..] else {
+        unreachable!("the agent ran two tool invocations");
+    };
+    assert_eq!(
+        harness.executor.tool_creation_record(&agent, kept).await?,
+        Some(record.clone())
+    );
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, reverted)
+            .await?,
+        None
+    );
+    Ok(())
+}
+
+/// The `Start` that accepts a tool invocation is stored with its creation record before the body
+/// of the tool runs. So a crash at that point keeps the acceptance, and the recovered agent runs
+/// the body without a second one.
+#[test]
+#[timeout("3m")]
+async fn a_tool_body_runs_only_after_its_creation_record_is_stored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+    let agent = harness.agent("record-crash");
+    let mut body = harness
+        .executor
+        .gate_next_entity_body_start(&agent.agent_id);
+
+    let run = harness.run_mode("record-crash", &user, "caller");
+    let crash = async {
+        within(GATE_TIMEOUT, "the start of the tool's body", body.entered()).await?;
+        let accepted = supplier.tool_invocations();
+        let [(_, record)] = &accepted[..] else {
+            panic!("the agent accepts one tool invocation: {accepted:?}");
+        };
+        assert_eq!(
+            harness.tool_start_records(&agent).await,
+            [Some(record.clone())]
+        );
+        let crashed = harness
+            .executor
+            .signal_simulated_crash(&agent.agent_id)
+            .await?;
+        body.release();
+        crashed.await
+    };
+    let (output, crashed) = tokio::join!(run, crash);
+    crashed?;
+
+    let tool_caller = with_immediate(&user, harness.agent_principal(&agent).await?);
+    assert_eq!(output?, callers::caller_text(&tool_caller));
+    let accepted = supplier.tool_invocations();
+    assert_eq!(accepted.len(), 1, "one acceptance: {accepted:?}");
+    Ok(())
+}
+
+/// An ephemeral agent also stores the `Start` of a tool invocation, with its creation record, before
+/// the tool's body runs.
+#[test]
+#[timeout("3m")]
+async fn a_tool_body_of_an_ephemeral_agent_runs_only_after_its_creation_record_is_stored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        streaming,
+        caller,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment_bound_to("EphemeralStreamingCaller"));
+    let executor = &fixture.executor;
+    let agent_key = agent_key!("EphemeralStreamingCaller");
+    let key = IdempotencyKey::fresh();
+    let agent = crate::agent::ephemeral_agent_id(
+        executor,
+        fixture.context.default_environment_id,
+        &agent_key,
+        &key,
+        "echo",
+    );
+    let mut body = executor.gate_next_entity_body_start(&agent.agent_id);
+
+    let echo = executor.invoke_and_await_typed_with_key::<String>(
+        &fixture.caller,
+        &agent_key,
+        &key,
+        "echo",
+        data_value!("hello"),
+    );
+    let check = async {
+        within(GATE_TIMEOUT, "the start of the tool's body", body.entered()).await?;
+        let accepted = supplier.tool_invocations();
+        let [(_, record)] = &accepted[..] else {
+            panic!("the agent accepts one tool invocation: {accepted:?}");
+        };
+        assert_eq!(
+            stored_tool_start_records(executor, &agent, AgentMode::Ephemeral).await,
+            [Some(record.clone())]
+        );
+        body.release();
+        anyhow::Ok(())
+    };
+    let (echoed, checked) = tokio::join!(echo, check);
+    checked?;
+    assert_eq!(echoed?, "hello");
+    Ok(())
+}
+
+/// An owner that refuses a tool invocation leaves no `Start` of it, so its body does not run. The
+/// calling invocation fails with the owner's error, which is not retried.
+#[test]
+#[timeout("3m")]
+async fn a_refused_tool_invocation_fails_its_caller_with_the_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let agent = harness.agent("record-refused");
+    supplier.refuse_tool_invocations();
+
+    let error = harness
+        .run_mode(
+            "record-refused",
+            &callers::account(AccountId::new()),
+            "caller",
+        )
+        .await
+        .unwrap_err();
+
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvalidRequest { details } if details == REFUSAL
+    );
+    assert_eq!(supplier.refused_tool_invocations(), 1, "no retry");
+    assert_eq!(harness.tool_start_records(&agent).await, []);
     Ok(())
 }
 

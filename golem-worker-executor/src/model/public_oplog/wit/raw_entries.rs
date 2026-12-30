@@ -102,7 +102,8 @@ before (value) {}
         durable_function_type: params.durable_function_type.into(),
         span_started: params.span_started.map(|span| raw_span_started_from_wit(span).map(Box::new)).transpose()?,
         denial: params.denial,
-        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64),
+        creation_record: params.creation_record.map(|record| golem_common::serialization::deserialize(&record).map(Box::new)).transpose()?,
+        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64).map(Box::new),
     } }
     End { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -225,6 +226,9 @@ before (value) {}
                         invocation_context,
                         ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
                         caller_waits: params.caller_waits,
+                        creation_record: params
+                            .creation_record
+                            .map(|record| Box::new(golem_common::base_model::InvocationCreationRecord(record))),
                     })
                 } }
     PendingUpdate { record (params) {
@@ -761,7 +765,8 @@ before (value) {}
         durable_function_type: durable_function_type.into(),
         span_started: span_started.map(|span| raw_span_started_to_wit(*span)),
         denial: denial,
-        tool_contract: tool_contract.map(Into::into),
+        creation_record: creation_record.map(|record| golem_common::serialization::serialize(&*record)).transpose()?,
+        tool_contract: tool_contract.map(|index| (*index).into()),
     } }
     End { record () => RawEndParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -847,6 +852,7 @@ before (value) {}
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         ancestors: invocation_ancestors_to_wit(&ancestors),
         caller_waits: caller_waits,
+        creation_record: creation_record.map(|record| record.0),
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
         timestamp: timestamp_to_instant(timestamp),

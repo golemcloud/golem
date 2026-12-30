@@ -537,7 +537,7 @@ impl CursorTx<'_> {
                 }
             };
         if retain {
-            SiblingRecord::Retain(*index, entry.clone())
+            SiblingRecord::Retain(*index, Box::new(entry.clone()))
         } else {
             SiblingRecord::None
         }

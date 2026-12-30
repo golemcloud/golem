@@ -1075,6 +1075,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             }).await.unwrap();
             let close = finished();
@@ -1218,6 +1219,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             })
             .await

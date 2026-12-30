@@ -2432,6 +2432,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .map(public_span_started_to_raw)
                         .map(Box::new),
                     denial: start.denial,
+                    creation_record: None,
                     tool_contract: None,
                 })
             }

@@ -2,4 +2,8 @@ import {
   "golemcloud/golem_sdk/agents",
 }
 
+import {
+  "golemcloud/golem_sdk/agents",
+} for "test"
+
 supported_targets = "+wasm+wasm-gc"

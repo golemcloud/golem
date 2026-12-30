@@ -64,6 +64,7 @@ use golem_common::model::durable_stream::{
     StreamSessionAttachedRecord, StreamSessionExpiryPolicy, StreamSessionPreparedRecord,
     StreamSessionRecord, StreamTerminal, StreamTerminalAuthor,
 };
+use golem_common::model::entity::{AgentEntity, EntityCreationRecord};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::{InvocationContextStack, TraceId};
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -74,6 +75,7 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::regions::{DeletedRegions, DeletedRegionsBuilder, OplogRegion};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult,
     AgentMetadata, AgentResourceDescription, AgentStatus, AgentStatusRecord, AuthoritativeSnapshot,
@@ -211,7 +213,8 @@ fn contract_use(contract: OplogIndex) -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
-        tool_contract: Some(contract),
+        tool_contract: Some(Box::new(contract)),
+        creation_record: None,
     }
 }
 
@@ -632,6 +635,7 @@ fn webhook_delivery_entry(key: InvocationId, webhook_number: u64, body: &[u8]) -
         Vec::new(),
         Box::default(),
         false,
+        None,
     )
 }
 
@@ -1997,6 +2001,7 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
         Vec::new(),
         Box::new(ancestors),
         true,
+        None,
     );
 
     let created = update_status_with_new_entries(
@@ -3104,6 +3109,7 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     };
     let retry_error = |call, retry_at| {
@@ -3177,6 +3183,7 @@ fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_ow
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     };
     let end = |start_index| OplogEntry::End {
@@ -3480,6 +3487,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             },
             |mut status| {
@@ -3876,6 +3884,7 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
         Vec::new(),
         Default::default(),
         true,
+        None,
     )
 }
 
@@ -5153,6 +5162,152 @@ fn revert_validation_removes_only_crossed_assisted_promotion() {
         &OplogRegion::from_range(3..=5),
     );
     assert!(regions_with_overlap.is_in_deleted_region(OplogIndex::from_u64(2)));
+}
+
+/// The creation record of each acceptance stays with its invocation while it is pending, runs and
+/// ends, whatever part of the oplog a stored status already folded. A snapshot-based update skips
+/// the history of the invocations and keeps their records; a revert removes the record of the tool
+/// invocation that it drops.
+#[test]
+fn creation_records_stay_with_their_invocations() {
+    use golem_common::base_model::InvocationCreationRecord;
+
+    let record = |byte: u8| InvocationCreationRecord(vec![byte, 0, byte]);
+    let accepted = |key: &InvocationId, record: InvocationCreationRecord| {
+        let mut entry = pending_invocation_entry(key);
+        let OplogEntry::PendingAgentInvocation {
+            creation_record, ..
+        } = &mut entry
+        else {
+            unreachable!("a pending invocation entry");
+        };
+        *creation_record = Some(Box::new(record));
+        entry
+    };
+    let run = InvocationId(Uuid::from_u128(1));
+    let withdrawn = InvocationId(Uuid::from_u128(2));
+    let tool_start = OplogIndex::from_u64(5);
+    let tool_record = EntityCreationRecord {
+        entity: AgentEntity::Tool(ToolName::try_from("summarize").unwrap()),
+        record: record(3),
+    };
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::restart(),
+        accepted(&run, record(1)),
+        accepted(&withdrawn, record(2)),
+        started_invocation(&run),
+        OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("tool".to_string()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::WriteLocal,
+            span_started: None,
+            denial: None,
+            creation_record: Some(Box::new(tool_record.clone())),
+            tool_contract: None,
+        },
+        OplogEntry::cancel_pending_invocation(withdrawn, None, None),
+        finished_invocation(&run),
+        OplogEntry::pending_update(
+            UpdateDescription::SnapshotBased {
+                target_revision: ComponentRevision::new(2).unwrap(),
+                payload: OplogPayload::Inline(Box::new(vec![])),
+                mime_type: "application/octet-stream".to_string(),
+                filesystem_snapshot: None,
+            },
+            None,
+            Box::new(Caller::anonymous()),
+        ),
+        successful_snapshot_based_update(None),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let fold = |status, entries| {
+        update_status_with_new_entries(AgentMode::Durable, status, entries, &RetryConfig::default())
+            .unwrap()
+    };
+    let prefix = |end: u64| {
+        let end = OplogIndex::from_u64(end);
+        fold(
+            AgentStatusRecord::default(),
+            entries
+                .range(..=end)
+                .map(|(i, e)| (*i, e.clone()))
+                .collect(),
+        )
+    };
+
+    assert_eq!(
+        prefix(3)
+            .pending_invocations
+            .iter()
+            .map(|pending| pending.creation_record.clone())
+            .collect::<Vec<_>>(),
+        [Some(record(1)), Some(record(2))]
+    );
+    assert_eq!(
+        prefix(5)
+            .running
+            .executing()
+            .map(|running| running.request().creation_record.clone())
+            .collect::<Vec<_>>(),
+        [Some(record(1))]
+    );
+    // The update skips the history, so no status stored inside it folds the update.
+    let after_update = [("after the update", prefix(entries.len() as u64))];
+    let before_update = (1..=7).map(|end| {
+        let stored: AgentStatusRecord = golem_common::serialization::decode(
+            &golem_common::serialization::serialize(&prefix(end)).unwrap(),
+        )
+        .unwrap();
+        let tail = entries
+            .range(OplogIndex::from_u64(end + 1)..OplogIndex::from_u64(8))
+            .map(|(i, e)| (*i, e.clone()))
+            .collect();
+        ("before the update", fold(stored, tail))
+    });
+    for (when, status) in before_update.chain(after_update) {
+        for (key, expected) in [(&run, record(1)), (&withdrawn, record(2))] {
+            assert_eq!(
+                status
+                    .invocation_results
+                    .position(key)
+                    .and_then(|result| result.creation_record.clone()),
+                Some(expected),
+                "{when}"
+            );
+        }
+        assert_eq!(
+            status.tool_creation_records.get(&tool_start),
+            Some(&tool_record),
+            "{when}"
+        );
+    }
+
+    let mut reverted = entries.clone();
+    reverted.split_off(&OplogIndex::from_u64(8));
+    reverted.insert(
+        OplogIndex::from_u64(8),
+        OplogEntry::revert(
+            OplogRegion {
+                start: tool_start,
+                end: OplogIndex::from_u64(7),
+            },
+            ComponentRevision::INITIAL,
+            Box::new(Caller::anonymous()),
+        ),
+    );
+    assert!(
+        fold(AgentStatusRecord::default(), reverted)
+            .tool_creation_records
+            .is_empty(),
+        "a revert drops the tool invocation"
+    );
 }
 
 /// A snapshot-based update to revision 2 whose `PendingUpdate` entry is at 5, followed by its
@@ -8195,6 +8350,7 @@ impl TestCaseBuilder {
                 durable_function_type: func_type,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             },
             |status| status,
@@ -8390,6 +8546,7 @@ impl TestCaseBuilder {
             invocation_context.to_oplog_data(),
             Box::new(ancestors),
             true,
+            None,
         )
         .rounded();
         let oplog_idx = OplogIndex::from_u64(self.entries.len() as u64 + 1);
@@ -8416,6 +8573,7 @@ impl TestCaseBuilder {
                 manual_update_target_revision,
                 operation,
                 caller_waits: true,
+                creation_record: None,
             });
             status
         })
@@ -8447,6 +8605,7 @@ impl TestCaseBuilder {
                             .and_then(|pending| pending.operation.clone()),
                         accepted_at: request.as_ref().map(|pending| pending.timestamp),
                         changed_at: timestamp,
+                        creation_record: None,
                     },
                 );
             }
@@ -9517,6 +9676,7 @@ async fn inline_dns_decode_failure_names_the_agent_and_entry_without_panicking()
                 observational_owner: None,
                 span_started: None,
                 denial: None,
+                creation_record: None,
                 tool_contract: None,
             };
             if bad_request {
@@ -12241,6 +12401,7 @@ mod region_fold {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -12874,6 +13035,7 @@ mod invocation_payloads {
                 trace_id,
                 trace_states,
                 invocation_context,
+                creation_record,
             } => OplogEntry::PendingAgentInvocation {
                 ancestors: Default::default(),
                 caller_waits,
@@ -12885,6 +13047,7 @@ mod invocation_payloads {
                 trace_id,
                 trace_states,
                 invocation_context,
+                creation_record,
             },
             other => other,
         }
@@ -12931,6 +13094,7 @@ mod invocation_payloads {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -13558,6 +13722,7 @@ fn expect_started(
                 .and_then(|pending| pending.operation.clone())
                 .unwrap_or(operation),
         ),
+        creation_record: None,
     };
     status.running.start(key, request, timestamp);
 }
@@ -13587,6 +13752,7 @@ fn expect_ended(
                 .and_then(|request| request.operation.clone()),
             accepted_at: request.as_ref().map(|request| request.accepted_at),
             changed_at: timestamp,
+            creation_record: None,
         },
     );
     if end == InvocationEnd::Retrying {
@@ -13650,6 +13816,7 @@ fn a_finished_invocation_keeps_its_acceptance_operation_and_change_time() {
                 // The acceptance is the pending entry, not the start.
                 accepted_at: Some(pending.timestamp()),
                 changed_at: finished.timestamp(),
+                creation_record: None,
             }
         )]
     );
@@ -13794,6 +13961,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
         trace_states,
         invocation_context,
         caller_waits: true,
+        creation_record: None,
     };
     let status = update_status_with_new_entries(
         AgentMode::Durable,
@@ -14344,6 +14512,7 @@ mod status_baseline {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         }
     }
@@ -14766,6 +14935,7 @@ mod status_baseline {
                     durable_function_type: DurableFunctionType::ReadRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 }
             }

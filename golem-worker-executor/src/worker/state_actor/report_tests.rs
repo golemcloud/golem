@@ -238,12 +238,12 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     context.trace_states.clone(),
                     context.to_oplog_data(),
                 Default::default(),
-    true,
-);
+    true, None,);
                 let append = || async {
                     actor
                         .append_invocation_if_version(
                             entry.clone(),
+                            None,
                             None,
                             None,
                             key,
@@ -535,6 +535,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                         durable_function_type: golem_common::model::oplog::DurableFunctionType::ReadRemote,
                         span_started: None,
                         denial: None,
+                        creation_record: None,
                         tool_contract: None,
                     })
                     .await
@@ -709,6 +710,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         context.to_oplog_data(),
                         Default::default(),
                         true,
+                        None,
                     ))
                     .await
                     .unwrap();
@@ -1155,6 +1157,7 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
                 context.to_oplog_data(),
                 Box::default(),
                 false,
+                None,
             )
         }
     };

@@ -65,6 +65,7 @@ fn sample_agent_type(
     ],
     dependencies: [],
     mode: DURABLE,
+    serial: false,
     http_mount: None,
     snapshotting: Disabled,
     config: [
@@ -190,6 +191,7 @@ test "unit method output encodes as OutputSchema::Unit" {
     ],
     dependencies: [],
     mode: DURABLE,
+    serial: true,
     http_mount: None,
     snapshotting: Disabled,
     config: [],
@@ -197,6 +199,8 @@ test "unit method output encodes as OutputSchema::Unit" {
   }
   let at = def.to_agent_type()
   debug_inspect(at.methods[0].output_schema, content="Unit")
+  assert_true(at.serial)
+  assert_false({ ..def, serial: false, }.to_agent_type().serial)
 }
 
 ///|
@@ -260,6 +264,7 @@ test "router metadata is preserved exactly" {
     ],
     dependencies: [],
     mode: DURABLE,
+    serial: false,
     http_mount: Some(mount),
     snapshotting: Disabled,
     config: [],
@@ -330,6 +335,7 @@ test "conflicting same-id definitions are rejected" {
     methods: [],
     dependencies: [],
     mode: DURABLE,
+    serial: false,
     http_mount: None,
     snapshotting: Disabled,
     config: [],

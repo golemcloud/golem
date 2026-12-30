@@ -1190,6 +1190,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                     durable_function_type: start_function_type,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 })
                 .await

@@ -1014,6 +1014,7 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         vec![],
         Default::default(),
         true,
+        None,
     );
     for round in 0..3 {
         let producer = DurableStreamStore::load(
@@ -1026,18 +1027,15 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         .await
         .unwrap();
         let (committed, _) = tokio::sync::oneshot::channel();
-        let mut descriptor = descriptor.clone();
         producer
             .prepare_session(
                 None,
                 requests.clone(),
                 vec![],
                 pending.clone(),
+                |_| Ok(()),
                 committed,
-                move |bindings| {
-                    descriptor.stream_mappings = bindings;
-                    descriptor
-                },
+                descriptor.clone(),
             )
             .await
             .unwrap();

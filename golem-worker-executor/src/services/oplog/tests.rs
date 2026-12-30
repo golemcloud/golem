@@ -7338,6 +7338,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             spans,
             Default::default(),
             true,
+            None,
         )
         .rounded();
         let second = old.add(pending.clone()).await.unwrap();
@@ -8914,6 +8915,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 pending_spans,
                 Box::new(ancestors.clone()),
                 true,
+                None,
             ))
             .await
             .unwrap();
@@ -9408,6 +9410,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         }
         .rounded();
@@ -15421,6 +15424,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -15510,6 +15514,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
         .await
@@ -15565,6 +15570,7 @@ fn reserved_start_entry_builder(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
         tool_contract: None,
     }
 }

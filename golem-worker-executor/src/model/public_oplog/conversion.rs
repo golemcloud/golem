@@ -497,6 +497,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 durable_function_type,
                 span_started,
                 denial,
+                creation_record: _,
                 tool_contract,
             } => {
                 let request_value = match request {
@@ -504,7 +505,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         public_host_request(
                             oplog_index,
                             request_payload,
-                            tool_contract,
+                            tool_contract.map(|index| *index),
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
@@ -869,6 +870,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 invocation_context,
                 ancestors,
                 caller_waits: _,
+                creation_record: _,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
@@ -1880,7 +1882,7 @@ pub(crate) async fn with_expected_request(
         })) if function_name.to_string() == expected.function_name => public_host_request(
             index,
             request,
-            tool_contract,
+            tool_contract.as_deref().copied(),
             oplog_service,
             owned_agent_id,
             agent_mode,

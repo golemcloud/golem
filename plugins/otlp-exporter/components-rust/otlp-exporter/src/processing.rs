@@ -1356,6 +1356,7 @@ mod tests {
             durable_function_type: WrappedFunctionType::ReadLocal,
             span_started: span,
             denial: None,
+            creation_record: None,
             tool_contract: None,
         })
     }
@@ -2130,6 +2131,7 @@ mod tests {
                     durable_function_type: WrappedFunctionType::ReadLocal,
                     span_started: Some(opening("reverted")),
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 }),
                 OplogEntry::Revert(RawRevertParameters {
@@ -2193,6 +2195,7 @@ mod tests {
                     durable_function_type: WrappedFunctionType::ReadLocal,
                     span_started: Some(opening("explicit-a")),
                     denial: None,
+                    creation_record: None,
                     tool_contract: None,
                 }),
                 invocation_started(
