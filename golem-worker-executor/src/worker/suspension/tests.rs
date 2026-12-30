@@ -747,6 +747,31 @@ pub(crate) fn blocked_timer(
     (store, ids[1], timer)
 }
 
+/// A run of the event loop in which the guest of `runtime` stays blocked, until `root` completes.
+pub(crate) fn blocked_run<T>(
+    runtime: &Arc<RuntimeStore>,
+    root: impl Future<Output = T>,
+) -> impl Future<Output = wasmtime::Result<T>> {
+    let run = runtime_run_ids(1)[0];
+    let mut root = Box::pin(root);
+    std::future::poll_fn(move |cx| {
+        let generation = {
+            let state = runtime.owner.state.lock().unwrap();
+            state.stores[&runtime.store_id].driver.generation as usize
+        };
+        runtime.observe(RuntimeObservation::DriverInvalidated {
+            run,
+            generation,
+            reason: RuntimeInvalidation::Poll,
+        });
+        if let Poll::Ready(value) = root.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
+        Poll::Pending
+    })
+}
+
 pub(crate) fn eligible_now(owner: &OwnerSuspension) -> bool {
     owner.prepare(Instant::now(), Duration::ZERO).is_some()
 }
@@ -2072,7 +2097,9 @@ fn waits_for_the_fallback(owner: &OwnerSuspension) -> bool {
 }
 
 /// An RPC task that waits for a remote answer that never comes, after its first poll.
-fn passive_rpc_task(rpc: RpcActivity) -> Pin<Box<impl Future<Output = anyhow::Result<()>>>> {
+pub(crate) fn passive_rpc_task(
+    rpc: RpcActivity,
+) -> Pin<Box<impl Future<Output = anyhow::Result<()>>>> {
     let remote = rpc.revoker();
     let mut task = Box::pin(
         rpc.coordinate(async move { remote.remote_wait(pending::<anyhow::Result<()>>()).await }),
@@ -2322,4 +2349,30 @@ async fn a_later_wait_on_the_same_import_does_not_inherit_a_registration() {
         .await;
     assert!(waits_for_the_fallback(&owner));
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+async fn only_a_kept_suspension_check_comes_before_the_first_check_of_the_next_run() {
+    let now = tokio::time::Instant::now();
+    let at = |millis| now + Duration::from_millis(millis);
+    let mut checks = SuspensionChecks {
+        next: Some(at(1000)),
+        kept: None,
+    };
+    assert_eq!(checks.first(at(1300)), at(1300));
+
+    checks.kept = Some(at(1000));
+    assert_eq!(checks.first(at(1300)), at(1000));
+    assert_eq!(
+        checks.first(at(1300)),
+        at(1300),
+        "a check is kept for one run"
+    );
+
+    checks.kept = Some(at(10_000));
+    assert_eq!(
+        checks.first(at(1300)),
+        at(1300),
+        "a kept check does not put off the first check of the run"
+    );
 }

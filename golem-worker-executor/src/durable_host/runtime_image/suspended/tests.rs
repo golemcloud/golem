@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use super::{CallTrees, FeedingCall, check_entries};
+use crate::durable_host::concurrent::{
+    Cancellable, DropEventQueue, LeaveIncompleteOnDrop, live_unfinished_handle,
+};
 use crate::durable_host::runtime_image::codec::{
     GuestTaskImage, GuestTasks, InvocationImage, InvocationReturn, StoreImage, StreamOutputImage,
 };
@@ -21,7 +24,8 @@ use golem_common::model::durable_stream::SessionStreamRole;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    DurableFunctionType, DurableInvocationId, OplogEntry, OplogIndex,
+    DurableFunctionType, DurableInvocationId, HostRequest, HostRequestNoInput, OplogEntry,
+    OplogIndex, OplogPayload,
 };
 use golem_common::model::{InvocationId, Timestamp};
 use std::collections::BTreeMap;
@@ -83,6 +87,47 @@ fn find(
     find_feeding(entries, ids, &[])
 }
 
+/// The error for the history `entries`, in which the guest waits for the timer 0, or `None` when
+/// an image can hold it. The guest holds the calls at `held`.
+fn postponed(entries: impl IntoIterator<Item = (u64, OplogEntry)>, held: &[u64]) -> Option<String> {
+    let entries = entries
+        .into_iter()
+        .map(|(at, entry)| (index(at), entry))
+        .collect::<BTreeMap<_, _>>();
+    let is_held = |start: OplogIndex| held.contains(&u64::from(start));
+    match CallTrees::find(&entries, &[id(0)], &[], is_held) {
+        Ok(trees) => {
+            assert_eq!(
+                trees.entries, trees.roots,
+                "only the timer is in the record"
+            );
+            None
+        }
+        Err(postponed) => Some(postponed.reason),
+    }
+}
+
+/// The `Start` of a custom durable invocation that the guest began as its call `ordinal`.
+fn scope(ordinal: u64) -> OplogEntry {
+    let mut entry = call(custom(), ordinal);
+    let OplogEntry::Start { request, .. } = &mut entry else {
+        unreachable!()
+    };
+    *request = Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
+        HostRequestNoInput {},
+    ))));
+    entry
+}
+
+fn child(owner: u64) -> OplogEntry {
+    start(
+        HostFunctionName::WebsocketClientReceive,
+        None,
+        None,
+        Some(owner),
+    )
+}
+
 fn find_feeding(
     entries: impl IntoIterator<Item = (u64, OplogEntry)>,
     ids: &[DurableInvocationId],
@@ -92,7 +137,7 @@ fn find_feeding(
         .into_iter()
         .map(|(at, entry)| (index(at), entry))
         .collect::<BTreeMap<_, _>>();
-    CallTrees::find(&entries, ids, feeding).map_err(|postponed| postponed.reason)
+    CallTrees::find(&entries, ids, feeding, |_| false).map_err(|postponed| postponed.reason)
 }
 
 fn custom() -> HostFunctionName {
@@ -146,6 +191,99 @@ fn an_open_call_that_no_guest_task_waits_for_is_refused() {
 fn a_call_that_cannot_run_again_is_refused_although_its_result_is_recorded() {
     let error = find([(3, call(custom(), 0)), (4, end(3))], &[id(0)]).unwrap_err();
     assert!(error.contains("is in flight"), "{error}");
+}
+
+#[test]
+fn a_dropped_custom_invocation_and_its_calls_are_not_in_flight() {
+    let history = [(3, scope(1)), (4, child(3)), (5, child(4)), (6, timer(0))];
+    assert_eq!(postponed(history.clone(), &[]), None);
+
+    let error = postponed(history.clone(), &[3]).unwrap();
+    assert!(error.contains("at 3 is in flight"), "{error}");
+    let error = postponed(history, &[4]).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+}
+
+/// The calls that `queue` has yet to cancel, as [`postponed`] takes them.
+fn queued_calls(queue: &mut DropEventQueue) -> Vec<u64> {
+    queue.dropped_calls().into_iter().map(u64::from).collect()
+}
+
+#[test]
+fn a_call_of_a_dropped_custom_invocation_is_in_flight_until_its_cancellation_is_taken() {
+    let history = [(3, scope(1)), (4, child(3)), (5, timer(0))];
+    let mut queue = DropEventQueue::new();
+    drop(live_unfinished_handle::<Cancellable>(
+        index(4),
+        queue.sender(),
+    ));
+    let error = postponed(history.clone(), &queued_calls(&mut queue)).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+    let error = postponed(history.clone(), &queued_calls(&mut queue)).unwrap();
+    assert!(
+        error.contains("at 4 is in flight"),
+        "the look at the queue left the cancellation there: {error}"
+    );
+
+    assert_eq!(queue.take_all().len(), 1);
+    let cancelled = OplogEntry::Cancelled {
+        timestamp: Timestamp::now_utc(),
+        start_index: index(4),
+        partial: None,
+        span_finished: None,
+        awaited_rpc_binding: None,
+    };
+    assert_eq!(
+        postponed(
+            history.into_iter().chain([(6, cancelled)]),
+            &queued_calls(&mut queue)
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_call_of_a_dropped_custom_invocation_that_stays_incomplete_is_not_in_flight() {
+    let mut queue = DropEventQueue::new();
+    drop(live_unfinished_handle::<LeaveIncompleteOnDrop>(
+        index(4),
+        queue.sender(),
+    ));
+    let history = [(3, scope(1)), (4, child(3)), (5, timer(0))];
+    assert_eq!(postponed(history, &queued_calls(&mut queue)), None);
+}
+
+#[test]
+fn a_call_that_a_crash_left_in_an_ended_custom_invocation_is_not_in_flight() {
+    let history = [
+        (3, scope(1)),
+        (4, child(3)),
+        (5, child(3)),
+        (6, end(5)),
+        (7, end(3)),
+        (8, timer(0)),
+    ];
+    assert_eq!(postponed(history, &[]), None);
+}
+
+#[test]
+fn a_nested_custom_invocation_that_the_guest_holds_is_in_flight_after_its_parent_is_dropped() {
+    let mut nested = scope(2);
+    let OplogEntry::Start {
+        parent_start_index, ..
+    } = &mut nested
+    else {
+        unreachable!()
+    };
+    *parent_start_index = Some(index(3));
+    let error = postponed([(3, scope(1)), (4, nested), (5, timer(0))], &[4]).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
+}
+
+#[test]
+fn a_call_outside_a_dropped_custom_invocation_is_in_flight() {
+    let error = postponed([(3, scope(1)), (4, timer(2)), (5, timer(0))], &[]).unwrap();
+    assert!(error.contains("at 4 is in flight"), "{error}");
 }
 
 fn body() -> OplogEntry {

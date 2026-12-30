@@ -9,14 +9,17 @@ use crate::snapshot_card_recovery::{
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{AgentStream, Cancelled, spawn_local};
 use golem_rust::bindings::golem::agent::invocation_context::cancel_requested;
+use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_schema::CardId;
 use golem_rust::schema::wit::direct;
 use golem_rust::schema::{FromSchema, StreamError};
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::wit_bindgen::{FutureReader, StreamReader, StreamResult};
 use golem_rust::wasip3::{wit_future, wit_stream};
+use golem_rust::websocket::{WebSocketError, WebSocketReconstructionPolicy};
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, create_promise, oplog_commit,
+    PromiseId, WebSocketMessage, WebsocketConnection, agent_definition, agent_implementation,
+    await_promise, create_promise, oplog_commit,
 };
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
@@ -663,10 +666,64 @@ pub trait SerialWaiter {
     /// Gives how many scope cards the wallet lists. The background work waits for a timer of
     /// `millis` and keeps how many it lists then.
     async fn count_scope_cards_around_return(&mut self, millis: u64) -> u32;
+    /// Runs a custom durable operation that sends the request `dropped`, connects to `url` and then
+    /// receives until the connection ends. Drops the operation after a timer of `millis`, and goes on
+    /// with `requests_around_timer`.
+    async fn drop_operation(&mut self, url: String, millis: u64) -> String;
+    /// Runs a custom durable operation that sends the request `inside` and waits for `gate`, and goes
+    /// on with `requests_around_timer`.
+    async fn finish_operation(&mut self, gate: PromiseId, millis: u64) -> String;
+    /// Connects to `url` and receives two messages, the second one within `timeout` milliseconds if
+    /// that is given. A lost connection is opened again with `reconnects`.
+    async fn receive_twice(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        timeout: Option<u64>,
+    ) -> String;
+    /// Connects to `url` and receives a message. Then receives one within `timeout` milliseconds,
+    /// and beside that sends a text of `bytes` bytes, or receives without a timeout if that is 0.
+    /// A lost connection is opened again with `reconnects`.
+    async fn receive_beside(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        bytes: u32,
+        timeout: u64,
+    ) -> String;
     /// The results of the methods above so far.
     fn finished(&self) -> Vec<String>;
     /// The IDs of the scope cards that `derive_around_timer` derived.
     fn derived_cards(&self) -> Vec<CardId>;
+}
+
+/// Runs `body` as the custom durable operation `name`.
+async fn custom_operation<F: Future<Output = String>>(
+    name: &'static str,
+    body: impl FnOnce() -> F,
+) -> String {
+    Durability::<String, String>::new("golem-it", name, DurableFunctionType::WriteRemote, &())
+        .run_infallible_async(body)
+        .await
+}
+
+/// Sends a request, waits for a timer of twice `millis`, and sends another request.
+async fn requests_around_timer(millis: u64) -> String {
+    let before = request("before").await;
+    nap(2 * millis).await;
+    let after = request("after").await;
+    format!("{before} {after}")
+}
+
+/// The text that a receive gave.
+fn received(result: Result<Option<WebSocketMessage>, WebSocketError>) -> String {
+    match result {
+        Ok(Some(WebSocketMessage::Text(text))) => text,
+        Ok(Some(WebSocketMessage::Binary(bytes))) => format!("{} bytes", bytes.len()),
+        Ok(None) => "timeout".to_string(),
+        Err(WebSocketError::SessionLost) => "session-lost".to_string(),
+        Err(error) => format!("{error:?}"),
+    }
 }
 
 /// How many scope cards the wallet lists.
@@ -1208,6 +1265,88 @@ impl SerialWaiter for SerialWaiterImpl {
             finished.borrow_mut().push(result);
         });
         count
+    }
+
+    async fn drop_operation(&mut self, url: String, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let operation = custom_operation("dropped", || async {
+            request("dropped").await;
+            if let Ok(connection) = WebsocketConnection::connect(&url, None, None).await {
+                while connection.receive().await.is_ok() {}
+            }
+            std::future::pending::<String>().await
+        });
+        let ended = (operation, async {
+            nap(millis).await;
+            "dropped the operation".to_string()
+        })
+            .race()
+            .await;
+        let answers = requests_around_timer(millis).await;
+        self.finish(format!("{:x} {ended} {answers}", checksum(&heap)))
+    }
+
+    async fn finish_operation(&mut self, gate: PromiseId, millis: u64) -> String {
+        let heap = computed_heap(1);
+        let inside = custom_operation("finished", || async {
+            let answer = request("inside").await;
+            await_promise(&gate).await;
+            answer
+        })
+        .await;
+        let answers = requests_around_timer(millis).await;
+        self.finish(format!("{:x} {inside} {answers}", checksum(&heap)))
+    }
+
+    async fn receive_twice(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        timeout: Option<u64>,
+    ) -> String {
+        let heap = computed_heap(1);
+        let policy = if reconnects {
+            WebSocketReconstructionPolicy::ReconnectAutomatically
+        } else {
+            WebSocketReconstructionPolicy::ReportConnectionLoss
+        };
+        let connection = WebsocketConnection::connect(&url, None, Some(policy))
+            .await
+            .unwrap();
+        let first = received(connection.receive().await.map(Some));
+        let second = received(match timeout {
+            Some(timeout) => connection.receive_with_timeout(timeout).await,
+            None => connection.receive().await.map(Some),
+        });
+        self.finish(format!("{:x} {first} {second}", checksum(&heap)))
+    }
+
+    async fn receive_beside(
+        &mut self,
+        url: String,
+        reconnects: bool,
+        bytes: u32,
+        timeout: u64,
+    ) -> String {
+        let heap = computed_heap(1);
+        let policy = reconnects.then_some(WebSocketReconstructionPolicy::ReconnectAutomatically);
+        let connection = WebsocketConnection::connect(&url, None, policy)
+            .await
+            .unwrap();
+        let first = received(connection.receive().await.map(Some));
+        let other = async {
+            if bytes == 0 {
+                return received(connection.receive().await.map(Some));
+            }
+            let message = WebSocketMessage::Text("x".repeat(bytes as usize));
+            match connection.send(&message).await {
+                Ok(()) => "sent".to_string(),
+                Err(error) => format!("{error:?}"),
+            }
+        };
+        let timed = async { received(connection.receive_with_timeout(timeout).await) };
+        let (other, timed) = (other, timed).join().await;
+        self.finish(format!("{:x} {first} {other} {timed}", checksum(&heap)))
     }
 
     fn finished(&self) -> Vec<String> {

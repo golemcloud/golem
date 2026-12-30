@@ -34,9 +34,10 @@
 //! An agent whose snapshots are runtime images can also take them during the busy period: when one
 //! is due, the loop runs the Store until the guest blocks, captures it with every invocation in
 //! flight, writes the record and goes on with the same Store. An image that cannot be taken there
-//! is postponed until the oplog has a new entry. An image is also due when the agent is ready to
-//! suspend and did any work since its last one. A serial agent that takes such images runs each
-//! invocation in a busy period of its own, with the waits and the settlement of a serial agent.
+//! is postponed: the loop tries a few more times ([`IMAGE_RETRIES`]), and then waits until the oplog
+//! has a new entry. An image is also due when the agent is ready to suspend and did any work since
+//! its last one. A serial agent that takes such images runs each invocation in a busy period of its
+//! own, with the waits and the settlement of a serial agent.
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
 use super::snapshots::snapshot_action_at;
@@ -45,7 +46,7 @@ use crate::services::oplog::UnreadableOplog;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, Waited, run_busy_period, run_until_guest_blocks,
 };
-use crate::worker::suspension::SuspensionHold;
+use crate::worker::suspension::{RuntimeStore, SuspensionHold, SuspensionTurn};
 use wasmtime::AsContextMut;
 
 /// The invocations of the busy period of an agent, in the order they started, and what waits for
@@ -65,22 +66,124 @@ pub struct BusyPeriod<Ctx: WorkerCtx> {
 
 /// An attempt to take an image in the busy period.
 #[derive(Clone, Copy)]
-struct ImageAttempt {
-    /// The last entry that the attempt covers. The guest only waits until the oplog has a later
-    /// entry, so another attempt before it would give the same image, or be declined again. The
-    /// agent may suspend without another attempt until then.
+pub(super) struct ImageAttempt {
+    /// The last entry that the attempt covers. The agent may suspend without another attempt until
+    /// the oplog has a later entry.
     through: OplogIndex,
-    /// The time of the next attempt after a postponed image, and the wait before it. It bounds the
-    /// attempts while the invocations run. An agent that is ready to suspend does not wait for it:
-    /// the call that postponed the image can have ended meanwhile, and the agent would stay loaded
-    /// only for the wait. After that attempt it may suspend until the oplog has a later entry.
-    postponed: Option<(tokio::time::Instant, Duration)>,
+    /// What follows when the attempt was declined. After an image, or when the agent did no work
+    /// since the last one, another attempt before a later entry would give the same image.
+    postponed: Option<PostponedImage>,
+}
+
+/// The attempts after a postponed image, while the invocations run. An agent that is ready to
+/// suspend does not wait for them: it would stay loaded only for the wait.
+#[derive(Clone, Copy)]
+struct PostponedImage {
+    /// The time of the next attempt.
+    retry_at: tokio::time::Instant,
+    /// The wait before it.
+    wait: Duration,
+    /// The attempts left before a later entry. A capture is declined while a task of the host is
+    /// still in the Store, and the task that wrote the `Start` or the `End` of a call ends only
+    /// after the oplog has the entry. No later entry tells of that end.
+    retries: u32,
+}
+
+impl ImageAttempt {
+    /// The attempt gave an image, or the agent did no work since the last one.
+    pub(super) fn settled(through: OplogIndex) -> Self {
+        Self {
+            through,
+            postponed: None,
+        }
+    }
+
+    /// The attempt after `previous` was declined. The wait goes on doubling also when the oplog has
+    /// a later entry, and each end of the oplog gets all its retries.
+    pub(super) fn declined(previous: Option<Self>, through: OplogIndex) -> Self {
+        let postponed = previous.and_then(|previous| previous.postponed);
+        let wait = postponed.map_or(MIN_IMAGE_RETRY, |postponed| {
+            (postponed.wait * 2).min(MAX_IMAGE_RETRY)
+        });
+        let retries = postponed
+            .filter(|_| previous.is_some_and(|previous| previous.through == through))
+            .map_or(IMAGE_RETRIES, |postponed| {
+                postponed.retries.saturating_sub(1)
+            });
+        Self {
+            through,
+            postponed: Some(PostponedImage {
+                retry_at: tokio::time::Instant::now() + wait,
+                wait,
+                retries,
+            }),
+        }
+    }
+
+    /// Whether an attempt at `end`, the end of the oplog, only repeats this one, which was
+    /// declined.
+    pub(super) fn is_retried_at(&self, end: OplogIndex) -> bool {
+        self.postponed.is_some() && self.through == end
+    }
+}
+
+/// Completes when the next attempt after `last` is due: `due` passed, and the time of a retry. When
+/// `last` has no retry left, the oplog must also have a later entry. `end` gives the end of the
+/// oplog.
+pub(super) async fn next_image_attempt<End: Future<Output = OplogIndex>>(
+    last: Option<ImageAttempt>,
+    due: Duration,
+    end: &impl Fn() -> End,
+) {
+    tokio::time::sleep(due).await;
+    let Some(last) = last else { return };
+    if let Some(postponed) = last.postponed {
+        tokio::time::sleep_until(postponed.retry_at).await;
+        if postponed.retries > 0 {
+            return;
+        }
+    }
+    later_entry(last.through, end).await;
+}
+
+/// Completes when `end` is no longer `through`.
+async fn later_entry<End: Future<Output = OplogIndex>>(
+    through: OplogIndex,
+    end: &impl Fn() -> End,
+) {
+    while end().await == through {
+        tokio::time::sleep(NEW_ENTRY_CHECK_INTERVAL).await;
+    }
+}
+
+/// As [`next_image_attempt`], but an attempt that only repeats `last` also waits until no attempt to
+/// suspend the agent is in progress. It would end the run, and with it the registration of a waiter
+/// or the scheduled wakeup that the suspension waits for, which the next run would start again. The
+/// loop ends the run while it holds the result, so that no suspension starts just before.
+pub(super) async fn next_image_turn<End: Future<Output = OplogIndex>>(
+    last: Option<ImageAttempt>,
+    due: Duration,
+    end: impl Fn() -> End,
+    suspension: Option<Arc<RuntimeStore>>,
+) -> Option<SuspensionTurn> {
+    next_image_attempt(last, due, &end).await;
+    let (last, suspension) = (last?, suspension?);
+    tokio::select! {
+        biased;
+        turn = suspension.suspension_turn() => Some(turn),
+        () = later_entry(last.through, &end) => None,
+    }
 }
 
 /// The wait before the next attempt after an image was postponed. It doubles with each postponed
 /// image in a row up to the maximum, because an attempt costs time also when it is declined.
 const MIN_IMAGE_RETRY: Duration = Duration::from_millis(20);
 const MAX_IMAGE_RETRY: Duration = Duration::from_secs(1);
+
+/// How many attempts follow a declined one while the oplog has no later entry. From the shortest
+/// wait on they span 620 ms, much longer than a task of the host needs to end after it wrote its
+/// entry, also on a loaded machine. A wait that no image can hold costs only these attempts.
+const IMAGE_RETRIES: u32 = 5;
 
 /// The time between two looks at the end of the oplog while an image is due and waits for a new
 /// entry.
@@ -169,22 +272,27 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     None
                 };
                 let oplog = self.parent.oplog.clone();
-                let attempted_through = self.busy.image_attempt.map(|attempt| attempt.through);
+                let last_attempt = self.busy.image_attempt;
+                let attempted_through = last_attempt.map(|attempt| attempt.through);
                 // The wait runs outside the Store's event loop: a host call that holds the Store
                 // could otherwise block on the oplog behind it.
                 let waited_oplog = oplog.clone();
-                let mut image_wait = image_due.map(|wait| {
-                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        tokio::time::sleep(wait).await;
-                        while attempted_through == Some(waited_oplog.current_oplog_index().await) {
-                            tokio::time::sleep(NEW_ENTRY_CHECK_INTERVAL).await;
-                        }
-                    }))
-                });
                 let mut store = self.store.lock().await;
                 let suspension = store
                     .with_data(|ctx| ctx.durable_ctx().runtime_suspension.clone())
                     .filter(|_| takes_images);
+                let waited_suspension = suspension.clone();
+                let mut image_wait = image_due.map(|due| {
+                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                        next_image_turn(
+                            last_attempt,
+                            due,
+                            || waited_oplog.current_oplog_index(),
+                            waited_suspension,
+                        )
+                        .await
+                    }))
+                });
                 let hold: SuspensionHold = Arc::new(move || {
                     let oplog = oplog.clone();
                     Box::pin(
@@ -209,9 +317,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     };
                     let image_due = async {
                         match &mut image_wait {
-                            Some(wait) => {
-                                let _ = wait.await;
-                            }
+                            Some(wait) => wait.await.ok().flatten(),
                             None => std::future::pending().await,
                         }
                     };
@@ -224,7 +330,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     tokio::select! {
                         biased;
                         command = command => BusyWake::Command(command),
-                        () = image_due => BusyWake::TakeImage,
+                        _turn = image_due => BusyWake::TakeImage,
                         () = before_suspension => BusyWake::TakeImage,
                     }
                 };
@@ -259,35 +365,27 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     /// The time until the next image of the busy period is due under the snapshot policy, or none
-    /// when only the end of an invocation can make one due.
+    /// when only the end of an invocation can make one due. [`next_image_attempt`] adds the waits
+    /// after the last attempt.
     async fn image_due_in(&self) -> Option<Duration> {
         let status = self.parent.get_last_known_status().await;
-        let due = match self.parent.snapshot_policy() {
-            SnapshotPolicy::Disabled => return None,
+        match self.parent.snapshot_policy() {
+            SnapshotPolicy::Disabled => None,
             SnapshotPolicy::EveryNInvocation { count } => {
-                if status.invocations_since_snapshot < u64::from(*count) {
-                    return None;
-                }
-                Duration::ZERO
+                (status.invocations_since_snapshot >= u64::from(*count)).then_some(Duration::ZERO)
             }
             SnapshotPolicy::Periodic { period } => {
                 let baseline = self.snapshot_baseline(&status);
-                match snapshot_action_at(baseline, *period, Timestamp::now_utc()) {
-                    PeriodicSnapshotAction::Wait(wait) => wait,
-                    PeriodicSnapshotAction::DueNow | PeriodicSnapshotAction::NotNeeded => {
-                        Duration::ZERO
-                    }
-                }
+                Some(
+                    match snapshot_action_at(baseline, *period, Timestamp::now_utc()) {
+                        PeriodicSnapshotAction::Wait(wait) => wait,
+                        PeriodicSnapshotAction::DueNow | PeriodicSnapshotAction::NotNeeded => {
+                            Duration::ZERO
+                        }
+                    },
+                )
             }
-        };
-        let retry = self
-            .busy
-            .image_attempt
-            .and_then(|attempt| attempt.postponed)
-            .map_or(Duration::ZERO, |(at, _)| {
-                at.saturating_duration_since(tokio::time::Instant::now())
-            });
-        Some(due.max(retry))
+        }
     }
 
     /// Runs the Store until the guest blocks and takes an image there with every invocation in
@@ -298,14 +396,28 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             Ok(true) => {}
             Ok(false) => {
                 *self.last_periodic_attempt = Some(Timestamp::now_utc());
-                self.busy.image_attempt = Some(ImageAttempt {
-                    through,
-                    postponed: None,
-                });
+                self.busy.image_attempt = Some(ImageAttempt::settled(through));
                 return CommandOutcome::Continue;
             }
             Err(error) => return self.unreadable_oplog_outcome(&error.into()).await,
         }
+        // A retry must not put off the suspension: it ends a run of the Store that nothing else
+        // would have ended. The next run in which the loop can hold a suspension makes the check.
+        let suspension = if self
+            .busy
+            .image_attempt
+            .is_some_and(|attempt| attempt.is_retried_at(through))
+        {
+            self.store
+                .lock()
+                .await
+                .with_data(|ctx| ctx.durable_ctx().runtime_suspension.clone())
+        } else {
+            None
+        };
+        let check = suspension
+            .as_ref()
+            .and_then(|suspension| suspension.next_suspension_check());
         if let Some(outcome) = self.run_until_guest_blocks().await {
             return outcome;
         }
@@ -313,23 +425,15 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut store = self.store.lock().await;
         let (outcome, record) = self.invocation(&mut store).take_image_in_flight().await;
         drop(store);
+        if let Some(suspension) = &suspension {
+            suspension.keep_suspension_check(check);
+        }
         let attempt = if let Some(record) = record {
             *self.last_periodic_attempt = Some(Timestamp::now_utc());
             self.remove_injected_snapshot().await;
-            ImageAttempt {
-                through: record,
-                postponed: None,
-            }
+            ImageAttempt::settled(record)
         } else {
-            let wait = self
-                .busy
-                .image_attempt
-                .and_then(|attempt| attempt.postponed)
-                .map_or(MIN_IMAGE_RETRY, |(_, wait)| (wait * 2).min(MAX_IMAGE_RETRY));
-            ImageAttempt {
-                through,
-                postponed: Some((tokio::time::Instant::now() + wait, wait)),
-            }
+            ImageAttempt::declined(self.busy.image_attempt, through)
         };
         self.busy.image_attempt = Some(attempt);
         outcome
@@ -415,7 +519,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// invocation that runs alone get their turn.
     async fn busy_invocation_ended(&mut self, outcome: CommandOutcome) -> CommandOutcome {
         if self.busy.is_empty() {
-            self.store.lock().await.with_data(|ctx| ctx.set_suspended());
+            self.store.lock().await.with_data(|ctx| {
+                ctx.set_suspended();
+                // A kept check belongs to a wait of this busy period. The next invocation has the
+                // whole grace period before its first check.
+                if let Some(suspension) = &ctx.durable_ctx().runtime_suspension {
+                    suspension.keep_suspension_check(None);
+                }
+            });
             self.busy.alone_waits = false;
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }

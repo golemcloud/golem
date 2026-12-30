@@ -56,6 +56,7 @@ pub mod gc_heap;
 pub mod hot_update;
 pub mod http;
 pub mod ignite_service;
+mod image_decline_logs;
 pub mod in_function_retry;
 pub mod indexed_storage;
 pub mod instance_layer;
@@ -255,6 +256,7 @@ fn test_observer_layers()
 -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
     vec![
         snapshot_save_logs::layer(),
+        image_decline_logs::layer(),
         invocation_timings::layer(),
         invocation_waits::layer(),
         scheduler_waits::layer(),

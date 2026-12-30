@@ -36,7 +36,7 @@ use desert_rust::{BinaryDeserializer, BinarySerializer};
 use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use wasmtime::component::ResourceType;
-use wasmtime::snapshot::HandleInfo;
+use wasmtime::snapshot::{HandleInfo, SuspendedImage};
 
 /// What a recipe records of one resource.
 pub struct Recorded {
@@ -82,16 +82,17 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>>;
 
-    /// Records the resource at `rep` as [`Recipe::record`] does, within the capture `scope`. A
-    /// type whose resources share table entries with each other, such as a value that names child
-    /// values, uses the scope to depend on a shared entry that a handle holds, instead of
-    /// recording a copy of it, and to claim each entry that it records inside its own record.
     /// The executor memory that [`Recipe::record`] takes for the resource at `rep`, before it
     /// records it: its copy of the resource's data and the record's payload.
     fn record_bound(&self, _ctx: &DurableWorkerCtx<Ctx>, _rep: u32) -> Result<u64, Decline> {
         Ok(RECORD_ALLOWANCE)
     }
 
+    /// Records the resource at `rep` as [`Recipe::record`] does, within the capture `scope`. A
+    /// type whose resources share table entries with each other, such as a value that names child
+    /// values, uses the scope to depend on a shared entry that a handle holds, instead of
+    /// recording a copy of it, and to claim each entry that it records inside its own record. A
+    /// type that a waiting call of the guest can borrow uses it to tell those calls from others.
     fn record_among<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
@@ -133,10 +134,11 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
     }
 }
 
-/// The host resources that the handles of one capture hold, and the entries that the records of
-/// the capture already hold inside them.
+/// The host resources that the handles of one capture hold, the waiting calls of the guest that
+/// borrow them, and the entries that the records of the capture already hold inside them.
 pub struct CaptureScope {
     held: HashSet<u32>,
+    borrows: HashMap<u32, usize>,
     claimed: HashSet<u32>,
 }
 
@@ -144,8 +146,34 @@ impl CaptureScope {
     pub fn new(held: impl IntoIterator<Item = u32>) -> Self {
         Self {
             held: held.into_iter().collect(),
+            borrows: HashMap::new(),
             claimed: HashSet::new(),
         }
+    }
+
+    /// The scope of a capture whose handles are `handles` and whose guest tasks are `guest`.
+    fn of(handles: &[HandleInfo], guest: &SuspendedImage) -> Self {
+        let mut scope = Self::new(handles.iter().map(|info| info.rep));
+        for call in &guest.calls {
+            let instance = guest
+                .tasks
+                .get(call.task as usize)
+                .map(|task| task.instance);
+            for lend in &call.lends {
+                if let Some(info) = handles
+                    .iter()
+                    .find(|info| Some(info.instance) == instance && info.index == lend.handle)
+                {
+                    *scope.borrows.entry(info.rep).or_default() += 1;
+                }
+            }
+        }
+        scope
+    }
+
+    /// How many waiting calls of the guest borrow the entry at `rep`.
+    pub fn waiting_calls(&self, rep: u32) -> usize {
+        self.borrows.get(&rep).copied().unwrap_or_default()
     }
 
     /// Whether a handle of the capture holds the entry at `rep`.
@@ -190,13 +218,15 @@ pub fn record_bound<Ctx: WorkerCtx>(
     Ok(bound)
 }
 
-/// Records each host resource in `handles`, in the order of `handles`.
+/// Records each host resource in `handles`, in the order of `handles`. `guest` are the guest tasks
+/// of the same capture.
 pub async fn record<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     recipes: &[Box<dyn Recipe<Ctx>>],
     handles: &[HandleInfo],
+    guest: &SuspendedImage,
 ) -> Result<Vec<HostResourceRecord>, Decline> {
-    let mut scope = CaptureScope::new(handles.iter().map(|info| info.rep));
+    let mut scope = CaptureScope::of(handles, guest);
     let mut records = Vec::with_capacity(handles.len());
     for info in handles {
         let recipe = recipes

@@ -622,21 +622,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn suspension_policy(
         &self,
     ) -> Option<(
-        WakeupScheduler,
+        crate::worker::suspension::ScheduleWakeup,
         crate::services::golem_config::SuspendConfig,
     )> {
         // A never-live owner never suspends: its wakeup would create a promise and schedule its
         // completion in the shared scheduler.
         (self.agent_mode() == AgentMode::Durable && !self.state.never_live).then(|| {
-            (
-                self.state.wakeup_scheduler(
-                    self.public_state
-                        .worker()
-                        .get_initial_worker_metadata()
-                        .fingerprint,
-                ),
-                self.state.config.suspend.clone(),
-            )
+            let scheduler = self.state.wakeup_scheduler(
+                self.public_state
+                    .worker()
+                    .get_initial_worker_metadata()
+                    .fingerprint,
+            );
+            let schedule: crate::worker::suspension::ScheduleWakeup = Arc::new(move |when| {
+                let scheduler = scheduler.clone();
+                Box::pin(async move { scheduler.sleep_until(when).await })
+            });
+            (schedule, self.state.config.suspend.clone())
         })
     }
 
@@ -1321,11 +1323,7 @@ struct PrivateDurableWorkerState {
     /// guest-call wrapper reports the dedicated tail-work timeout after the event loop unwinds.
     tail_work_deadline_exceeded: Arc<AtomicBool>,
 
-    dropped_call_events: (
-        tokio::sync::mpsc::UnboundedSender<concurrent::DropEvent>,
-        tokio::sync::mpsc::UnboundedReceiver<concurrent::DropEvent>,
-    ),
-    dropped_call_event_backlog: VecDeque<concurrent::DropEvent>,
+    dropped_call_events: concurrent::DropEventQueue,
     completion_marker_recorder: concurrent::CompletionMarkerRecorder,
 
     // Update that is pending and should be applied at the end of replay.
@@ -1507,7 +1505,7 @@ impl PrivateDurableWorkerState {
     fn dropped_call_event_sender(
         &self,
     ) -> Option<tokio::sync::mpsc::UnboundedSender<concurrent::DropEvent>> {
-        Some(self.dropped_call_events.0.clone())
+        Some(self.dropped_call_events.sender())
     }
 
     fn completion_marker_recorder(&self) -> concurrent::CompletionMarkerRecorder {
@@ -1546,34 +1544,6 @@ impl PrivateDurableWorkerState {
             created_by: self.created_by,
             target_worker_fingerprint,
         }
-    }
-
-    fn take_dropped_call_events(&mut self) -> Vec<concurrent::DropEvent> {
-        let mut events: Vec<_> = self.dropped_call_event_backlog.drain(..).collect();
-        while let Ok(event) = self.dropped_call_events.1.try_recv() {
-            events.push(event);
-        }
-        events
-    }
-
-    /// Whether the guest dropped a durable stream whose source the agent has yet to cancel. Only
-    /// the queue knows of it.
-    pub(crate) fn has_dropped_input(&mut self) -> bool {
-        while let Ok(event) = self.dropped_call_events.1.try_recv() {
-            self.dropped_call_event_backlog.push_back(event);
-        }
-        self.dropped_call_event_backlog.iter().any(|event| {
-            matches!(
-                event,
-                concurrent::DropEvent::CancelDroppedDurableInput { .. }
-            )
-        })
-    }
-
-    fn take_next_dropped_call_event(&mut self) -> Option<concurrent::DropEvent> {
-        self.dropped_call_event_backlog
-            .pop_front()
-            .or_else(|| self.dropped_call_events.1.try_recv().ok())
     }
 
     /// The retry point to associate with an error. The durable-call machinery keeps it at the

@@ -192,6 +192,7 @@ mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
+pub(super) use cursor::is_custom_invocation_start;
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 

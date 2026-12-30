@@ -4020,14 +4020,30 @@ other end is in the host when the executor can make that end again (see below). 
 subtask.
 
 Every durable call in flight must be one that a start can issue again from its recorded `Start`:
-timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, and an HTTP
-`client.send` (`is_reissued`). Any other open call, such as a running tool, postpones the image
-until its retry time
-passed and the oplog has a new entry; `golem_runtime_image_postponed_total` counts these by
+timers, promise `get`, `invoke-and-await`, the `await` of an invocation handle, an HTTP
+`client.send`, and the two receives of a websocket (`is_reissued`). Any other open call, such as a running tool, postpones the image,
+and so does a task of the host that is still in the Store. That can be the task that wrote the last
+entry, whose end no entry records. So the loop tries again at the same end of the oplog, but only
+`IMAGE_RETRIES` times, with the wait doubling from 20 ms to 1 s. Then it waits for a new entry, which
+gives the retries again; `golem_runtime_image_postponed_total` counts these by
 function. An agent that is ready to suspend does not wait for the retry time: the loop makes one
 attempt when the oplog has a new entry, and then the agent may suspend with or without an image
-until the oplog has another one. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
+until the oplog has another one. An attempt that the snapshot policy made for that entry counts
+too. A retry ends the run of the Store, but keeps its next suspension check
+(`RuntimeStore::keep_suspension_check`), and waits while a suspension registers its waits or
+schedules its wakeup (`RuntimeStore::suspension_turn`), so retries do not put off the suspension. The image holds the call trees (`CallTrees`) of the waiting calls and the state of each
 open invocation (`codec::InvocationImage`), and the record names their entries in `open_entries`.
+
+A `Start` without a terminal is not always a call in flight. The guest drops a custom durable
+invocation without a terminal when its body loses a race, and a crash leaves the calls of a body
+without one. `CallTrees::find` does not count a custom durable invocation that the guest no longer
+holds (`active_custom_invocations`), nor the calls whose owner is such an invocation or one that
+ended. The record does not name them, so replay skips them with the rest of the prefix. A call of a
+dropped body still postpones the image while its host work runs: that work is a future in the Store
+that the capture does not know. It also postpones the image while its cancellation waits in the
+queue of dropped calls (`DropEventQueue`). A begin that the guest dropped postpones the image until
+its entries are recorded, and for as long as it is queued when the recording failed, because only the
+queue knows of that failure. An open custom durable invocation postpones every image.
 
 A start from such a record uncovers the open entries in the skipped prefix, so the cursor reads
 them, and only them, before it reads the entries after the record (`runtime_image/open_entries.rs`).
@@ -4436,7 +4452,11 @@ reconstruction of its type and adds no behaviour of its own:
   always holds the guest's body stream, declines.
 - A websocket comes back as the replay placeholder registered with its connect request and the
   connect's `Start` (kept for live connects too), so its first use follows the reconstruction
-  policy; a terminal connection keeps its error. A durable stream reader or writer is its
+  policy; a terminal connection keeps its error. A waiting receive runs again on the placeholder, so
+  it reports the lost session or connects again, as in a full replay. Its timeout starts again. The
+  recipe accepts one owner of the connection for each waiting call that borrows the handle
+  (`CaptureScope::waiting_calls`), and declines for any other. A send, a close and a connect run
+  in a task of the Store, which postpones the image. A durable stream reader or writer is its
   recorded request with the selected revision, checked against its resource identity. A tool RPC
   is remade for the current owner and checked against the recorded owner.
 - Tool attachment endpoints, a running tool call, the entity-store-only underlying tool

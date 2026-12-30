@@ -48,8 +48,11 @@ use crate::durable_host::golem::recipe::{record_chain, restore_chain};
 use crate::durable_host::golem::v1x::GetPromiseResultEntry;
 use crate::durable_host::p3::http::in_flight as http;
 use crate::durable_host::p3::{DurableP3, durable_p3_view};
+use crate::durable_host::replay_state::is_custom_invocation_start;
 use crate::durable_host::rpc::WasmRpcEntry;
+use crate::durable_host::websocket::client::WebSocketConnectionEntry;
 use crate::preview2::golem::agent::host::{HostInvocationWithStore, HostWasmRpcWithStore};
+use crate::preview2::golem::websocket::client::HostWebsocketConnectionWithStore;
 use crate::preview2::golem_api_1_x::host::HostGetPromiseResultWithStore;
 use crate::services::oplog::{Oplog, OplogOps, OplogPayloadDownloadError};
 use crate::worker::owner_lane::OwnerInvocationId;
@@ -90,6 +93,8 @@ enum CallAgain {
         input: SchemaValueTree,
     },
     SendRequest(Box<SerializableP3HttpClientSend>),
+    ReceiveMessage,
+    ReceiveMessageWithTimeout(u64),
 }
 
 impl CallAgain {
@@ -123,6 +128,13 @@ impl CallAgain {
             (HostFunctionName::P3HttpClientSend, HostRequest::P3HttpClientSend(request)) => {
                 Ok(Self::SendRequest(Box::new(request.request)))
             }
+            (HostFunctionName::WebsocketClientReceive, HostRequest::WebsocketReceive(_)) => {
+                Ok(Self::ReceiveMessage)
+            }
+            (
+                HostFunctionName::WebsocketClientReceiveWithTimeout,
+                HostRequest::WebsocketReceiveWithTimeout(request),
+            ) => Ok(Self::ReceiveMessageWithTimeout(request.timeout_ms)),
             (function, _) => Err(format!(
                 "the recorded request of {function} cannot run again from an image"
             )),
@@ -370,6 +382,8 @@ pub(crate) fn is_reissued(function: &HostFunctionName) -> bool {
             | HostFunctionName::GolemRpcInvocationAwait
             | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
             | HostFunctionName::P3HttpClientSend
+            | HostFunctionName::WebsocketClientReceive
+            | HostFunctionName::WebsocketClientReceiveWithTimeout
     )
 }
 
@@ -603,6 +617,37 @@ fn reissue<Ctx: WorkerCtx>(
                 })
             }))
         }
+        (CallAgain::ReceiveMessage, &[connection]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let connection = Resource::<WebSocketConnectionEntry>::new_borrow(connection);
+                    let result = <Durable<Ctx> as HostWebsocketConnectionWithStore<Ctx>>::receive(
+                        &accessor, connection,
+                    )
+                    .await
+                    .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
+        (CallAgain::ReceiveMessageWithTimeout(timeout_ms), &[connection]) => {
+            Ok(call.reissue_concurrent(store, before, move |accessor| {
+                Box::pin(async move {
+                    let accessor =
+                        accessor.with_getter::<Durable<Ctx>>(|ctx| ctx.durable_ctx_mut());
+                    let connection = Resource::<WebSocketConnectionEntry>::new_borrow(connection);
+                    let result =
+                        <Durable<Ctx> as HostWebsocketConnectionWithStore<Ctx>>::receive_with_timeout(
+                            &accessor, connection, timeout_ms,
+                        )
+                        .await
+                        .map_err(wasmtime::Error::from_anyhow)?;
+                    Ok((result,))
+                })
+            }))
+        }
         (_, borrowed) => Err(format!(
             "the call of {function} borrows {} resources",
             borrowed.len()
@@ -742,6 +787,8 @@ pub(crate) struct InFlight {
     outputs: Vec<(OplogIndex, InvocationId, Arc<OpenOutput>)>,
     /// The HTTP tasks in the Store.
     http_tasks: usize,
+    /// The `Start` of each call that the guest dropped and that the agent has yet to cancel.
+    dropped_calls: BTreeSet<OplogIndex>,
     /// The stream data that the guest has not read, which the image copies.
     unread_bytes: usize,
 }
@@ -750,13 +797,19 @@ impl InFlight {
     /// Reads the invocations in flight in the Store of `ctx`, whose event loop does not run.
     /// Declines when one of them has state that an image does not hold.
     pub(crate) fn of<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>) -> Result<InFlight, Decline> {
-        if ctx.state.has_dropped_input() {
+        if ctx.state.dropped_call_events.has_dropped_input() {
             return Err(Decline(
                 "the source of a dropped durable stream is not cancelled yet".to_string(),
             ));
         }
+        if ctx.state.dropped_call_events.has_unsettled_custom_begin() {
+            return Err(Decline(
+                "the entries of a dropped custom durable invocation are not recorded".to_string(),
+            ));
+        }
         let mut in_flight = InFlight {
             http_tasks: ctx.state.host_ends.live_tasks(),
+            dropped_calls: ctx.state.dropped_call_events.dropped_calls(),
             unread_bytes: ctx.state.host_ends.unread_bytes(),
             ..Default::default()
         };
@@ -990,7 +1043,11 @@ pub(crate) fn add_to_image<Ctx: WorkerCtx>(
         |key| in_flight.start(key),
         |start| in_flight.invocations.iter().any(|open| open.start == start),
     )?;
-    let trees = CallTrees::find(entries, &ids, &http.feeding).map_err(|postponed| {
+    let trees = CallTrees::find(entries, &ids, &http.feeding, |start| {
+        ctx.state.active_custom_invocations.contains_key(&start)
+            || in_flight.dropped_calls.contains(&start)
+    })
+    .map_err(|postponed| {
         if let Some(function) = &postponed.by {
             crate::metrics::workers::record_runtime_image_postponed(function);
         }
@@ -1202,10 +1259,28 @@ impl From<String> for Postponed {
 impl CallTrees {
     /// Finds the calls `ids` and `feeding` in `entries`. Fails when one of `ids` cannot run again
     /// from an image, or when another durable call is open.
+    ///
+    /// The guest drops a custom durable invocation without a terminal when its body loses a race,
+    /// and a crash leaves the calls of a body without one. Such a `Start` stays open for ever, and
+    /// nothing continues it: the calls of a body end with its scope, and a body that runs again
+    /// makes new ones. So a custom durable invocation that `is_held` does not name, and a call that
+    /// it made, are not open here. The record does not name them, and a start from the image skips
+    /// them, as it skips those of an earlier invocation. A terminal that comes after the record is
+    /// skipped with its `Start`.
+    ///
+    /// `is_held` tells whether the guest still has the custom durable invocation at a `Start`, or
+    /// the agent has yet to cancel the call there. It need not know a call whose host work still
+    /// runs in the Store: that work is a future there, and the capture fails for each future that is
+    /// neither a waiting call of the guest nor declared by [`InFlight::host_futures`]. That says
+    /// nothing of the recording and cleanup that the executor owns outside the Store, such as an
+    /// accepted terminal, the effect prepared for one, or a delivery marker. Those rely on their own
+    /// order in the oplog, or on a check of their own, as the queue of dropped calls has one for the
+    /// begin of a custom durable invocation.
     fn find(
         entries: &BTreeMap<OplogIndex, OplogEntry>,
         ids: &[DurableInvocationId],
         feeding: &[FeedingCall],
+        is_held: impl Fn(OplogIndex) -> bool,
     ) -> Result<CallTrees, Postponed> {
         for call in feeding {
             for start in [Some(call.start), call.undelivered].into_iter().flatten() {
@@ -1221,6 +1296,8 @@ impl CallTrees {
         let mut members = BTreeSet::new();
         // The calls outside the trees that have no terminal yet.
         let mut others = BTreeMap::new();
+        // The custom durable invocations that ended or were dropped, and the calls that they made.
+        let mut abandoned = BTreeSet::new();
         let mut found = Vec::new();
         for (index, entry) in entries {
             match entry {
@@ -1265,6 +1342,13 @@ impl CallTrees {
                             "the call in flight at {index} belongs to a call of the guest"
                         )
                         .into());
+                    } else if !is_held(*index)
+                        && (is_custom_invocation_start(entry)
+                            || parent_start_index
+                                .or(*observational_owner)
+                                .is_some_and(|owner| abandoned.contains(&owner)))
+                    {
+                        abandoned.insert(*index);
                     } else {
                         others.insert(*index, function_name);
                     }

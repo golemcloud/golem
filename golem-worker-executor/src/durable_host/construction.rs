@@ -485,7 +485,7 @@ impl PrivateDurableWorkerState {
     ) -> Result<Self, WorkerExecutorError> {
         // The replay cursor carries the mark of the owner, also into entity Stores.
         let never_live = replay_state.is_never_live();
-        let dropped_call_events = tokio::sync::mpsc::unbounded_channel();
+        let dropped_call_events = concurrent::DropEventQueue::new();
         let entity_replay_wallet = match (&runtime, entity_execution_mode) {
             (
                 OwnerRuntime::Entity(_),
@@ -682,7 +682,6 @@ impl PrivateDurableWorkerState {
             invocation_deadlines_exceeded: Arc::new(AtomicUsize::new(0)),
             tail_work_deadline_exceeded: Arc::new(AtomicBool::new(false)),
             dropped_call_events,
-            dropped_call_event_backlog: VecDeque::new(),
             completion_marker_recorder,
             last_snapshot_index,
             baseline_role,

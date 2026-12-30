@@ -16,6 +16,8 @@
 //! starts that continue those invocations from them.
 
 use crate::Tracing;
+use crate::image_decline_logs;
+use crate::websocket::{Accept, PeerScript, TestPeer};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -79,6 +81,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -956,11 +959,21 @@ impl InFlightFixture {
 
     /// [`Self::assert_full_replay_gives`] on an executor with another configuration.
     async fn assert_full_replay_with(
-        mut self,
+        self,
         configure: fn(&mut GolemConfig),
         finished: &[String],
     ) -> anyhow::Result<Self> {
         self.assert_settled().await?;
+        self.assert_replay_without_images_gives(configure, finished)
+            .await
+    }
+
+    /// [`Self::assert_full_replay_with`] without the check that the agent has settled.
+    async fn assert_replay_without_images_gives(
+        mut self,
+        configure: fn(&mut GolemConfig),
+        finished: &[String],
+    ) -> anyhow::Result<Self> {
         let first_in_flight = self
             .oplog()
             .await?
@@ -6369,6 +6382,834 @@ async fn an_image_with_more_written_items_than_the_history_falls_back_to_the_ima
             [(rejected, Some(_)), (restored, None)] if *rejected == copy && *restored == before
         ),
         "the start rejects the copy at {copy} and restores the image at {before}: {recoveries:?}"
+    );
+    Ok(())
+}
+
+impl InFlightFixture {
+    /// Waits until the entries of the agent, also those that it did not commit yet, are as
+    /// `is_wanted` accepts them, and gives them.
+    async fn recorded(
+        &self,
+        what: &str,
+        is_wanted: impl Fn(&[PublicOplogEntryWithIndex]) -> bool,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        within(IMAGE_TIMEOUT, what, async {
+            loop {
+                self.executor.commit_oplog(&self.worker_id.agent_id).await?;
+                let oplog = self.oplog().await?;
+                if is_wanted(&oplog) {
+                    return Ok(oplog);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+}
+
+/// Waits for an image that was postponed after the entry at `index` of `oplog` for a reason that
+/// contains `reason`.
+async fn postponed_after(
+    images: &mut image_decline_logs::Subscription,
+    oplog: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let since = oplog[position_of(oplog, index)].entry.timestamp();
+    within(
+        IMAGE_TIMEOUT,
+        format!("an image that is postponed because {reason}"),
+        images.postponed(since, reason),
+    )
+    .await
+}
+
+/// The `Start` of each call before `end` that has no terminal in `oplog`, with its function.
+fn open_calls_before(
+    oplog: &[PublicOplogEntryWithIndex],
+    end: OplogIndex,
+) -> Vec<(OplogIndex, &str)> {
+    oplog
+        .iter()
+        .filter(|entry| entry.oplog_index < end)
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) => {
+                Some((entry.oplog_index, start.function_name.as_str()))
+            }
+            _ => None,
+        })
+        .filter(|(start, _)| {
+            let call = oplog.call(*start);
+            call.ends.is_empty() && call.cancellations.is_empty()
+        })
+        .collect()
+}
+
+/// A custom durable operation loses a race, and the guest drops it with a receive that never ended.
+/// Neither has a terminal. The image of the wait after that does not count them as calls in flight,
+/// and does not name them, and a start from it and a full replay skip them alike.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_after_a_dropped_custom_operation_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::Drain).await;
+    let run = fixture.spawn("drop_operation", data_value!(peer.url(), 1500u64));
+    let image = fixture.image_in_timer().await?;
+    let oplog = fixture.oplog().await?;
+    let named = &open_entries(&oplog[position_of(&oplog, image)])
+        .expect("an image")
+        .calls;
+    let dropped = open_calls_before(&oplog, image)
+        .into_iter()
+        .filter(|(start, _)| !named.contains(start))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dropped
+            .iter()
+            .map(|(_, function)| *function)
+            .collect::<Vec<_>>(),
+        ["golem-it::dropped", "golem:websocket/client::receive"],
+        "the operation and its receive stay without a terminal, and the image does not name them"
+    );
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!(
+            "{} dropped the operation [before#1] [after#1]",
+            heap_checksum(1)
+        )
+    );
+    assert!(
+        first_recovery(&mut events).await? >= image,
+        "the start after the crash used an image of the wait"
+    );
+    fixture.assert_requested_once(&["dropped", "before", "after"]);
+
+    dropped
+        .iter()
+        .fold(
+            OplogShape::of(&fixture.oplog().await?),
+            |shape, (start, _)| shape.left_incomplete_on_drop(*start),
+        )
+        .assert_settled();
+    let fixture = fixture
+        .assert_replay_without_images_gives(frequent_images, &[result])
+        .await?;
+    fixture.assert_requested_once(&["dropped", "before", "after"]);
+    assert_eq!(peer.accepted(), 1, "no start ran the operation again");
+    Ok(())
+}
+
+/// The dropped operation left a connect whose host work still runs, because the peer does not
+/// answer. The agent takes no image of the wait until the peer answers.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_running_call_of_a_dropped_custom_operation_postpones_the_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let silent_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", silent_peer.local_addr()?);
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn("drop_operation", data_value!(url, 3000u64));
+    let (connection, _) = within(IMAGE_TIMEOUT, "the connect", silent_peer.accept()).await??;
+    let oplog = fixture
+        .recorded("the timer after the operation", |oplog| {
+            oplog.iter().filter(|entry| is_timer(entry)).count() == 2
+        })
+        .await?;
+    let timer = oplog
+        .iter()
+        .rfind(|entry| is_timer(entry))
+        .expect("the timer after the operation");
+    // The guest waits for the timer only, and the Store has the future of the connect too.
+    postponed_after(
+        &mut images,
+        &oplog,
+        timer.oplog_index,
+        "pending host future(s), but the image has 1 call(s)",
+    )
+    .await?;
+    let oplog = fixture.oplog().await?;
+    assert_eq!(
+        images_in_flight(&oplog),
+        [],
+        "no image was taken while the connect ran"
+    );
+    let connect = oplog.starts_of("golem:websocket/client::connect")[0].oplog_index;
+    assert!(oplog.call(connect).ends.is_empty(), "the connect runs");
+
+    let _connection = tokio_tungstenite::accept_async(connection).await?;
+    let image = fixture.image_in_timer().await?;
+    let oplog = fixture.oplog().await?;
+    assert!(
+        oplog.call(connect).ends[0].oplog_index < image,
+        "the image came after the end of the connect"
+    );
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    assert_eq!(
+        run.await??.into_typed::<String>()?,
+        format!(
+            "{} dropped the operation [before#1] [after#1]",
+            heap_checksum(1)
+        )
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    fixture.assert_requested_once(&["dropped", "before", "after"]);
+    Ok(())
+}
+
+/// A crash in a custom durable operation leaves its wait without a terminal. The operation runs again
+/// and ends. The image of the wait after that does not count the orphan as a call in flight.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_wait_after_a_custom_operation_that_ran_twice_continues_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images_without_suspension,
+    )
+    .await?;
+    let gate = fixture
+        .executor
+        .invoke_and_await_typed::<PromiseId>(
+            &fixture.component,
+            &fixture.agent_id,
+            "create_gate",
+            data_value!(),
+        )
+        .await?;
+    let run = fixture.spawn("finish_operation", data_value!(gate.clone(), 1500u64));
+    let waits_for_gate = |oplog: &[PublicOplogEntryWithIndex]| {
+        open_calls_before(oplog, OplogIndex::from_u64(u64::MAX))
+            .into_iter()
+            .find(|(_, function)| function.contains("get_promise_result"))
+            .map(|(start, _)| start)
+    };
+    let oplog = fixture
+        .recorded("the wait in the operation", |oplog| {
+            waits_for_gate(oplog).is_some()
+        })
+        .await?;
+    let orphan = waits_for_gate(&oplog).expect("the awaited call");
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    fixture
+        .executor
+        .complete_promise(&fixture.worker_id.environment_id, &gate, b"open".to_vec())
+        .await?;
+
+    let image = fixture.image_in_timer().await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} [inside#2] [before#1] [after#1]", heap_checksum(1)),
+        "the body ran again after the first crash only"
+    );
+    assert!(
+        recoveries(&mut events)
+            .iter()
+            .any(|(restored, error)| *restored >= image && error.is_none()),
+        "the start after the second crash used an image of the wait"
+    );
+    OplogShape::of(&fixture.oplog().await?)
+        .crashed_during(orphan)
+        .assert_settled();
+    let requests = fixture.requests.lock().unwrap().clone();
+    let fixture = fixture
+        .assert_replay_without_images_gives(frequent_images, &[result])
+        .await?;
+    assert_eq!(
+        *fixture.requests.lock().unwrap(),
+        requests,
+        "the full replay sent no request"
+    );
+    Ok(())
+}
+
+/// The functions of the receives.
+const RECEIVE: &str = "golem:websocket/client::receive";
+const TIMED_RECEIVE: &str = "golem:websocket/client::receive-with-timeout";
+
+/// A `receive_twice` whose second receive waits when the agent crashes.
+struct CrashedReceive {
+    /// Whether the connection is opened again after the crash.
+    reconnects: bool,
+    timeout: Option<u64>,
+    /// How long the second receive waits at least before the crash.
+    waits: Duration,
+    script: PeerScript,
+    /// What the second receive gives.
+    second: &'static str,
+    /// How many connections the peer accepts.
+    connections: usize,
+}
+
+impl CrashedReceive {
+    /// Starts the invocation and waits until its second receive began. Gives the `Start` of that.
+    async fn start(
+        &self,
+        fixture: &InFlightFixture,
+        peer: &TestPeer,
+    ) -> anyhow::Result<(JoinHandle<anyhow::Result<AgentResult>>, OplogIndex)> {
+        let run = fixture.spawn(
+            "receive_twice",
+            data_value!(peer.url(), self.reconnects, self.timeout),
+        );
+        let (function, position) = match self.timeout {
+            Some(_) => (TIMED_RECEIVE, 0),
+            None => (RECEIVE, 1),
+        };
+        let oplog = fixture
+            .executor
+            .wait_for_oplog(
+                &fixture.worker_id,
+                IMAGE_TIMEOUT,
+                "the second receive",
+                |oplog| oplog.starts_of(function).len() > position,
+            )
+            .await?;
+        let second = oplog.starts_of(function)[position].oplog_index;
+        Ok((run, second))
+    }
+
+    fn assert_result(&self, result: &str, peer: &TestPeer) {
+        assert_eq!(
+            result,
+            format!("{} hello {}", heap_checksum(1), self.second)
+        );
+        assert_eq!(peer.accepted(), self.connections);
+    }
+
+    /// Crashes the agent while the second receive waits. Checks that it gives the same after a start
+    /// from an image of the wait and after a full replay, and that a full replay of the whole
+    /// history needs no peer.
+    async fn assert_continues(
+        self,
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+    ) -> anyhow::Result<()> {
+        let fixture = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            frequent_images,
+        )
+        .await?;
+        let peer = TestPeer::start(Accept::Concurrently, self.script).await;
+        let (run, second) = self.start(&fixture, &peer).await?;
+        let image = fixture.image_in_call_after(second, RECEIVE).await?;
+        tokio::time::sleep(self.waits).await;
+        let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+        fixture.executor.simulated_crash(&fixture.worker_id).await?;
+        let result = run.await??.into_typed::<String>()?;
+        self.assert_result(&result, &peer);
+        assert!(
+            first_recovery(&mut events).await? >= image,
+            "the start after the crash used an image of the wait"
+        );
+        fixture.assert_full_replay_gives(&[result]).await?;
+        assert_eq!(peer.accepted(), self.connections);
+
+        let without_image = start_fixture(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            "SerialWaiter",
+            no_image_in_time,
+        )
+        .await?;
+        let peer = TestPeer::start(Accept::Concurrently, self.script).await;
+        let (run, _) = self.start(&without_image, &peer).await?;
+        tokio::time::sleep(self.waits).await;
+        without_image
+            .executor
+            .simulated_crash(&without_image.worker_id)
+            .await?;
+        self.assert_result(&run.await??.into_typed::<String>()?, &peer);
+        assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+        Ok(())
+    }
+}
+
+/// The default policy: the waiting receive tells of the lost session, and nothing connects again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_reports_the_lost_session_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: false,
+        timeout: None,
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "session-lost",
+        connections: 1,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_with_a_timeout_reports_the_lost_session_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: false,
+        timeout: Some(60_000),
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "session-lost",
+        connections: 1,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The receive connects again and gets the first message of the new connection.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_connects_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: None,
+        waits: Duration::ZERO,
+        script: PeerScript::SendThenDrain("hello"),
+        second: "hello",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The new connection gives no message, so the receive ends with its timeout.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_connects_again_and_times_out_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: Some(5_000),
+        waits: Duration::ZERO,
+        script: PeerScript::SendByConnection {
+            first: "hello",
+            others: &[],
+            delay: Duration::ZERO,
+        },
+        second: "timeout",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// The timeout of the receive starts again with the new connection. The receive had waited for 5 of
+/// its 10 seconds at the crash, and the message comes 7 seconds after the new connection: after the
+/// first deadline, and before the new one.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_waiting_receive_has_its_whole_timeout_again_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    CrashedReceive {
+        reconnects: true,
+        timeout: Some(10_000),
+        waits: Duration::from_secs(5),
+        script: PeerScript::SendByConnection {
+            first: "hello",
+            others: &["late"],
+            delay: Duration::from_secs(7),
+        },
+        second: "late",
+        connections: 2,
+    }
+    .assert_continues(last_unique_id, deps, host_api_tests)
+    .await
+}
+
+/// Two receives wait on the same connection, and one image holds both.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn two_waiting_receives_of_a_connection_continue_from_an_image_after_a_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, PeerScript::SendThenDrain("hello")).await;
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), false, 0u32, 60_000u64),
+    );
+    let image = fixture
+        .image_in_call_after(OplogIndex::NONE, TIMED_RECEIVE)
+        .await?;
+    let oplog = fixture.oplog().await?;
+    let named = &open_entries(&oplog[position_of(&oplog, image)])
+        .expect("an image")
+        .calls;
+    assert_eq!(named.len(), 2, "the image holds both receives");
+
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_eq!(
+        result,
+        format!("{} hello session-lost session-lost", heap_checksum(1))
+    );
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(peer.accepted(), 1);
+    fixture.assert_full_replay_gives(&[result]).await?;
+    Ok(())
+}
+
+/// Checks that the two receives of a `receive_beside` that connected again got one message each. They
+/// wait for the new connection together, and nothing says which of them reads first.
+fn assert_shared_messages(result: &str) {
+    let expected =
+        ["one two", "two one"].map(|messages| format!("{} hello {messages}", heap_checksum(1)));
+    assert!(expected.iter().any(|it| it == result), "{result}");
+}
+
+/// Two receives on the same connection wait at the crash. One of them connects again, and each gets
+/// one message of the new connection, as after a crash without an image. A full replay gives each of
+/// them the message that it got.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn two_waiting_receives_share_a_new_connection_after_a_start_from_an_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let script = PeerScript::SendByConnection {
+        first: "hello",
+        others: &["one", "two"],
+        delay: Duration::ZERO,
+    };
+
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, script).await;
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), true, 0u32, 60_000u64),
+    );
+    let image = fixture
+        .image_in_call_after(OplogIndex::NONE, TIMED_RECEIVE)
+        .await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker_id).await?;
+    fixture.executor.simulated_crash(&fixture.worker_id).await?;
+    let result = run.await??.into_typed::<String>()?;
+    assert_shared_messages(&result);
+    assert!(first_recovery(&mut events).await? >= image);
+    assert_eq!(peer.accepted(), 2);
+    fixture.assert_full_replay_gives(&[result]).await?;
+    assert_eq!(peer.accepted(), 2);
+
+    let without_image = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        no_image_in_time,
+    )
+    .await?;
+    let peer = TestPeer::start(Accept::Concurrently, script).await;
+    let run = without_image.spawn(
+        "receive_beside",
+        data_value!(peer.url(), true, 0u32, 60_000u64),
+    );
+    without_image
+        .recorded("both receives", |oplog| {
+            oplog.starts_of(RECEIVE).len() == 2 && oplog.starts_of(TIMED_RECEIVE).len() == 1
+        })
+        .await?;
+    without_image
+        .executor
+        .simulated_crash(&without_image.worker_id)
+        .await?;
+    assert_shared_messages(&run.await??.into_typed::<String>()?);
+    assert_eq!(peer.accepted(), 2);
+    assert_eq!(images_in_flight(&without_image.oplog().await?), []);
+    Ok(())
+}
+
+/// The host work that postpones an image can end without an entry, so the agent tries again while the
+/// oplog has no later entry.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_postponed_image_is_tried_again_before_a_later_entry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    // The peer is silent, so the connect of the dropped operation runs until the test ends.
+    let silent_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", silent_peer.local_addr()?);
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let _run = fixture.spawn("drop_operation", data_value!(url, 5_000u64));
+    let oplog = fixture
+        .recorded("the timer after the operation", |oplog| {
+            oplog.iter().filter(|entry| is_timer(entry)).count() == 2
+        })
+        .await?;
+    let last = oplog.last().expect("the entries of the wait").oplog_index;
+    for _ in 0..3 {
+        postponed_after(&mut images, &oplog, last, "pending host future(s)").await?;
+    }
+    assert_eq!(
+        fixture.oplog().await?.last().map(|entry| entry.oplog_index),
+        Some(last),
+        "the attempts were made in the same wait"
+    );
+    Ok(())
+}
+
+/// The time that a new wait has before the agent can suspend in it, with
+/// [`frequent_images_and_long_grace`]. It is longer than all the retries of an image take from the
+/// shortest wait on.
+const LONG_GRACE: Duration = Duration::from_secs(2);
+
+fn frequent_images_and_long_grace(config: &mut GolemConfig) {
+    frequent_images(config);
+    config.suspend.suspend_after = Duration::from_secs(1);
+    config.suspend.wait_suspend_grace = LONG_GRACE;
+    config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+}
+
+/// The agent waits in an open custom operation, which no image can hold. Each retry ends the run of the
+/// Store, and the next run still suspends at the time of the first one. If a retry started the grace
+/// period again, the suspension would come at least a grace period after the last retry.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_retries_of_a_postponed_image_do_not_put_off_the_suspension(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images_and_long_grace,
+    )
+    .await?;
+    let gate = fixture
+        .executor
+        .invoke_and_await_typed::<PromiseId>(
+            &fixture.component,
+            &fixture.agent_id,
+            "create_gate",
+            data_value!(),
+        )
+        .await?;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn("finish_operation", data_value!(gate.clone(), 100u64));
+    fixture.suspended(1).await?;
+    let oplog = fixture.oplog().await?;
+    let suspended = oplog
+        .iter()
+        .position(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
+        .expect("the suspension");
+    let since = oplog[suspended - 1].entry.timestamp();
+    let suspended = oplog[suspended].entry.timestamp();
+    let attempts = images
+        .times()
+        .into_iter()
+        .filter(|at| (since..suspended).contains(at))
+        .collect::<Vec<_>>();
+    assert!(
+        attempts.len() >= 2,
+        "the image was tried again: {attempts:?}"
+    );
+    let last = attempts[attempts.len() - 1];
+    let waited = Duration::from_millis(suspended.to_millis() - last.to_millis());
+    assert!(
+        waited < LONG_GRACE,
+        "the agent suspended {waited:?} after the last of the attempts {attempts:?}"
+    );
+
+    fixture
+        .executor
+        .complete_promise(&fixture.worker_id.environment_id, &gate, b"open".to_vec())
+        .await?;
+    run.await??;
+    assert_eq!(
+        fixture.finished().await?.len(),
+        1,
+        "the invocation ran once"
+    );
+    Ok(())
+}
+
+/// The length of a message for which the buffers of a connection have no room while the peer does
+/// not read.
+const LARGE_MESSAGE: u32 = 15_000_000;
+
+/// While a send runs, the agent takes no image of the receive that waits on the same connection.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_send_postpones_the_image_of_a_receive_on_its_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "SerialWaiter",
+        frequent_images,
+    )
+    .await?;
+    let peer = TestPeer::start(
+        Accept::Concurrently,
+        PeerScript::SendThenRest {
+            text: "hello",
+            rest: Duration::from_secs(8),
+        },
+    )
+    .await;
+    let mut images = image_decline_logs::subscribe(&fixture.worker_id.agent_id);
+    let run = fixture.spawn(
+        "receive_beside",
+        data_value!(peer.url(), false, LARGE_MESSAGE, 15_000u64),
+    );
+    let calls_run = |oplog: &[PublicOplogEntryWithIndex]| {
+        let sends = oplog.starts_of("golem:websocket/client::send");
+        sends.len() == 1 && oplog.starts_of(TIMED_RECEIVE).len() == 1
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &fixture.worker_id,
+            IMAGE_TIMEOUT,
+            "the send and the receive",
+            calls_run,
+        )
+        .await?;
+    let send = oplog.starts_of("golem:websocket/client::send")[0].oplog_index;
+    let receive = oplog.starts_of(TIMED_RECEIVE)[0].oplog_index;
+    // The image has the send and the receive, and the Store has the future of the task that sends too.
+    postponed_after(
+        &mut images,
+        &oplog,
+        send.max(receive),
+        "pending host future(s), but the image has 2 call(s)",
+    )
+    .await?;
+    let oplog = fixture.oplog().await?;
+    assert!(oplog.call(send).ends.is_empty(), "the send runs");
+    assert!(
+        images_in_flight(&oplog).iter().all(|image| *image < send),
+        "no image was taken while the send ran"
+    );
+
+    let image = fixture.image_in_call_after(send, TIMED_RECEIVE).await?;
+    let oplog = fixture.oplog().await?;
+    assert!(
+        oplog.call(send).ends[0].oplog_index < image,
+        "the image came after the end of the send"
+    );
+    assert_eq!(
+        run.await??.into_typed::<String>()?,
+        format!("{} hello sent timeout", heap_checksum(1))
     );
     Ok(())
 }
