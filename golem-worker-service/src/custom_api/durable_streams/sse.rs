@@ -152,7 +152,7 @@ impl SseTarget for CallAgentBehaviour {
         (_, start): &mut Self::Start,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         handler
-            .decide_start(request, route, self, agent_id, start)
+            .decide_start(request, route, self, agent_id, false, start)
             .await
     }
 
