@@ -40,6 +40,7 @@ use crate::error::service::{ServiceError, ServiceErrorKind};
 use crate::error::{
     ContextInitHintError, HintError, InputRequired, LoginRequired, NonSuccessfulExit,
     OutsideEnvironment, PipedExitCode, ProfileMissing, PromptAnswer,
+    ToolInvocationObservationError,
 };
 use crate::log::{
     LogColorize, LogOutput, OUTPUT_CAPTURE_LIMIT, Output, OutputCapture, TracingSuppression,
@@ -1267,6 +1268,11 @@ fn failure_envelope(
     stderr: &[u8],
 ) -> CallToolResult {
     let mut tool_error = classify(error, tool);
+    if let Some(observation) = find_cause::<ToolInvocationObservationError>(error) {
+        tool_error
+            .details
+            .insert("accepted_invocation".to_string(), json!(observation));
+    }
     let status_only = error.is::<NonSuccessfulExit>() || error.is::<PipedExitCode>();
     let output = json_documents(stdout)
         .ok()
@@ -1593,6 +1599,59 @@ mod tests {
                 "{report}"
             );
         }
+    }
+
+    #[test]
+    fn observation_failure_keeps_the_receipt_and_underlying_service_error() {
+        use crate::error::ToolInvocationObservationError;
+
+        let environment_id = golem_common::model::environment::EnvironmentId::new();
+        let final_key = uuid::Uuid::new_v4();
+        let receipt: golem_client::model::NativeToolInvocationResponse =
+            serde_json::from_value(json!({
+                "invocationId": format!("tool:fixture.{final_key}"),
+                "idempotencyKey": final_key,
+            }))
+            .unwrap();
+        let error = anyhow::Error::new(ToolInvocationObservationError {
+            response: receipt.clone(),
+            environment_id,
+            request_idempotency_key: "original-request-not-a-uuid".into(),
+            source: anyhow::Error::new(ServiceError {
+                service_name: "Worker",
+                kind: ServiceErrorKind::ErrorResponse(ServiceErrorResponse {
+                    status_code: 403,
+                    errors: vec!["observation denied".into()],
+                    code: Some("AUTH_FORBIDDEN".into()),
+                    additional_fields: Default::default(),
+                }),
+            }),
+        })
+        .context("Failed to invoke the tool");
+        let report = envelope(&failure_envelope(
+            &error,
+            Some(&tool("tool_invoke")),
+            false,
+            b"",
+            b"",
+        ));
+        assert_eq!(report["error"], "auth-forbidden");
+        assert_eq!(report["payload"]["status"], 403);
+        assert_eq!(report["payload"]["service"], "Worker");
+        assert!(
+            report["payload"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("observation denied")
+        );
+        assert_eq!(
+            report["payload"]["accepted_invocation"],
+            json!({
+                "response": receipt,
+                "environmentId": environment_id,
+                "requestIdempotencyKey": "original-request-not-a-uuid",
+            })
+        );
     }
 
     #[test]

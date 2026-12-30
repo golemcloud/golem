@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::client::GolemClients;
 use crate::command::tool::{
     ToolGrantCreateArgs, ToolGrantSubcommand, ToolInvokeArgs, ToolMiddlewareGrantCreateArgs,
     ToolMiddlewareGrantSubcommand, ToolMiddlewareReleaseSubcommand, ToolMiddlewareSubcommand,
@@ -22,8 +23,8 @@ use crate::command_handler::agent::insecure_connector;
 use crate::command_handler::agent::invocation_session::CliSessionRequestProvider;
 use crate::command_handler::log::render_command_output_document_masked;
 use crate::context::Context;
-use crate::error::PipedExitCode;
 use crate::error::service::MapServiceError;
+use crate::error::{PipedExitCode, ToolInvocationObservationError};
 use crate::log::{
     LogColorize, Output, RawOutputReservation, end_for_closed_output, eprint_line, is_closed_pipe,
     log_action, mark_raw_output_started, print_line, print_text, set_log_output,
@@ -558,17 +559,17 @@ impl ToolCommandHandler {
                 .try_into()
                 .map_err(anyhow::Error::msg)?,
         );
-        let response = self
-            .invoke_tool_scalar(
-                &owner,
-                tool_name.as_str(),
-                command_path,
-                input,
-                &key,
-                mode,
-                args.schedule_at,
-            )
-            .await?;
+        let response = Self::invoke_tool_scalar(
+            self.ctx.golem_clients().await?,
+            &owner,
+            tool_name.as_str(),
+            command_path,
+            input,
+            &key,
+            mode,
+            args.schedule_at,
+        )
+        .await?;
         let exit_code = match &response.result {
             Some(NativeToolResult::Failure(failure)) => {
                 if matches!(
@@ -673,8 +674,8 @@ impl ToolCommandHandler {
 
     /// Submits one scalar tool invocation under the given idempotency key.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn invoke_tool_scalar(
-        &self,
+    async fn invoke_tool_scalar(
+        clients: &GolemClients,
         owner: &ToolOwner,
         tool_name: &str,
         command_path: Vec<String>,
@@ -684,7 +685,6 @@ impl ToolCommandHandler {
         schedule_at: Option<Timestamp>,
     ) -> anyhow::Result<NativeToolInvocationResponse> {
         let awaited = matches!(mode, NativeToolInvocationMode::Await);
-        let clients = self.ctx.golem_clients().await?;
         let mut response = clients
             .agent
             .invoke_tool(
@@ -702,31 +702,44 @@ impl ToolCommandHandler {
             )
             .await
             .map_service_error()?;
-        while awaited && response.result.is_none() {
-            let invocation = clients
-                .invocation
-                .get_invocation(
-                    &owner.environment.environment_id.0,
-                    &response.invocation_id,
-                    None,
-                )
-                .await
-                .map_service_error()?;
-            match polled_tool_result(&invocation.summary.state, invocation.result)? {
-                Some(result) => {
-                    response.status = Some(
-                        if invocation.summary.state
-                            == golem_client::model::InvocationState::Cancelled
-                        {
-                            golem_client::model::InvocationStatus::Cancelled
-                        } else {
-                            golem_client::model::InvocationStatus::Complete
-                        },
-                    );
-                    response.result = Some(result);
+        let observed: anyhow::Result<()> = async {
+            while awaited && response.result.is_none() {
+                let invocation = clients
+                    .invocation
+                    .get_invocation(
+                        &owner.environment.environment_id.0,
+                        &response.invocation_id,
+                        None,
+                    )
+                    .await
+                    .map_service_error()?;
+                match polled_tool_result(&invocation.summary.state, invocation.result)? {
+                    Some(result) => {
+                        response.status = Some(
+                            if invocation.summary.state
+                                == golem_client::model::InvocationState::Cancelled
+                            {
+                                golem_client::model::InvocationStatus::Cancelled
+                            } else {
+                                golem_client::model::InvocationStatus::Complete
+                            },
+                        );
+                        response.result = Some(result);
+                    }
+                    None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                 }
-                None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             }
+            Ok(())
+        }
+        .await;
+        if let Err(source) = observed {
+            return Err(ToolInvocationObservationError {
+                response,
+                environment_id: owner.environment.environment_id,
+                request_idempotency_key: key.value.clone(),
+                source,
+            }
+            .into());
         }
         Ok(response)
     }
@@ -1340,6 +1353,242 @@ mod tests {
         };
         assert_eq!(public_tool_exit_code(&result, false).unwrap(), 0);
         assert!(public_tool_exit_code(&result, true).is_err());
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn scalar_tool_observation_keeps_acceptance_without_resubmitting() {
+        use super::{ToolCommandHandler, ToolOwner};
+        use crate::client::GolemClients;
+        use crate::config::{
+            AuthenticationConfig, AuthenticationConfigWithSource, AuthenticationSource,
+            ClientConfig, ProfileName,
+        };
+        use crate::error::{ToolInvocationObservationError, service::ServiceError};
+        use crate::model::app_raw::{BuiltinServer, Server};
+        use crate::model::environment::{
+            ResolvedEnvironmentIdentity, ResolvedEnvironmentIdentitySource,
+        };
+        use golem_client::model::{NativeToolInvocationMode, NativeToolInvocationResponse};
+        use golem_common::model::IdempotencyKey;
+        use golem_common::model::account::{AccountEmail, AccountId};
+        use golem_common::model::application::{ApplicationId, ApplicationName};
+        use golem_common::model::environment::{
+            Environment, EnvironmentId, EnvironmentName, EnvironmentRevision,
+        };
+        use poem::listener::{Acceptor, Listener};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let environment = Environment {
+            id: EnvironmentId::new(),
+            revision: EnvironmentRevision::INITIAL,
+            application_id: ApplicationId::new(),
+            application_name: ApplicationName("observation".into()),
+            name: EnvironmentName("local".into()),
+            diff_model_version: golem_common::base_model::diff::DIFF_MODEL_VERSION,
+            compatibility_check: true,
+            tool_compatibility_mode: Default::default(),
+            version_check: true,
+            security_overrides: false,
+            owner_account_id: AccountId::new(),
+            owner_account_email: AccountEmail::new("test@example.com"),
+            current_deployment: None,
+        };
+        let owner = ToolOwner {
+            application_name: environment.application_name.clone(),
+            environment_name: environment.name.clone(),
+            agent_id: None,
+            environment: ResolvedEnvironmentIdentity {
+                source: ResolvedEnvironmentIdentitySource::DefaultFromManifest,
+                account_id: environment.owner_account_id,
+                application_id: environment.application_id,
+                application_name: environment.application_name.clone(),
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                server_environment: environment,
+            },
+        };
+        let final_key = uuid::Uuid::new_v4();
+        let invocation_id = format!("tool:fixture.{final_key}");
+        let receipt: NativeToolInvocationResponse = serde_json::from_value(json!({
+            "invocationId": invocation_id, "idempotencyKey": final_key,
+        }))
+        .unwrap();
+        let request_key = IdempotencyKey {
+            value: "original-request-not-a-uuid".into(),
+        };
+        for scenario in [
+            "recover",
+            "exhaust",
+            "denied",
+            "invalid-result",
+            "rejected-start",
+        ] {
+            let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+                .into_acceptor()
+                .await
+                .unwrap();
+            let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let gets = Arc::new(AtomicUsize::new(0));
+            let endpoint = poem::endpoint::make({
+                let posts = posts.clone();
+                let gets = gets.clone();
+                let invocation_id = invocation_id.clone();
+                let receipt = receipt.clone();
+                let environment_id = owner.environment.environment_id.0;
+                move |request| {
+                    let path = request.uri().path();
+                    let (status, body) = match (request.method().as_str(), path) {
+                        (_, "/version") => (
+                            200,
+                            json!({"version":"1.2.3", "serverId":"https://id.example/golem"}),
+                        ),
+                        (_, "/v1/me/token") => (
+                            200,
+                            json!({
+                                "id": uuid::Uuid::nil(), "accountId": uuid::Uuid::nil(),
+                                "createdAt":"2026-01-01T00:00:00Z", "expiresAt":"2027-01-01T00:00:00Z",
+                            }),
+                        ),
+                        ("POST", _) => {
+                            assert_eq!(
+                                path,
+                                format!(
+                                    "/v1/runtime/envs/{environment_id}/tools/fixture/invocations"
+                                )
+                            );
+                            assert_eq!(
+                                request.headers()["idempotency-key"],
+                                "original-request-not-a-uuid"
+                            );
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            if scenario == "rejected-start" {
+                                (
+                                    403,
+                                    json!({"code":"AUTH_FORBIDDEN", "error":"start denied"}),
+                                )
+                            } else {
+                                (202, json!(receipt))
+                            }
+                        }
+                        ("GET", _) => {
+                            assert_eq!(
+                                path,
+                                format!(
+                                    "/v1/runtime/envs/{environment_id}/invocations/{invocation_id}"
+                                )
+                            );
+                            let read = gets.fetch_add(1, Ordering::SeqCst);
+                            if scenario == "exhaust" || (scenario == "recover" && read == 0) {
+                                (
+                                    503,
+                                    json!({"code":"UNAVAILABLE", "error":"observation unavailable"}),
+                                )
+                            } else if scenario == "denied" {
+                                (
+                                    403,
+                                    json!({"code":"AUTH_FORBIDDEN", "error":"observation denied"}),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    json!({
+                                        "summary": {
+                                            "invocationId":invocation_id, "agentId":uuid::Uuid::nil(),
+                                            "environmentId":environment_id, "state":"completed",
+                                            "changedAt":"2026-01-01T00:00:00Z", "cancelRequested":false,
+                                        },
+                                        "result": if scenario == "invalid-result" { serde_json::Value::Null }
+                                            else { json!({"type":"Tool", "result":{"type":"Success"}}) },
+                                    }),
+                                )
+                            }
+                        }
+                        _ => panic!("unexpected request: {request:?}"),
+                    };
+                    async move {
+                        poem::Response::builder()
+                            .status(poem::http::StatusCode::from_u16(status).unwrap())
+                            .content_type("application/json")
+                            .body(body.to_string())
+                    }
+                }
+            });
+            let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+            let url = url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+            let clients = GolemClients::new(
+                &ClientConfig::from_server(&Server::Builtin(BuiltinServer::Local), &url),
+                Some("test-token".into()),
+                &AuthenticationConfigWithSource {
+                    authentication: AuthenticationConfig::static_builtin_local(),
+                    source: AuthenticationSource::Profile(ProfileName::local()),
+                },
+                std::path::Path::new("."),
+            )
+            .await
+            .unwrap();
+            let result = ToolCommandHandler::invoke_tool_scalar(
+                &clients,
+                &owner,
+                "fixture",
+                vec![],
+                None,
+                &request_key,
+                NativeToolInvocationMode::Await,
+                None,
+            )
+            .await;
+            server.abort();
+            assert_eq!(posts.load(Ordering::SeqCst), 1, "{scenario}");
+            match scenario {
+                "recover" => {
+                    let completed = result.unwrap();
+                    assert_eq!(completed.invocation_id, invocation_id);
+                    assert!(matches!(
+                        completed.result,
+                        Some(golem_client::model::NativeToolResult::Success(_))
+                    ));
+                    assert_eq!(gets.load(Ordering::SeqCst), 2);
+                }
+                "rejected-start" => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error
+                            .downcast_ref::<ToolInvocationObservationError>()
+                            .is_none()
+                    );
+                    assert_eq!(gets.load(Ordering::SeqCst), 0);
+                }
+                _ => {
+                    let error = result.unwrap_err();
+                    let observation = error
+                        .downcast_ref::<ToolInvocationObservationError>()
+                        .unwrap();
+                    assert_eq!(observation.response, receipt);
+                    assert_eq!(observation.environment_id, owner.environment.environment_id);
+                    assert_eq!(observation.request_idempotency_key, request_key.value);
+                    if scenario == "invalid-result" {
+                        assert!(observation.source.to_string().contains("without a result"));
+                    } else {
+                        assert!(
+                            error
+                                .chain()
+                                .any(|cause| cause.downcast_ref::<ServiceError>().is_some())
+                        );
+                        assert!(observation.source.to_string().contains("observation"));
+                    }
+                    assert_eq!(
+                        gets.load(Ordering::SeqCst),
+                        if scenario == "exhaust" { 4 } else { 1 }
+                    );
+                }
+            }
+        }
     }
 
     #[test]

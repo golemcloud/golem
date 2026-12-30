@@ -31,6 +31,18 @@ impl Display for PipedExitCode {
 
 impl Error for PipedExitCode {}
 
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("Failed to observe accepted tool invocation {}: {source}", .response.invocation_id)]
+pub struct ToolInvocationObservationError {
+    pub response: golem_client::model::NativeToolInvocationResponse,
+    pub environment_id: golem_common::model::environment::EnvironmentId,
+    pub request_idempotency_key: String,
+    #[serde(skip)]
+    #[source]
+    pub source: anyhow::Error,
+}
+
 #[derive(Clone, Copy, Debug, Display, EnumIter)]
 pub enum ShowClapHelpTarget {
     AppNew,
