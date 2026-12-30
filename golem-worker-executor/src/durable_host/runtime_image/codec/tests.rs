@@ -119,7 +119,6 @@ fn changed_host_state() -> HostState {
             ),
             ("removed-by-guest".to_string(), None),
         ]),
-        forward_trace_context_headers: false,
     }
 }
 
@@ -509,10 +508,6 @@ fn a_link_carries_the_whole_host_state_and_keeps_removed_policies() {
         Some(&None),
         "a removal stays in the image, because it hides a policy of the same name in the \
          agent config or the environment"
-    );
-    assert!(
-        !decoded.host_state.forward_trace_context_headers,
-        "the image keeps the guest's choice not to forward trace context headers"
     );
     assert_eq!(decoded.host_state, changed_host_state());
 }

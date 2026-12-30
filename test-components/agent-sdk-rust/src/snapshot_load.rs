@@ -1,6 +1,5 @@
 use crate::readonly::agent::ReadonlyAgentClient;
 use golem_rust::agentic::{Config, SnapshotRestoreContext};
-use golem_rust::bindings::golem::api::context::allow_forwarding_trace_context_headers;
 use golem_rust::retry::{
     NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate, get_retry_policies,
     set_retry_policy,
@@ -25,15 +24,11 @@ pub trait SnapshotLoadProbe {
 
     fn status(&self) -> String;
 
-    /// Sets the retry policy `name` and stops forwarding trace context headers: agent-wide host
-    /// state that only these calls set.
+    /// Sets the retry policy `name`: agent-wide host state that only this call sets.
     fn set_host_state(&mut self, name: String);
 
     /// The names of the agent's retry policies, sorted.
     fn retry_policy_names(&self) -> Vec<String>;
-
-    /// Sends a POST request to `url`.
-    async fn post(&self, url: String);
 }
 
 struct SnapshotLoadProbeImpl {
@@ -117,7 +112,6 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
                 nodes: vec![PolicyNode::Periodic(1_000_000_000u64)],
             },
         });
-        allow_forwarding_trace_context_headers(false);
     }
 
     fn retry_policy_names(&self) -> Vec<String> {
@@ -127,18 +121,6 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
             .collect();
         names.sort();
         names
-    }
-
-    async fn post(&self, url: String) {
-        let request = golem_rust::http::Request::post(url)
-            .body(Vec::new())
-            .expect("the request is valid");
-        let response = golem_rust::http::send(request)
-            .await
-            .expect("the request succeeds");
-        golem_rust::http::response_bytes(response)
-            .await
-            .expect("the response body is read");
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {

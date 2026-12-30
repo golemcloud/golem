@@ -4038,9 +4038,10 @@ compared with a restore or a replay) with its size and the live set that its las
 measured, which decide whether a later allocation collects or grows the heap, the handle tables, host-resource records
 and the agent-wide host state that only guest host calls set and that neither the status nor the
 oplog after the image rebuilds: the retry policy overlay of `set-retry-policy` and
-`remove-retry-policy` (`runtime_retry_policy_mutations`, removals kept) and the setting of
-`allow-forwarding-trace-context-headers` (`codec::HostState`; `recovery::host_state` reads it, a
-successful restore writes it back). Other agent-wide state needs no field: secret stand-ins,
+`remove-retry-policy` (`runtime_retry_policy_mutations`, removals kept; `codec::HostState`;
+`recovery::host_state` reads it, a successful restore writes it back). The setting of
+`allow-forwarding-trace-context-headers` belongs to one invocation, and an image is taken between
+invocations, so it needs no field. Other agent-wide state needs no field: secret stand-ins,
 resolved names, wallet cards and revoked cards come from the status or the `Snapshot` entry, and
 the scope identities are host-internal. A new host call that sets agent-wide state without such a
 source must add a field. A

@@ -16,8 +16,6 @@
 //! and the restore at a start in place of the guest's `load-snapshot`.
 
 use crate::Tracing;
-use axum::Router;
-use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
@@ -29,7 +27,6 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, within};
-use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
@@ -37,10 +34,8 @@ use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
-use http::HeaderMap;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -288,12 +283,11 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
 }
 
 /// The host state that only the guest's host calls set survives a restore from an image, which
-/// skips those calls: the retry policy that the guest set and its choice not to forward trace
-/// context headers.
+/// skips those calls: the retry policy that the guest set.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_setting(
+async fn a_restart_from_an_image_keeps_the_retry_policies(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -304,29 +298,6 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
     let worker_id = fixture
         .executor
         .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
-    let traceparents = Arc::new(Mutex::new(Vec::new()));
-    let recorded = traceparents.clone();
-    let server = LocalHttpServer::serve(Router::new().route(
-        "/",
-        post(move |headers: HeaderMap| async move {
-            recorded
-                .lock()
-                .unwrap()
-                .push(headers.contains_key("traceparent"));
-        }),
-    ))
-    .await?;
-    let post_to_server = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
-        executor
-            .invoke_and_await_agent(
-                &fixture.component,
-                &agent_id,
-                "post",
-                data_value!(server.url("/")),
-            )
-            .await?;
-        Ok(())
-    };
     let policy_names = async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<String>> {
         executor
             .invoke_and_await_typed::<Vec<String>>(
@@ -341,8 +312,7 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
     // A full image after the second invocation, which holds the host state of a fresh agent,
     // and a link on it after the fourth, which holds the state that the third invocation set.
     // A restore that took the state of the full image fails both checks below.
-    post_to_server(&fixture.executor).await?;
-    increment(&fixture, &agent_id, 1, 1).await?;
+    increment(&fixture, &agent_id, 1, 2).await?;
     fixture
         .executor
         .invoke_and_await_agent(
@@ -380,13 +350,6 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
     assert_eq!(
         names_after, names_before,
         "the restored agent has the retry policy that the guest set before the image"
-    );
-    post_to_server(&executor).await?;
-    assert_eq!(
-        *traceparents.lock().unwrap(),
-        vec![true, false],
-        "the request before set-host-state carries a traceparent header; the request after the \
-         restore carries none, because the guest turned the forwarding off before the image"
     );
     assert_settled(&executor, &worker_id).await
 }

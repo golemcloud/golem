@@ -339,7 +339,6 @@ async fn restore_with<Ctx: WorkerCtx>(
 pub(crate) fn host_state<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> HostState {
     HostState {
         retry_policy_mutations: ctx.state.runtime_retry_policy_mutations.clone(),
-        forward_trace_context_headers: ctx.state.forward_trace_context_headers,
     }
 }
 
@@ -356,7 +355,6 @@ pub(crate) fn host_state_bytes<Ctx: WorkerCtx>(
 /// core initializer set before the image.
 fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: HostState) {
     ctx.state.runtime_retry_policy_mutations = state.retry_policy_mutations;
-    ctx.state.forward_trace_context_headers = state.forward_trace_context_headers;
 }
 
 /// The copies of a payload that exist at once while it is downloaded: the downloaded bytes and
@@ -388,14 +386,16 @@ async fn read_chain<Ctx: WorkerCtx>(
                 "the image chain of the record at {index} holds more than {MAX_CHAIN_LEN} images"
             ))));
         }
-        let entry = oplog.read(at).await.map_err(|error| {
-            let reason = format!("the entry at {at} cannot be read: {error}");
-            if error.is_transient() {
-                RestoreFailure::Unavailable(reason)
-            } else {
-                RestoreFailure::Miss(ImageMiss::Shape(reason))
-            }
-        })?;
+        let entry = super::read_recorded_entry(&*oplog, at)
+            .await
+            .map_err(|error| {
+                let reason = format!("the entry at {at} cannot be read: {error}");
+                if error.is_transient() {
+                    RestoreFailure::Unavailable(reason)
+                } else {
+                    RestoreFailure::Miss(ImageMiss::Shape(reason))
+                }
+            })?;
         let OplogEntry::Snapshot {
             state:
                 SnapshotState::RuntimeImage {

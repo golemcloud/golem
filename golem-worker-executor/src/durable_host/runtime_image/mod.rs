@@ -22,3 +22,18 @@ pub mod pagemap;
 pub(crate) mod recipes;
 pub(crate) mod recovery;
 pub mod state;
+
+use crate::services::oplog::{Oplog, UnreadableOplog};
+use golem_common::model::oplog::{OplogEntry, OplogIndex};
+
+/// The authority of a restore to read history: the entries of an image chain, and the entries
+/// that a host resource record names by index.
+pub struct ImageRead(());
+
+/// Reads the entry at `index` for a restore.
+pub(crate) async fn read_recorded_entry(
+    oplog: &dyn Oplog,
+    index: OplogIndex,
+) -> Result<OplogEntry, UnreadableOplog> {
+    oplog.read(&ImageRead(()).into(), index).await
+}

@@ -461,24 +461,13 @@ pub enum ImageBase {
 }
 
 /// The agent-wide host state that only the guest's host calls set. A full replay sets it again
-/// when it replays those calls, and a restore skips them, so the image carries it.
-#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+/// when it replays those calls, and a restore skips them, so the image carries it. The default is
+/// the host state of a fresh agent.
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
 pub struct HostState {
     /// The retry policies that `set-retry-policy` set (`Some`) and `remove-retry-policy`
     /// removed (`None`), by name.
     pub retry_policy_mutations: BTreeMap<String, Option<NamedRetryPolicy>>,
-    /// The setting of `allow-forwarding-trace-context-headers`.
-    pub forward_trace_context_headers: bool,
-}
-
-impl Default for HostState {
-    /// The host state of a fresh agent.
-    fn default() -> Self {
-        HostState {
-            retry_policy_mutations: BTreeMap::new(),
-            forward_trace_context_headers: true,
-        }
-    }
 }
 
 /// A runtime image as stored in the oplog payload of a `Snapshot` entry.
