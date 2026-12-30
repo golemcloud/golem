@@ -95,7 +95,8 @@ impl Connection {
     /// The complete lines received on this connection.
     pub(crate) fn lines(&self) -> Vec<String> {
         let text = String::from_utf8_lossy(&self.received);
-        let complete = text.rsplit_once('\n').map_or("", |(lines, _)| lines);
+        // Every line before the last newline is complete, also an empty one.
+        let complete = text.rfind('\n').map_or("", |end| &text[..=end]);
         complete
             .split_terminator('\n')
             .map(str::to_string)

@@ -1,7 +1,7 @@
 //! A `std::net` client of a line-protocol peer. It sends each request as one line and reads one
 //! reply line for it. When the connection fails, the client keeps the error, connects again and
 //! sends the request again, as a driver does after any network error. The executor tests crash
-//! the agent between a request and its reply, and the benchmark TCP workload reuses the agent.
+//! the agent between a request and its reply.
 
 use golem_rust::{FromSchema, IntoSchema, agent_definition, agent_implementation};
 use std::io::{BufRead, BufReader, Write};
@@ -60,13 +60,15 @@ impl Connection {
             .get_mut()
             .write_all(format!("{request}\n").as_bytes())?;
         let mut reply = String::new();
-        if self.stream.read_line(&mut reply)? == 0 {
-            return Err(std::io::Error::new(
+        self.stream.read_line(&mut reply)?;
+        // `read_line` also returns the bytes before an end of stream without a newline, which
+        // are not a complete reply.
+        reply.strip_suffix('\n').map(str::to_string).ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the peer closed the connection before the reply",
-            ));
-        }
-        Ok(reply.trim_end_matches('\n').to_string())
+            )
+        })
     }
 }
 

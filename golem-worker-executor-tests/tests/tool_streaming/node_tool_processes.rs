@@ -5,13 +5,14 @@
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
 use super::support::{
-    CALLER_AGENT_TYPE, ToolCallerFixture, assert_no_error_entries, describe_public_entry,
-    merge_deployment, set_filesystem_access,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, assert_no_error_entries,
+    describe_public_entry, merge_deployment, set_filesystem_access,
 };
 use super::*;
 use crate::socket_replay::driver_reconnect::{
-    HOST, LineSession, NODE_NET_RECEIVE_LOSS, REQUESTS, assert_the_driver_reconnected_once,
-    grant_only_localhost, line_peer, wait_for_the_held_request,
+    HOST, LineSession, NODE_NET_RECEIVE, NODE_NET_RECEIVE_LOSS, REQUESTS, assert_settled_history,
+    assert_the_driver_reconnected_once, grant_only_localhost, line_peer,
+    wait_for_the_pending_reply,
 };
 use golem_common::model::Timestamp;
 use golem_common::model::component::ComponentDto;
@@ -478,25 +479,46 @@ async fn builtin_node_net_tool_reconnects_after_a_crash_between_request_and_repl
     let session_script = script(&REQUESTS);
     let invocation = owner.run_node(&session_script);
     let crash = async {
-        wait_for_the_held_request(&peer).await?;
+        let receive = wait_for_the_pending_reply(
+            &peer,
+            &owner.fixture.executor,
+            &owner.worker_id,
+            NODE_NET_RECEIVE,
+        )
+        .await?;
         owner
             .fixture
             .executor
             .simulated_crash(&owner.worker_id)
-            .await
+            .await?;
+        Ok::<_, anyhow::Error>(receive)
     };
-    let (result, ()) = tokio::try_join!(invocation, crash)?;
+    let (result, receive) = tokio::try_join!(invocation, crash)?;
 
     assert_eq!(result.exit_code, 0, "{result:?}");
     assert!(result.stderr.is_empty(), "{result:?}");
     let session: LineSession = serde_json::from_slice(&result.stdout)?;
     assert_the_driver_reconnected_once(&session, NODE_NET_RECEIVE_LOSS, &peer).await?;
-    let oplog = owner
-        .fixture
-        .executor
-        .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = assert_settled_history(&owner.fixture.executor, &owner.worker_id).await?;
     assert_no_error_entries(&oplog, "the recovery of the tool body");
+    let bodies = oplog.starts_of(ENTITY_INVOKE_FN);
+    let (before_crash, after_crash): (Vec<&PublicOplogEntryWithIndex>, Vec<_>) = bodies
+        .into_iter()
+        .partition(|start| start.oplog_index < receive);
+    assert!(
+        after_crash.is_empty(),
+        "the recovery continues the tool body that the crash interrupted: {}",
+        oplog.describe()
+    );
+    let interrupted = before_crash
+        .last()
+        .expect("the session's tool body")
+        .oplog_index;
+    assert_eq!(
+        oplog.call(interrupted).terminal_count(),
+        1,
+        "the interrupted tool body has one terminal"
+    );
     Ok(())
 }
 

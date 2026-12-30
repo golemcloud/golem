@@ -1,7 +1,7 @@
 // A `node:net` client of a line-protocol peer. It sends each request as one line and reads one
 // reply line for it. When the connection fails, the client keeps the error, connects again and
 // sends the request again, as a driver does after any network error. The executor tests crash
-// the agent between a request and its reply, and the benchmark TCP workload reuses the agent.
+// the agent between a request and its reply.
 import dns from 'node:dns';
 import net from 'node:net';
 import { z } from 'zod';

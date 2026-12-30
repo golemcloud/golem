@@ -33,6 +33,7 @@ use golem_common::model::card::{
     ResourcePattern,
 };
 use golem_common::model::component::AgentTypeInitialPermissions;
+use golem_test_framework::oplog::OplogShape;
 use serde::Deserialize;
 use test_r::{test, timeout};
 
@@ -42,6 +43,14 @@ pub(crate) const REQUESTS: [&str; 3] = ["request-1", "request-2", "request-3"];
 pub(crate) const HELD: &str = REQUESTS[1];
 /// The host that the clients connect to and that their network grant names.
 pub(crate) const HOST: &str = "localhost";
+
+/// The P2 host call in which a `std::net` read of a reply waits. wasi-libc reads with the
+/// non-blocking `read` and, when it returns no bytes, waits for the stream in `poll`. The peer
+/// read the held request after the client connected, so a pending `poll` then waits for the
+/// reply.
+const STD_NET_RECEIVE: &str = "io::poll::poll";
+/// The P3 host call in which a `node:net` receive waits.
+pub(crate) const NODE_NET_RECEIVE: &str = "sockets::types::tcp-socket::receive-chunk";
 
 /// The error that `node:net` reports for a receive on a connection that replay lost.
 pub(crate) const NODE_NET_RECEIVE_LOSS: &str = "EPIPE: receive failed: ErrorCode::ConnectionBroken";
@@ -82,10 +91,50 @@ pub(crate) fn grant_only_localhost(permissions: &mut AgentTypeInitialPermissions
     ));
 }
 
-/// Waits until the client sent [`HELD`] on its first connection, so it waits for the reply.
-pub(crate) async fn wait_for_the_held_request(peer: &TcpPeer) -> anyhow::Result<()> {
+/// Waits until the client waits for the reply to [`HELD`]: the peer read the held request on
+/// the first connection, and the latest `receive` call in the oplog of `worker_id` has no
+/// terminal. The peer alone does not prove it, because the request is on the wire before the
+/// client starts to read. Returns the index of the `Start` of the pending receive.
+pub(crate) async fn wait_for_the_pending_reply(
+    peer: &TcpPeer,
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    receive: &str,
+) -> anyhow::Result<OplogIndex> {
     peer.wait_until("the held request arrives", |connections| {
         connections.len() == 1 && connections[0].lines() == REQUESTS[..2]
+    })
+    .await?;
+    poll_until(
+        WAIT,
+        POLL_INTERVAL,
+        "the receive of the held reply",
+        || async {
+            executor.commit_oplog(&worker_id.agent_id).await?;
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            Ok(match oplog.starts_of(receive).last() {
+                Some(start) if oplog.call(start.oplog_index).terminal_count() == 0 => {
+                    Ok(start.oplog_index)
+                }
+                _ => Err(oplog.describe()),
+            })
+        },
+    )
+    .await
+}
+
+/// Waits until the oplog of `worker_id` is a settled history, and returns it. Replay completes
+/// the receive that the crash interrupted with the lost connection, so no exception applies.
+pub(crate) async fn assert_settled_history(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    poll_until(WAIT, POLL_INTERVAL, "a settled history", || async {
+        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+        Ok(match OplogShape::of(&oplog).ensure_settled() {
+            Ok(()) => Ok(oplog),
+            Err(error) => Err(error.to_string()),
+        })
     })
     .await
 }
@@ -200,9 +249,13 @@ impl LineClientAgent {
         Ok(agent)
     }
 
-    /// Runs the session against `peer` and crashes the agent while it waits for the held
-    /// reply. Returns the session that the client reports after the recovery.
-    async fn exchange_with_a_crash(&self, peer: &TcpPeer) -> anyhow::Result<LineSession> {
+    /// Runs the session against `peer` and crashes the agent while its `receive` of the held
+    /// reply is pending. Returns the session that the client reports after the recovery.
+    async fn exchange_with_a_crash(
+        &self,
+        peer: &TcpPeer,
+        receive: &str,
+    ) -> anyhow::Result<LineSession> {
         let exchange = {
             let executor = self.executor.clone();
             let component = self.component.clone();
@@ -218,7 +271,7 @@ impl LineClientAgent {
                     .await
             })
         };
-        wait_for_the_held_request(peer).await?;
+        wait_for_the_pending_reply(peer, &self.executor, &self.worker_id, receive).await?;
         self.executor.simulated_crash(&self.worker_id).await?;
         let session = exchange
             .await??
@@ -246,7 +299,7 @@ async fn rust_std_net_client_reconnects_after_a_crash_between_request_and_reply(
     )
     .await?;
 
-    let session = agent.exchange_with_a_crash(&peer).await?;
+    let session = agent.exchange_with_a_crash(&peer, STD_NET_RECEIVE).await?;
 
     // wasi-libc reports a failed P2 stream operation as `EIO`, whatever the socket error was.
     assert_the_driver_reconnected_once(
@@ -255,10 +308,8 @@ async fn rust_std_net_client_reconnects_after_a_crash_between_request_and_reply(
         &peer,
     )
     .await?;
-    agent
-        .executor
-        .check_oplog_is_queryable(&agent.worker_id)
-        .await
+    assert_settled_history(&agent.executor, &agent.worker_id).await?;
+    Ok(())
 }
 
 #[test]
@@ -275,11 +326,9 @@ async fn ts_node_net_client_reconnects_after_a_crash_between_request_and_reply(
         LineClientAgent::start(deps, &context, agent_sdk_ts, &peer, "ts-node-net-reconnect")
             .await?;
 
-    let session = agent.exchange_with_a_crash(&peer).await?;
+    let session = agent.exchange_with_a_crash(&peer, NODE_NET_RECEIVE).await?;
 
     assert_the_driver_reconnected_once(&session, NODE_NET_RECEIVE_LOSS, &peer).await?;
-    agent
-        .executor
-        .check_oplog_is_queryable(&agent.worker_id)
-        .await
+    assert_settled_history(&agent.executor, &agent.worker_id).await?;
+    Ok(())
 }
