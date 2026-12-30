@@ -1437,6 +1437,27 @@ pub struct PublicRuntimeImage {
     pub size: u64,
     /// The BLAKE3 hash of the image bytes in the payload.
     pub digest: crate::base_model::diff::Hash,
+    /// The earlier entries that were still open at the image.
+    pub open_entries: RuntimeImageOpenEntries,
+}
+
+/// The entries before a runtime image that were still open when it was taken. The record holds
+/// them so that they can be read without the image. Both lists are empty for an image of an idle
+/// agent.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(poem_openapi::Object, desert_rust::BinaryCodec)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeImageOpenEntries {
+    /// The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+    pub invocations: Vec<OplogIndex>,
+    /// The entries of the durable calls in flight that the guest had not received, in ascending
+    /// order.
+    pub calls: Vec<OplogIndex>,
 }
 
 /// What a runtime image belongs to: an image restores only into the same component revision

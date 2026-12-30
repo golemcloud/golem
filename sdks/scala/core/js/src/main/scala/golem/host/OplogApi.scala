@@ -356,9 +356,17 @@ object OplogApi {
       binding: RuntimeImageBinding,
       base: RuntimeImageBase,
       size: BigInt,
-      digest: Array[Byte]
+      digest: Array[Byte],
+      openEntries: RuntimeImageOpenEntries
     ) extends SnapshotState
   }
+
+  /**
+   * The entries before a runtime image that were still open when it was taken:
+   * the `AgentInvocationStarted` entry of each invocation in flight, and the
+   * entries of the durable calls in flight that the guest had not received.
+   */
+  final case class RuntimeImageOpenEntries(invocations: List[OplogIndex], calls: List[OplogIndex])
 
   /**
    * What a runtime image belongs to: it restores only into the same component
@@ -1122,7 +1130,11 @@ object OplogApi {
             case other => throw new IllegalArgumentException(s"Unknown runtime image base: $other")
           },
           size = BigInt(image.size.toString),
-          digest = new scala.scalajs.js.typedarray.Int8Array(image.digest.buffer).toArray
+          digest = new scala.scalajs.js.typedarray.Int8Array(image.digest.buffer).toArray,
+          openEntries = RuntimeImageOpenEntries(
+            invocations = image.openEntries.invocations.toList.map(index => BigInt(index.toString)),
+            calls = image.openEntries.calls.toList.map(index => BigInt(index.toString))
+          )
         )
       case other => throw new IllegalArgumentException(s"Unknown snapshot state: $other")
     }

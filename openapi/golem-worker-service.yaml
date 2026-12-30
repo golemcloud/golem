@@ -10814,6 +10814,7 @@ components:
       - base
       - size
       - digest
+      - openEntries
       properties:
         binding:
           $ref: '#/components/schemas/RuntimeImageBinding'
@@ -10827,6 +10828,11 @@ components:
           type: string
           format: hash
           description: The BLAKE3 hash of the image bytes in the payload.
+        openEntries:
+          description: The earlier entries that were still open at the image.
+          allOf:
+          - $ref: '#/components/schemas/RuntimeImageOpenEntries'
+          - description: The earlier entries that were still open at the image.
     PublicSnapshotAssistedUpdateDetails:
       type: object
       title: PublicSnapshotAssistedUpdateDetails
@@ -11305,6 +11311,10 @@ components:
         lastCreditAt:
           type: string
           format: date-time
+        transferId:
+          type: string
+          format: uuid
+          nullable: true
     RawSnapshotData:
       type: object
       title: RawSnapshotData
@@ -11863,6 +11873,31 @@ components:
           type: integer
           format: uint64
           description: The index of the `Snapshot` entry that holds the base image.
+    RuntimeImageOpenEntries:
+      type: object
+      title: RuntimeImageOpenEntries
+      description: |-
+        The entries before a runtime image that were still open when it was taken. The record holds
+        them so that they can be read without the image. Both lists are empty for an image of an idle
+        agent.
+      required:
+      - invocations
+      - calls
+      properties:
+        invocations:
+          type: array
+          description: The `AgentInvocationStarted` entry of each invocation in flight, in ascending order.
+          items:
+            type: integer
+            format: uint64
+        calls:
+          type: array
+          description: |-
+            The entries of the durable calls in flight that the guest had not received, in ascending
+            order.
+          items:
+            type: integer
+            format: uint64
     SaveSnapshotParameters:
       type: object
       title: SaveSnapshotParameters

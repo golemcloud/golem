@@ -3679,7 +3679,7 @@ fn runtime_image_hashes_are_tokens_of_the_export_key() {
     use golem_common::model::diff::Hash;
     use golem_common::model::oplog::{
         PublicRuntimeImage, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding,
-        RuntimeImageLink,
+        RuntimeImageLink, RuntimeImageOpenEntries,
     };
 
     let wasm_hash = Hash::new(blake3::hash(b"component wasm"));
@@ -3700,6 +3700,10 @@ fn runtime_image_hashes_are_tokens_of_the_export_key() {
                 }),
                 size: 4096,
                 digest,
+                open_entries: RuntimeImageOpenEntries {
+                    invocations: vec![OplogIndex::from_u64(2)],
+                    calls: vec![OplogIndex::from_u64(3)],
+                },
             }),
             filesystem_snapshot: None,
             bootstrap: None,
@@ -3720,6 +3724,15 @@ fn runtime_image_hashes_are_tokens_of_the_export_key() {
             }
             serde_json::Value::Array(values) => values.iter().find_map(|value| field(value, name)),
             _ => None,
+        }
+    }
+    /// The numbers in `node`, in order.
+    fn numbers(node: &serde_json::Value) -> Vec<u64> {
+        match node {
+            serde_json::Value::Number(number) => number.as_u64().into_iter().collect(),
+            serde_json::Value::Object(map) => map.values().flat_map(numbers).collect(),
+            serde_json::Value::Array(values) => values.iter().flat_map(numbers).collect(),
+            _ => Vec::new(),
         }
     }
     /// The token of the string leaf `node`, wherever the leaf holds it.
@@ -3743,6 +3756,14 @@ fn runtime_image_hashes_are_tokens_of_the_export_key() {
             assert_no_marker(&text, &hash.to_string());
         }
         assert!(text.contains("4096"), "the size stays: {text}");
+        let open_entries = field(report, "openEntries").unwrap();
+        for (list, index) in [("invocations", 2), ("calls", 3)] {
+            assert_eq!(
+                numbers(&field(&open_entries, list).unwrap()),
+                vec![index],
+                "the open {list} stay"
+            );
+        }
         assert!(
             field(report, "componentRevision")
                 .unwrap()

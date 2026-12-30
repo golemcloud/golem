@@ -142,6 +142,7 @@ export type SnapshotState = OplogTypes.SnapshotState;
 export type RuntimeImageDescription = OplogTypes.RuntimeImageDescription;
 export type RuntimeImageBinding = OplogTypes.RuntimeImageBinding;
 export type RuntimeImageBase = OplogTypes.RuntimeImageBase;
+export type RuntimeImageOpenEntries = OplogTypes.RuntimeImageOpenEntries;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
 export type PeriodicSnapshotRejectionsParameters = OplogTypes.PeriodicSnapshotRejectionsParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;

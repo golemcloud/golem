@@ -1045,6 +1045,20 @@ declare module 'golem:api/oplog@1.5.0' {
     awaitsSettlement: boolean;
   };
   /**
+   * The entries before a runtime image that were still open when it was taken. The record
+   * holds them so that they can be read without the image. Both lists are empty for an image
+   * of an idle agent
+   */
+  export type RuntimeImageOpenEntries = {
+    /** The `agent-invocation-started` entry of each invocation in flight, in ascending order */
+    invocations: OplogIndex[];
+    /**
+     * The entries of the durable calls in flight that the guest had not received, in
+     * ascending order
+     */
+    calls: OplogIndex[];
+  };
+  /**
    * What a runtime image belongs to: it restores only into the same component revision and
    * Wasm, with a decoder of the same image format
    */
@@ -1077,6 +1091,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * trusts them
      */
     digest: Uint8Array;
+    /** The earlier entries that were still open at the image */
+    openEntries: RuntimeImageOpenEntries;
   };
   /**
    * What a snapshot holds
@@ -1739,6 +1755,8 @@ declare module 'golem:api/oplog@1.5.0' {
     binding: RuntimeImageBinding;
     /** The BLAKE3 hash of the image bytes in the payload */
     digest: Uint8Array;
+    /** The earlier entries that were still open at the image */
+    openEntries: RuntimeImageOpenEntries;
   };
   export type RawSnapshotState =
   {

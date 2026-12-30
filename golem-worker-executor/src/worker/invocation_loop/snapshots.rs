@@ -602,7 +602,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 pending
                     .reserve_more(bound, async |bytes| admission.try_acquire(bytes).await)
                     .await?;
-                pending.image.host_resources = recipes::record(
+                pending.image.store_mut().host_resources = recipes::record(
                     store.data_mut().durable_ctx_mut(),
                     &recipes,
                     &pending.host_handles,
@@ -639,7 +639,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 debug!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     base = ?pending.image.base,
-                    pages = pending.image.memories.iter().map(|memory| memory.pages.len()).sum::<usize>(),
+                    pages = pending.image.store().memories.iter().map(|memory| memory.pages.len()).sum::<usize>(),
                     "Captured a runtime image"
                 );
                 Ok(pending)
@@ -1101,6 +1101,8 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                     base,
                     binding: Box::new(binding),
                     digest: Box::new(digest),
+                    // The agent is idle, so no earlier entry is open.
+                    open_entries: Box::default(),
                 }
             }
         };

@@ -523,6 +523,7 @@ impl Walker<'_, '_> {
                         .add("base", kept(&image.base))
                         .add("size", number(image.size))
                         .add("digest", self.tok(&image.digest))
+                        .add("openEntries", kept(&image.open_entries))
                         .build(),
                 ),
             ),

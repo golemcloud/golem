@@ -4481,6 +4481,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                     ),
                     size: 4096,
                     digest: golem_common::model::diff::Hash::new(blake3::hash(b"full image")),
+                    open_entries: Default::default(),
                 },
             ),
             filesystem_snapshot: Some("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string()),
@@ -4498,6 +4499,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                     ),
                     size: 512,
                     digest: golem_common::model::diff::Hash::new(blake3::hash(b"link image")),
+                    open_entries: golem_common::model::oplog::RuntimeImageOpenEntries {
+                        invocations: vec![OplogIndex::from_u64(3), OplogIndex::from_u64(6)],
+                        calls: vec![OplogIndex::from_u64(7)],
+                    },
                 },
             ),
             filesystem_snapshot: None,

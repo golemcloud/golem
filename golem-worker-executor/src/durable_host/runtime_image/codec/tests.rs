@@ -66,13 +66,15 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
         binding: binding(),
         links: u32::from(base != ImageBase::Full),
         base,
-        memories,
-        globals: vec![],
-        tables: vec![],
-        dropped_segments: vec![],
-        gc_heap: None,
-        handles: vec![],
-        host_resources: vec![],
+        stores: vec![StoreImage {
+            memories,
+            globals: vec![],
+            tables: vec![],
+            dropped_segments: vec![],
+            gc_heap: None,
+            handles: vec![],
+            host_resources: vec![],
+        }],
         host_state: HostState::default(),
     }
 }
@@ -128,7 +130,8 @@ fn populated() -> RuntimeImage {
     let fresh = pattern(PAGE, 5);
     let mut current = fresh.clone();
     current[0] = 42;
-    RuntimeImage {
+    let store = StoreImage {
+        memories: vec![encode(0, 0, &fresh, &current)],
         globals: vec![
             GlobalImage {
                 instance: 1,
@@ -190,8 +193,11 @@ fn populated() -> RuntimeImage {
             payload: vec![1, 2, 3],
             depends: vec![4],
         }],
+    };
+    RuntimeImage {
+        stores: vec![store],
         host_state: changed_host_state(),
-        ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])
+        ..image(ImageBase::Full, vec![])
     }
 }
 
@@ -495,6 +501,24 @@ fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
 }
 
 #[test]
+fn an_image_without_exactly_one_store_is_a_miss() {
+    let decoded = |image: RuntimeImage| {
+        let bytes = image.to_bytes().unwrap();
+        from_bytes(&bytes, &RuntimeImage::digest(&bytes), &binding())
+    };
+    let none = RuntimeImage {
+        stores: vec![],
+        ..populated()
+    };
+    assert!(matches!(decoded(none), Err(ImageMiss::Shape(_))));
+    let two = RuntimeImage {
+        stores: [populated().stores, populated().stores].concat(),
+        ..populated()
+    };
+    assert!(matches!(decoded(two), Err(ImageMiss::Shape(_))));
+}
+
+#[test]
 fn a_link_carries_the_whole_host_state_and_keeps_removed_policies() {
     let stored = RuntimeImage {
         host_state: changed_host_state(),
@@ -603,7 +627,7 @@ fn an_incompressible_delta_stays_within_the_buffer_that_its_capture_reserves() {
 fn the_bytes_of_an_image_record_what_its_decoded_image_holds() {
     // Null entries take one byte each in the bytes and a whole entry in memory.
     let mut stored = image(ImageBase::Full, vec![]);
-    stored.tables = vec![TableImage {
+    stored.store_mut().tables = vec![TableImage {
         instance: 0,
         index: 0,
         entries: vec![None; 16384],
@@ -624,7 +648,7 @@ fn the_bytes_of_an_image_record_what_its_decoded_image_holds() {
 fn the_decoded_bound_counts_the_dependencies_of_host_resource_records() {
     let mut stored = image(ImageBase::Full, vec![]);
     let without = stored.held_bytes().unwrap();
-    stored.host_resources = vec![HostResourceRecord {
+    stored.stores[0].host_resources = vec![HostResourceRecord {
         instance: 0,
         handle: 1,
         rep: 5,

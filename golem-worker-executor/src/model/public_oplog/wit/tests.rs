@@ -384,7 +384,7 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
     use golem_common::model::diff::Hash;
     use golem_common::model::oplog::{
         PublicRuntimeImage, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding,
-        RuntimeImageLink, SnapshotState,
+        RuntimeImageLink, RuntimeImageOpenEntries, SnapshotState,
     };
 
     let binding = RuntimeImageBinding {
@@ -401,6 +401,10 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
         md5_hash: vec![5; 16],
         cached: None,
     };
+    let open_entries = RuntimeImageOpenEntries {
+        invocations: vec![OplogIndex::from_u64(5), OplogIndex::from_u64(9)],
+        calls: vec![OplogIndex::from_u64(12)],
+    };
     let entry = OplogEntry::Snapshot {
         timestamp: Timestamp::now_utc().rounded(),
         state: SnapshotState::RuntimeImage {
@@ -409,6 +413,7 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
             base: base.clone(),
             binding: Box::new(binding.clone()),
             digest: Box::new(digest),
+            open_entries: Box::new(open_entries.clone()),
         },
         active_cards: Vec::new(),
         wallet_generation: 0,
@@ -426,6 +431,7 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
                 base: decoded_base,
                 binding: decoded_binding,
                 digest: decoded_digest,
+                open_entries: decoded_open_entries,
             },
         ..
     }) = decoded
@@ -437,6 +443,7 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
     assert_eq!(decoded_base, base);
     assert_eq!(*decoded_binding, binding);
     assert_eq!(*decoded_digest, digest);
+    assert_eq!(*decoded_open_entries, open_entries);
 
     let public = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -445,6 +452,7 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
             base: RuntimeImageBase::Full(golem_schema::Empty {}),
             size: 11,
             digest,
+            open_entries,
         }),
         filesystem_snapshot: None,
         bootstrap: None,
@@ -465,6 +473,8 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
         blake3::hash(b"component wasm").as_bytes().to_vec()
     );
     assert_eq!(image.size, 11);
+    assert_eq!(image.open_entries.invocations, vec![5, 9]);
+    assert_eq!(image.open_entries.calls, vec![12]);
 }
 
 fn bootstrap() -> OplogRegion {

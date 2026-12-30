@@ -345,11 +345,13 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                             base,
                             size,
                             digest,
+                            open_entries,
                         }) => oplog::SnapshotState::RuntimeImage(oplog::RuntimeImageDescription {
                             binding: runtime_image_binding_to_wit(binding),
                             base: runtime_image_base_to_wit(base),
                             size,
                             digest: hash_to_wit(digest),
+                            open_entries: runtime_image_open_entries_to_wit(open_entries),
                         }),
                     };
                     Self::Snapshot(oplog::SnapshotParameters {

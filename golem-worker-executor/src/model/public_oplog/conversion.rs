@@ -1193,12 +1193,14 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         base,
                         binding,
                         digest,
+                        open_entries,
                         ..
                     } => PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
                         binding: *binding,
                         base,
                         size,
                         digest: *digest,
+                        open_entries: *open_entries,
                     }),
                 };
 

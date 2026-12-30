@@ -99,6 +99,7 @@ impl<Ctx: WorkerCtx> ReplayInFlight<Ctx> {
 }
 
 /// What replay does next in one turn of its loop.
+#[allow(clippy::large_enum_variant)]
 enum ReplayNext {
     /// Begins the invocation of the consumed `AgentInvocationStarted`.
     Begin(Box<replay_state::AgentInvocationStartedEntry>),

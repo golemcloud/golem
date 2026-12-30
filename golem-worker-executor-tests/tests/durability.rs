@@ -30,7 +30,8 @@ use golem_common::model::oplog::public_oplog_entry::SnapshotParams;
 use golem_common::model::oplog::{
     AgentError, DurableInvocationId, OplogEntry, OplogIndex, OplogPayload, PublicAgentInvocation,
     PublicOplogEntry, PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicRuntimeImage,
-    PublicSnapshotData, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding, SnapshotState,
+    PublicSnapshotData, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding,
+    RuntimeImageOpenEntries, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
@@ -3051,6 +3052,10 @@ async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snaps
         wasm_hash: golem_common::model::diff::Hash::try_from("ab".repeat(32).as_str())?,
         format_version: 1,
     };
+    let open_entries = RuntimeImageOpenEntries {
+        invocations: vec![OplogIndex::from_u64(3), OplogIndex::from_u64(5)],
+        calls: vec![OplogIndex::from_u64(4)],
+    };
     let runtime_image = executor
         .add_and_commit_oplog_entry(
             &worker_id.agent_id,
@@ -3061,6 +3066,7 @@ async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snaps
                     payload: OplogPayload::Inline(Box::new(image_payload)),
                     base: RuntimeImageBase::Full(golem_schema::Empty {}),
                     binding: Box::new(binding.clone()),
+                    open_entries: Box::new(open_entries.clone()),
                 },
                 active_cards,
                 wallet_generation,
@@ -3136,6 +3142,7 @@ async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snaps
             base: RuntimeImageBase::Full(golem_schema::Empty {}),
             size: 8,
             digest,
+            open_entries,
         }
     );
 

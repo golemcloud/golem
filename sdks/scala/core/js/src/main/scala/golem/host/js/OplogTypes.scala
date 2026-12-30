@@ -753,10 +753,17 @@ sealed trait JsSnapshotStateRuntimeImage extends JsSnapshotState {
 
 @js.native
 sealed trait JsRuntimeImageDescription extends js.Object {
-  def binding: JsRuntimeImageBinding = js.native
-  def base: JsRuntimeImageBase       = js.native
-  def size: js.BigInt                = js.native
-  def digest: Uint8Array             = js.native
+  def binding: JsRuntimeImageBinding         = js.native
+  def base: JsRuntimeImageBase               = js.native
+  def size: js.BigInt                        = js.native
+  def digest: Uint8Array                     = js.native
+  def openEntries: JsRuntimeImageOpenEntries = js.native
+}
+
+@js.native
+sealed trait JsRuntimeImageOpenEntries extends js.Object {
+  def invocations: js.Array[js.BigInt] = js.native
+  def calls: js.Array[js.BigInt]       = js.native
 }
 
 @js.native

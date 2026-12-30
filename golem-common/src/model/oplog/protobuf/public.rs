@@ -73,9 +73,9 @@ use crate::model::oplog::{
     PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicRetryPolicyState, PublicRuntimeImage,
     PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSnapshotState,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, RawSnapshotData, RuntimeImageBase,
-    RuntimeImageBinding, RuntimeImageLink, SnapshotAssistedAutomaticUpdateParameters,
-    SnapshotAssistedUpdateDetails, SnapshotBasedUpdateParameters, SnapshotState,
-    UpdateFailureClass,
+    RuntimeImageBinding, RuntimeImageLink, RuntimeImageOpenEntries,
+    SnapshotAssistedAutomaticUpdateParameters, SnapshotAssistedUpdateDetails,
+    SnapshotBasedUpdateParameters, SnapshotState, UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::resource_runtime::ResourceTypeId;
@@ -688,6 +688,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         base: image.base.ok_or("Missing base field")?.try_into()?,
                         size: image.size,
                         digest: image.digest.ok_or("Missing digest field")?.try_into()?,
+                        open_entries: image
+                            .open_entries
+                            .ok_or("Missing open_entries field")?
+                            .into(),
                     }),
                     data => PublicSnapshotState::Application(PublicApplicationSnapshot {
                         data: public_snapshot_data_from_proto(data)?,
@@ -1582,6 +1586,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                                 base: Some(image.base.into()),
                                 size: image.size,
                                 digest: Some(image.digest.into()),
+                                open_entries: Some(image.open_entries.into()),
                             },
                         )
                     }
@@ -3103,6 +3108,30 @@ impl From<RuntimeImageBinding> for golem_api_grpc::proto::golem::worker::Runtime
             component_revision: value.component_revision.into(),
             wasm_hash: Some(value.wasm_hash.into()),
             format_version: value.format_version,
+        }
+    }
+}
+
+impl From<golem_api_grpc::proto::golem::worker::RuntimeImageOpenEntries>
+    for RuntimeImageOpenEntries
+{
+    fn from(value: golem_api_grpc::proto::golem::worker::RuntimeImageOpenEntries) -> Self {
+        let indexes = |indexes: Vec<u64>| indexes.into_iter().map(OplogIndex::from_u64).collect();
+        Self {
+            invocations: indexes(value.invocations),
+            calls: indexes(value.calls),
+        }
+    }
+}
+
+impl From<RuntimeImageOpenEntries>
+    for golem_api_grpc::proto::golem::worker::RuntimeImageOpenEntries
+{
+    fn from(value: RuntimeImageOpenEntries) -> Self {
+        let indexes = |indexes: Vec<OplogIndex>| indexes.into_iter().map(u64::from).collect();
+        Self {
+            invocations: indexes(value.invocations),
+            calls: indexes(value.calls),
         }
     }
 }

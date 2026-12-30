@@ -9705,8 +9705,14 @@
     "PublicSnapshotState": {
       "oneOf": [
         { "type": "object", "required": ["kind", "data"], "properties": { "kind": { "const": "Application" }, "data": { "$ref": "#/definitions/PublicSnapshotData" } }, "additionalProperties": false },
-        { "type": "object", "required": ["kind", "binding", "base", "size", "digest"], "properties": { "kind": { "const": "RuntimeImage" }, "binding": { "$ref": "#/definitions/RuntimeImageBinding" }, "base": { "$ref": "#/definitions/RuntimeImageBase" }, "size": { "type": "integer", "minimum": 0 }, "digest": { "type": "string" } }, "additionalProperties": false }
+        { "type": "object", "required": ["kind", "binding", "base", "size", "digest", "openEntries"], "properties": { "kind": { "const": "RuntimeImage" }, "binding": { "$ref": "#/definitions/RuntimeImageBinding" }, "base": { "$ref": "#/definitions/RuntimeImageBase" }, "size": { "type": "integer", "minimum": 0 }, "digest": { "type": "string" }, "openEntries": { "$ref": "#/definitions/RuntimeImageOpenEntries" } }, "additionalProperties": false }
       ]
+    },
+    "RuntimeImageOpenEntries": {
+      "type": "object",
+      "required": ["invocations", "calls"],
+      "properties": { "invocations": { "type": "array", "items": { "type": "integer", "minimum": 0 } }, "calls": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
+      "additionalProperties": false
     },
     "RuntimeImageBinding": {
       "type": "object",

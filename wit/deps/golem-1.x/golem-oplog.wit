@@ -1004,6 +1004,19 @@ interface oplog {
         /// The BLAKE3 hash of the image bytes in the payload, which a restore checks before it
         /// trusts them
         digest: list<u8>,
+        /// The earlier entries that were still open at the image
+        open-entries: runtime-image-open-entries,
+    }
+
+    /// The entries before a runtime image that were still open when it was taken. The record
+    /// holds them so that they can be read without the image. Both lists are empty for an image
+    /// of an idle agent
+    record runtime-image-open-entries {
+        /// The `agent-invocation-started` entry of each invocation in flight, in ascending order
+        invocations: list<oplog-index>,
+        /// The entries of the durable calls in flight that the guest had not received, in
+        /// ascending order
+        calls: list<oplog-index>,
     }
 
     /// What a runtime image belongs to: it restores only into the same component revision and
@@ -1586,6 +1599,8 @@ interface oplog {
         binding: runtime-image-binding,
         /// The BLAKE3 hash of the image bytes in the payload
         digest: list<u8>,
+        /// The earlier entries that were still open at the image
+        open-entries: runtime-image-open-entries,
     }
 
     record raw-oplog-processor-checkpoint-parameters {

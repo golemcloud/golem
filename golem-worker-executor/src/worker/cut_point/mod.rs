@@ -285,7 +285,8 @@ where
             )),
             // A runtime image link references the earlier `Snapshot` that holds its base. A cut
             // that keeps the link but not its base is allowed: the link's image becomes
-            // unusable, and a start treats it as a miss.
+            // unusable, and a start treats it as a miss. The open entries of an image are before
+            // it, so every cut that keeps the image keeps them.
             OplogEntry::Snapshot { .. } => None,
             // Keep this exhaustive: every new entry that can reference an earlier opening entry
             // must be considered before it is allowed across a fork/snapshot cut point.

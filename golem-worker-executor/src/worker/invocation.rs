@@ -2145,6 +2145,7 @@ fn terminal_after_own_work<Ctx: WorkerCtx>(
 }
 
 /// What a run of the event loop of a busy period stopped at ([`run_busy_period`]).
+#[allow(clippy::large_enum_variant)]
 pub enum BusyStop<W> {
     /// What the invocation at this index waited for completed.
     Waited(usize, Waited),

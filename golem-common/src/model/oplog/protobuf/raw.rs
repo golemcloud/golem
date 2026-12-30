@@ -1026,12 +1026,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                         base,
                         binding,
                         digest,
+                        open_entries,
                     } => raw_snapshot_parameters::State::RuntimeImage(RawRuntimeImage {
                         payload: Some(oplog_payload_to_proto(payload)?),
                         size,
                         base: Some(base.into()),
                         binding: Some((*binding).into()),
                         digest: Some((*digest).into()),
+                        open_entries: Some((*open_entries).into()),
                     }),
                 }),
                 active_cards: active_cards
@@ -1926,6 +1928,12 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                                     .digest
                                     .ok_or("Missing runtime image digest")?
                                     .try_into()?,
+                            ),
+                            open_entries: Box::new(
+                                image
+                                    .open_entries
+                                    .ok_or("Missing runtime image open entries")?
+                                    .into(),
                             ),
                         }
                     }
