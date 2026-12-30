@@ -235,7 +235,9 @@ The completion report uses stdout when the command does not declare stdout, stde
 
 Streams use the ordinary resumable invocation transport and are checkpointed independently.
 
-`--trigger`, `--schedule-at`, and `--idempotency-key` are Golem options before the function name. `--schedule-at` does not require `--trigger`. Triggering and scheduling print the invocation ID without attaching process streams. To observe an existing standalone function invocation, use `golem invocation get --function TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--actor AGENT` for a hosted function invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-function receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation. Live completion reports include this ID as `invocationId`.
+`--trigger`, `--schedule-at`, and `--idempotency-key` are Golem options before the function name. `--schedule-at` does not require `--trigger`. Triggering and scheduling print the invocation ID without attaching process streams. To observe an existing standalone function invocation, use `golem invocation get --function TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--actor AGENT` for a hosted function invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-function receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation.
+
+Structured completion reports include this ID as `invocationId`. For example, use `golem --format json function invoke TOOL COMMAND`. The report follows the output placement rules above and is suppressed when both output streams are declared. Default text output prints only the typed result, or nothing for a void result.
 
 ### Manage an accepted standalone invocation
 
