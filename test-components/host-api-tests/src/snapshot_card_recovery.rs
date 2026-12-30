@@ -2196,13 +2196,7 @@ pub trait SharedScopeAgent {
     /// The checks of `hold_lent_scope` and of its background work before the return, in the
     /// order they ran, the checks of each `use_held_scope`, and the checks of the background
     /// work that ran after the return.
-    fn scope_checks(
-        &self,
-    ) -> (
-        Vec<(String, bool)>,
-        Vec<Vec<(String, bool)>>,
-        Vec<(String, bool)>,
-    );
+    fn scope_checks(&self) -> (HandleChecks, Vec<HandleChecks>, HandleChecks);
 
     /// Spawns a task and returns at once. The task waits on a local channel that only
     /// `wake_scope_user` completes, so this invocation settles. Once woken, the task tries to
