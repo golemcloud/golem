@@ -157,8 +157,10 @@ and `LINES`. The executor knows nothing about what they mean.
 - A failed removal keeps the terminal and invalidates the filesystem generation while the removal
   holds the order. The directories that stay on disk count against the quota, and a replay does not
   have them, so no later effect may run there: `effect_order` also refuses an effect that was
-  admitted before. A running body fails at its next file call with an infrastructure error, and an
-  idle agent recovers at once. Both replay on a new filesystem.
+  admitted before. A file call that the invalid filesystem refuses, in a tool body or in the agent
+  itself, fails with `RecoveryRequired`: it records no result, and the retry policy does not count
+  it. A durable agent then replays on a new filesystem, an idle one at once. An ephemeral agent
+  cannot be reconstructed, so it ends.
 - A crash between the terminal and the point leaves no point; the removal then runs live at the
   replay tail. An owner failure or an interruption removes nothing: the whole sandbox goes.
 

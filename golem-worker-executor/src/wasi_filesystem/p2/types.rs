@@ -57,7 +57,7 @@ use golem_common::model::oplog::{
 
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
-    advance_write_placement, agent_descriptor_guest_path, agent_path_target,
+    advance_write_placement, agent_descriptor_guest_path, agent_filesystem_trap, agent_path_target,
     calculate_metadata_hash_parts, delete_agent_descriptor, flush_level, get_agent_descriptor,
     live_permission_decision, observe_filesystem_operation, permission_check_request,
     push_agent_descriptor, resize_attribute_changes, route_agent_flush, route_agent_namespace_edit,
@@ -106,17 +106,22 @@ async fn p2_is_immutable_initial_file(
 
 async fn p2_stable_initial_file_stat(
     interrupt: FilesystemInterruptSignal,
-    call: impl Future<Output = Result<AgentAttributes, AgentFilesystemError>>,
+    call: Result<impl Future<Output = Result<AgentAttributes, AgentFilesystemError>>, FsError>,
 ) -> Result<DescriptorStat, FsError> {
-    let mut stat = observe_filesystem_operation(interrupt, call)
-        .await
-        .map_err(FsError::trap)?
-        .map_err(p2_agent_error)
+    let stat = match call {
+        Ok(call) => observe_filesystem_operation(interrupt, call)
+            .await
+            .map_err(FsError::trap)?
+            .map_err(p2_agent_error),
+        Err(error) => Err(error),
+    };
+    let mut stat = stat
         .and_then(p2_agent_stat)
-        .map_err(|error| {
-            FsError::trap(wasmtime::Error::msg(format!(
-                "immutable initial-file stat failed: {error}"
-            )))
+        .map_err(|error| match error.downcast() {
+            Ok(code) => FsError::trap(wasmtime::Error::msg(format!(
+                "immutable initial-file stat failed: {code}"
+            ))),
+            Err(trap) => FsError::trap(trap),
         })?;
     stat.data_access_timestamp = None;
     stat.data_modification_timestamp = None;
@@ -213,11 +218,12 @@ async fn authorize_paths<Ctx: WorkerCtx>(
 
 /// Runs the local stat of a `stat` or `stat-at` in its live action, as the durable call records
 /// it: all of the stat, so a replay gives the guest the recorded stat whatever the filesystem holds
-/// when it replays.
+/// when it replays. A trap is no result of the stat, so it leaves the durable call without a terminal
+/// and a recovery runs the stat again.
 async fn p2_local_stat(
     interrupt: FilesystemInterruptSignal,
     call: Result<agent_filesystem::FilesystemCall<AgentAttributes>, FsError>,
-) -> wasmtime::Result<Result<SerializableFileStat, Result<ErrorCode, String>>> {
+) -> wasmtime::Result<Result<SerializableFileStat, ErrorCode>> {
     let stat = match call {
         Ok(call) => observe_filesystem_operation(interrupt, call)
             .await
@@ -225,13 +231,10 @@ async fn p2_local_stat(
             .map_err(p2_agent_error),
         Err(error) => Err(error),
     };
-    Ok(match stat.and_then(p2_recorded_stat) {
-        Ok(stat) => Ok(stat),
-        Err(fs_error) => Err(fs_error
-            .downcast_ref()
-            .cloned()
-            .ok_or_else(|| fs_error.to_string())),
-    })
+    match stat.and_then(p2_recorded_stat) {
+        Ok(stat) => Ok(Ok(stat)),
+        Err(error) => error.downcast().map(Err),
+    }
 }
 
 fn p2_recorded_stat(attributes: AgentAttributes) -> Result<SerializableFileStat, FsError> {
@@ -348,9 +351,7 @@ pub(in crate::wasi_filesystem) fn p2_agent_error(error: AgentFilesystemError) ->
         | AgentFilesystemError::InitialFileUnavailable(_)
         | AgentFilesystemError::InitialFileFailed(_)
         | AgentFilesystemError::InitialFileRefused { .. }
-        | AgentFilesystemError::RuntimeInvalidated) => {
-            FsError::trap(wasmtime::Error::msg(error.to_string()))
-        }
+        | AgentFilesystemError::RuntimeInvalidated) => FsError::trap(agent_filesystem_trap(error)),
     }
 }
 
@@ -1346,16 +1347,10 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
 
         if immutable_initial_file {
             let _authorization_permit = authorize_paths(self, &permissions).await?;
-            let call = descriptor
-                .with_node(|node| {
-                    agent_filesystem::attributes(&generation_handle, AgentTarget::Open(node))
-                        .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
-                })
-                .map_err(|error| {
-                    FsError::trap(wasmtime::Error::msg(format!(
-                        "immutable initial-file stat failed: {error}"
-                    )))
-                })?;
+            let call = descriptor.with_node(|node| {
+                agent_filesystem::attributes(&generation_handle, AgentTarget::Open(node))
+                    .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
+            });
             let stat = p2_stable_initial_file_stat(self.create_interrupt_signal(), call).await?;
             self.observe_function_call("filesystem::types::descriptor", "stat");
             return Ok(stat);
@@ -1461,12 +1456,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
                 &generation_handle,
                 AgentTarget::Path(&target, follow),
             )
-            .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
-            .map_err(|error| {
-                FsError::trap(wasmtime::Error::msg(format!(
-                    "immutable initial-file stat-at failed: {error}"
-                )))
-            })?;
+            .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)));
             let stat = p2_stable_initial_file_stat(self.create_interrupt_signal(), call).await?;
             self.observe_function_call("filesystem::types::descriptor", "stat_at");
             return Ok(stat);
@@ -1779,11 +1769,14 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let right = p2_agent_descriptor(self, &other)?;
         let call = AgentDescriptor::with_nodes(&left, &right, |left, right| {
             agent_filesystem::is_same_object(&generation_handle, left, right)
-        })?;
-        observe_filesystem_operation(self.create_interrupt_signal(), call)
-            .await
-            .map_err(wasmtime::Error::from)?
-            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+        });
+        observe_filesystem_operation(
+            self.create_interrupt_signal(),
+            run_agent_filesystem_call(call),
+        )
+        .await
+        .map_err(wasmtime::Error::from)?
+        .map_err(agent_filesystem_trap)
     }
 
     async fn metadata_hash(
@@ -1879,7 +1872,10 @@ mod tests {
         let kind = InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            p2_stable_initial_file_stat(Box::pin(std::future::ready(kind)), std::future::pending()),
+            p2_stable_initial_file_stat(
+                Box::pin(std::future::ready(kind)),
+                Ok(std::future::pending()),
+            ),
         )
         .await
         .expect("immutable stat must stop observing a pending filesystem call");
@@ -1894,14 +1890,14 @@ mod tests {
         let kind = InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
         let stat = p2_stable_initial_file_stat(
             Box::pin(std::future::ready(kind)),
-            std::future::ready(Ok(AgentAttributes {
+            Ok(std::future::ready(Ok(AgentAttributes {
                 kind: ObjectKind::File,
                 link_count: 1,
                 size: 42,
                 read_only: true,
                 accessed: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(123)),
                 modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(456)),
-            })),
+            }))),
         )
         .await
         .unwrap();

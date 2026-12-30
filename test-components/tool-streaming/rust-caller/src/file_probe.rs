@@ -21,7 +21,7 @@ struct Input {
 pub trait FileProbeCaller {
     fn new(name: String) -> Self;
 
-    /// Runs the steps in the agent.
+    /// Runs the steps in the agent. A `nest` step runs its script in the tool.
     async fn run_here(&self, script: String) -> String;
     /// Runs each script in its own call of the tool, all at once.
     async fn run_in_tools(&self, scripts: Vec<String>) -> Vec<String>;
@@ -40,8 +40,8 @@ impl FileProbeCaller for FileProbeCallerImpl {
     }
 
     async fn run_here(&self, script: String) -> String {
-        file_steps::run(&script, wait_at_promise_checkpoint, async |_| {
-            panic!("the agent runs no nested script")
+        file_steps::run(&script, wait_at_promise_checkpoint, async |script| {
+            finish(start(script)).await
         })
         .await
     }

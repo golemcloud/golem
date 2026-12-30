@@ -4,7 +4,6 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use crate::durable_host::EffectRelease;
 use crate::durable_host::authorization::targets::CanonicalGuestPath;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallReplayOutcome, DurableCallSession,
@@ -16,8 +15,12 @@ use crate::durable_host::durability::{
 use crate::durable_host::tool::attachment::{AttachmentController, AttachmentWriter};
 use crate::durable_host::tool::durability::native_host_failure;
 use crate::durable_host::tool::input::NativeAttachmentInput;
+use crate::durable_host::{EffectRelease, filesystem_gone};
 use crate::services::HasWorker;
-use crate::services::agent_filesystem::{FilesystemGenerationHandle, OpenNode, WritePlacement};
+use crate::services::agent_filesystem::{
+    AccessError, Error as AgentFilesystemError, FilesystemGenerationHandle, OpenNode,
+    WritePlacement,
+};
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, agent_descriptor_guest_path,
     agent_path_target, filesystem_permission_targets, permission_check_request, route_agent_open,
@@ -317,6 +320,9 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
                         AgentOpenRouteError::Interrupted(kind) => {
                             WorkerExecutorError::Interrupted { kind }.into()
                         }
+                        AgentOpenRouteError::Filesystem(AgentFilesystemError::Access(
+                            AccessError::Revoked,
+                        )) => filesystem_gone().into(),
                         AgentOpenRouteError::Filesystem(error) => error.into(),
                     })?;
                     Ok(opened.node)

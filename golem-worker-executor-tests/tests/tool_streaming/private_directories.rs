@@ -19,6 +19,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::oplog::OplogErrorKind;
 use golem_common::schema::IntoSchema;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::filesystem_snapshot_testing::with_snapshot_store;
@@ -103,12 +104,31 @@ impl FileProbe {
 
     /// The outcomes of `script`, run by the agent itself.
     async fn in_agent(&self, script: &str) -> anyhow::Result<String> {
+        self.result_in_agent(&IdempotencyKey::fresh(), script).await
+    }
+
+    /// Starts `script` in the agent itself.
+    async fn start_in_agent(&self, key: &IdempotencyKey, script: &str) -> anyhow::Result<()> {
+        self.executor()
+            .invoke_agent_with_key(
+                &self.fixture.caller,
+                &self.agent,
+                key,
+                "run_here",
+                data_value!(script),
+            )
+            .await
+    }
+
+    /// The outcomes of `script`, which the agent runs once for `key`.
+    async fn result_in_agent(&self, key: &IdempotencyKey, script: &str) -> anyhow::Result<String> {
         within(
             RESTART_CALL_TIMEOUT,
             "the steps of the agent",
-            self.executor().invoke_and_await_agent(
+            self.executor().invoke_and_await_agent_with_key(
                 &self.fixture.caller,
                 &self.agent,
+                key,
                 "run_here",
                 data_value!(script),
             ),
@@ -227,6 +247,13 @@ fn removals_of_calls(oplog: &[PublicOplogEntryWithIndex]) -> Vec<Vec<OplogIndex>
         .iter()
         .map(|start| removals(oplog, start.oplog_index))
         .collect()
+}
+
+/// The errors that the retry policy of the invocation counts.
+fn counted_errors(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Error(error) if error.retry_policy_state.is_some())
+    })
 }
 
 #[test]
@@ -967,10 +994,115 @@ async fn a_removal_after_a_failed_removal_uses_no_retry_of_the_invocation(
         fail_removal_beside_a_running_tool(&mut probe, root.path(), scripts).await?,
         ["ok;ok", "ok;ok"]
     );
-    let counted_errors = probe.oplog().await?.count_of(|entry| {
-        matches!(entry, PublicOplogEntry::Error(error) if error.retry_policy_state.is_some())
+    assert_eq!(counted_errors(&probe.oplog().await?), 0);
+    Ok(())
+}
+
+/// Runs `before` in the agent, then a tool whose removal fails, and then `after` in the agent, all in
+/// one invocation. Gives the outcomes of the agent's own steps.
+///
+/// The invalid filesystem refuses the first file call of `after`. The refusal must not become the
+/// result of the call, and it is not a failure of the invocation.
+async fn use_files_around_a_failed_removal(
+    probe: &mut FileProbe,
+    root: &Path,
+    before: &str,
+    after: &str,
+) -> anyhow::Result<String> {
+    let script = format!("{before}; nest write /tmp/file-probe/file x|hold body; {after}");
+    let key = IdempotencyKey::fresh();
+    probe.start_in_agent(&key, &script).await?;
+    let held = probe.reach(&["body"]).await?;
+    let private = make_removal_fail(root)?;
+    probe.release(held["body"]).await?;
+    let outcomes = probe.result_in_agent(&key, &script).await?;
+
+    assert!(!private.exists(), "{after} ran on the invalid filesystem");
+    let oplog = probe.oplog().await?;
+    assert_eq!(counted_errors(&oplog), 0, "{after} used a retry");
+    let recoveries = oplog.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Recovery)
     });
-    assert_eq!(counted_errors, 0);
+    assert_eq!(recoveries, 1, "{after} was not refused");
+    Ok(outcomes.replace("[ok;ok];", ""))
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("5m")]
+async fn an_invocation_uses_a_file_after_a_failed_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (step, outcome, content) in [
+        ("stat /work", "file", "content"),
+        ("stat-open", "7", "content"),
+        ("resize-open 3", "ok", "con"),
+        ("p3-stat /work", "file", "content"),
+        ("p3-stat-open", "7", "content"),
+        ("p3-resize-open 3", "ok", "con"),
+        ("p3-same-open", "true", "content"),
+        ("p3-write-open new", "ok", "newtent"),
+    ] {
+        let root = tempfile::tempdir()?;
+        let mut probe = FileProbe::start_with(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            ToolFilesystemAccess::Allowed,
+            filesystems_in(root.path()),
+        )
+        .await?;
+        assert_eq!(probe.in_agent("write /work content").await?, "ok");
+        let outcomes =
+            use_files_around_a_failed_removal(&mut probe, root.path(), "open /work", step).await?;
+        assert_eq!(outcomes, format!("ok;{outcome}"), "{step}");
+
+        probe.executor().simulated_crash(&probe.worker).await?;
+        assert_eq!(
+            probe.in_agent("read /work").await?,
+            content,
+            "the replay of {step}"
+        );
+    }
+    Ok(())
+}
+
+/// The stream has read only its first chunk when the filesystem becomes invalid. The refusal of the
+/// next chunk must not look like the end of the file.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn an_open_read_stream_gives_the_whole_file_after_a_failed_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        filesystems_in(root.path()),
+    )
+    .await?;
+    assert_eq!(probe.in_agent("fill /large 200000").await?, "ok");
+    let outcomes = use_files_around_a_failed_removal(
+        &mut probe,
+        root.path(),
+        "p3-read /large",
+        "p3-read-rest",
+    )
+    .await?;
+    assert_eq!(outcomes, "ok;200000");
     Ok(())
 }
 

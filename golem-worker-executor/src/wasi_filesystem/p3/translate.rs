@@ -66,7 +66,7 @@ pub(super) fn p3_agent_error(error: AgentFilesystemError) -> FilesystemError {
         | AgentFilesystemError::InitialFileFailed(_)
         | AgentFilesystemError::InitialFileRefused { .. }
         | AgentFilesystemError::RuntimeInvalidated) => {
-            FilesystemError::trap(wasmtime::Error::msg(error.to_string()))
+            FilesystemError::trap(agent_filesystem_trap(error))
         }
     }
 }
@@ -157,6 +157,19 @@ pub(super) fn p3_agent_open_request(
                 | types::DescriptorFlags::DATA_INTEGRITY_SYNC
                 | types::DescriptorFlags::REQUESTED_WRITE_SYNC,
         ),
+    }
+}
+
+/// The trap of a file stream for its second receiver: the guest can wait for the data and for the
+/// result of the stream, and each of them can stop it. The copy keeps the type of an interrupt and
+/// of an executor error, which decide how the agent goes on.
+pub(super) fn copy_stream_trap(trap: &wasmtime::Error) -> wasmtime::Error {
+    if let Some(kind) = trap.downcast_ref::<InterruptKind>() {
+        wasmtime::Error::from(*kind)
+    } else if let Some(error) = trap.downcast_ref::<WorkerExecutorError>() {
+        wasmtime::Error::from(error.clone())
+    } else {
+        wasmtime::Error::msg(trap.to_string())
     }
 }
 

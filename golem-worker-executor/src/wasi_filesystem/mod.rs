@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate::durable_host::authorization::targets::{
     CanonicalGuestPath, TargetError, agent_owner, filesystem_target,
 };
-use crate::durable_host::{DurableWorkerCtx, LiveAuthorizationPermit};
+use crate::durable_host::{DurableWorkerCtx, LiveAuthorizationPermit, filesystem_gone};
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, AttributeChanges, Error as AgentFilesystemError,
     File as AgentFile, FileDisposition, FilesystemCall, FilesystemGenerationHandle, FlushLevel,
@@ -374,6 +374,20 @@ pub(crate) fn decide_agent_existing_open(
             access: request.access(observed),
             follow: request.follow(),
         })
+    }
+}
+
+/// The trap for a failure of the agent filesystem that has no P2/P3 error code.
+///
+/// A revoked filesystem refused the call, so the call did nothing: the agent needs a new
+/// filesystem, and its invocation did not fail. Every other failure is one of the call itself, and
+/// the retry policy of the invocation counts it.
+pub(crate) fn agent_filesystem_trap(error: AgentFilesystemError) -> wasmtime::Error {
+    match error {
+        AgentFilesystemError::Access(agent_filesystem::AccessError::Revoked) => {
+            filesystem_gone().into()
+        }
+        error => wasmtime::Error::msg(error.to_string()),
     }
 }
 

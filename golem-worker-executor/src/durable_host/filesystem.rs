@@ -398,6 +398,6 @@ impl PointPlace {
 
 /// The generation of the filesystem ended or is invalid. An agent that goes on has to be rebuilt on
 /// a new one, which is not a failure of its invocation.
-fn filesystem_gone() -> WorkerExecutorError {
+pub(crate) fn filesystem_gone() -> WorkerExecutorError {
     WorkerExecutorError::recovery_required("the filesystem of the agent is gone")
 }
