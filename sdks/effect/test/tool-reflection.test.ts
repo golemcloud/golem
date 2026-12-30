@@ -549,6 +549,46 @@ describe("native tool reflection", () => {
     expect(command.validateJson({ bounded: 10 }).success).toBe(true)
   })
 
+  it("emits and reflects a read-only cache time-to-live", () => {
+    const cached = toolDefinition("cached-reflection").body((body) =>
+      body
+        .positional("name", Schema.String)
+        .annotate({ readOnly: { cache: { ttlNanos: 30_000_000_000n } }, destructive: false }),
+    )
+    const wire = compileDefinition(cached).wire
+    expect(wire.commands.nodes[0]!.body!.annotations).toStrictEqual({
+      readOnly: true,
+      destructive: false,
+      idempotent: false,
+      openWorld: true,
+      cacheTtlNanos: 30_000_000_000n,
+    })
+    const command = new ToolType({
+      ...registered,
+      lookupName: "cached-reflection",
+      definition: wire,
+    }).client.command([])
+    expect(command.annotations?.cacheTtlNanos).toBe(30_000_000_000n)
+
+    const uncached = toolDefinition("uncached").body((body) => body.annotate({ readOnly: true }))
+    expect(compileDefinition(uncached).wire.commands.nodes[0]!.body!.annotations).toMatchObject({
+      readOnly: true,
+      cacheTtlNanos: undefined,
+    })
+  })
+
+  it.each([
+    [0n, /must be positive/],
+    [-1n, /must be positive/],
+    [18446744073709551616n, /does not fit u64/],
+    [30 as unknown as bigint, /must be a bigint/],
+  ])("rejects the cache time-to-live %s", (ttlNanos, message) => {
+    const definition = toolDefinition("bad-ttl").body((body) =>
+      body.annotate({ readOnly: { cache: { ttlNanos } } }),
+    )
+    expect(() => compileDefinition(definition)).toThrow(message)
+  })
+
   it("returns a validated result and releases its scoped invocation", async () => {
     const codec = Effect.runSync(compile(Schema.String))
     const cancel = vi.fn()

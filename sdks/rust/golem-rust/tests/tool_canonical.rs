@@ -937,7 +937,7 @@ mod canonical {
             fn stash(&self, verbose: u32, git_dir: PathBuf) -> StashSubtree;
 
             /// Show commit logs.
-            #[command(annotations(read_only = true, idempotent = true))]
+            #[command(annotations(read_only = true, idempotent = true, ttl = "1m 30s"))]
             #[arg(max_count = "option", short = 'n', bounds = (0, i64::MAX))]
             #[arg(since = "option")]
             #[arg(until = "option")]
@@ -1181,6 +1181,7 @@ mod canonical {
                 .as_ref()
                 .expect("log annotations");
             assert!(log_ann.read_only);
+            assert_eq!(log_ann.cache_ttl_nanos, Some(90_000_000_000));
             assert!(log_ann.idempotent);
 
             // The `remote` dispatcher carries an alias but no body (pure dispatcher).

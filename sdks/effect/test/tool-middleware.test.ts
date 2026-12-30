@@ -4,6 +4,7 @@ import { compile } from "../src/WitCodec.js"
 import { err, toolDefinition } from "../src/Tool.js"
 import * as WitTypes from "../src/WitTypes.js"
 import {
+  NoParameters,
   resetMiddlewares,
   toolMiddlewareGuest,
   typed,
@@ -205,6 +206,7 @@ describe("typed tool middleware", () => {
       },
     })
     const middleware = toolMiddlewareGuest.getToolMiddleware("configured-policy")
+    expect(middleware.skipOnCacheHit).toBe(false)
     const parameters = wire(Schema.Struct({ prefix: Schema.String, retries: Schema.Number }), {
       prefix: "attempts",
       retries: 3,
@@ -228,6 +230,29 @@ describe("typed tool middleware", () => {
         Effect.runSync(compile(Schema.String)).decode((await result.completion).result!.value),
       ),
     ).resolves.toBe("attempts:3")
+  })
+
+  it("exports whether a reused tool result may skip the middleware", () => {
+    const presented = toolDefinition("cached").body((body) =>
+      body.annotate({ readOnly: { cache: { ttlNanos: 1_000_000_000n } } }),
+    )
+    universal({
+      name: "skippable-audit",
+      parameters: NoParameters,
+      skipOnCacheHit: true,
+      handler: () => Effect.succeed({}),
+    })
+    universal({ name: "always-audit", parameters: NoParameters, handler: () => Effect.succeed({}) })
+    typed({
+      name: "skippable-policy",
+      parameters: NoParameters,
+      presented,
+      skipOnCacheHit: true,
+      handler: { cached: () => Effect.void },
+    })
+    expect(toolMiddlewareGuest.getToolMiddleware("skippable-audit").skipOnCacheHit).toBe(true)
+    expect(toolMiddlewareGuest.getToolMiddleware("always-audit").skipOnCacheHit).toBe(false)
+    expect(toolMiddlewareGuest.getToolMiddleware("skippable-policy").skipOnCacheHit).toBe(true)
   })
 
   it("rejects incompatible installation parameter payloads at the guest boundary", async () => {

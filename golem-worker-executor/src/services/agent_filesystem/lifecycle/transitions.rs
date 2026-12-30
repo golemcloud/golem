@@ -193,6 +193,12 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
         }
     }
 
+    /// The tree of the handle's generation, or `None` while a call that can change it runs or when
+    /// the generation is gone.
+    pub(crate) fn settled_tree(&self) -> Option<SettledTree> {
+        self.generation.upgrade()?.registry.settled_tree()
+    }
+
     /// Whether a filesystem call of the handle's generation holds a lease.
     pub fn has_calls(&self) -> bool {
         self.generation
