@@ -249,7 +249,7 @@ impl FilesystemOrder {
         let task = match place {
             PointPlace::Recorded(barrier) => tokio::spawn(async move {
                 let Ok(order) = order.await else {
-                    barrier.fail("the filesystem of the agent is gone");
+                    barrier.fail_with(filesystem_gone());
                     return Err(filesystem_gone());
                 };
                 let result = effect.await;
@@ -396,6 +396,8 @@ impl PointPlace {
     }
 }
 
+/// The generation of the filesystem ended or is invalid. An agent that goes on has to be rebuilt on
+/// a new one, which is not a failure of its invocation.
 fn filesystem_gone() -> WorkerExecutorError {
-    WorkerExecutorError::runtime("the filesystem of the agent is gone")
+    WorkerExecutorError::recovery_required("the filesystem of the agent is gone")
 }

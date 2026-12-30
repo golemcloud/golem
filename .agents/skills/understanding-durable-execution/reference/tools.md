@@ -154,6 +154,11 @@ and `LINES`. The executor knows nothing about what they mean.
 - That ordering point follows the terminal. A completed reconstruction therefore keeps a
   `HistoricalReconstruction` hold until the removal ends, and the cursor lets a held entity consume
   a point that is anchored at its own `Start`.
+- A failed removal keeps the terminal and invalidates the filesystem generation while the removal
+  holds the order. The directories that stay on disk count against the quota, and a replay does not
+  have them, so no later effect may run there: `effect_order` also refuses an effect that was
+  admitted before. A running body fails at its next file call with an infrastructure error, and an
+  idle agent recovers at once. Both replay on a new filesystem.
 - A crash between the terminal and the point leaves no point; the removal then runs live at the
   replay tail. An owner failure or an interruption removes nothing: the whole sandbox goes.
 

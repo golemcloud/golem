@@ -77,8 +77,10 @@ pub(crate) fn open_tool_view<Adapter: SandboxFilesystemAdapter>(
 
 /// Removes the private directories of `view`, whose invocation ended.
 ///
-/// These directories are not a part of the tree, so the call counts no change. A failure leaves
-/// them on disk until the filesystem is deleted, and does not invalidate the generation.
+/// These directories are not a part of the tree, so the call counts no change. A failure can leave
+/// them on disk, where they count against the quota of the agent. A replay that removes them has
+/// more space, so a failure invalidates the generation: no later effect runs with this quota, and
+/// the recovery starts with a new filesystem.
 pub(crate) fn remove_private_directories<Adapter: SandboxFilesystemAdapter>(
     generation_handle: &FilesystemGenerationHandle<Adapter>,
     view: Arc<ToolView>,
@@ -91,7 +93,10 @@ pub(crate) fn remove_private_directories<Adapter: SandboxFilesystemAdapter>(
         sandbox
             .remove_private_directories(view)
             .await
-            .map_err(Error::Sandbox)
+            .map_err(|source| {
+                generation.invalidate();
+                Error::Sandbox(source)
+            })
     }))
 }
 

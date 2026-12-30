@@ -252,6 +252,61 @@ async fn a_refused_change_leaves_the_filesystem_usable() {
     delete(seal(resident)).await.unwrap();
 }
 
+/// The directories that stay on disk count against the quota, but a replay that removes them frees
+/// that space. A later effect on this filesystem could thus have another result in the replay.
+#[test]
+#[timeout("30s")]
+async fn a_failed_removal_makes_the_filesystem_unusable() {
+    let parent = tempfile::tempdir().unwrap();
+    let (resident, root) = native_resident(parent.path()).await;
+    let agent_handle = resident_generation_handle(&resident);
+    let invocation = invocation(2);
+    let (handle, preopen) = open_tool_view(
+        agent_handle.clone(),
+        invocation.clone(),
+        "shell".to_string(),
+        true,
+    )
+    .unwrap()
+    .await
+    .unwrap();
+    let OpenNode::Directory(directory) = &preopen else {
+        panic!("the root of a view is a directory")
+    };
+    change_file(&handle, PathTarget::at(directory, "tmp/shell/file")).await;
+    close(preopen).await.unwrap();
+
+    // The removal of a directory fails on the file in its place.
+    let invocations = root.parent().unwrap().join("invocations");
+    let private = std::fs::read_dir(&invocations)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::rename(&private, invocations.join("kept")).unwrap();
+    std::fs::write(&private, "").unwrap();
+
+    let order = agent_handle.effect_order().await.unwrap();
+    let mut waiting_effect = std::pin::pin!(agent_handle.effect_order());
+    assert!(futures::poll!(&mut waiting_effect).is_pending());
+    let view = agent_handle.take_tool_view(&invocation).unwrap();
+    let removed = remove_private_directories(&agent_handle, view)
+        .unwrap()
+        .await;
+    drop(order);
+    assert!(matches!(removed, Err(Error::Sandbox(_))), "{removed:?}");
+    assert!(matches!(waiting_effect.await, Err(AccessError::Revoked)));
+    let later = open(
+        &agent_handle,
+        PathTarget::at_root(&agent_handle, "after").unwrap(),
+        WRITE,
+    );
+    assert!(matches!(later, Err(AccessError::Revoked)));
+
+    delete(seal(resident)).await.unwrap();
+}
+
 #[test]
 #[timeout("30s")]
 async fn a_tool_without_the_files_of_the_agent_can_open_only_scratch_for_changes() {

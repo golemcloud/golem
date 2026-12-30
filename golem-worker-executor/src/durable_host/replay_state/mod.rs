@@ -1092,13 +1092,18 @@ impl ReplayDeliveryBarrier {
         self.replay_state.cursor.progress.notify_waiters();
     }
 
-    pub(in crate::durable_host) fn fail(mut self, reason: impl Into<String>) {
-        self.replay_state
-            .record_delivery_failure(WorkerExecutorError::runtime(format!(
-                "replay could not reproduce {}: {}",
-                self.boundary,
-                reason.into()
-            )));
+    pub(in crate::durable_host) fn fail(self, reason: impl Into<String>) {
+        let error = WorkerExecutorError::runtime(format!(
+            "replay could not reproduce {}: {}",
+            self.boundary,
+            reason.into()
+        ));
+        self.fail_with(error);
+    }
+
+    /// Fails the replay with `error`, whose type decides how the agent recovers.
+    pub(in crate::durable_host) fn fail_with(mut self, error: WorkerExecutorError) {
+        self.replay_state.record_delivery_failure(error);
         self.replay_state
             .cursor
             .delivery_in_progress

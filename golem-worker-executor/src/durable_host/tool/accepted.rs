@@ -778,6 +778,9 @@ const DISCARD_POINT: u64 = 0;
 /// order of the file effects. Without a file effect of the body there is nothing to remove, and
 /// the removal takes no place. `effects_can_follow` tells that a replay of the body can run file
 /// effects that this run did not reach; the removal then takes its place in any case.
+///
+/// A failed removal does not change the terminal. It invalidates the filesystem before the next
+/// effect in the order, and the agent recovers on a new one.
 async fn discard_private_directories<Ctx: WorkerCtx>(
     accessor: &ToolCaller<Ctx>,
     invocation: &golem_common::model::entity::EntityInvocationId,

@@ -177,19 +177,27 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
 
     /// Waits until no other filesystem effect of the generation runs, and returns the guard that
     /// the effect holds until it ends. Every Store of the agent shares the generation, so the
-    /// effects of all of them run one at a time, in the order they take the guard.
+    /// effects of all of them run one at a time, in the order they take the guard. An effect that
+    /// waited while another one invalidated the generation gets no guard, also when its call was
+    /// admitted before.
     pub fn effect_order(
         &self,
     ) -> impl Future<Output = Result<tokio::sync::OwnedMutexGuard<()>, AccessError>> + Send + 'static
     {
         let generation = self.generation.clone();
         async move {
-            let order = generation
-                .upgrade()
-                .ok_or(AccessError::Revoked)?
-                .effect_order
-                .clone();
-            Ok(order.lock_owned().await)
+            let (order, registry) = {
+                let generation = generation.upgrade().ok_or(AccessError::Revoked)?;
+                (
+                    Arc::clone(&generation.effect_order),
+                    Arc::clone(&generation.registry),
+                )
+            };
+            let order = order.lock_owned().await;
+            if registry.is_invalidated() {
+                return Err(AccessError::Revoked);
+            }
+            Ok(order)
         }
     }
 

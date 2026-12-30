@@ -23,9 +23,10 @@ use golem_common::schema::IntoSchema;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::filesystem_snapshot_testing::with_snapshot_store;
 use golem_worker_executor::services::golem_config::{
-    FilesystemSnapshotUploadConfig, GolemConfig, SnapshotPolicy,
+    FilesystemSnapshotUploadConfig, FilesystemStorageMode, GolemConfig, SnapshotPolicy,
 };
 use golem_worker_executor_test_utils::Teardown;
+use std::path::{Path, PathBuf};
 use test_r::test;
 
 /// The agent type that runs file steps itself and in calls of the tool `file-probe`. The steps
@@ -75,11 +76,7 @@ impl FileProbe {
         }));
         let fixture =
             RustProviderFixture::start(deps, last_unique_id, provider, caller, overrides).await?;
-        let mut deployment = fixture.provider_deployment_bound_to(PROBE_AGENT_TYPE);
-        for tool in deployment.registered_tools.values_mut() {
-            tool.registration.configuration.binding.filesystem_access = access;
-        }
-        fixture.deploy(deployment);
+        fixture.deploy(probe_deployment(&fixture, access));
         let holds = PromiseCheckpointServer::start().await?;
         let agent = agent_key!(PROBE_AGENT_TYPE, "file-probe");
         let env = holds
@@ -192,6 +189,17 @@ impl FileProbe {
             .get_oplog(&self.worker, OplogIndex::INITIAL)
             .await
     }
+}
+
+fn probe_deployment(
+    fixture: &RustProviderFixture,
+    access: ToolFilesystemAccess,
+) -> ToolDeploymentState {
+    let mut deployment = fixture.provider_deployment_bound_to(PROBE_AGENT_TYPE);
+    for tool in deployment.registered_tools.values_mut() {
+        tool.registration.configuration.binding.filesystem_access = access;
+    }
+    deployment
 }
 
 fn owned(scripts: &[&str]) -> Vec<String> {
@@ -771,8 +779,300 @@ async fn a_snapshot_waits_for_the_removal_after_a_detached_tool(
     .await
 }
 
+/// Finds the private directories that have the file `/tmp/file-probe/file` of a running tool.
+fn private_directories_on_disk(directory: &Path) -> anyhow::Result<Option<PathBuf>> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if directory.ends_with("invocations") {
+            if path.join("tmp/file").exists() {
+                return Ok(Some(path));
+            }
+        } else if let Some(found) = private_directories_on_disk(&path)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Makes the removal of the private directories of the running tool fail, and gives the path of
+/// the directories. The scratch file stays on disk.
+fn make_removal_fail(root: &Path) -> anyhow::Result<PathBuf> {
+    let private = private_directories_on_disk(root)?
+        .ok_or_else(|| anyhow::anyhow!("the scratch file is not on disk"))?;
+    // The removal of a directory fails on the file in its place.
+    std::fs::rename(&private, private.with_extension("kept"))?;
+    std::fs::write(&private, "")?;
+    Ok(private)
+}
+
+/// Keeps the filesystems of the executor in `root`, where a test can reach them.
+fn filesystems_in(root: &Path) -> TestExecutorOverrides {
+    let root: Box<Path> = root.into();
+    TestExecutorOverrides::configured(move |config| {
+        without_snapshots(config);
+        config.filesystem_storage.mode = FilesystemStorageMode::Directory { root: root.clone() };
+    })
+}
+
+/// The removal fails after the terminal of the tool is stored, and the scratch file stays on disk.
+/// The next write of the agent then runs on a new filesystem, where a replay did the removal.
+/// `root` holds the filesystems of the executor.
+async fn assert_failed_removal_recovers(mut probe: FileProbe, root: &Path) -> anyhow::Result<()> {
+    let scripts = ["fill /tmp/file-probe/file 6291456; hold body"];
+    let key = IdempotencyKey::fresh();
+    probe.start_tools(&key, &scripts).await?;
+    let held = probe.reach(&["body"]).await?;
+    let private = make_removal_fail(root)?;
+    probe.release(held["body"]).await?;
+    assert_eq!(probe.tools(&key, &scripts).await?, ["ok;ok"]);
+
+    assert_eq!(probe.in_agent("fill /after 6291456").await?, "ok");
+    assert!(
+        !private.exists(),
+        "the write ran on the filesystem of the failed removal"
+    );
+    let oplog = probe.oplog().await?;
+    let start = oplog.starts_of(ENTITY_INVOKE_FN)[0].oplog_index;
+    assert_eq!(oplog.call(start).terminal_count(), 1);
+    let removed = removals(&oplog, start);
+    assert_eq!(removed.len(), 1);
+
+    probe.executor().simulated_crash(&probe.worker).await?;
+    assert_eq!(probe.in_agent("list /").await?, "after");
+    assert_eq!(probe.tools(&key, &scripts).await?, ["ok;ok"]);
+    assert_eq!(removals(&probe.oplog().await?, start), removed);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn the_agent_continues_on_a_new_filesystem_after_a_failed_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let overrides = filesystems_in(root.path());
+    let probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        overrides,
+    )
+    .await?;
+    assert_failed_removal_recovers(probe, root.path()).await
+}
+
+/// Runs two tools, which hold at `first` and `second`. The removal of the first one fails while the
+/// second one holds, and the second one then goes on. Gives the outcomes of both.
+async fn fail_removal_beside_a_running_tool(
+    probe: &mut FileProbe,
+    root: &Path,
+    scripts: [&str; 2],
+) -> anyhow::Result<Vec<String>> {
+    let key = IdempotencyKey::fresh();
+    probe.start_tools(&key, &scripts).await?;
+    let held = probe.reach(&["first", "second"]).await?;
+    let private = make_removal_fail(root)?;
+    let mut removal = probe
+        .executor()
+        .gate_next_filesystem_ordering_point_append(&probe.worker.agent_id, true)
+        .await;
+    probe.release(held["first"]).await?;
+    within(SETTLE_TIMEOUT, "the removal to start", removal.entered()).await?;
+    // The removal holds the order of the file effects until it fails, so each effect of the second
+    // tool comes after the failure.
+    removal.release();
+    probe.release(held["second"]).await?;
+    let outcomes = probe.tools(&key, &scripts).await?;
+
+    assert_eq!(probe.in_agent("stat /").await?, "directory");
+    assert!(!private.exists());
+    let oplog = probe.oplog().await?;
+    for start in oplog.starts_of(ENTITY_INVOKE_FN) {
+        assert_eq!(oplog.call(start.oplog_index).terminal_count(), 1);
+        assert_eq!(removals(&oplog, start.oplog_index).len(), 1);
+    }
+    Ok(outcomes)
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_running_tool_continues_on_a_new_filesystem_after_a_failed_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        filesystems_in(root.path()),
+    )
+    .await?;
+    let scripts = [
+        "write /tmp/file-probe/file x; hold first",
+        "hold second; write /work second",
+    ];
+    assert_eq!(
+        fail_removal_beside_a_running_tool(&mut probe, root.path(), scripts).await?,
+        ["ok;ok", "ok;ok"]
+    );
+    assert_eq!(probe.in_agent("read /work").await?, "second");
+    Ok(())
+}
+
+/// The second tool has only its own removal left, which the invalid filesystem refuses. The agent
+/// recovers, but this is not a failure of the invocation, so the retry policy does not count it.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_removal_after_a_failed_removal_uses_no_retry_of_the_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        filesystems_in(root.path()),
+    )
+    .await?;
+    let scripts = [
+        "write /tmp/file-probe/file x; hold first",
+        "write /tmp/file-probe/other x; hold second",
+    ];
+    assert_eq!(
+        fail_removal_beside_a_running_tool(&mut probe, root.path(), scripts).await?,
+        ["ok;ok", "ok;ok"]
+    );
+    let counted_errors = probe.oplog().await?.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Error(error) if error.retry_policy_state.is_some())
+    });
+    assert_eq!(counted_errors, 0);
+    Ok(())
+}
+
+/// The update waits for the end of the tool. A periodic snapshot is due before it, so the agent goes
+/// from one to the other without becoming idle. The update must not take its snapshot on the
+/// filesystem of the failed removal, because a failed update is final.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_manual_update_after_a_failed_removal_runs_on_a_new_filesystem(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let storage: Box<Path> = root.path().into();
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+        config.filesystem_storage.mode = FilesystemStorageMode::Directory {
+            root: storage.clone(),
+        };
+    });
+    let mut probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        overrides,
+    )
+    .await?;
+    let scripts = ["write /tmp/file-probe/file x; hold body"];
+    let key = IdempotencyKey::fresh();
+    probe.start_tools(&key, &scripts).await?;
+    let held = probe.reach(&["body"]).await?;
+    let private = make_removal_fail(root.path())?;
+    let updated = probe
+        .executor()
+        .update_component(&probe.fixture.caller.id, &caller.wasm_name)
+        .await?;
+    probe.fixture.environment_state.set_tool_deployment(
+        probe.fixture.context.default_environment_id,
+        probe.fixture.caller.id,
+        updated.revision,
+        Some(probe_deployment(
+            &probe.fixture,
+            ToolFilesystemAccess::Allowed,
+        )),
+    );
+    probe
+        .executor()
+        .manual_update_worker(&probe.worker, updated.revision, false)
+        .await?;
+    probe.release(held["body"]).await?;
+    assert_eq!(probe.tools(&key, &scripts).await?, ["ok;ok"]);
+
+    // The agent runs this after the update.
+    assert_eq!(probe.in_agent("list /").await?, "");
+    assert!(!private.exists());
+    let metadata = probe.executor().get_worker_metadata(&probe.worker).await?;
+    assert_eq!(metadata.component_revision, updated.revision);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 const QUOTA_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The scratch file that stays on disk and the file of the agent do not both fit in
+/// [`QUOTA_BYTES`]. A replay has the space of the scratch file, so the write must have it too.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the privileged managed XFS test runner"]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn managed_xfs_quota_does_not_count_scratch_after_a_failed_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os("GOLEM_MANAGED_XFS_TEST_ROOT")
+            .expect("GOLEM_MANAGED_XFS_TEST_ROOT must name the mounted XFS test root"),
+    );
+    let overrides = golem_worker_executor_test_utils::agent_storage_quota_on_managed_xfs(
+        QUOTA_BYTES,
+        root.clone(),
+    )?;
+    let probe = FileProbe::start_with(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        ToolFilesystemAccess::Allowed,
+        overrides,
+    )
+    .await?;
+    assert_failed_removal_recovers(probe, &root).await
+}
 
 /// Each `fill` needs more than half of [`QUOTA_BYTES`]. One tool can use the space of a tool that
 /// ended, but not of one that runs, and a replay repeats both outcomes. The guest's standard

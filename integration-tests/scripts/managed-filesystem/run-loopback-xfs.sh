@@ -941,6 +941,11 @@ run_privileged_test \
 run_privileged_test \
   integration \
   "${integration_test_binary}" \
+  tool_streaming::private_directories::managed_xfs_quota_does_not_count_scratch_after_a_failed_removal
+
+run_privileged_test \
+  integration \
+  "${integration_test_binary}" \
   tool_streaming::private_directories::managed_xfs_scratch_of_overlapping_tools_shares_the_quota_of_the_agent
 
 run_privileged_test \
