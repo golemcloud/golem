@@ -206,9 +206,15 @@ route, another method, an agent fork and an agent deleted and re-created at the 
 another invocation ID, so a source agent's inherited sessions are unreachable on a fork. A fork
 export target derives its key the same way, from the public session ID on the fork agent.
 
-An expired session stays expired. Every request for it, a creating `PUT` included, answers as for
-an unknown session, and nothing starts a second invocation under the same derived key, apart from
+An expired session stays expired. `begin_stream_session_creation` refuses a creating request for it
+with `IdempotencyKeyExpired`, also after a cold reopen, because the `Expired` record is in the oplog.
+The HTTP edge answers `409 idempotency-key-expired`. Every other request answers as for an unknown
+session, and nothing starts a second invocation under the same derived key, apart from
 a revert that removes the original invocation.
+
+The worker service repeats a creation whose answer it lost with the same attempt ID. The retained
+attachment holds the attempt ID of the creating request, so `create_stream_session` reports
+`replayed` only when another request created the session, also after a restart.
 
 `ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the
 status whose deadline it expected and triggers stream cancellation. Every scheduled
@@ -628,6 +634,9 @@ materialization, then atomically commits its cancellation intent and `Tombstoned
 tombstone records input/output role so a same-named input does not cancel a later output. The
 URL subsequently returns 410 for GET/HEAD/POST/DELETE and 409 for PUT. Oplog history is retained;
 recreating a stream requires a new session. Session inspection still lists deleted slots.
+A slot control names the invocation and the slot direction of the caller's access decision, both
+from the executor's own read. When either differs, it changes nothing and answers not found; a slot
+control without one of them is refused. A session control names neither.
 
 `ConsumerCancelApplied` acknowledges the exact persisted intent after local producer commit or
 an acknowledged remote cancellation. Each intent also records the consumer's owner-local

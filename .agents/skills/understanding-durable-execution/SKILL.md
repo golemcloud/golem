@@ -3346,9 +3346,10 @@ validation and recorded-result precedence. Explicit creation remains a separate 
 A proven lowering rejection before guest entry commits the keyed rejection and settles that
 invocation without tearing down a healthy durable runtime. A failed or fenced rejection commit,
 guest-entered failure, interruption or infrastructure error keeps its recovery path. Lazy HTTP
-appends validate producer headers, body limits, content type, JSON syntax, item count and values
-against the deployed element schema before creating a missing session. After readiness, the retained
-body is also converted against the session's element schema before append.
+appends validate producer headers, body limits, content type, JSON syntax and item count before
+creating a missing session, and values against the deployed element schema once no read finds the
+session. After readiness, the retained body is converted against the session's element schema before
+append, which is the only value check of an append to an existing session.
 
 Read-only cache observations are a resident exception, not durable admission for each follower.
 Establish hits and joins under the existing lifecycle boundary after rechecking the captured
@@ -5235,8 +5236,9 @@ P3 HTTP sends substitute stand-ins (`durable_host/http/egress.rs`, `p3/http/send
 The custom Durable Streams HTTP surface uses the public session ID as the invocation's
 idempotency key: the invocation ID is derived from the route scope, the session ID, the method,
 the agent ID and its fingerprint, and each request derives it again and reads the session's
-`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired;
-every request for it answers as for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
+`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired:
+a creating request for it gets `IdempotencyKeyExpired` (HTTP 409), and every other request answers as
+for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
 records; expiry scheduling uses `ExpireDurableStreamSession` fenced by agent fingerprint, invocation
 key and expected deadline. Sliding refreshes are coalesced until they extend the deadline by at
 least 10% of the TTL. Only a new origin GET and an accepted or duplicate append count as sliding

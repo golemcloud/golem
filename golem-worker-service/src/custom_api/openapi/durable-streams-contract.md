@@ -10,7 +10,7 @@ must not be advertised as implemented operations.
 | Resource | Method | Success | Request / response |
 | --- | --- | --- | --- |
 | Method base | PUT | 201 | Compiled non-stream request body and arguments; optional expiry policy; empty response with the Location of a fresh session |
-| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared |
+| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared; an expired session is 409 with the same body shape and the error `idempotency-key-expired`, unless the request's own `Stream-Expires-At` has passed, which is 400 |
 | Invocation session | HEAD | 200 | No body; JSON Content-Type, Cache-Control: no-store, Stream-Closed: true only when all slots are closed or deleted, and configured expiry policy |
 | Invocation session | GET | 200 | Manifest: session, streams, closed |
 | Invocation session | DELETE | 204 | Cooperative cancellation; repeated cancellation succeeds; history remains readable |
@@ -18,7 +18,7 @@ must not be advertised as implemented operations.
 | Concrete stream slot | HEAD | 200 | No body; stream metadata headers |
 | Concrete stream slot | GET | 200 / 204 / 304 | Catch-up, long-poll, or SSE, selected by query parameters |
 | Concrete input slot | POST | 204, or 200 / 204 with producer headers | Typed JSON messages or bytes; optional atomic closure; metadata and producer response headers |
-| Concrete stream slot | DELETE | 204 | Cancel and tombstone the slot; repeat returns 410 |
+| Concrete stream slot | DELETE | 204 | Tombstone the slot and end its stream `interrupted`; an input slot needs the `send` grant and an output slot needs `cancel`; repeat returns 410 |
 
 Output slots do not advertise POST. A runtime attempt returns 405 with Allow.
 Unknown sessions/slots return 404. Tombstoned slots return 410 for HEAD, GET,
@@ -30,6 +30,12 @@ Slot PUT can create a session only when all non-stream method parameters are
 bound from path/query. Otherwise clients must PUT the session first. Lazy POST
 has the same prerequisite and returns a 404 problem response when it is unmet.
 Missing-session slot PUT instead returns 400 in that case.
+Both return 422 with the `idempotency-key-conflict` body when they name a session
+ID that was already used for a different request: a slot PUT whose arguments
+differ, also on an existing slot, and a lazy creation that loses a race to a
+request with another policy or other arguments. A slot PUT on an existing slot
+with another policy is 409. An input POST that finds the session appends to it, or
+returns 400 when it has an expiry header.
 Session creation bodies follow RequestBodySchema: JSON, text, binary, or absent;
 they are not necessarily JSON argument objects. Base/session PUT consumes those
 arguments; session and slot GET/HEAD/DELETE do not. Existing-slot POST does not
@@ -77,7 +83,11 @@ Do not apply REST option/result status or text/binary response lowering to slots
 - SSE data events contain a JSON array or base64-encoded byte batch and are
   omitted for empty batches. Control events contain streamNextOffset (string)
   and upToDate (boolean), plus streamClosed: true when closed and up-to-date,
-  otherwise streamCursor (string). Base64 encoding applies only to data events.
+  otherwise streamCursor (string). At the EOF of a cancelled stream, the control
+  event also has streamCancelled: true. When a slot DELETE ends an open SSE
+  response, the response can end with that cancellation control event or close
+  without a final event; a reconnect to the tombstoned slot returns 410. Base64
+  encoding applies only to data events.
 - Manifest stream entries contain name, contentType, nextOffset, closed,
   cancelled and deleted. A closed or deleted stream slot also has terminal:
   finished, failed with its stream-error, or consumer-cancelled. A value slot,
@@ -120,7 +130,11 @@ through the existing schema graph and preserve ordinary REST operations.
 Use x-golem-route-mode: durableStreams and x-golem-stream-slot metadata.
 Operation IDs must be stable and unique across families, slots and methods.
 Stream-TTL is a canonical non-negative decimal sliding idle timeout in seconds;
-Stream-Expires-At is a future RFC3339 timestamp. They are mutually exclusive,
+Stream-Expires-At is a future RFC3339 timestamp. They are valid on every creating
+request: base, session and slot PUT, and an input POST that creates its session.
+An input POST on an existing session with either header returns 400. Setting a
+policy needs the invocation's `cancel` grant as well as start authority; without
+it the request returns 404 and creates nothing. The headers are mutually exclusive,
 duplicates are invalid, and HEAD reports the configured policy without touching
 the deadline. Sliding activity means a new origin GET or an accepted/duplicate
 POST append. Repeated PUT, HEAD, continuation reads within long-poll/SSE, bytes
@@ -133,8 +147,12 @@ do not exist.
 
 Public session IDs are stable URL identities. The invocation key derives from the
 route scope, the operation and the session ID, so every replica resolves the same
-session without a stored binding. After expiry the session returns 404 and a PUT
-does not create it again. Export-fork retries use the immutable target creation
+session without a stored binding. After expiry every request on the session's URLs
+returns 404, as for an unknown session, except a creating request, which returns 409
+with an application/problem+json body whose `error` is `idempotency-key-expired`.
+A creating request whose own Stream-Expires-At has passed returns 400 first, also
+for an expired session.
+The expiry is recorded in the agent's oplog, so the ID is never used again. Export-fork retries use the immutable target creation
 receipt, so an already-created target remains discoverable after the source
 advances, expires, is tombstoned or is deleted.
 

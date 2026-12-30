@@ -307,6 +307,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ReadInvocation
         | CancelInvocation
         | CancelAgentInvocations
+        | CreateExpiringSession
         | SendInvocationInput
         | SendToolInput
         | SendHostedExecInput
@@ -411,32 +412,24 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
 }
 
 /// The index of the part whose denial the decision answers, from the shape of the denial: a
-/// denial that looks like an unknown ID belongs to the part with that kind of target, and a
-/// `403` to the only part whose target is not such a kind, and a self-target refusal to the part
-/// whose target is the agent. `None` when the shape fits several parts.
+/// denial that looks like an unknown ID belongs to the part with that kind of target, a `403` to
+/// the part whose target is not such a kind, and a self-target refusal to the part whose target
+/// is the agent. `None` unless the shape fits exactly one part.
 pub fn failed_part(operation: &Operation, denial: &Denial) -> Option<usize> {
     let parts = operation.parts();
     if parts.len() == 1 {
         return Some(0);
     }
-    match denial {
-        Denial::LooksUnknown { kind } => parts
-            .iter()
-            .position(|part| part.target.kind().designated_kind() == Some(*kind)),
-        Denial::Forbidden { .. } => {
-            let mut candidates = parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.target.kind().designated_kind().is_none());
-            match (candidates.next(), candidates.next()) {
-                (Some((index, _)), None) => Some(index),
-                _ => None,
-            }
-        }
-        Denial::SignInRequired { .. } => None,
-        Denial::SelfTarget => parts
-            .iter()
-            .position(|part| matches!(part.target, Target::Agent(_))),
+    let fits = |part: &OperationPart| match denial {
+        Denial::LooksUnknown { kind } => part.target.kind().designated_kind() == Some(*kind),
+        Denial::Forbidden { .. } => part.target.kind().designated_kind().is_none(),
+        Denial::SignInRequired { .. } => false,
+        Denial::SelfTarget => matches!(part.target, Target::Agent(_)),
+    };
+    let mut candidates = (0..parts.len()).filter(|index| fits(&parts[*index]));
+    match (candidates.next(), candidates.next()) {
+        (Some(index), None) => Some(index),
+        _ => None,
     }
 }
 

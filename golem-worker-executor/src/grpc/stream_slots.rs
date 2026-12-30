@@ -21,6 +21,7 @@ use super::{
 };
 use crate::worker;
 use golem_api_grpc::proto::golem::workerexecutor::v1 as proto;
+use golem_common::model::InvocationId;
 use golem_common::model::durable_stream::{StreamOffset, StreamSessionExpiryPolicy};
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -281,11 +282,31 @@ impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest 
     type Error = WorkerExecutorError;
 
     fn try_from(request: proto::ExportStreamControl) -> Result<Self, Self::Error> {
+        let slot = match (request.slot, request.invocation_key, request.slot_writable) {
+            (None, None, None) => None,
+            (Some(name), Some(decided_invocation), Some(decided_writable)) => {
+                Some(worker::ExportSlotDelete {
+                    name,
+                    decided_invocation: InvocationId(decided_invocation.into()),
+                    decided_writable,
+                })
+            }
+            (Some(_), _, _) => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "a slot control must name the decided invocation and slot direction",
+                ));
+            }
+            (None, _, _) => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "a session control names no decided invocation or slot direction",
+                ));
+            }
+        };
         Ok(Self {
             requester: super::extract_caller(&request.caller)?,
             session: request.session,
             route_scope: request.route_scope,
-            slot: request.slot,
+            slot,
             expected_method: request.expected_method,
         })
     }
@@ -390,7 +411,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .method_name
             .clone()
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
-        request.attempt_id = Some(uuid::Uuid::new_v4().into());
+        let attempt_id = golem_common::model::durable_stream::AttemptId(
+            request
+                .attempt_id
+                .ok_or_else(|| WorkerExecutorError::invalid_request("attempt_id not found"))?
+                .into(),
+        );
         request.expected_callee_fingerprint =
             Some(worker.get_initial_worker_metadata().fingerprint.0.into());
         let invocation = AgentInvocation::AgentMethod {
@@ -419,12 +445,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .get(),
         )?;
         let result = worker
-            .create_stream_session(
-                invocation,
-                acceptance,
-                golem_common::model::durable_stream::AttemptId(request.attempt_id.unwrap().into()),
-                admission,
-            )
+            .create_stream_session(invocation, acceptance, attempt_id, admission)
             .await?;
         Ok(result.into())
     }

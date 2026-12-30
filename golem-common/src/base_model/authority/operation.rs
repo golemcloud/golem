@@ -556,6 +556,18 @@ catalog! {
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
     LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
+
+    // Invocation: Durable Streams, appended (the binary encoding is the position).
+
+    /// A creating Durable Streams request that sets an expiry policy: request authority, then
+    /// invocation `cancel`, because the expiry cancels the session. The invocation does not exist
+    /// yet, so `cancel` names the agent that will own it. A creating request without a policy is
+    /// `invoke-agent`.
+    CreateExpiringSession("create-expiring-session") => [
+        (Verb::Agent(AgentVerb::Invoke), Method, [Agent]),
+        (Verb::Invocation(InvocationVerb::Cancel), None, [Agent]),
+    ] linked by [SameTarget(0, 1)],
+
     /// Cancelling every running invocation of an agent, as an update that does not wait for them
     /// asks for. It needs `cancel` on all invocations of the agent.
     CancelAgentInvocations("cancel-agent-invocations") => [
