@@ -98,6 +98,7 @@ pub trait ExternalDurableStreams {
 #[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
 pub enum ReadFailure {
     Timeout,
+    PermissionDenied,
     Other { details: String },
 }
 
@@ -560,6 +561,9 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
                 Ok(None) => return Ok(values),
                 Err(error) if matches!(error.kind, ErrorKind::Timeout) => {
                     return Err(ReadFailure::Timeout);
+                }
+                Err(error) if matches!(error.kind, ErrorKind::PermissionDenied) => {
+                    return Err(ReadFailure::PermissionDenied);
                 }
                 Err(error) => {
                     return Err(ReadFailure::Other {

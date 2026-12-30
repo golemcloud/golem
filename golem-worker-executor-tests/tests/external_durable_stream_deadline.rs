@@ -300,7 +300,55 @@ const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, FromSchema)]
 enum ReadFailure {
     Timeout,
+    PermissionDenied,
     Other { details: String },
+}
+
+#[test]
+#[timeout("120s")]
+async fn unsupported_network_target_returns_permission_denied_and_replays_offline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+    } = StreamFixture::start(deps, last_unique_id, fixture, false, "unsupported-target").await?;
+
+    // The protocol accepts loopback IPv6 URLs, but network permissions cannot represent them.
+    // Disable SDK retries so this observes one host attempt and its typed refusal.
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "consume_json_once",
+            data_value!("http://[::1]:1234/stream", 30_000u64),
+        )
+        .await?
+        .into_typed::<Result<Vec<String>, ReadFailure>>()?;
+    assert_eq!(result, Err(ReadFailure::PermissionDenied));
+    OplogShape::of(&executor.get_oplog(&id, OplogIndex::INITIAL).await?).assert_settled();
+
+    // Reconstruction replays the refusal before one fresh, supported read reaches the peer.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "consume_json_once",
+            data_value!(server.url.clone(), 30_000u64),
+        )
+        .await?
+        .into_typed::<Result<Vec<String>, ReadFailure>>()?;
+    assert_eq!(result, Ok(super::json_lexemes()));
+    assert_eq!(server.peer.reads.load(Ordering::SeqCst), 1);
+    OplogShape::of(&executor.get_oplog(&id, OplogIndex::INITIAL).await?).assert_settled();
+    Ok(())
 }
 
 #[derive(Debug, Default)]

@@ -846,8 +846,10 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         .as_ref()
         .map(|auth| SecretEntry::from_snapshot(&auth.secret))
         .transpose()?;
-    let destination =
-        http_target(url.as_str()).map_err(|_| anyhow::anyhow!("Invalid stream destination"))?;
+    let destination = match http_target(url.as_str()) {
+        Ok(destination) => destination,
+        Err(_) => return Ok((Err(denied()), None)),
+    };
     let admission = async {
         let (permit, token) = if let Some(auth) = auth {
             let entry = entry.expect("authenticated stream has a secret identity");
