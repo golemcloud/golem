@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	coreHTTP "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
@@ -403,6 +404,29 @@ func TestHTTPOptionsSurviveAuthoringToWire(t *testing.T) {
 		streams.Slots[0].ContentType.Some() != "text/plain" || streams.Slots[1].ContentType.Some() != "text/csv" ||
 		streams.Load.Some().MaxConcurrentReadersPerStream.Some() != 7 || streams.Load.Some().MaxAppendRequestsPerSecondPerStream.Some() != 11 {
 		t.Fatalf("Durable Streams options: %+v", streams)
+	}
+}
+
+func TestReadOnlyCacheTTLReachesTheWire(t *testing.T) {
+	type Cached struct{}
+	r, d := newToolRegistry(), newDefinitions()
+	tool := defineToolInto[Cached](r, d, "cached", Spec{}, true)
+	tool.Command[golem.Unit, string]("rates", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly(golem.CacheFor(30 * time.Second)) })
+	tool.Command[golem.Unit, string]("catalog", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly() })
+	wire, ok := d.buildTool(tool.entry)
+	if !ok {
+		t.Fatal(engine.AllErrors(d.Errs))
+	}
+	if n := wire.Commands.Nodes; n[1].Name != "rates" || n[2].Name != "catalog" {
+		t.Fatalf("command nodes: %s %s", n[1].Name, n[2].Name)
+	}
+	rates := wire.Commands.Nodes[1].Body.Some().Annotations.Some()
+	if !rates.ReadOnly || rates.CacheTtlNanos.IsNone() || rates.CacheTtlNanos.Some() != uint64(30*time.Second) {
+		t.Errorf("rates annotations: %+v", rates)
+	}
+	catalog := wire.Commands.Nodes[2].Body.Some().Annotations.Some()
+	if !catalog.ReadOnly || catalog.CacheTtlNanos.IsSome() {
+		t.Errorf("catalog annotations: %+v", catalog)
 	}
 }
 
@@ -964,6 +988,29 @@ func TestToolDeclarationErrors(t *testing.T) {
 			})
 			_ = c.Handle(func(*Context, SingleArgs) (golem.Caller, error) { return golem.AnonymousCaller(), nil })
 		}, liveValueRefusal},
+		"read-only with no cache": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly(golem.NoCache()) })
+		}, "accepts only golem.CacheFor"},
+		"read-only until write": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly(golem.CacheUntilWrite()) })
+		}, "accepts only golem.CacheFor"},
+		"read-only with two policies": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) {
+				s.ReadOnly(golem.CacheFor(time.Second), golem.CacheFor(time.Minute))
+			})
+		}, "at most one cache policy, got 2"},
+		"read-only cache declared twice": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) {
+				s.ReadOnly(golem.CacheFor(time.Second))
+				s.ReadOnly(golem.CacheFor(time.Minute))
+			})
+		}, "cache policy more than once"},
+		"zero ttl": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly(golem.CacheFor(0)) })
+		}, "requires a positive ttl, got 0s"},
+		"negative ttl": {func(tool *Definition[Tst]) {
+			tool.Command[golem.Unit, string]("x", func(_ *golem.Unit, s *CommandSpec) { s.ReadOnly(golem.CacheFor(-time.Second)) })
+		}, "requires a positive ttl, got -1s"},
 		"bound twice": {func(tool *Definition[Tst]) {
 			tool.Command[SingleArgs, string]("x", func(a *SingleArgs, s *CommandSpec) {
 				s.Option(&a.Name)

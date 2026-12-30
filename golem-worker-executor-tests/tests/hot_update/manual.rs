@@ -543,6 +543,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     let removed = invocation("revision_one_only");
     let added = invocation("revision_two_only");
@@ -739,6 +740,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
                 worker_id.environment_id,
             ),
             scope_card: None,
+            authority: None,
         })
         .await?;
     drop(worker);

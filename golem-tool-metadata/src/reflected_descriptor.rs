@@ -567,6 +567,7 @@ mod tests {
                                 destructive: true,
                                 idempotent: true,
                                 open_world: false,
+                                cache_ttl_nanos: None,
                             }),
                             prompt_hint: Some("Read the selected path".into()),
                             resource_read: Some(native::ResourceReadSpec {

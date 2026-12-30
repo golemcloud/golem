@@ -669,6 +669,7 @@ impl ToolActivationSnapshot {
                 layers.push(EntityInvocationPlanLayer::Middleware {
                     activation,
                     parameters: occurrence.parameters.clone(),
+                    skip_on_cache_hit: occurrence.middleware.definition.skip_on_cache_hit,
                     expected_definition: occurrence.expected_definition.clone(),
                     presented_definition: occurrence.presented_definition.clone(),
                     next_effective_definition: occurrence.next_effective_definition.clone(),
@@ -1214,6 +1215,7 @@ mod tests {
     #[cfg(feature = "full")]
     mod activation {
         use crate::model::component::{InstalledPlugin, PluginPriority};
+        use crate::model::entity::EntityInvocationPlanLayer;
         use crate::model::entity::FilesystemCapability;
         use crate::model::tool::{
             CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
@@ -1223,7 +1225,9 @@ mod tests {
             CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence,
             RegisteredToolMiddleware, ToolMiddlewareSource,
         };
-        use crate::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
+        use crate::schema::tool::{
+            CommandNode, CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope,
+        };
         use crate::schema::{IntoTypedSchemaValue, SchemaGraph};
         use test_r::test;
         use uuid::Uuid;
@@ -1252,7 +1256,17 @@ mod tests {
                 version: "1.0.0".to_string(),
                 requires_filesystem: false,
                 http_mount: None,
-                commands: CommandTree { nodes: Vec::new() },
+                commands: CommandTree {
+                    nodes: vec![CommandNode {
+                        name: "report".to_string(),
+                        aliases: vec![],
+                        doc: Default::default(),
+                        http: None,
+                        globals: Default::default(),
+                        subcommands: vec![],
+                        body: None,
+                    }],
+                },
                 schema: SchemaGraph::empty(),
             };
             let source = ToolSource::Component {
@@ -1298,6 +1312,7 @@ mod tests {
                                 aliases: vec![],
                                 doc: Default::default(),
                                 scope: ToolMiddlewareScope::Universal,
+                                skip_on_cache_hit: false,
                                 parameter_schema: SchemaGraph::empty(),
                             },
                             provision: ToolProvisionConfig::default(),
@@ -1373,6 +1388,24 @@ mod tests {
                 activation.processor_plugins().cloned().collect::<Vec<_>>(),
                 vec![a, b, c, d]
             );
+        }
+
+        #[test]
+        fn runtime_plan_copies_the_cache_flag_of_each_middleware() {
+            let mut activation = snapshot(vec![], Some(vec![vec![], vec![]]));
+            activation.middleware_chain.as_mut().unwrap().occurrences[1]
+                .middleware
+                .definition
+                .skip_on_cache_hit = true;
+
+            let plan = activation.runtime_plan().unwrap();
+            let flag = |position| match plan.layer(position).unwrap() {
+                EntityInvocationPlanLayer::Middleware {
+                    skip_on_cache_hit, ..
+                } => Some(*skip_on_cache_hit),
+                EntityInvocationPlanLayer::Tool { .. } => None,
+            };
+            assert_eq!([flag(0), flag(1), flag(2)], [Some(false), Some(true), None]);
         }
 
         #[test]

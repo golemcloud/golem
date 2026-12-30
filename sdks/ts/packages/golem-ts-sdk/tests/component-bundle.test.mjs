@@ -735,12 +735,15 @@ describe('component exports', () => {
         doc,
       })),
     ).toEqual(expectedRender.body.errors.map(({ payload: _payload, ...error }) => error));
-    expect(render.body.annotations).toEqual(expectedRender.body.annotations);
-    expect(statusNode.body.annotations).toEqual(expectedStatus.body.annotations);
     for (const [body, expectedBody] of [
       [render.body, expectedRender.body],
       [statusNode.body, expectedStatus.body],
     ]) {
+      const { cacheTtlNanos, ...annotations } = expectedBody.annotations;
+      expect(body.annotations).toEqual({
+        ...annotations,
+        cacheTtlNanos: cacheTtlNanos === null ? undefined : BigInt(cacheTtlNanos),
+      });
       const resource = body.resourceRead;
       expect(
         resource

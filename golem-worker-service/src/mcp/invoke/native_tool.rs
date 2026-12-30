@@ -1030,6 +1030,7 @@ mod tests {
                             destructive: false,
                             idempotent: false,
                             open_world: true,
+                            cache_ttl_nanos: None,
                         }),
                     }),
                 }],

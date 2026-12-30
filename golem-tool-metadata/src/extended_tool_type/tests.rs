@@ -1124,6 +1124,7 @@ fn graft_enforces_name_rule_and_rejects_annotations() {
             destructive: false,
             idempotent: false,
             open_world: false,
+            cache_ttl_nanos: None,
         }),
         None,
     )
@@ -1716,6 +1717,7 @@ fn http_effective_mode_uses_own_streams_and_declared_override() {
         read_only: false,
         destructive: false,
         open_world: false,
+        cache_ttl_nanos: None,
     });
     for idempotent in [false, true] {
         for stream in [None, Some("stdin"), Some("stdout"), Some("stderr")] {
@@ -1725,6 +1727,7 @@ fn http_effective_mode_uses_own_streams_and_declared_override() {
                 read_only: false,
                 destructive: false,
                 open_world: false,
+                cache_ttl_nanos: None,
             });
             let spec = native::StreamSpec {
                 doc: Default::default(),

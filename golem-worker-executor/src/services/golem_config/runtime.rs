@@ -582,10 +582,11 @@ impl SafeDisplay for SchedulerConfig {
     }
 }
 
-/// Per-worker read-only method result cache configuration.
+/// Configuration of the per-worker caches of read-only results. An agent has one for its methods
+/// and one for its tools, with `cache_capacity` entries each.
 ///
 /// `max_entry_age` is the background eviction TTL, independent of the
-/// per-method `CachePolicy::Ttl` semantic expiry.
+/// TTL that a method or a tool command declares.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadOnlyCacheConfig {
     pub cache_capacity: usize,

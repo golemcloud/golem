@@ -187,7 +187,7 @@ pub async fn ArtifactRender::artifact_render(
 
 ///|
 /// Inspect render status
-#derive.command(alias="show", read_only=true, destructive=false, idempotent=true, open_world=false)
+#derive.command(alias="show", read_only=true, destructive=false, idempotent=true, open_world=false, ttl="30000000000")
 #derive.arg("artifactId", scope="positional", name="artifact-id", value_name="ID", doc="Artifact identifier")
 #derive.result("json", default="json", doc="Current status", formatter_doc="json=JSON status")
 #derive.resource(payload="result")

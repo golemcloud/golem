@@ -312,6 +312,7 @@ fn add_missing_component_middleware(
             aliases: Vec::new(),
             doc: Doc::default(),
             scope: ToolMiddlewareScope::Universal,
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
         },
         provision: ToolProvisionConfig::default(),
