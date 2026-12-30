@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::caller::Caller;
+use golem_common::model::card::RequestAuthority;
 
 use golem_common::model::InvocationId;
 
@@ -98,8 +99,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub async fn bind_awaited_rpc(
         &self,
         binding: Box<golem_common::model::oplog::AwaitedRpcBinding>,
+        request: Box<golem_common::model::oplog::HostRequest>,
     ) -> Result<OplogIndex, WorkerExecutorError> {
-        self.state_actor.bind_awaited_rpc(binding).await
+        self.state_actor.bind_awaited_rpc(binding, request).await
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, epoch = ?epoch))]
@@ -121,7 +123,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    /// `None` resolves the binding, if the call has one, from retained history.
+    /// `None` resolves the binding, if the call has one, from the status.
     pub fn rpc_cancellation_recorder(
         self: &Arc<Self>,
         expected_binding: Option<OplogIndex>,
@@ -274,80 +276,68 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         // Cache HIT: still refuse on deleting / startup-failed worker.
-        if let Some(ro) = read_only_ctx.as_ref().filter(|_| !requires_own_record) {
-            let no_cache = !ro.cacheable || is_no_cache(&ro.cfg.cache_policy);
-            if !no_cache {
-                let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
-                let key = read_only_cache::build_read_only_cache_key(
-                    &ro.method_name,
-                    &ro.input,
-                    &ro.caller,
-                    ro.component_revision,
-                    cur_epoch,
-                );
-                if let Some(entry) = self.read_only_cache.try_get(&key).await {
-                    if !entry.is_expired(tokio::time::Instant::now()) {
-                        let instance_guard = self.lock_non_stopping_worker().await;
-                        if instance_guard.ensure_not_deleting().is_err() {
-                            return Err(WorkerExecutorError::invalid_request(
-                                "Cannot enqueue invocation to a deleting worker",
-                            ));
-                        }
-                        if let Some(err) = instance_guard.startup_failure() {
-                            return Err(err.clone());
-                        }
-                        match self.lookup_matching_invocation(&invocation).await? {
-                            LookupResult::Complete(output) => {
-                                return Ok(ResultOrSubscription::Finished(output));
-                            }
-                            LookupResult::Pending => {
-                                return Ok(ResultOrSubscription::Pending(subscription));
-                            }
-                            LookupResult::Interrupted => {
-                                return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
-                            }
-                            LookupResult::New => {}
-                        }
-                        if self
-                            .current_component
-                            .load()
-                            .as_ref()
-                            .is_some_and(|component| component.revision == ro.component_revision)
-                            && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
-                            && !entry.is_expired(tokio::time::Instant::now())
-                            && let InvocationObservation::Observed(output) = self
-                                .state_actor
-                                .observe_invocation(
-                                    invocation_admission.clone(),
-                                    entry.output.clone(),
-                                )
-                                .await?
-                        {
-                            return Ok(ResultOrSubscription::Finished(Ok(*output)));
-                        }
-                    } else {
-                        // Only evict if the stored entry is still ours.
-                        let me = entry.clone();
-                        let _ = self
-                            .read_only_cache
-                            .remove_if_cached(&key, move |current| Arc::ptr_eq(current, &me))
-                            .await;
+        if let Some(ro) = read_only_ctx.as_ref().filter(|_| !requires_own_record)
+            && let Some(result) = &ro.cache_key
+        {
+            let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
+            let key = read_only_cache::ReadOnlyCacheKey {
+                result: result.clone(),
+                epoch: cur_epoch,
+            };
+            if let Some(entry) = self.read_only_cache.try_get(&key).await {
+                if !entry.is_expired(tokio::time::Instant::now()) {
+                    let instance_guard = self.lock_non_stopping_worker().await;
+                    if instance_guard.ensure_not_deleting().is_err() {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "Cannot enqueue invocation to a deleting worker",
+                        ));
                     }
+                    if let Some(err) = instance_guard.startup_failure() {
+                        return Err(err.clone());
+                    }
+                    match self.lookup_matching_invocation(&invocation).await? {
+                        LookupResult::Complete(output) => {
+                            return Ok(ResultOrSubscription::Finished(output));
+                        }
+                        LookupResult::Pending => {
+                            return Ok(ResultOrSubscription::Pending(subscription));
+                        }
+                        LookupResult::Interrupted => {
+                            return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
+                        }
+                        LookupResult::New => {}
+                    }
+                    if self
+                        .current_component
+                        .load()
+                        .as_ref()
+                        .is_some_and(|component| component.revision == ro.component_revision)
+                        && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
+                        && !entry.is_expired(tokio::time::Instant::now())
+                        && let InvocationObservation::Observed(output) = self
+                            .state_actor
+                            .observe_invocation(invocation_admission.clone(), entry.output.clone())
+                            .await?
+                    {
+                        return Ok(ResultOrSubscription::Finished(Ok(*output)));
+                    }
+                } else {
+                    // Only evict if the stored entry is still ours.
+                    let me = entry.clone();
+                    let _ = self
+                        .read_only_cache
+                        .remove_if_cached(&key, move |current| Arc::ptr_eq(current, &me))
+                        .await;
                 }
             }
         }
 
         // Subscribe before enqueue/lookup to avoid missing the completion event.
         let subscription = self.events().subscribe();
-        let observer_sub = if let Some(ro) = &read_only_ctx {
-            if !ro.cacheable || is_no_cache(&ro.cfg.cache_policy) {
-                None
-            } else {
-                Some(self.events().subscribe())
-            }
-        } else {
-            None
-        };
+        let observer_sub = read_only_ctx
+            .as_ref()
+            .and_then(|ro| ro.cache_key.as_ref())
+            .map(|_| self.events().subscribe());
 
         let watch = read_only_ctx
             .as_ref()
@@ -410,9 +400,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Only populate the cache when this call owns the enqueue (only then
         // do we have a valid epoch).
         if let Some(ro) = read_only_ctx
-            && let (Some(mut obs_sub), Some(epoch), Some(watch)) =
-                (observer_sub, enqueue_epoch, watch)
+            && let (Some(mut obs_sub), Some(epoch), Some(watch), Some(result)) =
+                (observer_sub, enqueue_epoch, watch, ro.cache_key.clone())
         {
+            let key = read_only_cache::ReadOnlyCacheKey { result, epoch };
             // Do not capture `Arc<Self>` - a never-completing invocation would
             // otherwise pin the worker.
             let cache = self.read_only_cache.clone();
@@ -439,7 +430,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     && matches!(output.result, AgentInvocationResult::AgentMethod { .. })
                     && watch.ran_alone()
                 {
-                    populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, epoch, output)
+                    populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, key, output)
                         .await;
                 }
             });
@@ -464,6 +455,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<RequestAuthority>,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         if self.initial_worker_metadata.owner_kind == OwnerKind::OplogProcessor {
             return Err(WorkerExecutorError::invalid_request(
@@ -490,6 +482,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
                 InvocationAncestors::default(),
             )
             .await?;
@@ -509,11 +502,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<RequestAuthority>,
         ancestors: InvocationAncestors,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
-        let accepted_index = self
-            .durable_stream_session_status(&idempotency_key)
-            .await?
+        let accepted_session = self.durable_stream_session_status(&idempotency_key).await?;
+        let accepted_index = accepted_session
+            .as_ref()
             .and_then(|status| status.initial_pending_invocation_oplog_index);
         let accepted_payload = self.accepted_invocation_payload(&idempotency_key).await?;
         let already_accepted = accepted_payload.is_some() || accepted_index.is_some();
@@ -528,25 +522,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             };
             activation
         } else if let Some(index) = accepted_index {
-            let OplogEntry::PendingAgentInvocation {
-                invocation_id: accepted_key,
-                operation,
-                payload,
-                ..
-            } = self.oplog.read(index).await?
+            self.oplog
+                .retention()
+                .check_agent_from(&self.agent_id(), index)?;
+            let Some(request) = accepted_session
+                .as_ref()
+                .filter(|session| session.validated_initial_pending_invocation == Some(index))
+                .and_then(|session| session.initial_request.as_ref())
             else {
                 return Err(WorkerExecutorError::runtime(
                     "native session does not reference a pending invocation",
                 ));
             };
-            if accepted_key != idempotency_key {
+            if request.invocation_id != idempotency_key {
                 return Err(WorkerExecutorError::runtime(
                     "native session references a different invocation key",
                 ));
             }
             let payload = self
                 .oplog
-                .download_request_classified(*operation, payload)
+                .download_request_classified(request.operation.clone(), request.payload.clone())
                 .await
                 .map_err(|error| {
                     self.invocation_payload_read_error(
@@ -649,6 +644,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             caller,
             scope_card,
             env_overlay,
+            authority,
         };
         if already_accepted {
             self.ensure_matching_invocation_payload(
@@ -754,11 +750,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         //
         // Handle existing identities before consulting the current cache epoch.
         let lookup_for_coalesce = if let Some(ro) = self.read_only_context_for(&invocation)
-            && ro.cacheable
-            && !is_no_cache(&ro.cfg.cache_policy)
+            && let Some(result) = ro.cache_key.clone()
         {
             Some((
-                ro,
+                (ro, result),
                 async { self.lookup_matching_invocation(&invocation).await }
                     .instrument(span!(
                         Level::INFO,
@@ -822,18 +817,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             _ => {}
         }
 
-        if let Some((ro, LookupResult::New)) = lookup_for_coalesce {
+        if let Some(((ro, result), LookupResult::New)) = lookup_for_coalesce {
             'observation: {
                 // Use the same key shape as the `invoke` cache HIT path so a hit
                 // there and a coalesced miss here see the same entry.
                 let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
-                let key = read_only_cache::build_read_only_cache_key(
-                    &ro.method_name,
-                    &ro.input,
-                    &ro.caller,
-                    ro.component_revision,
-                    cur_epoch,
-                );
+                let key = read_only_cache::ReadOnlyCacheKey {
+                    result,
+                    epoch: cur_epoch,
+                };
                 let observation_guard = self.lock_non_stopping_worker().await;
                 observation_guard.ensure_not_deleting()?;
                 if let Some(error) = observation_guard.startup_failure() {
@@ -1592,66 +1584,61 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .any(|pending| pending.is_due(now))
     }
 
-    /// Reads the `PendingAgentInvocation` oplog entry referenced by `pending` and reconstructs the
-    /// full invocation, downloading its payload from external storage if needed. The status record
-    /// only keeps a lightweight reference, so callers that need to execute the invocation hydrate
-    /// it on demand.
-    ///
-    /// A storage that did not answer gives `RecoveryRequired`. An entry or payload that does not
-    /// decode, or another entry at the referenced index, gives `OplogFailed` for this agent.
+    /// Materialize only the selected request, using its committed trace and payload reference.
     pub(in crate::worker) async fn hydrate_pending_invocation(
         &self,
         pending: &PendingInvocationRef,
+        status: &AgentStatusRecord,
     ) -> Result<HydratedInvocation, WorkerExecutorError> {
-        let entry = self.oplog.read(pending.oplog_index).await?;
-        match entry {
-            OplogEntry::PendingAgentInvocation {
-                invocation_id: idempotency_key,
-                operation,
-                payload,
-                trace_id,
-                trace_states,
-                invocation_context,
-                ancestors,
-                ..
-            } => {
-                let operation = *operation;
-                let agent_payload = self
-                    .oplog
-                    .download_request_classified(operation.clone(), payload.clone())
-                    .await
-                    .map_err(|error| {
-                        self.invocation_payload_read_error(
-                            "pending invocation request payload",
-                            pending.oplog_index,
-                            error,
-                        )
-                    })?;
-                let invocation_context = InvocationContextStack::from_oplog_data(
-                    trace_id,
-                    trace_states,
-                    invocation_context,
-                );
-                let invocation = AgentInvocation::from_parts(
-                    idempotency_key,
-                    agent_payload,
-                    invocation_context,
-                    *ancestors,
-                );
-                Ok(HydratedInvocation {
-                    invocation,
-                    operation,
-                    payload,
-                })
-            }
-            other => Err(WorkerExecutorError::oplog_failed(
-                self.agent_id(),
-                format!(
-                    "expected a PendingAgentInvocation oplog entry at index {}, but found {other:?}",
-                    pending.oplog_index
-                ),
-            )),
-        }
+        let index = pending.oplog_index;
+        self.oplog
+            .retention()
+            .check_agent_from(&self.agent_id(), index)?;
+        let (request, context) = status
+            .history
+            .requests
+            .get(&index)
+            .zip(status.history.pending_contexts.get(&index))
+            .filter(|(request, _)| {
+                pending
+                    .idempotency_key
+                    .is_none_or(|key| key == request.invocation_id)
+            })
+            .ok_or_else(|| {
+                WorkerExecutorError::oplog_failed(
+                    self.agent_id(),
+                    format!("Missing pending invocation at index {index}"),
+                )
+            })?;
+        let operation = request.operation.clone();
+        let payload = request.payload.clone();
+        let agent_payload = self
+            .oplog
+            .download_request_classified(operation.clone(), payload.clone())
+            .await
+            .map_err(|error| {
+                self.invocation_payload_read_error(
+                    "pending invocation request payload",
+                    pending.oplog_index,
+                    error,
+                )
+            })?;
+        let invocation_context = InvocationContextStack::from_oplog_data(
+            context.trace_id.clone(),
+            context.trace_states.clone(),
+            context.invocation_context.clone(),
+        );
+        let invocation = AgentInvocation::from_parts(
+            request.invocation_id,
+            agent_payload,
+            invocation_context,
+            context.ancestors.clone(),
+        );
+        Ok(HydratedInvocation {
+            invocation,
+            operation,
+            payload,
+        })
     }
     /// Enqueue invocation of an exported function. Uses
     /// `UnknownAssumeMutating` as a safe default for callers without
@@ -1713,6 +1700,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context_spans,
                 Box::new(ancestors),
                 caller_waits,
+                None,
             ),
         ))
     }
@@ -1848,6 +1836,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             let caller_payload = invocation.clone().into_parts().1;
+            let caller = invocation.caller().cloned();
             // Only callers' requests are checked: a method or a tool, not a manual update or work
             // of the executor itself. A scheduled invocation is never refused, and an ephemeral
             // agent runs only the invocation that created it.
@@ -1987,6 +1976,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .state_actor
                         .append_invocation_if_version(
                             entry.clone(),
+                            caller.clone(),
                             invocation_admission.clone(),
                             attachment.clone(),
                             *idempotency_key,
@@ -2070,29 +2060,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors_here,
             operation,
             caller_waits,
-            agent_work_runs: self.agent_work_window.clone(),
-            held: self.held_invocations.clone(),
+            resident: self.resident_work().clone(),
             pending_bound: limits.max_pending_invocations_per_agent,
             pending_bound_retry_after: limits.pending_bound_retry_after,
         })
     }
 
-    /// Whether an `await()` on the pending invocation `key` from the call tree `ancestors` would
-    /// wait for an invocation of that call tree on this agent
+    /// Whether an `await()` on the pending invocation `key`, from a call tree that lists
+    /// `ancestors_here` on this agent, would wait for an invocation of that call tree
     /// ([`super::invocation_loop::AdmissionPolicy::await_reenters`]).
-    pub(crate) async fn await_reenters(
+    pub(super) async fn await_reenters(
         &self,
         key: &InvocationId,
-        ancestors: &golem_common::base_model::InvocationAncestors,
+        ancestors_here: &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
     ) -> Result<bool, WorkerExecutorError> {
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        let agent_work_runs = self.agent_work_runs();
-        let status = self.state_actor.try_status().await?;
-        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
-            && !self.held_invocations.holds_any(&ancestors_here)
+        if ancestors_here.is_empty() {
+            return Ok(false);
+        }
+        let resident = self.resident_work();
+        let status = self.get_pinned_status().await?;
+        if !resident.occupied_by(ancestors_here, &status.running)
+            && !resident.holds_any(ancestors_here)
         {
             return Ok(false);
         }
@@ -2101,14 +2089,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.invocation_overlap_at(status.component_revision)
                 .await?,
         );
-        Ok(policy.await_reenters(
-            &status,
-            key,
-            &ancestors_here,
-            agent_work_runs,
-            &self.held_invocations,
-            Timestamp::now_utc(),
-        ))
+        Ok(policy.await_reenters(&status, key, ancestors_here, resident, Timestamp::now_utc()))
     }
 
     /// Whether the invocations of the agent overlap at `component_revision`.
@@ -2403,7 +2384,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .append_delivery(invocation_id, invocation, target, &mut uploaded)
                     .await;
                 if let Some(entry) = uploaded {
-                    self.delete_unappended_send(entry).await;
+                    self.oplog
+                        .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                        .await;
                 }
                 result
             }
@@ -2420,14 +2403,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Ok(outcome);
                 }
                 let schema_entry = status.promises[&number].schema_entry;
+                self.oplog
+                    .retention()
+                    .check_agent_from(&self.agent_id(), schema_entry)?;
+                let schema = status.promises[&number].schema.clone();
                 drop(status);
-                let OplogEntry::PromiseCreated { schema, .. } =
-                    self.oplog.read(schema_entry).await?
-                else {
-                    return Err(WorkerExecutorError::runtime(format!(
-                        "the schema entry {schema_entry} of promise {number} is not a PromiseCreated entry"
-                    )));
-                };
                 let schema = self
                     .oplog
                     .download_payload(schema)
@@ -2454,7 +2434,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let instance_guard = match self.lock_for_send().await {
                     Ok(instance_guard) => instance_guard,
                     Err(error) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         return Err(error);
                     }
                 };
@@ -2467,11 +2449,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     Ok(SendOutcome::Accepted) => Ok(SendOutcome::Accepted),
                     Ok(outcome) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         Ok(outcome)
                     }
                     Err(SendAppendError::NotStored(error)) => {
-                        self.delete_unappended_send(entry).await;
+                        self.oplog
+                            .delete_unappended_payload(&self.owned_agent_id.agent_id, entry)
+                            .await;
                         Err(error)
                     }
                     Err(SendAppendError::MaybeStored(error)) => Err(error),
@@ -2553,37 +2539,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     return Err(error);
                 }
             }
-        }
-    }
-
-    /// Deletes the external payload of a send that no append stored, the request of a webhook
-    /// delivery or the value of a promise send, so a refused send leaves no payload behind.
-    async fn delete_unappended_send(&self, entry: OplogEntry) {
-        if let OplogEntry::PendingAgentInvocation {
-            payload:
-                OplogPayload::External {
-                    payload_id,
-                    md5_hash,
-                    ..
-                },
-            ..
-        }
-        | OplogEntry::PromiseCompleted {
-            value:
-                OplogPayload::External {
-                    payload_id,
-                    md5_hash,
-                    ..
-                },
-            ..
-        } = entry
-            && let Err(error) = self.oplog.delete_raw_payload(payload_id, md5_hash).await
-        {
-            warn!(
-                agent_id = %self.owned_agent_id,
-                error = %error,
-                "Failed to delete the payload of a send that was not stored"
-            );
         }
     }
 

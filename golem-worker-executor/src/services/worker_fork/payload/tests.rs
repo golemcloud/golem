@@ -56,7 +56,11 @@ async fn only_sanitized_awaited_rpc_facts_can_be_copied() {
 
 #[async_trait::async_trait]
 impl InvocationResultReader for Reader {
-    async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        _: OplogIndex,
+    ) -> anyhow::Result<OplogEntry> {
         Ok(self
             .0
             .clone()
@@ -99,6 +103,7 @@ async fn shared_pending_and_started_payloads_rehome_independently() {
             context.to_oplog_data(),
             Default::default(),
             true,
+            None,
         ),
         OplogEntry::AgentInvocationStarted {
             ancestors: Default::default(),

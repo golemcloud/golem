@@ -4,7 +4,7 @@ use golem_rust::{agent_definition, agent_implementation, description, endpoint};
 
 type Provider = golem_ai_llm_openai::DurableOpenAI;
 
-#[agent_definition(mount = "/chats/{chat_name}")]
+#[agent_definition(serial = true, mount = "/chats/{chat_name}")]
 pub trait ChatAgent {
     fn new(chat_name: String) -> Self;
 

@@ -397,6 +397,9 @@ test "checked-in authoring sources parse to the locked middleware contract" {
     .find_first(middleware => middleware.name == "audit")
     .unwrap()
   assert_true(audit.scope is @lib.ToolMiddlewareScopeInfo::Universal(_))
+  assert_true(policy.skip_on_cache_hit)
+  assert_false(adapter.skip_on_cache_hit)
+  assert_true(audit.skip_on_cache_hit)
 }
 
 ///|
@@ -474,6 +477,14 @@ test "monomorphic declarations reject invalid metadata, placement, and coverage"
     (
       "#derive.tool_middleware(\"bad\", presented=\"Runner\")\n#derive.tool_middleware(\"other\", presented=\"Runner\")\nstruct Bad {}\n#derive.tool\nstruct Runner {}\n",
       "more than one middleware annotation",
+    ),
+    (
+      "#derive.tool_middleware(\"bad\", presented=\"Runner\", skip_on_cache_hit=true, skip_on_cache_hit=false)\nstruct Bad {}\n#derive.tool\nstruct Runner {}\n",
+      "Duplicate skip_on_cache_hit",
+    ),
+    (
+      "#derive.tool_middleware(\"bad\", presented=\"Runner\", skip_on_cache_hit=\"yes\")\nstruct Bad {}\n#derive.tool\nstruct Runner {}\n",
+      "Malformed or unknown #derive.tool_middleware property",
     ),
   ]
   for case in cases {
@@ -580,6 +591,10 @@ test "universal middleware rejects invalid placement and signatures" {
     (
       "#derive.universal_tool_middleware(\"audit\")\n#derive.universal_tool_middleware(\"other\")\npub async fn audit(\{valid_params}) -> \{valid_return} { ... }\n",
       "more than one middleware annotation",
+    ),
+    (
+      "#derive.universal_tool_middleware(\"audit\", skip_on_cache_hit=false, skip_on_cache_hit=true)\npub async fn audit(\{valid_params}) -> \{valid_return} { ... }\n",
+      "Duplicate skip_on_cache_hit",
     ),
   ]
   for case in cases {

@@ -25,7 +25,7 @@ pub struct FramedRecord {
     pub number: u32,
 }
 
-#[agent_definition(mount = "/durable-stream-agents/{id}")]
+#[agent_definition(serial = true, mount = "/durable-stream-agents/{id}")]
 pub trait DurableStreamAgent {
     fn new(id: String) -> Self;
 
@@ -37,6 +37,9 @@ pub trait DurableStreamAgent {
 
     #[endpoint(put = "/bytes/{count}?delay_ms={delay_ms}")]
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8>;
+
+    /// Streams `count` items in its `Ok` case, or returns `Err` without a stream when `refuse`.
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String>;
 
     #[endpoint(put = "/trapped-output")]
     fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
@@ -155,6 +158,17 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     fn json(&self, count: u32, delay_ms: u64) -> AgentStream<String> {
         stream_with_delay((0..count).map(|i| format!("message-{i:04}")), delay_ms)
+    }
+
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String> {
+        if refuse {
+            Err("refused".to_string())
+        } else {
+            Ok(stream_with_delay(
+                (0..count).map(|i| format!("message-{i:04}")),
+                0,
+            ))
+        }
     }
 
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8> {
@@ -392,7 +406,7 @@ where
     output
 }
 
-#[agent_definition(mount = "/invalid-durable-stream-agent")]
+#[agent_definition(mount = "/invalid-durable-stream-agent", serial = true)]
 pub trait InvalidDurableStreamAgent {
     fn new() -> Self;
 
@@ -416,7 +430,7 @@ impl InvalidDurableStreamAgent for InvalidDurableStreamAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents")]
+#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents", serial = true)]
 pub trait EphemeralStreamAgent {
     fn new() -> Self;
 
@@ -459,7 +473,7 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
     }
 }
 
-#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true)]
+#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true, serial = true)]
 pub trait PhantomStreamAgent {
     fn new() -> Self;
 

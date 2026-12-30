@@ -464,6 +464,38 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
     }
 }
 
+/// A durable agent can resume after an interrupt, so no invocation has a final outcome then, also
+/// when the executor gives up on the Store. An ephemeral agent is never resumed, so there an
+/// interrupt ends the invocations. An exit and an error that gives up fail the agent, which ends
+/// every invocation they stop. A rejection ends only its own invocation.
+#[test]
+fn a_give_up_ends_the_invocations_that_cannot_continue() {
+    use super::invocation::{GivenUp, given_up};
+
+    let interrupt = TrapType::Interrupt(InterruptKind::Interrupt(Timestamp::now_utc()));
+    assert_eq!(
+        given_up(AgentMode::Durable, &interrupt, false),
+        GivenUp::Nothing
+    );
+    assert_eq!(
+        given_up(AgentMode::Ephemeral, &interrupt, false),
+        GivenUp::Stopped
+    );
+
+    let error = TrapType::Error {
+        error: AgentError::Unknown("boom".to_string()),
+        retry_from: OplogIndex::from_u64(37),
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::Host,
+    };
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for trap in [&TrapType::Exit, &error] {
+            assert_eq!(given_up(mode, trap, false), GivenUp::Stopped);
+        }
+        assert_eq!(given_up(mode, &error, true), GivenUp::Rejected);
+    }
+}
+
 #[test]
 fn recovery_interrupt_selects_typed_session_failure() {
     use super::invocation::stream_session_failure;
@@ -588,6 +620,7 @@ fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
                             index: OplogIndex::INITIAL,
                             accepted_at: Timestamp::from(0),
                             operation: None,
+                            creation_record: None,
                         },
                         Timestamp::from(0),
                     );
@@ -2826,6 +2859,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2874,6 +2908,7 @@ fn owner_with_pending(status: AgentStatus, key: InvocationId, delivery: bool) ->
         operation: None,
         ancestors_here: Default::default(),
         caller_waits: false,
+        creation_record: None,
     });
     if delivery {
         status.webhook_deliveries.insert(
@@ -2920,6 +2955,13 @@ fn owner_with_promise(
     };
     let promise = PromiseRecord {
         schema_entry: OplogIndex::from_u64(2),
+        schema: golem_common::model::oplog::OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &golem_common::schema::SchemaGraph::empty(),
+            )
+            .unwrap(),
+            cached: None,
+        },
         state,
         creating_invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
     };
@@ -3014,6 +3056,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
             index: golem_common::model::OplogIndex::INITIAL,
             accepted_at: golem_common::model::Timestamp::from(0),
             operation: None,
+            creation_record: None,
         },
         golem_common::model::Timestamp::from(0),
     );
@@ -3028,6 +3071,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),

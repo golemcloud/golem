@@ -8,7 +8,7 @@ fn state_byte(index: u64) -> u8 {
 
 /// An agent whose oplog entries can be made arbitrarily large: its snapshot holds its whole
 /// state, and the durable host call of `read_random_bytes` records all the bytes it returns.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait LargeOplogEntryAgent {
     fn new(name: String) -> Self;
 

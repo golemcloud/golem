@@ -16,6 +16,7 @@
 //! oplog. Nothing here is stored besides the per-invocation entries that the status fold keeps.
 
 use crate::worker::*;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
@@ -59,6 +60,7 @@ pub struct InvocationListEntry {
     pub key: InvocationId,
     /// The accepted request entry, when the status fold saw it.
     pub request_index: Option<OplogIndex>,
+    active_request: Option<Arc<golem_common::model::agent::InvocationPayloadRef>>,
     /// `None` when its request entry is not known: the fold that found its result did not see
     /// the request.
     pub operation: Option<InvocationOperation>,
@@ -76,6 +78,8 @@ pub struct InvocationListEntry {
     /// Whether a recorded cancel request is in effect: from the request until the invocation
     /// and its background work end. A request is a flag, never a state.
     pub cancel_requested: bool,
+    /// The creation record of the acceptance, when it has one. Only its supplier decodes it.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 impl InvocationListEntry {
@@ -89,6 +93,9 @@ impl InvocationListEntry {
         Self {
             key,
             request_index: position.request,
+            active_request: position
+                .request
+                .and_then(|index| status.history.requests.get(&index).cloned()),
             state: match position.end {
                 InvocationEnd::Completed => InvocationState::Completed,
                 InvocationEnd::Retrying if position.terminal > status.oplog_idx => {
@@ -103,13 +110,20 @@ impl InvocationListEntry {
             accepted_at: position.accepted_at.map(Timestamp::rounded),
             changed_at: position.changed_at.rounded(),
             cancel_requested: false,
+            creation_record: position.creation_record,
         }
     }
 
-    fn of_pending(key: InvocationId, pending: &PendingInvocationRef, now: Timestamp) -> Self {
+    fn of_pending(
+        key: InvocationId,
+        pending: &PendingInvocationRef,
+        now: Timestamp,
+        status: &AgentStatusRecord,
+    ) -> Self {
         Self {
             key,
             request_index: Some(pending.oplog_index),
+            active_request: status.history.requests.get(&pending.oplog_index).cloned(),
             operation: pending.operation.clone(),
             // A scheduled invocation becomes pending at its deadline without an entry, so this
             // changes neither its order nor its `changed_at`.
@@ -122,6 +136,7 @@ impl InvocationListEntry {
             changed_at: pending.timestamp.rounded(),
             last_change: pending.oplog_index,
             cancel_requested: false,
+            creation_record: pending.creation_record.clone(),
         }
     }
 
@@ -146,12 +161,18 @@ impl InvocationListEntry {
         Some(Self {
             key: *running.key(),
             request_index: Some(running.request().index),
+            active_request: status
+                .history
+                .requests
+                .get(&running.request().index)
+                .cloned(),
             operation: running.request().operation.clone(),
             state,
             accepted_at: Some(running.request().accepted_at.rounded()),
             changed_at: last_change_at.rounded(),
             last_change: *last_change,
             cancel_requested: false,
+            creation_record: running.request().creation_record.clone(),
         })
     }
 }
@@ -207,11 +228,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// The wait follows the agent across its generations: when the observed generation retires
     /// for an interrupt or a revert, the wait goes on in the generation that replaces it, which
     /// is loaded suspended, as this incarnation, once the retiring one has left the cache.
+    ///
+    /// While the invocation has not started, the wait is refused with `reentrant-call` when it
+    /// would wait for an invocation of the awaiter's call tree `ancestors`, so it would never
+    /// end; a started one is awaited whatever the call tree. Each generation marks the wait
+    /// before it checks this, so when the invocation starts to wait for that call tree after the
+    /// check, the invocation loop refuses the wait. The check runs again when background work of
+    /// a settled invocation of that call tree starts a host call. The invocation stays pending
+    /// for its other awaiters.
     pub async fn observe_invocation_result(
         self: &Arc<Self>,
         key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> Result<Result<ObservedInvocationResult, WorkerExecutorError>, WorkerExecutorError> {
         let mut owner = self.clone();
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let reentrant_call = || {
+            Err(WorkerExecutorError::reentrant_call(
+                &self.owned_agent_id.agent_id,
+            ))
+        };
+        let mut awaiting = owner.await_invocation(*key, ancestors_here.clone());
         let mut subscription = self.events().subscribe();
         let mut ownership_check = tokio::time::interval(INVOCATION_OWNERSHIP_RECHECK_INTERVAL);
         // A streaming invocation prepares its session only when its execution starts, so a
@@ -231,11 +271,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if let Some(error) = reroute.take() {
                 return Err(error);
             }
+            // Before the check, so that a host call which starts during it is not missed.
+            let next_host_call = owner.resident_work().next_host_call(&ancestors_here);
+            if owner.await_reenters(key, &ancestors_here).await? {
+                return Ok(reentrant_call());
+            }
 
             let stopped = tokio::select! {
                 biased;
                 _ = owner.tasks.stopped() => true,
                 _ = owner.owner_retirement_requested.cancelled() => true,
+                () = awaiting.refused() => return Ok(reentrant_call()),
+                () = next_host_call => false,
                 _ = ownership_check.tick() => {
                     // Only a moved shard ends the wait; an assignment that is not set yet does
                     // not, as in `wait_for_invocation_result`.
@@ -279,6 +326,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     // A stream session is bound to the generation that opened it.
                     session = None;
                     owner = owner.successor_generation().await?;
+                    awaiting = owner.await_invocation(*key, ancestors_here.clone());
                 } else {
                     reroute = Some(owner.retirement_error());
                 }
@@ -524,32 +572,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let Some(index) = entry.request_index else {
             return Ok(None);
         };
-        let entries = self.oplog.read_exact(index, 1).await?;
-        let payload = match entries.get(&index) {
-            Some(
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                }
-                | OplogEntry::AgentInvocationStarted {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                },
-            ) if invocation_id == &entry.key => self
-                .oplog
-                .download_request(operation.as_ref().clone(), payload.clone())
-                .await
-                .map_err(WorkerExecutorError::runtime)?,
-            _ => {
-                return Err(WorkerExecutorError::runtime(
-                    "indexed request entry does not hold the accepted invocation",
-                ));
-            }
-        };
+        let payload = self
+            .request_payload(entry.active_request.as_ref(), &entry.key, index)
+            .await?;
         let caller = match &payload {
             golem_common::model::AgentInvocationPayload::AgentInitialization { caller, .. }
             | golem_common::model::AgentInvocationPayload::AgentMethod { caller, .. }
@@ -817,7 +842,7 @@ pub(crate) fn merge_invocations(
             && !results.contains_key(&key)
             && !status.is_executing(&key)
         {
-            entries.push(InvocationListEntry::of_pending(key, pending, now));
+            entries.push(InvocationListEntry::of_pending(key, pending, now, status));
         }
     }
     for (key, position) in results {

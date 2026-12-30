@@ -15,26 +15,12 @@
 use super::running_workers::stale_reason;
 use super::*;
 
+pub struct IndexCatchUpRead(());
+
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
         self.cancellation_recovery_index.clone()
-    }
-
-    async fn protect_awaited_rpc_history(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError> {
-        crate::services::oplog::retention::protect_awaited_rpc_history(
-            self.key_value_storage.as_ref(),
-            owned_agent_id,
-            agent_mode,
-            fingerprint,
-        )
-        .await
-        .map_err(Into::into)
     }
 
     async fn lookup_durable_stream_producer_metadata(
@@ -82,6 +68,32 @@ impl WorkerService for DefaultWorkerService {
     ) -> Result<SessionControlMetadata, SessionError> {
         self.stream_session_index
             .lookup_control_metadata(owned_agent_id, agent_mode, fingerprint, key)
+            .await
+    }
+
+    async fn durable_stream_session_payloads(
+        &self,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        positions: &[OplogIndex],
+    ) -> Result<Vec<OplogPayload<StreamSessionRecord>>, SessionError> {
+        self.stream_session_index
+            .session_payloads(owner, mode, fingerprint, positions)
+            .await
+    }
+
+    async fn durable_stream_consumer_positions(
+        &self,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        key: &StreamSessionKey,
+        reader: golem_common::model::durable_stream::LocalStreamReaderId,
+        page: u64,
+    ) -> Result<Vec<crate::services::stream_session_index::ConsumerPosition>, SessionError> {
+        self.stream_session_index
+            .consumer_positions(owner, mode, fingerprint, key, reader, page)
             .await
     }
 
@@ -651,7 +663,7 @@ impl WorkerService for DefaultWorkerService {
                     let start = chunk.start;
                     let entries = self
                         .oplog_service
-                        .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                        .read_exact(&IndexCatchUpRead(()).into(), owned_agent_id, agent_mode, start, chunk.count)
                         .await?;
                     if entries.is_empty() {
                         return Err(WorkerExecutorError::runtime(format!(
@@ -661,6 +673,7 @@ impl WorkerService for DefaultWorkerService {
 
                     let mut mappings = HashMap::new();
                     let mut advanced = metadata.clone();
+                    advanced.requests.stderr.limit = self.config.limits.event_history_size as u64;
                     fold_invocation_result_entries(
                         &mut advanced.requests,
                         &status.deleted_regions,
@@ -1012,7 +1025,13 @@ impl WorkerService for DefaultWorkerService {
                 let start = chunk.start;
                 let entries = self
                     .oplog_service
-                    .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                    .read_exact(
+                        &IndexCatchUpRead(()).into(),
+                        owned_agent_id,
+                        agent_mode,
+                        start,
+                        chunk.count,
+                    )
                     .await?;
                 let Some(last) = entries.keys().max().copied() else {
                     return Err(WorkerExecutorError::runtime(format!(

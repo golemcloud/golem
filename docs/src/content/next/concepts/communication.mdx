@@ -163,7 +163,7 @@ _, err := scheduled.Cancel()
 
 Actor-to-actor calls execute exactly once. Golem records each call in the caller's oplog and attaches a key derived from it, so retries and recovery after a failure never make the target run the call twice. Triggered and scheduled calls are stored durably until they run or are cancelled. A recurring job is a method that schedules its own next run.
 
-By default, an actor runs one method at a time. If actor A awaits B and B awaits a call back to A, Golem rejects the blocked callback with `reentrant-call`. Trigger or schedule the callback so B can return. See [calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
+A serial actor runs one method at a time. Rust, Go and MoonBit actors admit overlapping invocations by default. Select serial admission with `serial = true` in Rust, `Serial: true` in Go, or `#derive.agent(serial)` in MoonBit. If serial actor A awaits B and B awaits a call back to A, Golem rejects the blocked callback with `reentrant-call`. Trigger or schedule the callback so B can return. See [calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
 
 ## Calling across languages
 

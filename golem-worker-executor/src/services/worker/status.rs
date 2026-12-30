@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::oplog::{AwaitedRpcReservation, AwaitedRpcState};
+use golem_common::model::entity::EntityCreationRecord;
+use golem_common::model::oplog::{
+    AwaitedRpcAcknowledgement, AwaitedRpcBinding, AwaitedRpcReservation, AwaitedRpcState,
+};
 use golem_common::model::{EntityReplayBoundary, EntityReplayProgress, OpenEntityReplayScope};
 
 // Presence marker only. All continuation maps use per-key fields, including their inverse
@@ -24,6 +27,10 @@ const STATUS_ENTITY_REPLAY_OPEN_PREFIX: &str = "eo:";
 const STATUS_ENTITY_REPLAY_ROUTE_PREFIX: &str = "ep:";
 const STATUS_ENTITY_REPLAY_MEMBER_PREFIX: &str = "em:";
 const STATUS_ENTITY_REPLAY_CHILD_PREFIX: &str = "ec:";
+const REQUEST_PREFIX: &str = "request:";
+const CONTEXT_PREFIX: &str = "context:";
+const UPDATE_PREFIX: &str = "update:";
+const SNAPSHOT_PREFIX: &str = "snapshot:";
 
 #[cfg(test)]
 #[path = "entity_replay_tests.rs"]
@@ -68,6 +75,14 @@ pub(super) const STATUS_PROMISE_PREFIX: &str = "pr:";
 pub(super) const STATUS_WEBHOOK_DELIVERY_PREFIX: &str = "wd:";
 /// Prefix for the fields of the awaited RPC reservations (`ar:{invocation_id}` -> reservation).
 const STATUS_AWAITED_RPC_RESERVATION_PREFIX: &str = "ar:";
+/// Prefix for the fields of the open awaited RPC bindings (`ab:{start_index}` -> binding).
+const STATUS_AWAITED_RPC_BINDING_PREFIX: &str = "ab:";
+/// Prefix for the fields of the acknowledged awaited RPC cancellations
+/// (`ak:{start_index}` -> acknowledgement).
+const STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX: &str = "ak:";
+/// Prefix for the fields of the creation records of tool invocations (`tc:{start_index}` ->
+/// record).
+const STATUS_TOOL_CREATION_RECORD_PREFIX: &str = "tc:";
 /// Hash field holding the recent finished webhooks and promises. Written only when they change.
 pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// Moves the separately persisted fields out of `status`, leaving the small `core` that is
@@ -75,6 +90,13 @@ pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// potentially large updates, regions, or transfer index.
 pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
     SplitStatusParts {
+        history: golem_common::model::agent::WorkerHistory {
+            requests: std::mem::take(&mut status.history.requests),
+            pending_contexts: std::mem::take(&mut status.history.pending_contexts),
+            updates: std::mem::take(&mut status.history.updates),
+            snapshots: std::mem::take(&mut status.history.snapshots),
+            ..Default::default()
+        },
         invocation_results: std::mem::replace(
             &mut status.invocation_results,
             InvocationResultMembership::new(0, 1, 1),
@@ -93,11 +115,19 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         webhook_deliveries: std::mem::take(&mut status.webhook_deliveries),
         finished_targets: std::mem::take(&mut status.finished_targets),
         awaited_rpc_reservations: std::mem::take(&mut status.awaited_rpc.reservations),
+        awaited_rpc_binding_records: std::mem::take(&mut status.awaited_rpc.binding_records),
+        awaited_rpc_acknowledgements: std::mem::take(&mut status.awaited_rpc.acknowledgements),
+        tool_creation_records: std::mem::take(&mut status.tool_creation_records),
     }
 }
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        history: golem_common::model::agent::WorkerHistory {
+            initialization: status.history.initialization,
+            stderr: status.history.stderr.clone(),
+            ..Default::default()
+        },
         agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
@@ -116,13 +146,16 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         received_card_transfers: ReceivedCardTransferIndex::default(),
         source_card_transfers: SourceCardTransferIndex::default(),
         entity_replay_progress: EntityReplayProgress::default(),
+        tool_creation_records: Default::default(),
         resolved_names: Default::default(),
         secret_stand_ins: status.secret_stand_ins.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
         awaited_rpc: AwaitedRpcState {
             reservations: Default::default(),
             bindings: status.awaited_rpc.bindings.clone(),
+            binding_records: Default::default(),
             pending_cancellations: status.awaited_rpc.pending_cancellations.clone(),
+            acknowledgements: Default::default(),
         },
         pending_durable_stream_cancellations: status.pending_durable_stream_cancellations.clone(),
         has_durable_stream_history: status.has_durable_stream_history,
@@ -182,6 +215,40 @@ pub(super) fn compute_status_field_writes(
     let mut dels: Vec<String> = Vec::new();
 
     sets.push((STATUS_CORE_FIELD.to_string(), serialize(core)?));
+    let history = &parts.history;
+    let old = previous.map(|status| &status.history);
+    write_keyed_fields(
+        old.map(|h| &h.requests),
+        &history.requests,
+        existing_split_fields,
+        REQUEST_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.pending_contexts),
+        &history.pending_contexts,
+        existing_split_fields,
+        CONTEXT_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.updates),
+        &history.updates,
+        existing_split_fields,
+        UPDATE_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        old.map(|h| &h.snapshots),
+        &history.snapshots,
+        existing_split_fields,
+        SNAPSHOT_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
 
     let progress = &parts.entity_replay_progress;
     let previous_progress = previous.map(|status| &status.entity_replay_progress);
@@ -247,6 +314,33 @@ pub(super) fn compute_status_field_writes(
         existing_split_fields,
         STATUS_AWAITED_RPC_RESERVATION_PREFIX,
         InvocationId::to_string,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_persistent_map_fields(
+        previous.map(|previous| &previous.awaited_rpc.binding_records),
+        &parts.awaited_rpc_binding_records,
+        existing_split_fields,
+        STATUS_AWAITED_RPC_BINDING_PREFIX,
+        |index| u64::from(*index).to_string(),
+        &mut sets,
+        &mut dels,
+    )?;
+    write_persistent_map_fields(
+        previous.map(|previous| &previous.awaited_rpc.acknowledgements),
+        &parts.awaited_rpc_acknowledgements,
+        existing_split_fields,
+        STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX,
+        |index| u64::from(*index).to_string(),
+        &mut sets,
+        &mut dels,
+    )?;
+    write_persistent_map_fields(
+        previous.map(|previous| &previous.tool_creation_records),
+        &parts.tool_creation_records,
+        existing_split_fields,
+        STATUS_TOOL_CREATION_RECORD_PREFIX,
+        |start_index| u64::from(*start_index).to_string(),
         &mut sets,
         &mut dels,
     )?;
@@ -507,10 +601,14 @@ pub(super) fn reassemble_cached_status(
     let mut resolved_name_links: Option<golem_common::model::agent::ResolvedNames> = None;
     let mut followed_lookups: Option<golem_common::model::agent::FollowedLookups> = None;
     let mut webhooks = BTreeMap::new();
+    let mut history = golem_common::model::agent::WorkerHistory::default();
     let mut promises = BTreeMap::new();
     let mut webhook_deliveries = BTreeMap::new();
     let mut finished_targets: Option<FinishedTargets> = None;
     let mut awaited_rpc_reservations = im::OrdMap::new();
+    let mut awaited_rpc_binding_records = im::OrdMap::new();
+    let mut awaited_rpc_acknowledgements = im::OrdMap::new();
+    let mut tool_creation_records = im::OrdMap::new();
 
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
@@ -560,6 +658,26 @@ pub(super) fn reassemble_cached_status(
                 ),
                 decode::<()>(&bytes).ok()?,
             );
+        } else if let Some(index) = name.strip_prefix(REQUEST_PREFIX) {
+            history.requests.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(CONTEXT_PREFIX) {
+            history.pending_contexts.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(UPDATE_PREFIX) {
+            history.updates.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(SNAPSHOT_PREFIX) {
+            history.snapshots.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode(&bytes).ok()?,
+            );
         } else if let Some(number) = name.strip_prefix(STATUS_WEBHOOK_PREFIX) {
             webhooks.insert(
                 number.parse::<u64>().ok()?,
@@ -581,6 +699,21 @@ pub(super) fn reassemble_cached_status(
                 invocation_id.parse::<InvocationId>().ok()?,
                 decode::<AwaitedRpcReservation>(&bytes).ok()?,
             );
+        } else if let Some(index) = name.strip_prefix(STATUS_AWAITED_RPC_BINDING_PREFIX) {
+            awaited_rpc_binding_records.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode::<Arc<AwaitedRpcBinding>>(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(STATUS_AWAITED_RPC_ACKNOWLEDGEMENT_PREFIX) {
+            awaited_rpc_acknowledgements.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode::<AwaitedRpcAcknowledgement>(&bytes).ok()?,
+            );
+        } else if let Some(index) = name.strip_prefix(STATUS_TOOL_CREATION_RECORD_PREFIX) {
+            tool_creation_records.insert(
+                OplogIndex::from_u64(index.parse().ok()?),
+                decode::<EntityCreationRecord>(&bytes).ok()?,
+            );
         } else if name == STATUS_FINISHED_TARGETS_FIELD {
             finished_targets = Some(decode::<FinishedTargets>(&bytes).ok()?);
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_RECEIVED_CARD_TRANSFER_PREFIX) {
@@ -596,6 +729,10 @@ pub(super) fn reassemble_cached_status(
     }
 
     let mut status = core?;
+    status.history.requests = history.requests;
+    status.history.pending_contexts = history.pending_contexts;
+    status.history.updates = history.updates;
+    status.history.snapshots = history.snapshots;
     if !has_entity_replay_progress {
         return None;
     }
@@ -621,14 +758,28 @@ pub(super) fn reassemble_cached_status(
     status.webhook_deliveries = webhook_deliveries;
     status.finished_targets = finished_targets?;
     status.awaited_rpc.reservations = awaited_rpc_reservations;
+    status.awaited_rpc.binding_records = awaited_rpc_binding_records;
+    status.awaited_rpc.acknowledgements = awaited_rpc_acknowledgements;
+    // A cache written apart from its fold has no other check that the two maps agree.
+    if !status
+        .awaited_rpc
+        .bindings
+        .keys()
+        .eq(status.awaited_rpc.binding_records.keys())
+    {
+        return None;
+    }
+    status.tool_creation_records = tool_creation_records;
     Some(status)
 }
 
 impl DefaultWorkerService {
     /// Namespace holding the agent's split cached status (one per-agent hash whose fields are
     /// `core`, `membership`, `regions`, `updates`, per-transfer `tr:`/`ts:` fields, one `ar:` field
-    /// per awaited RPC reservation, and the
-    /// `entity-replay` marker with per-entry `er:`/`eo:`/`ep:`/`em:`/`ec:` replay indexes).
+    /// per awaited RPC reservation, one `ab:` field per open awaited RPC binding, one `ak:` field
+    /// per acknowledged awaited RPC cancellation, one `tc:` field per creation record of a tool
+    /// invocation, and the `entity-replay` marker with per-entry `er:`/`eo:`/`ep:`/`em:`/`ec:`
+    /// replay indexes).
     pub(super) fn status_namespace(
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
@@ -828,6 +979,10 @@ impl DefaultWorkerService {
         // Reassemble the record (moving the parts back into `core`, no clone) so the caller gets
         // back a complete baseline for computing the next delta.
         let mut reassembled = core;
+        reassembled.history.requests = parts.history.requests;
+        reassembled.history.pending_contexts = parts.history.pending_contexts;
+        reassembled.history.updates = parts.history.updates;
+        reassembled.history.snapshots = parts.history.snapshots;
         reassembled.invocation_results = parts.invocation_results;
         reassembled.skipped_regions = parts.skipped_regions;
         reassembled.deleted_regions = parts.deleted_regions;
@@ -843,6 +998,8 @@ impl DefaultWorkerService {
         reassembled.webhook_deliveries = parts.webhook_deliveries;
         reassembled.finished_targets = parts.finished_targets;
         reassembled.awaited_rpc.reservations = parts.awaited_rpc_reservations;
+        reassembled.awaited_rpc.binding_records = parts.awaited_rpc_binding_records;
+        reassembled.awaited_rpc.acknowledgements = parts.awaited_rpc_acknowledgements;
         Ok(reassembled)
     }
 

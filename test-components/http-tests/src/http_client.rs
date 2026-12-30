@@ -1,7 +1,7 @@
 use golem_rust::http::{self, Request};
 use golem_rust::{agent_definition, agent_implementation};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait HttpClient {
     fn new() -> Self;
 

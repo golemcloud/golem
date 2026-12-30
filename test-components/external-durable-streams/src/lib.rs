@@ -12,7 +12,7 @@ use golem_rust::{
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ExternalDurableStreams {
     fn new(id: String) -> Self;
     async fn consume_json(
@@ -107,7 +107,7 @@ pub struct AuthConfig {
     pub bearer: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait AuthenticatedDurableStreams {
     fn new(id: String, #[agent_config] config: Config<AuthConfig>) -> Self;
     async fn read(&self, url: String) -> Result<Vec<String>, String>;
@@ -386,7 +386,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
             ..options("-1".into(), "catch-up".into())
                 .map_err(|details| ReadFailure::Other { details })?
         };
-        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options).await;
         let mut values = Vec::new();
         loop {
             match stream.next().await {

@@ -505,6 +505,7 @@ fn a_remote_schedule_names_the_scheduling_agent_as_parent_also_for_a_tool() {
                     tokens: Vec::new(),
                 },
                 scope_card: None,
+                authority: None,
             },
             jiff::Timestamp::now(),
             &scheduler,

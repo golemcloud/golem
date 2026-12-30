@@ -1,17 +1,19 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationRequestOperation;
-use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
     FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
     QueuedWebhookDelivery, WebhookRecord, WebhookState,
 };
+use golem_common::model::agent::{InvocationPayloadRef, RpcWaiter, WorkerHistory};
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::entity::EntityCreationRecord;
 use golem_common::model::webhook::{PendingInvocationRemovalReason, WebhookKind};
 use golem_common::model::{AgentId, InvocationCancelScope, InvocationId};
+use im::OrdMap;
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -66,6 +68,7 @@ pub(super) fn calculate_pending_invocations(
                     invocation_id: idempotency_key,
                     ancestors,
                     caller_waits,
+                    creation_record,
                     ..
                 } => {
                     // A manual update is the only invocation variant without a semantic
@@ -90,6 +93,7 @@ pub(super) fn calculate_pending_invocations(
                             .map(|agent_id| ancestors.on(agent_id).cloned().collect())
                             .unwrap_or_default(),
                         caller_waits: *caller_waits,
+                        creation_record: creation_record.as_deref().cloned(),
                     });
                 }
                 OplogEntry::AgentInvocationStarted {
@@ -347,11 +351,51 @@ pub(super) fn calculate_source_card_transfers(
 // Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
+    history: &WorkerHistory,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Result<DurableStreamSessionIndex, String> {
+    // Missing means unchanged since the checkpoint. None shadows a consumed checkpoint request.
+    let mut pending = HashMap::new();
     for (oplog_idx, entry) in entries {
+        match entry {
+            OplogEntry::PendingAgentInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, Some(*oplog_idx));
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. }
+            | OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
+                pending.insert(*invocation_id, None);
+            }
+            _ => {}
+        }
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
+            // Queued methods attach before preparation. The pending entry can belong to the
+            // previous checkpoint, or to this batch even when a later Start consumes it.
+            if let Some(StreamSessionRecord::Attached(attached)) =
+                cached_stream_session_record(entry)
+                && sessions
+                    .get(&attached.session_key)
+                    .is_none_or(|s| s.validated_initial_pending_invocation.is_none())
+            {
+                let key = attached.session_key;
+                let index = attached.pending_invocation_oplog_index;
+                let mut status = sessions.get(&key).cloned().unwrap_or_default();
+                if index < *oplog_idx && !deleted_regions.is_in_deleted_region(index) {
+                    if pending.get(&key) == Some(&Some(index))
+                        && let Some(entry) = entries.get(&index)
+                        && let Some(request) = InvocationPayloadRef::from_entry(entry)
+                    {
+                        status.apply_pending_request(index, &request);
+                    } else if !pending.contains_key(&key)
+                        && history.pending_contexts.contains_key(&index)
+                        && let Some(request) = history.requests.get(&index)
+                        && request.invocation_id == key
+                    {
+                        status.apply_pending_request(index, request);
+                    }
+                }
+                sessions.insert(key, status);
+            }
             sessions.apply_oplog_entry(*oplog_idx, entry)?;
         }
     }
@@ -738,6 +782,7 @@ pub(super) fn calculate_invocation_results(
                     request: known.request,
                     operation: known.operation.clone(),
                     accepted_at: known.accepted_at,
+                    creation_record: known.creation_record.clone(),
                     ..position
                 },
                 _ => position,
@@ -788,6 +833,7 @@ impl RunningAfter {
 /// entries of the pending ones. A result takes the position of its request from here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, desert_rust::BinaryCodec)]
 pub struct InvocationRequests {
+    pub stderr: golem_common::model::agent::StderrHistory,
     /// The invocations that started and have not settled. Kept across folds, and in the status as
     /// `AgentStatusRecord::running`, so a give-up in a later fold is attributed to a settling one.
     pub running: RunningInvocations,
@@ -813,6 +859,7 @@ impl InvocationRequests {
     /// The requests at `status`, whose pending invocations still hold their request entries.
     pub fn of_status(status: &AgentStatusRecord, skipped_regions: DeletedRegions) -> Self {
         Self {
+            stderr: status.history.stderr.clone(),
             running: status.running.clone(),
             pending: status
                 .pending_invocations
@@ -825,6 +872,7 @@ impl InvocationRequests {
                                 index: pending.oplog_index,
                                 accepted_at: pending.timestamp,
                                 operation: pending.operation.clone(),
+                                creation_record: pending.creation_record.clone(),
                             },
                         )
                     })
@@ -889,6 +937,7 @@ pub(crate) fn fold_invocation_result_entries(
             OplogEntry::PendingAgentInvocation {
                 invocation_id,
                 timestamp,
+                creation_record,
                 ..
             } => {
                 requests.pending.insert(
@@ -897,6 +946,7 @@ pub(crate) fn fold_invocation_result_entries(
                         index: *oplog_idx,
                         accepted_at: *timestamp,
                         operation: request_operation(entry),
+                        creation_record: creation_record.as_deref().cloned(),
                     },
                 );
                 None
@@ -940,30 +990,40 @@ pub(crate) fn fold_invocation_result_entries(
             }
         }
 
+        record_stderr(&mut requests.stderr, *oplog_idx, entry);
         let changed_at = entry.timestamp();
         let position = |end, request: Option<&InvocationRequestRef>| InvocationResultPosition {
+            stderr: if matches!(
+                entry,
+                OplogEntry::AgentInvocationFailed { .. } | OplogEntry::Error { .. }
+            ) {
+                requests.stderr.logs.clone()
+            } else {
+                VecDeque::new()
+            },
             terminal: *oplog_idx,
             request: request.map(|request| request.index),
             end,
             operation: request.and_then(|request| request.operation.clone()),
             accepted_at: request.map(|request| request.accepted_at),
+            creation_record: request.and_then(|request| request.creation_record.clone()),
             changed_at,
         };
         match entry {
             OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
-                let (accepted_at, operation) = match pending_request {
-                    Some(pending) => (pending.accepted_at, pending.operation),
-                    None => (changed_at, request_operation(entry)),
-                };
-                requests.running.start(
-                    *invocation_id,
-                    InvocationRequestRef {
+                let request = match pending_request {
+                    Some(pending) => InvocationRequestRef {
                         index: *oplog_idx,
-                        accepted_at,
-                        operation,
+                        ..pending
                     },
-                    changed_at,
-                );
+                    None => InvocationRequestRef {
+                        index: *oplog_idx,
+                        accepted_at: changed_at,
+                        operation: request_operation(entry),
+                        creation_record: None,
+                    },
+                };
+                requests.running.start(*invocation_id, request, changed_at);
             }
             OplogEntry::AgentInvocationReturned { invocation_id, .. } => {
                 requests.running.record_returned(invocation_id, *oplog_idx);
@@ -1109,7 +1169,9 @@ pub(crate) fn fold_invocation_result_entries(
                     .as_ref()
                     .is_some_and(|state| state.is_exhausted())
                 {
-                    for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
+                    for (key, mut result) in requests.running.fail_settling(*oplog_idx, changed_at)
+                    {
+                        result.stderr = requests.stderr.logs.clone();
                         observe_result(&key, result);
                     }
                 }
@@ -1155,6 +1217,28 @@ pub(crate) fn fold_invocation_result_entries(
         running_after.record(*oplog_idx, !requests.running.is_empty());
     }
     running_after
+}
+
+/// The creation records of the agent's tool invocations. A skipped `Start` keeps its record, as
+/// the result of a skipped invocation stays.
+pub(super) fn calculate_tool_creation_records(
+    initial: OrdMap<OplogIndex, EntityCreationRecord>,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> OrdMap<OplogIndex, EntityCreationRecord> {
+    entries
+        .iter()
+        .filter(|(index, _)| !deleted_regions.is_in_deleted_region(**index))
+        .fold(initial, |mut records, (index, entry)| {
+            if let OplogEntry::Start {
+                creation_record: Some(record),
+                ..
+            } = entry
+            {
+                records.insert(*index, record.as_ref().clone());
+            }
+            records
+        })
 }
 
 pub(super) fn calculate_total_linear_memory_size(
@@ -1444,6 +1528,7 @@ impl WebhookAndPromiseFields {
                 }
                 OplogEntry::PromiseCreated {
                     number,
+                    schema,
                     creating_invocation_id,
                     ..
                 } => {
@@ -1451,6 +1536,7 @@ impl WebhookAndPromiseFields {
                     self.open_changed = true;
                     self.promises.entry(*number).or_insert(PromiseRecord {
                         schema_entry: *index,
+                        schema: schema.reference(),
                         state: PromiseState::Open,
                         creating_invocation_id: *creating_invocation_id,
                     });

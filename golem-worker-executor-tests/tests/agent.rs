@@ -59,7 +59,7 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
-use golem_worker_executor::services::oplog::CommitLevel;
+use golem_worker_executor::services::oplog::{CommitLevel, TEST_READ};
 use golem_worker_executor::services::resource_limits::{
     AtomicResourceEntry, ResourceLimits, ResourceLimitsGrpc,
 };
@@ -361,8 +361,9 @@ fn create_params(oplog: &[PublicOplogEntryWithIndex]) -> &CreateParams {
 
 /// The parameters of the stored `Create` entry of `worker`.
 async fn stored_create(worker: &Worker<TestWorkerCtx>) -> anyhow::Result<Box<CreateParameters>> {
-    let OplogEntry::Create { parameters, .. } =
-        HasOplog::oplog(worker).read(OplogIndex::INITIAL).await?
+    let OplogEntry::Create { parameters, .. } = HasOplog::oplog(worker)
+        .read(TEST_READ, OplogIndex::INITIAL)
+        .await?
     else {
         panic!("expected stored Create");
     };
@@ -450,6 +451,10 @@ macro_rules! method_failure_test {
                 8,
                 "the agent must still accept mutations after the failed invocation"
             );
+            // The agent stays `Running` until the last invocation has recorded its settlement.
+            executor
+                .wait_for_status(&worker, AgentStatus::Idle, GATE_TIMEOUT)
+                .await?;
             let before = executor.get_oplog_last_index(&worker).await?;
             executor = executor.restart(Teardown::Release).await?;
             let error = executor
@@ -561,6 +566,7 @@ async fn a_stop_after_a_method_error_settles_without_repeating_its_mutation(
             let entries = worker
                 .oplog()
                 .read_exact(
+                    TEST_READ,
                     OplogIndex::INITIAL,
                     worker.oplog().current_oplog_index().await.as_u64(),
                 )
@@ -668,11 +674,11 @@ async fn stopped_settlement_proof_loses_authority(
     });
     returned.entered().await;
     let worker = executor.active_agent(&id).await.unwrap().primary();
-    // Fold the prefix committed by the append gate before isolating the ownership proof's read.
+    // Fold the prefix committed by the append gate before checking the invocation's calls.
     worker
         .commit_oplog_and_update_state(CommitLevel::Always)
         .await?;
-    let (reading, release_read) = executor.gate_next_oplog_read(&id.agent_id, OplogIndex::INITIAL);
+    let mut check = executor.gate_next_call_check(&id.agent_id);
     let mut receipt = worker
         .set_interrupting(InterruptKind::Restart)
         .await?
@@ -680,7 +686,7 @@ async fn stopped_settlement_proof_loses_authority(
     worker.join_accepted_stops_for_test().await?;
     worker.get_last_known_status().await;
     returned.release();
-    tokio::time::timeout(Duration::from_secs(30), reading).await??;
+    within(GATE_TIMEOUT, "the open-call check", check.entered()).await?;
     let prefix = executor.stored_oplog(&id.agent_id).await;
     if fence {
         take_agent_oplog_over_at_epoch(deps, &context, &id, 1).await?;
@@ -691,7 +697,7 @@ async fn stopped_settlement_proof_loses_authority(
             .expect("shard loss supersedes the pending nonterminal restart");
         worker.join_accepted_stops_for_test().await?;
     }
-    release_read.send(()).unwrap();
+    check.release();
     tokio::time::timeout(Duration::from_secs(30), receipt.recv()).await??;
     worker.wait_for_stopped_cleanup_for_test().await?;
     let failure = invocation
@@ -717,7 +723,7 @@ async fn stopped_settlement_proof_loses_authority(
         !entries.iter().any(|entry| matches!(entry,
             OplogEntry::AgentInvocationSettled { invocation_id, .. } if *invocation_id == failed
         )),
-        "the retired generation must not settle after its proof read"
+        "the retired generation must not settle after its open-call check"
     );
     assert!(!entries.iter().any(|entry| matches!(
         entry,
@@ -1036,7 +1042,9 @@ async fn a2a_handler_rejection(
         "the agent must keep serving messages after a rejection"
     );
 
-    // Lookup by the same key after a restart returns the recorded rejection.
+    // Lookup by the same key after a restart returns the recorded rejection. The reply arrives
+    // at the result, before the `AgentInvocationSettled` of the invocation.
+    crate::http::settled_oplog(&executor, &worker).await?;
     let before = executor.get_oplog_last_index(&worker).await?;
     executor = executor.restart(Teardown::Release).await?;
     let reply = executor
@@ -1753,6 +1761,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
                 invocation_context: InvocationContextStack::fresh(),
                 caller: callers::anonymous(),
                 scope_card: None,
+                authority: None,
             };
             let error = if scheduled {
                 worker
@@ -1991,13 +2000,7 @@ async fn fatal_control_stays_fatal(
             .invoke_and_await_agent(&component, &agent, "value", data_value!())
             .await
             .expect_err("a fatal control must reject a later invocation");
-        let expected = if !cold {
-            None
-        } else if matches!(agent_type, "ScalaMethodFailure" | "EffectMethodFailure") {
-            Some("golem:agent/guest@2.0.0#initialize")
-        } else {
-            Some(detail)
-        };
+        let expected = cold.then_some(detail);
         // Warm, the variant is the whole check; cold, the recorded failure must also name its
         // cause.
         assert_worker_error!(

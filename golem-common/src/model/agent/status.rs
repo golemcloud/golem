@@ -22,11 +22,13 @@ use desert_rust::{
 use im::{OrdMap, Vector};
 
 use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use crate::base_model::InvocationCreationRecord;
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginInstallationId;
+use crate::model::entity::EntityCreationRecord;
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
@@ -323,6 +325,8 @@ pub enum InvocationEnd {
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub struct InvocationResultPosition {
+    /// The attempt and log positions of a failed result, including a background give-up.
+    pub stderr: VecDeque<(OplogIndex, OplogIndex)>,
     /// The entry that holds the result. It is the last change of the invocation, except for a
     /// background failure (see [`Self::last_change`]).
     pub terminal: OplogIndex,
@@ -336,6 +340,8 @@ pub struct InvocationResultPosition {
     pub operation: Option<InvocationOperation>,
     /// The timestamp of the acceptance entry, when the fold saw it.
     pub accepted_at: Option<Timestamp>,
+    /// The creation record of the acceptance entry, when it has one and the fold saw it.
+    pub creation_record: Option<InvocationCreationRecord>,
     /// The timestamp of the last change: of `terminal`, or of the give-up entry of a background
     /// failure.
     pub changed_at: Timestamp,
@@ -364,6 +370,8 @@ pub struct InvocationRequestRef {
     pub accepted_at: Timestamp,
     /// `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The creation record of the `PendingAgentInvocation` entry, when it has one.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 /// An invocation that started and has not settled.
@@ -496,6 +504,7 @@ impl RunningInvocations {
                     index: result.request.unwrap_or(result.terminal),
                     accepted_at: result.accepted_at.unwrap_or(result.changed_at),
                     operation: result.operation.clone(),
+                    creation_record: result.creation_record.clone(),
                 };
                 self.by_start.insert(
                     request.index,
@@ -812,9 +821,16 @@ impl InvocationResultMembership {
         Some(position)
     }
 
-    /// The bytes of an exact entry beyond the fixed overhead: its key and its operation.
+    /// The bytes of an exact entry beyond the fixed overhead: its key, its operation, its
+    /// creation record and its stderr ranges.
     fn entry_bytes(position: &InvocationResultPosition) -> usize {
-        size_of::<InvocationId>() + InvocationOperation::kept_bytes(&position.operation)
+        size_of::<InvocationId>()
+            + InvocationOperation::kept_bytes(&position.operation)
+            + position
+                .creation_record
+                .as_ref()
+                .map_or(0, |record| record.0.len())
+            + position.stderr.len() * size_of::<(OplogIndex, OplogIndex)>()
     }
 
     fn promote_if_needed(&mut self) {
@@ -1017,6 +1033,7 @@ pub enum PromiseState {
 pub struct PromiseRecord {
     /// The `PromiseCreated` entry, which holds the schema of the value.
     pub schema_entry: OplogIndex,
+    pub schema: oplog::OplogPayload<crate::schema::SchemaGraph>,
     pub state: PromiseState,
     /// The invocation that created the promise. The promise belongs to the owner and stays
     /// open after this invocation ends.
@@ -1132,6 +1149,112 @@ impl Default for FinishedTargets {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct InvocationPayloadRef {
+    pub invocation_id: InvocationId,
+    pub operation: crate::model::InvocationRequestOperation,
+    pub payload: oplog::OplogPayload<crate::model::StoredAgentInvocationPayload>,
+}
+
+impl InvocationPayloadRef {
+    pub fn from_entry(entry: &OplogEntry) -> Option<Self> {
+        match entry {
+            OplogEntry::PendingAgentInvocation {
+                invocation_id,
+                operation,
+                payload,
+                ..
+            }
+            | OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                operation,
+                payload,
+                ..
+            } => Some(Self {
+                invocation_id: *invocation_id,
+                operation: operation.as_ref().clone(),
+                payload: payload.reference(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct PendingInvocationContext {
+    pub trace_id: crate::model::invocation_context::TraceId,
+    pub trace_states: Vec<String>,
+    pub invocation_context: Vec<oplog::SpanData>,
+    pub ancestors: crate::base_model::InvocationAncestors,
+}
+
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct SnapshotRecord {
+    pub data: oplog::OplogPayload<Vec<u8>>,
+    pub mime_type: String,
+    pub active_cards: Vec<crate::model::card::StoredCard>,
+    pub wallet_generation: u64,
+}
+
+/// Only active requests, queued updates and selectable recovery baselines keep payload references.
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
+pub struct WorkerHistory {
+    pub initialization: Option<(OplogIndex, InvocationId)>,
+    pub requests: BTreeMap<OplogIndex, Arc<InvocationPayloadRef>>,
+    pub pending_contexts: BTreeMap<OplogIndex, Arc<PendingInvocationContext>>,
+    pub updates:
+        BTreeMap<OplogIndex, Arc<(oplog::UpdateDescription, crate::model::caller::Caller)>>,
+    pub snapshots: BTreeMap<OplogIndex, Arc<SnapshotRecord>>,
+    pub stderr: StderrHistory,
+}
+
+impl WorkerHistory {
+    pub fn snapshot_payload(
+        &self,
+        index: OplogIndex,
+    ) -> Option<(&oplog::OplogPayload<Vec<u8>>, &str)> {
+        if let Some(snapshot) = self.snapshots.get(&index) {
+            return Some((&snapshot.data, &snapshot.mime_type));
+        }
+        match &self.updates.get(&index)?.0 {
+            oplog::UpdateDescription::SnapshotBased {
+                payload, mime_type, ..
+            } => Some((payload, mime_type)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct RecordedError {
+    pub index: OplogIndex,
+    pub error: oplog::AgentError,
+    pub retry_from: OplogIndex,
+    pub stderr: VecDeque<(OplogIndex, OplogIndex)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StderrHistory {
+    pub error_boundary: Option<OplogIndex>,
+    pub last_error: Option<Arc<RecordedError>>,
+    pub invocation: Option<(InvocationId, OplogIndex)>,
+    /// (invocation start, log entry), so expiry can discard an entire partial attempt.
+    pub logs: VecDeque<(OplogIndex, OplogIndex)>,
+    pub limit: u64,
+}
+
+impl Default for StderrHistory {
+    fn default() -> Self {
+        Self {
+            error_boundary: None,
+            last_error: None,
+            invocation: None,
+            logs: VecDeque::new(),
+            limit: 128,
+        }
+    }
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -1140,6 +1263,7 @@ impl Default for FinishedTargets {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct AgentStatusRecord {
+    pub history: WorkerHistory,
     /// The agent's own ID, from its `Create` entry. `None` before the `Create` entry is folded.
     pub agent_id: Option<crate::model::AgentId>,
     pub status: AgentStatus,
@@ -1170,6 +1294,10 @@ pub struct AgentStatusRecord {
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
+    /// The creation records of the agent's tool invocations, by their `Start` entry. A record
+    /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
+    /// a revert of the `Start` removes it.
+    pub tool_creation_records: OrdMap<OplogIndex, EntityCreationRecord>,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
     /// raw-socket connects as in the run that recorded the lookups.
@@ -1278,6 +1406,7 @@ pub struct AgentStatusRecord {
 impl Default for AgentStatusRecord {
     fn default() -> Self {
         AgentStatusRecord {
+            history: WorkerHistory::default(),
             agent_id: None,
             status: AgentStatus::Idle,
             last_error_kind: None,
@@ -1297,6 +1426,7 @@ impl Default for AgentStatusRecord {
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
+            tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
             awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),
@@ -1463,6 +1593,7 @@ pub struct DurableStreamSessionStatus {
     pub initial_pending_invocation_oplog_index: Option<OplogIndex>,
     /// The referenced pending invocation after its oplog index and idempotency key were verified.
     pub validated_initial_pending_invocation: Option<OplogIndex>,
+    pub initial_request: Option<Arc<InvocationPayloadRef>>,
     pub attachment_epoch: Option<u64>,
     pub attachment_attempt_id: Option<crate::model::durable_stream::AttemptId>,
     pub attachment_attached: Option<bool>,
@@ -1524,6 +1655,25 @@ impl DurableStreamSessionStatus {
         }
         self.session_key.get_or_insert(*idempotency_key);
         self.validated_initial_pending_invocation = Some(oplog_idx);
+    }
+
+    pub fn apply_pending_request(&mut self, index: OplogIndex, request: &InvocationPayloadRef) {
+        self.apply_pending_invocation(index, &request.invocation_id);
+        if self.validated_initial_pending_invocation == Some(index)
+            && self.session_key == Some(request.invocation_id)
+            && self.initial_request.is_none()
+        {
+            self.initial_request = Some(Arc::new(request.clone()));
+        }
+    }
+
+    /// Start or cancellation consumes a queued request. Once attached, the request belongs
+    /// to the session and remains evidence of its original acceptance.
+    pub fn consume_pending_request(&mut self) {
+        if self.initial_attachment_epoch.is_none() {
+            self.validated_initial_pending_invocation = None;
+            self.initial_request = None;
+        }
     }
 
     pub fn apply_invocation_result(&mut self, index: OplogIndex, invocation_id: InvocationId) {
@@ -1718,7 +1868,7 @@ impl DurableStreamSessionStatus {
 pub const DURABLE_STREAM_SESSION_RECENT_CAPACITY: usize = 128;
 
 /// An oplog-derived index of unfinished sessions and a bounded set of recent completions.
-/// Values contain only oplog indices; canonical invocation and result payloads remain in the oplog.
+/// Sessions keep the original pending request reference across attachment and preparation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DurableStreamSessionIndex {
     sessions: OrdMap<InvocationId, Arc<DurableStreamSessionStatus>>,
@@ -1739,10 +1889,19 @@ impl DurableStreamSessionIndex {
     ) -> Result<(), String> {
         use crate::model::oplog::OplogPayload;
 
+        if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+            && let Some(mut status) = self.get(invocation_id).cloned()
+        {
+            status.consume_pending_request();
+            self.insert(*invocation_id, status);
+        }
         if let OplogEntry::PendingAgentInvocation { invocation_id, .. } = entry {
             if let Some(status) = self.get(invocation_id).cloned() {
                 let mut status = status;
-                status.apply_pending_invocation(index, invocation_id);
+                if let Some(request) = InvocationPayloadRef::from_entry(entry) {
+                    status.apply_pending_request(index, &request);
+                }
                 self.insert(*invocation_id, status);
             }
             return Ok(());

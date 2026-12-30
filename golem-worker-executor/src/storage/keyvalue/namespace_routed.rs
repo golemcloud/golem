@@ -52,6 +52,7 @@ impl NamespaceRoutedKeyValueStorage {
                 | KeyValueStorageNamespace::AgentWebhookAndPromiseIndex { .. }
                 | KeyValueStorageNamespace::AgentStatusCheckpoint { .. }
                 | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { .. }
+                | KeyValueStorageNamespace::StreamIndexStage(_)
         )
     }
 }
@@ -191,6 +192,14 @@ impl KeyValueStorage for NamespaceRoutedKeyValueStorage {
                 expiry,
             )
             .await
+    }
+
+    async fn finish_stream_index(
+        &self,
+        stage: &super::StreamIndexStage,
+        publication: Option<super::StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError> {
+        self.cache.finish_stream_index(stage, publication).await
     }
 
     async fn set_if_not_exists(

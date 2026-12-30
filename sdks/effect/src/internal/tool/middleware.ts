@@ -209,6 +209,8 @@ export interface MiddlewareOptions<
   readonly aliases?: readonly string[]
   readonly doc?: string | Partial<Common.Doc>
   readonly parameters: S
+  /** Whether a reused tool result may skip this middleware. Defaults to false. */
+  readonly skipOnCacheHit?: boolean
   readonly handler: UniversalHandler<S["Type"], R, Invocation>
   readonly layer?: Layer.Layer<R>
 }
@@ -270,6 +272,7 @@ const register = <N extends string, S extends Schema.Top, R>(
       aliases: [...(options.aliases ?? [])],
       doc: normalizeDoc(options.doc),
       scope,
+      skipOnCacheHit: options.skipOnCacheHit ?? false,
       parameterSchema: parameters.schemaGraph,
     },
     parameters,

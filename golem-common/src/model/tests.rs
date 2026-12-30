@@ -1033,12 +1033,14 @@ fn durable_stream_initial_attachment_records_malformed_pending_relationship() {
 
 fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end: golem_common::model::InvocationEnd::Completed,
         operation: None,
         accepted_at: None,
         changed_at: golem_common::model::Timestamp::from(0),
+        creation_record: None,
     }
 }
 
@@ -2137,6 +2139,7 @@ fn agent_status_record_has_pending_work_for_pending_invocations() {
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -2155,6 +2158,7 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
+            creation_record: None,
         }],
         ..Default::default()
     };
@@ -2195,6 +2199,7 @@ fn needs_start_covers_every_status_and_kind_of_work() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: false,
+        creation_record: None,
     };
     let status = |agent_status, never_live, due, not_due, pending_update| {
         let mut status = AgentStatusRecord {
@@ -2374,6 +2379,7 @@ fn agent_status_record_agent_mode_is_not_serialized() {
                 index: OplogIndex::from_u64(index),
                 accepted_at: crate::model::Timestamp::from(1_000),
                 operation: None,
+                creation_record: None,
             };
             running.start(
                 invocation_id(11),
@@ -2482,6 +2488,7 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
         ancestors: Default::default(),
+        authority: None,
     };
     let (_, payload, _, _) = invocation.into_parts();
     let encoded = serialize(&payload).unwrap();

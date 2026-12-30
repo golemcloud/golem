@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/api"
 
 import {
@@ -211,9 +211,7 @@ pub fn Props::uri_port() -> Self
 pub fn Props::uri_scheme() -> Self
 pub fn Props::verb() -> Self
 
-pub struct RetryPolicyGuard {
-  // private fields
-}
+type RetryPolicyGuard
 pub fn RetryPolicyGuard::drop(Self) -> Unit
 
 #derive(Eq, @debug.Debug)

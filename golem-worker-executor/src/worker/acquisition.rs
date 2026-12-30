@@ -1173,6 +1173,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
             "worker_read_only_cache",
         );
+        let tool_results = tool_result_cache::ToolResultCache::new(read_only_cache_cfg.clone());
 
         let current_component = Arc::new(arc_swap::ArcSwapOption::from(initial_component.clone()));
 
@@ -1227,6 +1228,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let card_event_boundary_lock = Arc::new(Mutex::new(()));
         let runtime_append_tasks = Arc::new(StdMutex::new(Arc::default()));
         let owner_execution = Arc::new(OwnerExecution::new(
+            deps.active_agents().agent_filesystems().replay_scratch(),
             owned_agent_id.clone(),
             oplog.clone(),
             state_actor.owner_commit_controller(),
@@ -1308,9 +1310,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             memory_limit_interrupt_queued: AtomicBool::new(false),
             current_component,
             read_only_cache,
+            tool_results,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
-            agent_work_window: Arc::default(),
-            held_invocations: Arc::default(),
             awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),
@@ -1357,7 +1358,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         input: agent_id.parameters.value().clone(),
                         ancestors: create_request.ancestors.clone(),
                         invocation_context,
-                        caller,
+                        caller: caller.clone(),
                     },
                     None,
                     true,
@@ -1371,6 +1372,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .state_actor
                 .append_invocation_if_version(
                     entry,
+                    Some(caller),
                     None,
                     None,
                     idempotency_key,

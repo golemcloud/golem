@@ -379,6 +379,7 @@ mod tests {
     ) -> DurableCallSession<GolemToolAwaitInvokeResults, Cancellable> {
         DurableCallSession {
             start_idx: OplogIndex::from_u64(17),
+            start: None,
             state,
             cancellation_span_id: None,
             cancellation_recorder: None,

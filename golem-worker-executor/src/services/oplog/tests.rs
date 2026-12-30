@@ -802,13 +802,6 @@ impl InjectedAppendFailure {
     }
 }
 
-#[derive(Debug)]
-struct ReadBarrier {
-    start: u64,
-    entered: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-}
-
 /// `IndexedStorage` decorator counting read-type operations, used to prove at
 /// the storage level that fresh oplog construction performs no reads before
 /// its first append.
@@ -816,7 +809,7 @@ struct ReadBarrier {
 pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
-    read_barrier: StdMutex<Option<ReadBarrier>>,
+    read_ranges: StdMutex<Option<Vec<(u64, u64)>>>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
@@ -860,17 +853,6 @@ impl ReadCountingIndexedStorage {
         Self::default()
     }
 
-    pub fn pause_read_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (entered, reached) = oneshot::channel();
-        let (release, proceed) = oneshot::channel();
-        *self.read_barrier.lock().unwrap() = Some(ReadBarrier {
-            start,
-            entered,
-            release: proceed,
-        });
-        (reached, release)
-    }
-
     fn discarding_compressed_appends() -> Self {
         Self {
             discard_compressed_appends: true,
@@ -891,6 +873,14 @@ impl ReadCountingIndexedStorage {
 
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    pub fn take_read_ranges(&self) -> Vec<(u64, u64)> {
+        self.read_ranges
+            .lock()
+            .unwrap()
+            .replace(Vec::new())
+            .unwrap_or_default()
     }
 
     pub(crate) fn reset(&self) {
@@ -1352,6 +1342,9 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         end_id: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
         self.count_read();
+        if let Some(ranges) = self.read_ranges.lock().unwrap().as_mut() {
+            ranges.push((start_id, end_id));
+        }
         if let Some(error) = self.read_error.read().unwrap().as_ref() {
             return Err(error.clone());
         }
@@ -1365,8 +1358,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         {
             return Ok(Vec::new());
         }
-        let result = self
-            .inner
+        self.inner
             .read(
                 svc_name,
                 api_name,
@@ -1376,23 +1368,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 start_id,
                 end_id,
             )
-            .await;
-        let barrier = {
-            let mut barrier = self.read_barrier.lock().unwrap();
-            if barrier
-                .as_ref()
-                .is_some_and(|barrier| barrier.start == start_id)
-            {
-                barrier.take()
-            } else {
-                None
-            }
-        };
-        if let Some(barrier) = barrier {
-            let _ = barrier.entered.send(());
-            let _ = barrier.release.await;
-        }
-        result
+            .await
     }
 
     async fn first(
@@ -2471,6 +2447,7 @@ async fn ephemeral_atomic_cancellation_batches_never_leave_a_partial_archive_pre
                     oplog.commit(CommitLevel::Always).await.unwrap();
                     let persisted = service
                         .read_exact(
+                            TEST_READ,
                             &owned,
                             AgentMode::Ephemeral,
                             before.next(),
@@ -2612,6 +2589,7 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
     assert_eq!(calls.read.load(Ordering::Relaxed), 1);
     let entries = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -2623,7 +2601,7 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
     assert_eq!(calls.read.load(Ordering::Relaxed), 2);
 
     let archive_reads = calls.archive_read.load(Ordering::Relaxed);
-    assert_unreadable(oplog.read_exact(OplogIndex::INITIAL, 2)).await;
+    assert_unreadable(oplog.read_exact(TEST_READ, OplogIndex::INITIAL, 2)).await;
     assert_eq!(calls.archive_read.load(Ordering::Relaxed), archive_reads);
 
     drop(oplog);
@@ -2727,6 +2705,7 @@ async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_firs
     assert_eq!(
         service
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 AgentMode::Ephemeral,
                 OplogIndex::INITIAL,
@@ -2838,6 +2817,7 @@ async fn fresh_ephemeral_create_does_not_probe_lower_storage(_tracing: &Tracing)
     assert_eq!(calls.read.load(Ordering::Relaxed), 1);
     let entries = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -2862,6 +2842,7 @@ async fn fresh_ephemeral_create_does_not_probe_lower_storage(_tracing: &Tracing)
     assert_eq!(
         service
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 AgentMode::Ephemeral,
                 OplogIndex::INITIAL,
@@ -2940,6 +2921,7 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
 
     let entries = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -3001,6 +2983,7 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
 
     let entries = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -3130,7 +3113,7 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     }
     assert_eq!(
         stage
-            .read_exact(OplogIndex::INITIAL, 3)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
             .await
             .unwrap()
             .into_values()
@@ -3165,7 +3148,13 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     );
     assert_eq!(
         service
-            .read_exact(&owned, AgentMode::Durable, OplogIndex::INITIAL, 3)
+            .read_exact(
+                TEST_READ,
+                &owned,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                3
+            )
             .await
             .unwrap()
             .into_values()
@@ -3259,7 +3248,13 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     );
     assert_eq!(
         service
-            .read_exact(&owned, AgentMode::Durable, OplogIndex::INITIAL, 3)
+            .read_exact(
+                TEST_READ,
+                &owned,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                3
+            )
             .await
             .unwrap()
             .into_values()
@@ -3528,6 +3523,7 @@ async fn fresh_ephemeral_create_with_blob_layers_does_not_read_storage(_tracing:
 
     let entries = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -3657,7 +3653,10 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
         }
     });
     entered_rx.await.unwrap();
-    assert_eq!(stale.read(OplogIndex::INITIAL).await.unwrap(), original);
+    assert_eq!(
+        stale.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
+        original
+    );
     drop(read_guard);
     delete.await.unwrap();
 
@@ -3693,7 +3692,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
         .unwrap();
     assert!(Arc::ptr_eq(&replacement, &reopened));
     assert_eq!(
-        reopened.read(OplogIndex::INITIAL).await.unwrap(),
+        reopened.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
         replacement_entry
     );
     assert_eq!(
@@ -3758,7 +3757,10 @@ async fn stopped_actor_failure_does_not_poison_reopen(_tracing: &Tracing) {
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&old, &reopened));
-    assert_eq!(reopened.read(OplogIndex::INITIAL).await.unwrap(), initial);
+    assert_eq!(
+        reopened.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
+        initial
+    );
     assert_eq!(
         reopened
             .add(OplogEntry::recovery_succeeded())
@@ -4003,7 +4005,7 @@ async fn synchronously_enqueued_pair_is_atomic_ordered_and_independent_of_receip
         .unwrap();
 
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL.next(), 3)
+        .read_exact(TEST_READ, OplogIndex::INITIAL.next(), 3)
         .await
         .unwrap()
         .into_iter()
@@ -4142,6 +4144,38 @@ async fn a_failed_commit_report_keeps_the_explicit_commit_in_the_next_report(_tr
         oplog.commit(CommitLevel::ReportOnly).await.unwrap(),
         expected
     );
+}
+
+#[test]
+async fn assignment_survives_a_failed_threshold_commit_but_not_a_prior_fence(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = PrimaryOplogService::new(
+        storage.clone(),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog = create_append_reconciliation_oplog_with_epoch(
+        &service,
+        "threshold-assignment",
+        Some(ShardEpoch(5)),
+    )
+    .await;
+    let buffered = oplog.add(OplogEntry::suspend()).await.unwrap();
+    storage.inject_append_many_failure(InjectedAppendFailure::Fenced);
+
+    for expected in [Some(buffered.next()), None] {
+        let (assigned, index) = tokio::sync::oneshot::channel();
+        let result = oplog
+            .enqueue_add_with_assignment(OplogEntry::exited(), Some(assigned))
+            .await;
+        assert!(matches!(result, Err(OplogError::Fenced(_))));
+        assert_eq!(index.await.ok(), expected);
+    }
 }
 
 #[test]
@@ -4374,7 +4408,10 @@ async fn invocation_return_and_registrations_survive_indeterminate_batch_writes(
             .await
             .unwrap();
         assert_eq!(oplog.current_oplog_index().await, OplogIndex::from_u64(3));
-        let entries = oplog.read_exact(OplogIndex::from_u64(2), 2).await.unwrap();
+        let entries = oplog
+            .read_exact(TEST_READ, OplogIndex::from_u64(2), 2)
+            .await
+            .unwrap();
         assert!(matches!(
             entries[&OplogIndex::from_u64(2)],
             OplogEntry::StreamRegistered { .. }
@@ -4411,7 +4448,13 @@ async fn indeterminate_append_before_write_retries_after_empty_read_back(_tracin
     assert_eq!(indexed_storage.append_many_attempts(), 2);
     assert_eq!(indexed_storage.reads(), 1);
     assert!(indexed_storage.append_many_reused_batch());
-    assert_eq!(oplog.read(OplogIndex::from_u64(2)).await.unwrap(), entry);
+    assert_eq!(
+        oplog
+            .read(TEST_READ, OplogIndex::from_u64(2))
+            .await
+            .unwrap(),
+        entry
+    );
 }
 
 #[test]
@@ -4769,10 +4812,13 @@ async fn open_add_and_read_back(_tracing: &Tracing) {
     oplog.add(entry3.clone()).await.unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    let r1 = oplog.read(last_oplog_idx.next()).await.unwrap();
-    let r2 = oplog.read(last_oplog_idx.next().next()).await.unwrap();
+    let r1 = oplog.read(TEST_READ, last_oplog_idx.next()).await.unwrap();
+    let r2 = oplog
+        .read(TEST_READ, last_oplog_idx.next().next())
+        .await
+        .unwrap();
     let r3 = oplog
-        .read(last_oplog_idx.next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next())
         .await
         .unwrap();
 
@@ -4782,6 +4828,7 @@ async fn open_add_and_read_back(_tracing: &Tracing) {
 
     let entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             last_oplog_idx.next(),
@@ -4793,7 +4840,7 @@ async fn open_add_and_read_back(_tracing: &Tracing) {
         entries.into_values().collect::<Vec<_>>(),
         vec![entry1, entry2, entry3]
     );
-    assert_unreadable(oplog.read_exact(last_oplog_idx.next(), 4)).await;
+    assert_unreadable(oplog.read_exact(TEST_READ, last_oplog_idx.next(), 4)).await;
 }
 
 #[test]
@@ -4815,8 +4862,14 @@ async fn primary_read_range_overflow_fails_without_storage_io(_tracing: &Tracing
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
     let start = OplogIndex::from_u64(u64::MAX);
 
-    assert_unreadable(oplog_service.read_exact(&owned_agent_id, AgentMode::Durable, start, 2))
-        .await;
+    assert_unreadable(oplog_service.read_exact(
+        TEST_READ,
+        &owned_agent_id,
+        AgentMode::Durable,
+        start,
+        2,
+    ))
+    .await;
 
     let oplog = oplog_service
         .open(
@@ -4831,7 +4884,7 @@ async fn primary_read_range_overflow_fails_without_storage_io(_tracing: &Tracing
         )
         .await
         .unwrap();
-    assert_unreadable(oplog.read_exact(start, 2)).await;
+    assert_unreadable(oplog.read_exact(TEST_READ, start, 2)).await;
     assert_eq!(indexed_storage.reads(), 0);
 }
 
@@ -4856,6 +4909,7 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
 
     assert_unreadable(oplog_service.read_exact(
+        TEST_READ,
         &owned_agent_id,
         AgentMode::Durable,
         OplogIndex::INITIAL,
@@ -4876,7 +4930,7 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
         )
         .await
         .unwrap();
-    assert_unreadable(oplog.read_exact(OplogIndex::INITIAL, 1)).await;
+    assert_unreadable(oplog.read_exact(TEST_READ, OplogIndex::INITIAL, 1)).await;
     drop(oplog);
 
     let oplog = oplog_service
@@ -4892,7 +4946,7 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
         )
         .await
         .unwrap();
-    assert_unreadable(Oplog::read(oplog.as_ref(), OplogIndex::INITIAL)).await;
+    assert_unreadable(Oplog::read(oplog.as_ref(), TEST_READ, OplogIndex::INITIAL)).await;
     oplog.add(OplogEntry::suspend()).await.unwrap();
     oplog.add(OplogEntry::suspend()).await.unwrap();
     assert!(matches!(
@@ -4931,6 +4985,7 @@ async fn exhausted_primary_read_retries_remain_transient(_tracing: &Tracing) {
         let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
 
         let error = assert_unreadable(oplog_service.read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::INITIAL,
@@ -5183,11 +5238,17 @@ async fn assert_primary_decode_diagnostic(bytes: Vec<u8>, diagnostic: &str) {
         .await
         .unwrap();
     let errors = [
-        assert_unreadable(oplog_service.read_exact(&owned_agent_id, AgentMode::Durable, index, 1))
-            .await,
-        assert_unreadable(oplog.read_exact(index, 1)).await,
-        assert_unreadable(oplog.read_source(index, 1)).await,
-        assert_unreadable(Oplog::read(oplog.as_ref(), index)).await,
+        assert_unreadable(oplog_service.read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            index,
+            1,
+        ))
+        .await,
+        assert_unreadable(oplog.read_exact(TEST_READ, index, 1)).await,
+        assert_unreadable(oplog.read_source(TEST_READ, index, 1)).await,
+        assert_unreadable(Oplog::read(oplog.as_ref(), TEST_READ, index)).await,
     ];
     errors.into_iter().for_each(|error| {
         assert_eq!(error.agent_id, agent_id);
@@ -5480,12 +5541,13 @@ async fn ephemeral_durable_stream_batch_keeps_terminals_inline_atomically(_traci
     assert_eq!(added.len(), 2);
     assert_eq!(added[1].0, added[0].0.next());
     assert_eq!(oplog.current_oplog_index().await, OplogIndex::from_u64(3));
-    let resident = oplog.read_exact(added[0].0, 2).await.unwrap();
+    let resident = oplog.read_exact(TEST_READ, added[0].0, 2).await.unwrap();
     assert_eq!(resident, added.iter().cloned().collect());
     // Threshold handoff is asynchronous; protocol publication uses an explicit barrier.
     oplog.commit(CommitLevel::Always).await.unwrap();
     let persisted = service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -5660,7 +5722,13 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
     assert_eq!(generated.load(Ordering::SeqCst), 3);
     assert!(
         service
-            .read_source(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 3)
+            .read_source(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                3
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -5745,7 +5813,13 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
         }
     ));
     let committed = service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 4)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            4,
+        )
         .await
         .unwrap();
     assert_eq!(committed.len(), 4);
@@ -5992,7 +6066,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
 
     let read_count = indexed_storage.read_count();
     let buffered_entries = oplog
-        .read_exact(OplogIndex::from_u64(4), 2)
+        .read_exact(TEST_READ, OplogIndex::from_u64(4), 2)
         .await
         .unwrap()
         .into_values()
@@ -6002,17 +6076,23 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     assert_eq!(indexed_storage.read_count(), read_count);
 
     assert_eq!(
-        oplog.read(OplogIndex::from_u64(4)).await.unwrap(),
+        oplog
+            .read(TEST_READ, OplogIndex::from_u64(4))
+            .await
+            .unwrap(),
         entry4.clone()
     );
     assert_eq!(
-        oplog.read(OplogIndex::from_u64(5)).await.unwrap(),
+        oplog
+            .read(TEST_READ, OplogIndex::from_u64(5))
+            .await
+            .unwrap(),
         entry5.clone()
     );
     assert_eq!(indexed_storage.read_count(), read_count);
 
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, 5)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 5)
         .await
         .unwrap()
         .into_values()
@@ -6025,7 +6105,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     assert_eq!(indexed_storage.read_count(), read_count + 1);
 
     let entry = oplog
-        .read_exact(OplogIndex::from_u64(5), 1)
+        .read_exact(TEST_READ, OplogIndex::from_u64(5), 1)
         .await
         .unwrap()
         .into_values()
@@ -6037,7 +6117,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     let read_count = indexed_storage.read_count();
     assert!(
         oplog
-            .read_exact(OplogIndex::from_u64(5), 0)
+            .read_exact(TEST_READ, OplogIndex::from_u64(5), 0)
             .await
             .unwrap()
             .is_empty()
@@ -6105,10 +6185,13 @@ async fn open_add_and_read_back_ephemeral(_tracing: &Tracing) {
     oplog.add(entry3.clone()).await.unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    let r1 = oplog.read(last_oplog_idx.next()).await.unwrap();
-    let r2 = oplog.read(last_oplog_idx.next().next()).await.unwrap();
+    let r1 = oplog.read(TEST_READ, last_oplog_idx.next()).await.unwrap();
+    let r2 = oplog
+        .read(TEST_READ, last_oplog_idx.next().next())
+        .await
+        .unwrap();
     let r3 = oplog
-        .read(last_oplog_idx.next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next())
         .await
         .unwrap();
 
@@ -6118,6 +6201,7 @@ async fn open_add_and_read_back_ephemeral(_tracing: &Tracing) {
 
     let entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             last_oplog_idx.next(),
@@ -6130,6 +6214,7 @@ async fn open_add_and_read_back_ephemeral(_tracing: &Tracing) {
         vec![entry1, entry2, entry3]
     );
     assert_unreadable(oplog_service.read_exact(
+        TEST_READ,
         &owned_agent_id,
         AgentMode::Durable,
         last_oplog_idx.next(),
@@ -6200,7 +6285,7 @@ async fn open_add_and_read_back_many_ephemeral(_tracing: &Tracing) {
     oplog.add(entry4.clone()).await.unwrap(); // uncommitted
 
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, 4)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 4)
         .await
         .unwrap()
         .into_values()
@@ -6270,7 +6355,7 @@ async fn ephemeral_read_exact_committed_only(_tracing: &Tracing) {
 
     // All committed, no buffer entries
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, 3)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
         .await
         .unwrap()
         .into_values()
@@ -6337,7 +6422,7 @@ async fn ephemeral_read_exact_uncommitted_only(_tracing: &Tracing) {
     // No commit — entries only in the buffer
 
     let entries = oplog
-        .read_exact(OplogIndex::INITIAL, 2)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 2)
         .await
         .unwrap()
         .into_values()
@@ -6426,7 +6511,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
 
     // Read a sub-range from the middle spanning committed and uncommitted
     let mid_entries = oplog
-        .read_exact(OplogIndex::from_u64(8), 4)
+        .read_exact(TEST_READ, OplogIndex::from_u64(8), 4)
         .await
         .unwrap()
         .into_values()
@@ -6435,7 +6520,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
 
     // Read just the first 3
     let first3 = oplog
-        .read_exact(OplogIndex::INITIAL, 3)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 3)
         .await
         .unwrap()
         .into_values()
@@ -6444,7 +6529,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
 
     // Read the last 2 (uncommitted only)
     let last2 = oplog
-        .read_exact(OplogIndex::from_u64(11), 2)
+        .read_exact(TEST_READ, OplogIndex::from_u64(11), 2)
         .await
         .unwrap()
         .into_values()
@@ -6453,7 +6538,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
 
     // Read all
     let all = oplog
-        .read_exact(OplogIndex::INITIAL, 12)
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 12)
         .await
         .unwrap()
         .into_values()
@@ -6565,7 +6650,7 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
 
     // Read first 10 — should come from lower layers
     let first10 = oplog
-        .read_exact(initial_oplog_idx.next(), 10)
+        .read_exact(TEST_READ, initial_oplog_idx.next(), 10)
         .await
         .unwrap()
         .into_values()
@@ -6574,7 +6659,11 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
 
     // Read last 10 — includes uncommitted entries from buffer
     let last10 = oplog
-        .read_exact(oplog.current_oplog_index().await.subtract(10).next(), 10)
+        .read_exact(
+            TEST_READ,
+            oplog.current_oplog_index().await.subtract(10).next(),
+            10,
+        )
         .await
         .unwrap()
         .into_values()
@@ -6590,7 +6679,7 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
 
     // Read all entries
     let all = oplog
-        .read_exact(initial_oplog_idx.next(), entries.len() as u64)
+        .read_exact(TEST_READ, initial_oplog_idx.next(), entries.len() as u64)
         .await
         .unwrap()
         .into_values()
@@ -6650,7 +6739,10 @@ async fn ephemeral_read_exact_zero_returns_empty(_tracing: &Tracing) {
 
     oplog.add(OplogEntry::suspend().rounded()).await.unwrap();
 
-    let entries = oplog.read_exact(OplogIndex::INITIAL, 0).await.unwrap();
+    let entries = oplog
+        .read_exact(TEST_READ, OplogIndex::INITIAL, 0)
+        .await
+        .unwrap();
     assert!(entries.is_empty());
 }
 
@@ -6699,8 +6791,8 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
         )
         .await
         .unwrap();
-    let entry_start = oplog.read(start_idx).await.unwrap().rounded();
-    let entry_end = oplog.read(end_idx).await.unwrap().rounded();
+    let entry_start = oplog.read(TEST_READ, start_idx).await.unwrap().rounded();
+    let entry_end = oplog.read(TEST_READ, end_idx).await.unwrap().rounded();
     let invocation_id = InvocationId(Uuid::new_v4());
     let entry2 = oplog
         .add_agent_invocation_started(
@@ -6717,6 +6809,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -6740,7 +6833,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
         )
         .await
         .unwrap();
-    let entry3 = oplog.read(entry3).await.unwrap().rounded();
+    let entry3 = oplog.read(TEST_READ, entry3).await.unwrap().rounded();
 
     let desc = oplog
         .create_snapshot_based_update_description(
@@ -6762,24 +6855,28 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
 
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    let r_start = oplog.read(last_oplog_idx.next()).await.unwrap().rounded();
+    let r_start = oplog
+        .read(TEST_READ, last_oplog_idx.next())
+        .await
+        .unwrap()
+        .rounded();
     let r_end = oplog
-        .read(last_oplog_idx.next().next())
+        .read(TEST_READ, last_oplog_idx.next().next())
         .await
         .unwrap()
         .rounded();
     let r2 = oplog
-        .read(last_oplog_idx.next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next())
         .await
         .unwrap()
         .rounded();
     let r3 = oplog
-        .read(last_oplog_idx.next().next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next().next())
         .await
         .unwrap()
         .rounded();
     let r4 = oplog
-        .read(last_oplog_idx.next().next().next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next().next().next())
         .await
         .unwrap()
         .rounded();
@@ -6792,6 +6889,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
 
     let entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             last_oplog_idx.next(),
@@ -6941,6 +7039,7 @@ async fn completed_host_call_response_upload_failure_writes_no_start(_tracing: &
     assert!(result.is_err());
     assert_eq!(oplog.current_oplog_index().await, before);
     assert_unreadable(oplog_service.read_exact(
+        TEST_READ,
         &owned_agent_id,
         AgentMode::Durable,
         before.next(),
@@ -6965,7 +7064,7 @@ async fn completed_host_call_response_upload_failure_writes_no_start(_tracing: &
     assert_eq!(start_index, before.next());
     assert_eq!(end_index, start_index.next());
     assert!(matches!(
-        oplog.read(start_index).await.unwrap(),
+        oplog.read(TEST_READ, start_index).await.unwrap(),
         OplogEntry::Start {
             parent_start_index: Some(entry_parent),
             function_name: entry_function_name,
@@ -6973,7 +7072,7 @@ async fn completed_host_call_response_upload_failure_writes_no_start(_tracing: &
         } if entry_parent == parent && entry_function_name == function_name
     ));
     assert!(matches!(
-        oplog.read(end_index).await.unwrap(),
+        oplog.read(TEST_READ, end_index).await.unwrap(),
         OplogEntry::End {
             start_index: entry_start_index,
             ..
@@ -7038,6 +7137,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         },
     ];
     for invocation in invocations {
@@ -7066,7 +7166,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             trace_states,
             invocation_context,
             ..
-        } = oplog.read(start_index).await.unwrap()
+        } = oplog.read(TEST_READ, start_index).await.unwrap()
         else {
             panic!("expected AgentInvocationStarted");
         };
@@ -7146,6 +7246,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -7234,6 +7335,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             spans,
             Default::default(),
             true,
+            None,
         )
         .rounded();
         let second = old.add(pending.clone()).await.unwrap();
@@ -7269,13 +7371,15 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             (third, marker),
         ]);
         assert_eq!(
-            cold.read_exact(OplogIndex::INITIAL, 3).await.unwrap(),
+            cold.read_exact(TEST_READ, OplogIndex::INITIAL, 3)
+                .await
+                .unwrap(),
             expected
         );
         assert_eq!(cold.length().await.unwrap(), 3);
         let OplogEntry::PendingAgentInvocation {
             operation, payload, ..
-        } = cold.read(second).await.unwrap()
+        } = cold.read(TEST_READ, second).await.unwrap()
         else {
             panic!("cold owner lost the payload entry");
         };
@@ -7292,7 +7396,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
         let next = OplogEntry::grow_memory(91).rounded();
         assert_eq!(cold.add(next.clone()).await.unwrap(), third.next());
         cold.commit(CommitLevel::Always).await.unwrap();
-        assert_eq!(cold.read(third.next()).await.unwrap(), next);
+        assert_eq!(cold.read(TEST_READ, third.next()).await.unwrap(), next);
         assert_eq!(cold.length().await.unwrap(), 4);
     }
 }
@@ -7345,7 +7449,9 @@ async fn a_late_archive_upload_cannot_land_after_its_append_failed(_tracing: &Tr
         .unwrap();
     assert_eq!(cold.current_oplog_index().await, OplogIndex::from_u64(2));
     assert_eq!(
-        cold.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        cold.read_exact(TEST_READ, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
         expected
     );
     assert_eq!(cold.length().await.unwrap(), 2);
@@ -7355,7 +7461,10 @@ async fn a_late_archive_upload_cannot_land_after_its_append_failed(_tracing: &Tr
         OplogIndex::from_u64(3)
     );
     cold.commit(CommitLevel::Always).await.unwrap();
-    assert_eq!(cold.read(OplogIndex::from_u64(3)).await.unwrap(), next);
+    assert_eq!(
+        cold.read(TEST_READ, OplogIndex::from_u64(3)).await.unwrap(),
+        next
+    );
 }
 
 /// A former owner's upload that is on its way when a new owner opens the level cannot land: the
@@ -7434,7 +7543,9 @@ async fn a_former_owners_paused_upload_cannot_land_after_a_new_owner_opens(_trac
         .unwrap();
     assert_eq!(cold.current_oplog_index().await, OplogIndex::from_u64(2));
     assert_eq!(
-        cold.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        cold.read_exact(TEST_READ, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
         expected
     );
     assert_eq!(cold.length().await.unwrap(), 2);
@@ -7581,7 +7692,10 @@ async fn a_delete_paused_before_its_anchor_step_loses_to_a_takeover(_tracing: &T
         other => panic!("expected the delete to be fenced, got {other:?}"),
     }
     assert_eq!(
-        owner.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        owner
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
         expected
     );
     assert!(
@@ -7754,7 +7868,10 @@ async fn a_delete_that_reads_the_anchor_after_a_takeover_pinned_it_is_refused(_t
         other => panic!("expected the delete to be fenced, got {other:?}"),
     }
     assert_eq!(
-        owner.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        owner
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
         expected,
         "the newer owner still reads its `Create`"
     );
@@ -7941,7 +8058,10 @@ async fn an_agent_deleted_before_a_takeover_does_not_exist_for_it(_tracing: &Tra
         .await
         .unwrap();
     assert_eq!(
-        oplog.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
+        oplog
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 1)
+            .await
+            .unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, recreated.clone())])
     );
     drop(oplog);
@@ -7968,7 +8088,7 @@ async fn assert_cold_load_reads(
     let service = blob_anchored_service(indexed, blob_storage).await;
     let fingerprint = fingerprint_of_create(
         service
-            .read_source(owned, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_source(TEST_READ, owned, AgentMode::Durable, OplogIndex::INITIAL, 1)
             .await
             .unwrap(),
     );
@@ -7985,7 +8105,7 @@ async fn assert_cold_load_reads(
     .await;
     assert_eq!(
         reopened
-            .read_exact(OplogIndex::INITIAL, expected.len() as u64)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, expected.len() as u64)
             .await
             .unwrap(),
         *expected
@@ -8088,7 +8208,13 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
         .unwrap();
     assert_eq!(
         service
-            .read_source(&owned, AgentMode::Durable, OplogIndex::INITIAL, 2)
+            .read_source(
+                TEST_READ,
+                &owned,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                2
+            )
             .await
             .unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, recreated.clone())])
@@ -8375,7 +8501,10 @@ async fn a_blob_delete_stopped_before_any_storage_call_converges_on_retry_and_on
             );
             let expected = BTreeMap::from([(OplogIndex::INITIAL, recreated)]);
             assert_eq!(
-                oplog.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
+                oplog
+                    .read_exact(TEST_READ, OplogIndex::INITIAL, 1)
+                    .await
+                    .unwrap(),
                 expected,
                 "the incarnation created after the delete stopped at call {call} reads only \
                  its own entries"
@@ -8569,7 +8698,10 @@ async fn a_paused_constructor_creates_after_a_newer_owner_deleted_the_agent(_tra
     .await;
     let owner = open_as_owner(&newer, &owned, &recreated_metadata(&metadata), 6).await;
     assert_eq!(
-        owner.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
+        owner
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 1)
+            .await
+            .unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, constructed)])
     );
     stale.add(OplogEntry::suspend().rounded()).await.unwrap();
@@ -8681,12 +8813,14 @@ async fn deferred_writer_failure_shutdown_preserves_cold_committed_prefix(_traci
     assert_eq!(cold.current_oplog_index().await, second);
     assert_eq!(cold.length().await.unwrap(), 2);
     assert_eq!(
-        cold.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        cold.read_exact(TEST_READ, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, initial), (second, committed),])
     );
     assert!(
         cold_service
-            .read_source(&owned, AgentMode::Ephemeral, failed, 3)
+            .read_source(TEST_READ, &owned, AgentMode::Ephemeral, failed, 3)
             .await
             .unwrap()
             .is_empty()
@@ -8696,7 +8830,7 @@ async fn deferred_writer_failure_shutdown_preserves_cold_committed_prefix(_traci
     let next = OplogEntry::grow_memory(113).rounded();
     assert_eq!(cold.add(next.clone()).await.unwrap(), failed);
     cold.commit(CommitLevel::Always).await.unwrap();
-    assert_eq!(cold.read(failed).await.unwrap(), next);
+    assert_eq!(cold.read(TEST_READ, failed).await.unwrap(), next);
     assert_eq!(cold.length().await.unwrap(), 3);
 }
 
@@ -8778,6 +8912,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 pending_spans,
                 Box::new(ancestors.clone()),
                 true,
+                None,
             ))
             .await
             .unwrap();
@@ -8790,7 +8925,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             ancestors: pending_ancestors,
             ..
         } = service
-            .read_exact(&owned, AgentMode::Durable, pending, 1)
+            .read_exact(TEST_READ, &owned, AgentMode::Durable, pending, 1)
             .await
             .unwrap()
             .remove(&pending)
@@ -8834,7 +8969,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             ancestors: started_ancestors,
             ..
         } = service
-            .read_exact(&owned, AgentMode::Durable, started, 1)
+            .read_exact(TEST_READ, &owned, AgentMode::Durable, started, 1)
             .await
             .unwrap()
             .remove(&started)
@@ -8935,8 +9070,8 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
         )
         .await
         .unwrap();
-    let entry_start = oplog.read(start_idx).await.unwrap().rounded();
-    let entry_end = oplog.read(end_idx).await.unwrap().rounded();
+    let entry_start = oplog.read(TEST_READ, start_idx).await.unwrap().rounded();
+    let entry_end = oplog.read(TEST_READ, end_idx).await.unwrap().rounded();
     let invocation_id = InvocationId(Uuid::new_v4());
     let entry2 = oplog
         .add_agent_invocation_started(
@@ -8956,6 +9091,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -8982,7 +9118,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
         )
         .await
         .unwrap();
-    let entry3 = oplog.read(entry3).await.unwrap().rounded();
+    let entry3 = oplog.read(TEST_READ, entry3).await.unwrap().rounded();
 
     let desc = oplog
         .create_snapshot_based_update_description(
@@ -9004,24 +9140,28 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
 
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    let r_start = oplog.read(last_oplog_idx.next()).await.unwrap().rounded();
+    let r_start = oplog
+        .read(TEST_READ, last_oplog_idx.next())
+        .await
+        .unwrap()
+        .rounded();
     let r_end = oplog
-        .read(last_oplog_idx.next().next())
+        .read(TEST_READ, last_oplog_idx.next().next())
         .await
         .unwrap()
         .rounded();
     let r2 = oplog
-        .read(last_oplog_idx.next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next())
         .await
         .unwrap()
         .rounded();
     let r3 = oplog
-        .read(last_oplog_idx.next().next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next().next())
         .await
         .unwrap()
         .rounded();
     let r4 = oplog
-        .read(last_oplog_idx.next().next().next().next().next())
+        .read(TEST_READ, last_oplog_idx.next().next().next().next().next())
         .await
         .unwrap()
         .rounded();
@@ -9034,6 +9174,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
 
     let entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             last_oplog_idx.next(),
@@ -9263,6 +9404,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
         .rounded();
         oplog.add(entry.clone()).await.unwrap();
@@ -9342,7 +9484,13 @@ async fn multilayer_transfers_entries_after_limit_reached(
         .await;
 
     let all_entries = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, n)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            n,
+        )
         .await
         .unwrap();
 
@@ -9506,6 +9654,7 @@ async fn read_from_archive_impl(use_blob: bool) {
 
     let first10 = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             initial_oplog_idx.next(),
@@ -9518,7 +9667,11 @@ async fn read_from_archive_impl(use_blob: bool) {
     assert_eq!(first10.into_values().collect::<Vec<_>>(), original_first10);
 
     let last10 = oplog
-        .read_exact(oplog.current_oplog_index().await.subtract(10).next(), 10)
+        .read_exact(
+            TEST_READ,
+            oplog.current_oplog_index().await.subtract(10).next(),
+            10,
+        )
         .await
         .unwrap()
         .into_values()
@@ -9662,7 +9815,13 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
 
     // The create entry is in the primary oplog now
     let read1 = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -9679,7 +9838,13 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
 
     // Reading it again, now it needs to be fetched from the secondary layer
     let read2 = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -9696,7 +9861,13 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
 
     // Reading it again, now it needs to be fetched from the tertiary layer
     let read3 = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -9834,6 +10005,7 @@ async fn ephemeral_read_initial_from_archive_impl(use_blob: bool) {
 
     let read_before_archive = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -9846,6 +10018,7 @@ async fn ephemeral_read_initial_from_archive_impl(use_blob: bool) {
     let more = EphemeralOplog::try_archive_blocking(&oplog).await;
     let read_after_archive = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -10320,7 +10493,7 @@ async fn background_archive_failure_isolated_from_other_open_agent_oplogs(_traci
         Ok(Some(false))
     );
     assert!(matches!(
-        healthy.read(OplogIndex::INITIAL).await.unwrap(),
+        healthy.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
         OplogEntry::Create { .. }
     ));
 }
@@ -11696,7 +11869,13 @@ async fn corrupt_compressed_chunk_fails_the_read_without_a_panic(_tracing: &Trac
     );
     let multilayer = MultiLayerOplogService::new(primary, nev![compressed.clone()], 10, 10);
     let unreadable = multilayer
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 2)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            2,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -11708,7 +11887,13 @@ async fn corrupt_compressed_chunk_fails_the_read_without_a_panic(_tracing: &Trac
     );
     assert_eq!(
         multilayer
-            .read_source(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 2)
+            .read_source(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                2
+            )
             .await
             .unwrap_err(),
         unreadable
@@ -12101,14 +12286,7 @@ async fn retained_length_keeps_an_unavailable_archive_tail_transient(_tracing: &
     let (_, owner, mut metadata) = archive_open_agent("retained-archive-tail-outage");
     let mode = AgentMode::Ephemeral;
     metadata.agent_mode = mode;
-    store_retention_fixture(
-        kv.as_ref(),
-        &owner,
-        mode,
-        metadata.fingerprint,
-        OplogIndex::from_u64(2),
-    )
-    .await;
+    store_retention_fixture(kv.as_ref(), &owner, mode, OplogIndex::from_u64(2)).await;
     let mut lifecycle = service.lock_lifecycle(&owner.agent_id).await;
     let oplog = service
         .open(
@@ -12461,7 +12639,10 @@ async fn an_ephemeral_archive_write_that_fails_stops_only_its_agent(_tracing: &T
         .await
         .unwrap();
     healthy.commit(CommitLevel::Always).await.unwrap();
-    assert_eq!(healthy.read_exact(index, 1).await.unwrap().len(), 1);
+    assert_eq!(
+        healthy.read_exact(TEST_READ, index, 1).await.unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -12486,7 +12667,7 @@ async fn an_ephemeral_drop_prefix_that_fails_is_maintenance(_tracing: &Tracing) 
     );
     assert_eq!(
         oplog
-            .read_exact(OplogIndex::INITIAL, 2)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 2)
             .await
             .unwrap()
             .len(),
@@ -12656,7 +12837,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
             .unwrap()
     );
     let unreadable =
-        assert_unreadable(oplog.read_exact(OplogIndex::INITIAL, current.as_u64())).await;
+        assert_unreadable(oplog.read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())).await;
     assert_eq!(
         unreadable.error,
         OplogReadError::Gap {
@@ -12689,7 +12870,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     assert_eq!(replacement.current_oplog_index().await, OplogIndex::INITIAL);
     assert_eq!(
         replacement
-            .read_exact(OplogIndex::INITIAL, 1)
+            .read_exact(TEST_READ, OplogIndex::INITIAL, 1)
             .await
             .unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, initial_entry.rounded())])
@@ -13305,11 +13486,18 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
     drop(oplog);
 
     let entry1 = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap();
     let entry2 = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::from_u64(100),
@@ -13319,6 +13507,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         .unwrap();
     let entry3 = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::from_u64(1000),
@@ -13328,6 +13517,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         .unwrap();
     let entry4 = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::from_u64(1001),
@@ -14604,7 +14794,13 @@ async fn durable_and_ephemeral_oplogs_are_isolated_for_same_agent_id(_tracing: &
 
     // Each namespace returns its own initial entry, not the other's.
     let durable_first = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap()
         .into_values()
@@ -14612,6 +14808,7 @@ async fn durable_and_ephemeral_oplogs_are_isolated_for_same_agent_id(_tracing: &
         .expect("expected one durable entry");
     let ephemeral_first = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
@@ -15118,7 +15315,13 @@ async fn owned_snapshot_payloads_persist_and_replay_across_inline_threshold(_tra
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     let persisted = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, inline_index, 2)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            inline_index,
+            2,
+        )
         .await
         .unwrap();
     let inline_description = match persisted.get(&inline_index).unwrap() {
@@ -15214,6 +15417,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -15224,7 +15428,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
     // Read back from the service (storage), so the payload reference carries no in-memory cache and
     // the download must hit blob storage.
     let entries = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, start_idx, 1)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, start_idx, 1)
         .await
         .unwrap();
     let entry = entries.into_values().next().expect("Start entry present");
@@ -15302,6 +15506,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -15312,7 +15517,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     let entries = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, start_idx, 1)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, start_idx, 1)
         .await
         .unwrap();
     let entry = entries.into_values().next().expect("Start entry present");
@@ -15356,6 +15561,7 @@ fn reserved_start_entry_builder(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -15450,7 +15656,7 @@ async fn multilayer_reserved_start_delegates_to_primary_and_tracks_last_index(_t
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     let entries = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, first_idx, 2)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, first_idx, 2)
         .await
         .unwrap();
     assert_eq!(
@@ -15536,7 +15742,7 @@ async fn ephemeral_reserved_start_uploads_payload_eagerly(_tracing: &Tracing) {
     // Without any commit, the entry is visible through the uncommitted buffer and the payload
     // blob is already durable: download the raw bytes directly from storage (bypassing the
     // in-memory cache embedded in the returned payload reference).
-    let entry = oplog.read(start_idx).await.unwrap();
+    let entry = oplog.read(TEST_READ, start_idx).await.unwrap();
     let (payload_id, md5_hash) = match &entry {
         OplogEntry::Start {
             request:
@@ -15777,7 +15983,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
 
     // Read back through the service stack (no in-memory cache).
     let entries = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, large_idx, 2)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, large_idx, 2)
         .await
         .unwrap();
     assert_eq!(
@@ -16459,7 +16665,7 @@ async fn a_fenced_oplog_refuses_new_adds_and_keeps_the_indices_it_handed_out_rea
         Err(OplogError::Fenced(_))
     ));
     let entries = loser
-        .read_exact(first, horizon.as_u64() - first.as_u64() + 1)
+        .read_exact(TEST_READ, first, horizon.as_u64() - first.as_u64() + 1)
         .await
         .unwrap();
     assert_eq!(
@@ -17103,7 +17309,13 @@ impl ArchivingExecutor {
     /// What the primary oplog holds, read from the storage rather than through a handle.
     async fn primary_entries(&self, owned_agent_id: &OwnedAgentId) -> Vec<OplogIndex> {
         self.primary
-            .read_source(owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 100)
+            .read_source(
+                TEST_READ,
+                owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                100,
+            )
             .await
             .unwrap()
             .into_keys()
@@ -17241,7 +17453,13 @@ async fn created_instance(
 ) -> Option<Uuid> {
     match executor
         .service
-        .read_source(owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_source(
+            TEST_READ,
+            owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        )
         .await
         .unwrap()
         .remove(&OplogIndex::INITIAL)
@@ -17664,7 +17882,13 @@ async fn an_agent_created_again_reads_nothing_of_the_one_deleted_under_a_late_bl
         for n in 2..=4 {
             let history = restarted_executor
                 .service
-                .read_source(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, n)
+                .read_source(
+                    TEST_READ,
+                    &owned_agent_id,
+                    AgentMode::Durable,
+                    OplogIndex::INITIAL,
+                    n,
+                )
                 .await
                 .unwrap();
             assert_eq!(history.len() as u64, n, "{backend}: reading 1..={n}");
@@ -17746,7 +17970,13 @@ async fn a_transfer_append_held_across_a_delete_and_a_same_epoch_recreate_leaves
     );
     let history = restarted
         .service
-        .read_source(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 4)
+        .read_source(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            4,
+        )
         .await
         .unwrap();
     assert_eq!(history.len(), 4);
@@ -17817,7 +18047,13 @@ async fn a_transfer_trim_held_across_a_delete_and_a_same_epoch_recreate_removes_
     );
     let history = restarted
         .service
-        .read_source(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 4)
+        .read_source(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            4,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -18300,6 +18536,7 @@ fn a_read_that_outlives_the_blocking_pool_parks_instead_of_failing() {
 
     let read = |idx: u64| {
         service.read_source(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::from_u64(idx),

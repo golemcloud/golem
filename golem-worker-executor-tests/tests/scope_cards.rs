@@ -19,6 +19,7 @@ use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
     owner_component_metadata, run_synchronous_entity_invocation,
 };
+use crate::non_serial::rust_guest_test;
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
@@ -63,13 +64,13 @@ use golem_common::model::oplog::{
     HostResponseKVGet, HostResponseKVGetMany, HostResponseKVKeys, HostResponseKVUnit,
     HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
     HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
-    OplogEntry, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    OplogEntry, OplogIndex, PublicAgentInvocation, PublicAgentInvocationResult, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicQueuedCardEvent, PublicSnapshotData,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
-    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
-    PromiseId,
+    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId,
+    PendingCardEventRef, PromiseId,
 };
 use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
 use golem_common::schema::{
@@ -99,8 +100,8 @@ use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
-use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
+use golem_worker_executor::services::oplog::{OplogOps, TEST_READ};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -131,6 +132,30 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_ts")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_go")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_scala")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit_gc")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -449,6 +474,22 @@ impl ScopeCardAuthority {
 
     fn create_card_count(&self) -> usize {
         self.create_card_count.load(Ordering::SeqCst)
+    }
+
+    /// The invocation that derived or installed each concrete runtime card.
+    fn runtime_card_invocations(&self) -> HashMap<CardId, InvocationId> {
+        self.additional_cards
+            .read()
+            .expect("additional-card lock poisoned")
+            .iter()
+            .filter_map(|(card_id, card)| match card {
+                StoredCard::Concrete(Card {
+                    managed_by: Some(CardManagedBy::RuntimeDerived(provenance)),
+                    ..
+                }) => Some((*card_id, provenance.invocation_key)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The number of distinct cards that the card service holds besides the root card.
@@ -1706,14 +1747,20 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         )
         .await?;
     // Queued behind the drain, so it runs after the drain ended.
-    executor
-        .invoke_and_await_agent(
+    let after_return = executor
+        .invoke_and_await_typed::<Vec<Option<SchemaCardId>>>(
             &component,
             &target,
             "lent_scope_observations_after_return",
             data_value!(),
         )
         .await?;
+    assert_eq!(
+        after_return,
+        vec![None],
+        "a crash after the final outcome must not give the lent scope card back to the \
+         background work"
+    );
 
     let target_oplog = executor
         .get_oplog(&target_worker, OplogIndex::INITIAL)
@@ -1723,6 +1770,399 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         "the callee must revoke the expired root of the hidden scope card"
     );
     executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// Waits until the first invocation of `method` on `worker` settled, and returns its ID.
+async fn await_method_settled(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    method: &str,
+) -> anyhow::Result<InvocationId> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        format!("the settlement of {method}"),
+        async || {
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            let invocation =
+                oplog
+                    .method_starts(method)
+                    .first()
+                    .and_then(|start| match &start.entry {
+                        PublicOplogEntry::AgentInvocationStarted(started) => {
+                            match &started.invocation {
+                                PublicAgentInvocation::AgentMethodInvocation(call) => {
+                                    Some(call.invocation_id)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    });
+            let settled = invocation.filter(|invocation| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == *invocation)
+                })
+            });
+            Ok(settled.ok_or_else(|| "not settled".to_string()))
+        },
+    )
+    .await
+}
+
+/// Alice's invocation of an agent that is not serial leaves a task that waits on in-guest state,
+/// and settles. Bob's invocation gets a lent scope card, wakes the task and keeps running. The task
+/// still belongs to Alice's invocation (1.2 Rules 8 and 18), whose cards ended with it (5.3 Rule
+/// 28), so it has the agent's own authority: it neither sees nor uses Bob's card, also not through
+/// Bob's handle in the shared agent value. Bob uses the card before and after.
+///
+/// The same task decides afresh after Bob's invocation settled, and again after a real restart. A
+/// card installed in the agent's own wallet after Alice's invocation settled authorizes it. A last
+/// restart replays every decision.
+#[test]
+#[timeout("5m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_never_uses_a_card_lent_to_the_invocation_that_wakes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let lent_env = ("LENT_ENV".to_string(), "lent".to_string());
+    let own_env = ("OWN_ENV".to_string(), "own".to_string());
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("SharedScopeAgent")
+        .with_env("SharedScopeAgent", vec![lent_env.clone(), own_env])
+        .with_env("ScopeCardAgent", vec![lent_env])
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["env(?env/*/*) @ * : read : LENT_ENV"]),
+        )
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .grant(
+            "SharedScopeAgent",
+            parse_grants(&["agent(?env/*/*) @ * : * : *"]),
+        )
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "late-task-caller");
+    let witness_name = "late-task-witness";
+    let witness = agent_key!("ScopeCardAgent", witness_name);
+    let target_name = "late-task-target";
+    let target = agent_key!("SharedScopeAgent", target_name);
+    start_card_agent(&executor, &authority, &component, &caller).await?;
+    executor.start_agent(&component.id, witness).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+    let create_release = async || {
+        executor
+            .invoke_and_await_typed::<PromiseId>(
+                &component,
+                &target,
+                "create_release",
+                data_value!(),
+            )
+            .await
+    };
+    let after_bob = create_release().await?;
+    let after_restart = create_release().await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "leave_scope_user",
+            data_value!(witness_name, vec![after_bob.clone(), after_restart.clone()]),
+        )
+        .await?;
+    await_method_settled(&executor, &target_worker, "leave_scope_user").await?;
+    let (waker_checks, task_checks) = executor
+        .invoke_and_await_typed::<(Vec<(String, bool)>, Vec<(String, bool)>)>(
+            &component,
+            &caller,
+            "lend_env_scope_to_waker",
+            data_value!(target_name, witness_name, TEST_ENVIRONMENT_OWNER),
+        )
+        .await?;
+
+    let named = |checks: &[&str]| {
+        checks
+            .iter()
+            .map(|check| (check.to_string(), true))
+            .collect::<Vec<_>>()
+    };
+    let isolated = |own_grant: bool| {
+        let mut checks = named(&[
+            "the wallet lists no lent card",
+            "the lent grant does not authorize",
+            "lending the held card is denied",
+            "deriving from the held card is not permitted",
+        ]);
+        checks.push(("the agent's own grant authorizes".to_string(), own_grant));
+        checks
+    };
+    assert_eq!(
+        waker_checks,
+        named(&[
+            "the wallet lists the lent card",
+            "the lent grant authorizes",
+            "lending the lent card is permitted",
+        ]),
+        "Bob's own invocation uses its card"
+    );
+    assert_eq!(task_checks, isolated(false), "Alice's task used Bob's card");
+
+    await_method_settled(&executor, &target_worker, "wake_scope_user").await?;
+    let own_card = own_env_card();
+    authority.add_card(own_card.clone());
+    executor
+        .queue_card_install(&target_worker.agent_id, own_card)
+        .await?;
+    executor
+        .complete_promise(&context.default_environment_id, &after_bob, vec![1])
+        .await?;
+    await_scope_user_rounds(&executor, &target_worker, 2).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let rounds = vec![isolated(false), isolated(true), isolated(true)];
+    let replayed_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(
+        replayed_checks,
+        rounds[..2],
+        "beside Bob's invocation, and after it settled"
+    );
+    await_method_settled(&executor, &target_worker, "scope_user_checks").await?;
+    executor
+        .complete_promise(&context.default_environment_id, &after_restart, vec![1])
+        .await?;
+    await_scope_user_rounds(&executor, &target_worker, 3).await?;
+    let live_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(
+        live_checks, rounds,
+        "the task decides afresh after a restart"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed_checks = scope_user_checks(&executor, &component, &target).await?;
+    assert_eq!(replayed_checks, rounds, "the replay decides the same");
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// A card that lets the agents of the test environment read `OWN_ENV`.
+fn own_env_card() -> StoredCard {
+    StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields(
+                "env",
+                &format!("{TEST_ENVIRONMENT_OWNER}/*/*"),
+                "*",
+                "read",
+                "OWN_ENV",
+            )
+            .expect("valid env grant"),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    })
+}
+
+/// Waits until the task of `leave_scope_user` made `rounds` rounds of checks. It reads the oplog, so
+/// no other invocation runs on the agent meanwhile.
+async fn await_scope_user_rounds(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    rounds: usize,
+) -> anyhow::Result<()> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        format!("round {rounds} of the task's checks"),
+        async || {
+            // No invocation commits the entries of the idle agent's work.
+            executor.commit_oplog(&worker.agent_id).await?;
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            let made = oplog.count_of(|entry| {
+                matches!(entry, PublicOplogEntry::Log(log) if log.message == "scope user checked\n")
+            });
+            Ok(if made == rounds {
+                Ok(())
+            } else {
+                Err(format!("{made} rounds"))
+            })
+        },
+    )
+    .await
+}
+
+async fn scope_user_checks(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    target: &ParsedAgentKey,
+) -> anyhow::Result<Vec<Vec<(String, bool)>>> {
+    executor
+        .invoke_and_await_typed(component, target, "scope_user_checks", data_value!())
+        .await
+}
+
+/// A task of Alice's settled invocation derives a card and installs another in a second agent,
+/// while Bob's invocation, which woke it, runs. Both cards name Alice's invocation, which the task
+/// belongs to (1.2 Rules 8 and 18), and Bob's own card names Bob's. A real restart replays the
+/// same cards and creates none.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_derives_and_installs_cards_under_its_own_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor =
+        moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .grant(
+            "SharedScopeAgent",
+            parse_grants(&[
+                "card(*) @ * : install : *",
+                "env(*/*/*/*/*) @ * : read : LENT_ENV",
+            ]),
+        )
+        .store()
+        .await?;
+    let deriver = agent_key!("SharedScopeAgent", "late-deriver");
+    let recipient = agent_key!("ScopeCardAgent", "late-install-recipient");
+    let (_, deriver_worker) = start_card_agent(&executor, &authority, &component, &deriver).await?;
+    let recipient_worker = executor.start_agent(&component.id, recipient).await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &deriver,
+            "leave_card_deriver",
+            data_value!(recipient_worker.agent_id),
+        )
+        .await?;
+    let alice = await_method_settled(&executor, &deriver_worker, "leave_card_deriver").await?;
+    let (late_card, bobs_card) = executor
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
+            &component,
+            &deriver,
+            "wake_card_deriver",
+            data_value!(),
+        )
+        .await?;
+    let bob = await_method_settled(&executor, &deriver_worker, "wake_card_deriver").await?;
+
+    let mut invocations = authority.runtime_card_invocations();
+    assert_eq!(invocations.remove(&CardId(late_card.uuid)), Some(alice));
+    assert_eq!(invocations.remove(&CardId(bobs_card.uuid)), Some(bob));
+    assert_eq!(
+        invocations.into_values().collect::<Vec<_>>(),
+        vec![alice],
+        "the one other card is the child that the task installed"
+    );
+
+    let created = authority.create_card_count();
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed = executor
+        .invoke_and_await_typed::<Option<SchemaCardId>>(
+            &component,
+            &deriver,
+            "late_derived_card",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed, Some(late_card));
+    assert_eq!(
+        authority.create_card_count(),
+        created,
+        "the replay creates no card"
+    );
+    executor.check_oplog_is_queryable(&deriver_worker).await?;
+    Ok(())
+}
+
+/// A task of Alice's settled invocation derives a scope card and tries to lend it, while Bob's
+/// invocation, which woke it, runs. A scope card is valid only during the invocation that derived
+/// it, and the task's invocation ended, so the lend is denied, also while Bob's invocation may
+/// lend a card that it derives. A real restart replays the denial.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant("SharedScopeAgent", scope_card_initial_permissions())
+        .store()
+        .await?;
+    let lender = agent_key!("SharedScopeAgent", "late-lender");
+    let witness_name = "late-lend-witness";
+    let (_, lender_worker) = start_card_agent(&executor, &authority, &component, &lender).await?;
+    executor
+        .start_agent(&component.id, agent_key!("ScopeCardAgent", witness_name))
+        .await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &lender,
+            "leave_scope_lender",
+            data_value!(witness_name),
+        )
+        .await?;
+    await_method_settled(&executor, &lender_worker, "leave_scope_lender").await?;
+    let (late, own) = executor
+        .invoke_and_await_typed::<(bool, bool)>(
+            &component,
+            &lender,
+            "wake_scope_lender",
+            data_value!(witness_name),
+        )
+        .await?;
+    assert!(own, "Bob's invocation lends the card that it derived");
+    assert!(!late, "Alice's task lent a card as Bob's invocation");
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed = executor
+        .invoke_and_await_typed::<Option<bool>>(
+            &component,
+            &lender,
+            "late_lend_permitted",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(replayed, Some(false));
+    executor.check_oplog_is_queryable(&lender_worker).await?;
     Ok(())
 }
 
@@ -1981,7 +2421,7 @@ async fn read_whole_oplog(
     let oplog = owner.execution().oplog();
     let tip = oplog.current_oplog_index().await;
     oplog
-        .read_exact(OplogIndex::INITIAL, u64::from(tip))
+        .read_exact(TEST_READ, OplogIndex::INITIAL, u64::from(tip))
         .await
         .unwrap()
 }
@@ -6122,401 +6562,405 @@ async fn every_protected_websocket_import_enforces_permissions(
     Ok(())
 }
 
-#[test]
-#[timeout("2m")]
-#[tracing::instrument]
-async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
+async fn a_keyvalue_denial_preserves_its_trace_through_repair_and_replay(
+    operation: &'static str,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-    _tracing: &Tracing,
+    guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for operation in [
-        "exists",
-        "get",
-        "set",
-        "delete",
-        "get_many",
-        "get_keys",
-        "set_many",
-        "delete_many",
-        "cache_get",
-        "cache_exists",
-        "cache_set",
-        "cache_get_or_set",
-        "cache_delete",
-    ] {
-        let cache_operation = operation.strip_prefix("cache_");
-        let method = if cache_operation.is_some() {
-            operation.to_string()
-        } else {
-            format!("kv_{operation}")
-        };
-        let provider_operation = if operation == "cache_get_or_set" {
-            "get"
-        } else {
-            cache_operation.unwrap_or(operation)
-        };
-        let host_function = if let Some(operation) = cache_operation {
-            format!("keyvalue::cache::{}", operation.replace('_', "-"))
-        } else if matches!(
-            operation,
-            "get_many" | "get_keys" | "set_many" | "delete_many"
-        ) {
-            format!("keyvalue::eventual_batch::{operation}")
-        } else {
-            format!("keyvalue::eventual::{operation}")
-        };
-        for repair in [false, true] {
-            let faults = KeyValueStorageFaults::default();
-            let wrapped = faults.clone();
-            let context = TestContext::new(last_unique_id);
-            let ScopeCardTest {
-                context,
-                authority,
-                executor,
-            } = ScopeCardTest::start_with(deps, context, |overrides| TestExecutorOverrides {
-                wrap_key_value_storage: Some(Arc::new(move |inner| {
-                    Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-                })),
-                ..overrides
-            })
+    let cache_operation = operation.strip_prefix("cache_");
+    let method = if cache_operation.is_some() {
+        operation.to_string()
+    } else {
+        format!("kv_{operation}")
+    };
+    let provider_operation = if operation == "cache_get_or_set" {
+        "get"
+    } else {
+        cache_operation.unwrap_or(operation)
+    };
+    let host_function = if let Some(operation) = cache_operation {
+        format!("keyvalue::cache::{}", operation.replace('_', "-"))
+    } else if matches!(
+        operation,
+        "get_many" | "get_keys" | "set_many" | "delete_many"
+    ) {
+        format!("keyvalue::eventual_batch::{operation}")
+    } else {
+        format!("keyvalue::eventual::{operation}")
+    };
+    for repair in [false, true] {
+        let faults = KeyValueStorageFaults::default();
+        let wrapped = faults.clone();
+        let context = TestContext::new(last_unique_id);
+        let ScopeCardTest {
+            context,
+            authority,
+            executor,
+        } = ScopeCardTest::start_with(deps, context, |overrides| TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new(move |inner| {
+                Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
+            })),
+            ..overrides
+        })
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .without_default_host_permissions("SharedTally")
+            .grant(
+                "SharedTally",
+                vec![kv_permission(
+                    if (operation == "cache_get_or_set" && repair)
+                        || matches!(operation, "set_many" | "cache_set")
+                    {
+                        "write"
+                    } else if operation == "delete_many" {
+                        "delete"
+                    } else {
+                        "read"
+                    },
+                    if cache_operation.is_some() {
+                        "__golem_wasi_keyvalue_cache"
+                    } else {
+                        "denied-store"
+                    },
+                    if matches!(operation, "cache_get_or_set" | "cache_delete") {
+                        "denied-key"
+                    } else {
+                        "allowed-key"
+                    },
+                )],
+            )
+            .store()
             .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, guest)
-                .without_default_host_permissions("SharedTally")
-                .grant(
-                    "SharedTally",
-                    vec![kv_permission(
-                        if (operation == "cache_get_or_set" && repair)
-                            || matches!(operation, "set_many" | "cache_set")
-                        {
-                            "write"
-                        } else if operation == "delete_many" {
-                            "delete"
-                        } else {
-                            "read"
-                        },
-                        if cache_operation.is_some() {
-                            "__golem_wasi_keyvalue_cache"
-                        } else {
-                            "denied-store"
-                        },
-                        if matches!(operation, "cache_get_or_set" | "cache_delete") {
-                            "denied-key"
-                        } else {
-                            "allowed-key"
-                        },
-                    )],
-                )
-                .store()
-                .await?;
-            let agent = agent_key!("SharedTally", context.redis_prefix());
-            let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
-            let key = IdempotencyKey::fresh();
-            let args = if operation == "cache_set" {
-                data_value!("denied-key".to_string(), vec![0u8, 255, 17], Some(73001u32))
-            } else if cache_operation.is_some() {
-                data_value!("denied-key".to_string())
-            } else if operation == "get_keys" {
-                data_value!("denied-store".to_string())
-            } else if operation == "set_many" {
-                data_value!(
-                    "denied-store".to_string(),
-                    vec![
-                        ("allowed-key".to_string(), vec![0u8, 255, 17]),
-                        ("denied-key".to_string(), vec![]),
-                        ("allowed-key".to_string(), vec![3u8, 128]),
-                    ]
-                )
-            } else if operation == "set" {
-                data_value!(
-                    "denied-store".to_string(),
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+        let key = IdempotencyKey::fresh();
+        let args = if operation == "cache_set" {
+            data_value!("denied-key".to_string(), vec![0u8, 255, 17], Some(73001u32))
+        } else if cache_operation.is_some() {
+            data_value!("denied-key".to_string())
+        } else if operation == "get_keys" {
+            data_value!("denied-store".to_string())
+        } else if operation == "set_many" {
+            data_value!(
+                "denied-store".to_string(),
+                vec![
+                    ("allowed-key".to_string(), vec![0u8, 255, 17]),
+                    ("denied-key".to_string(), vec![]),
+                    ("allowed-key".to_string(), vec![3u8, 128]),
+                ]
+            )
+        } else if operation == "set" {
+            data_value!(
+                "denied-store".to_string(),
+                "denied-key".to_string(),
+                vec![0u8, 255, 17]
+            )
+        } else if matches!(operation, "get_many" | "delete_many") {
+            data_value!(
+                "denied-store".to_string(),
+                vec![
+                    "allowed-key".to_string(),
                     "denied-key".to_string(),
-                    vec![0u8, 255, 17]
-                )
-            } else if matches!(operation, "get_many" | "delete_many") {
-                data_value!(
-                    "denied-store".to_string(),
-                    vec![
-                        "allowed-key".to_string(),
-                        "denied-key".to_string(),
-                        "allowed-key".to_string()
-                    ]
-                )
-            } else {
-                data_value!("denied-store".to_string(), "denied-key".to_string())
-            };
-            let denied = if matches!(operation, "exists" | "cache_exists") {
-                let result: Result<bool, String> = executor
-                    .invoke_and_await_typed_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        &method,
-                        args.clone(),
-                    )
-                    .await?;
-                result.expect_err("exists must refuse")
-            } else if matches!(operation, "get" | "cache_get" | "cache_get_or_set") {
-                let result: Result<Option<Vec<u8>>, String> = executor
-                    .invoke_and_await_typed_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        &method,
-                        args.clone(),
-                    )
-                    .await?;
-                result.expect_err("get must refuse")
-            } else if operation == "get_many" {
-                let result: Result<Vec<Option<Vec<u8>>>, String> = executor
-                    .invoke_and_await_typed_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        &method,
-                        args.clone(),
-                    )
-                    .await?;
-                result.expect_err("mixed authorized and denied batch must refuse")
-            } else if operation == "get_keys" {
-                let result: Result<Vec<String>, String> = executor
-                    .invoke_and_await_typed_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        &method,
-                        args.clone(),
-                    )
-                    .await?;
-                result.expect_err("Read permission must not authorize List")
-            } else {
-                let result: Result<(), String> = executor
-                    .invoke_and_await_typed_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        &method,
-                        args.clone(),
-                    )
-                    .await?;
-                result.expect_err("set must refuse")
-            };
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let prefix_end = entries
-                .last()
-                .expect("completed denial history")
-                .oplog_index;
-            let starts = entries.starts_of(&host_function);
-            assert_eq!(starts.len(), 1);
-            let start = starts[0].oplog_index;
-            let PublicOplogEntry::Start(params) = &starts[0].entry else {
-                unreachable!()
-            };
-            if operation == "cache_set" {
-                let request = HostRequestKVCacheKeyValueAndTtl::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied cache set request")
-                        .value(),
-                )?;
-                assert_eq!(request.key, "denied-key");
-                assert_eq!(request.length, 3);
-                assert_eq!(request.ttl_ms, Some(73001));
-            } else if cache_operation.is_some() {
-                let request = HostRequestKVCacheKey::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied cache request")
-                        .value(),
-                )?;
-                assert_eq!(request.key, "denied-key");
-            } else if operation == "set_many" {
-                let request = HostRequestKVBucketAndKeySizePairs::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied batch write request")
-                        .value(),
-                )?;
-                assert_eq!(request.bucket, "denied-store");
-                assert_eq!(
-                    request.keys,
-                    vec![
-                        ("allowed-key".to_string(), 3),
-                        ("denied-key".to_string(), 0),
-                        ("allowed-key".to_string(), 2)
-                    ]
-                );
-            } else if operation == "set" {
-                let request = HostRequestKVBucketKeyAndSize::from_value(
-                    params.request.as_ref().expect("denied set request").value(),
-                )?;
-                assert_eq!(request.bucket, "denied-store");
-                assert_eq!(request.key, "denied-key");
-                assert_eq!(request.length, 3);
-            } else if operation == "delete" {
-                let request = HostRequestKVBucketAndKey::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied delete request")
-                        .value(),
-                )?;
-                assert_eq!(request.bucket, "denied-store");
-                assert_eq!(request.key, "denied-key");
-            } else if matches!(operation, "get_many" | "delete_many") {
-                let request = HostRequestKVBucketAndKeys::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied batch request")
-                        .value(),
-                )?;
-                assert_eq!(request.bucket, "denied-store");
-                assert_eq!(request.keys, ["allowed-key", "denied-key", "allowed-key"]);
-            } else if operation == "get_keys" {
-                let request = HostRequestKVBucket::from_value(
-                    params
-                        .request
-                        .as_ref()
-                        .expect("denied keys request")
-                        .value(),
-                )?;
-                assert_eq!(request.bucket, "denied-store");
-            }
-            let message = params.denial.as_ref().expect("recorded denial");
-            let trace = if cache_operation.is_some() {
-                message.to_string()
-            } else {
-                format!("key-value permission denied: {message}")
-            };
-            assert_eq!(
-                denied,
-                if operation == "exists" {
-                    format!("{trace:?}")
-                } else {
-                    trace.clone()
-                }
-            );
-            assert_eq!(
-                if matches!(
-                    provider_operation,
-                    "exists" | "delete" | "get_keys" | "delete_many"
-                ) {
-                    faults.calls(provider_operation)
-                } else {
-                    faults.entity_calls(provider_operation, "custom")
-                },
-                0
-            );
-            if repair {
-                executor
-                    .revert(
-                        &worker,
-                        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
-                            last_oplog_index: start,
-                        }),
-                    )
-                    .await?;
-            }
-            authority.revoke();
-            authority.reset_check_cards_count();
-            let executor = executor.restart(Teardown::Drop).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
-                    .await?,
-                0
-            );
-            executor
-                .wait_for_status(&worker, AgentStatus::Idle, SUSPEND_TIMEOUT)
+                    "allowed-key".to_string()
+                ]
+            )
+        } else {
+            data_value!("denied-store".to_string(), "denied-key".to_string())
+        };
+        let denied = if matches!(operation, "exists" | "cache_exists") {
+            let result: Result<bool, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args.clone())
                 .await?;
+            result.expect_err("exists must refuse")
+        } else if matches!(operation, "get" | "cache_get" | "cache_get_or_set") {
+            let result: Result<Option<Vec<u8>>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args.clone())
+                .await?;
+            result.expect_err("get must refuse")
+        } else if operation == "get_many" {
+            let result: Result<Vec<Option<Vec<u8>>>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args.clone())
+                .await?;
+            result.expect_err("mixed authorized and denied batch must refuse")
+        } else if operation == "get_keys" {
+            let result: Result<Vec<String>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args.clone())
+                .await?;
+            result.expect_err("Read permission must not authorize List")
+        } else {
+            let result: Result<(), String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args.clone())
+                .await?;
+            result.expect_err("set must refuse")
+        };
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let prefix_end = entries
+            .last()
+            .expect("completed denial history")
+            .oplog_index;
+        let starts = entries.starts_of(&host_function);
+        assert_eq!(starts.len(), 1);
+        let start = starts[0].oplog_index;
+        let PublicOplogEntry::Start(params) = &starts[0].entry else {
+            unreachable!()
+        };
+        if operation == "cache_set" {
+            let request = HostRequestKVCacheKeyValueAndTtl::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied cache set request")
+                    .value(),
+            )?;
+            assert_eq!(request.key, "denied-key");
+            assert_eq!(request.length, 3);
+            assert_eq!(request.ttl_ms, Some(73001));
+        } else if cache_operation.is_some() {
+            let request = HostRequestKVCacheKey::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied cache request")
+                    .value(),
+            )?;
+            assert_eq!(request.key, "denied-key");
+        } else if operation == "set_many" {
+            let request = HostRequestKVBucketAndKeySizePairs::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied batch write request")
+                    .value(),
+            )?;
+            assert_eq!(request.bucket, "denied-store");
             assert_eq!(
-                authority.check_cards_count(),
-                1,
-                "only the replay-to-live transition may check wallet liveness"
+                request.keys,
+                vec![
+                    ("allowed-key".to_string(), 3),
+                    ("denied-key".to_string(), 0),
+                    ("allowed-key".to_string(), 2)
+                ]
             );
-            assert_eq!(
-                if matches!(
-                    provider_operation,
-                    "exists" | "delete" | "get_keys" | "delete_many"
-                ) {
-                    faults.calls(provider_operation)
-                } else {
-                    faults.entity_calls(provider_operation, "custom")
-                },
-                0,
-                "refusal recovery must not enter storage"
-            );
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert_eq!(entries.starts_of(&host_function).len(), 1);
-            let ends = entries
-                .call(start)
-                .ends
-                .into_iter()
-                .filter(|entry| !repair || entry.oplog_index > prefix_end)
-                .collect::<Vec<_>>();
-            assert_eq!(ends.len(), 1);
-            let PublicOplogEntry::End(end) = &ends[0].entry else {
-                unreachable!()
-            };
-            let value = end.response.as_ref().expect("denied read response").value();
-            let recorded_error = if matches!(operation, "exists" | "cache_exists") {
-                HostResponseKVDelete::from_value(value)?
-                    .result
-                    .expect_err("recorded exists denial")
-            } else if matches!(operation, "get" | "cache_get") {
-                HostResponseKVGet::from_value(value)?
-                    .result
-                    .expect_err("recorded get denial")
-            } else if operation == "get_many" {
-                HostResponseKVGetMany::from_value(value)?
-                    .result
-                    .expect_err("recorded get-many denial")
-            } else if operation == "get_keys" {
-                HostResponseKVKeys::from_value(value)?
-                    .result
-                    .expect_err("recorded keys denial")
+        } else if operation == "set" {
+            let request = HostRequestKVBucketKeyAndSize::from_value(
+                params.request.as_ref().expect("denied set request").value(),
+            )?;
+            assert_eq!(request.bucket, "denied-store");
+            assert_eq!(request.key, "denied-key");
+            assert_eq!(request.length, 3);
+        } else if operation == "delete" {
+            let request = HostRequestKVBucketAndKey::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied delete request")
+                    .value(),
+            )?;
+            assert_eq!(request.bucket, "denied-store");
+            assert_eq!(request.key, "denied-key");
+        } else if matches!(operation, "get_many" | "delete_many") {
+            let request = HostRequestKVBucketAndKeys::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied batch request")
+                    .value(),
+            )?;
+            assert_eq!(request.bucket, "denied-store");
+            assert_eq!(request.keys, ["allowed-key", "denied-key", "allowed-key"]);
+        } else if operation == "get_keys" {
+            let request = HostRequestKVBucket::from_value(
+                params
+                    .request
+                    .as_ref()
+                    .expect("denied keys request")
+                    .value(),
+            )?;
+            assert_eq!(request.bucket, "denied-store");
+        }
+        let message = params.denial.as_ref().expect("recorded denial");
+        let trace = if cache_operation.is_some() {
+            message.to_string()
+        } else {
+            format!("key-value permission denied: {message}")
+        };
+        assert_eq!(
+            denied,
+            if operation == "exists" {
+                format!("{trace:?}")
             } else {
-                HostResponseKVUnit::from_value(value)?
-                    .result
-                    .expect_err("recorded set denial")
-            };
-            assert_eq!(recorded_error, trace);
-            if matches!(operation, "exists" | "cache_exists") {
-                let result: Result<bool, String> = executor
-                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                    .await?;
-                assert_eq!(result, Err(denied));
-            } else if matches!(operation, "get" | "cache_get") {
-                let result: Result<Option<Vec<u8>>, String> = executor
-                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                    .await?;
-                assert_eq!(result, Err(denied));
-            } else if operation == "get_many" {
-                let result: Result<Vec<Option<Vec<u8>>>, String> = executor
-                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                    .await?;
-                assert_eq!(result, Err(denied));
-            } else if operation == "get_keys" {
-                let result: Result<Vec<String>, String> = executor
-                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                    .await?;
-                assert_eq!(result, Err(denied));
-            } else {
-                let result: Result<(), String> = executor
-                    .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
-                    .await?;
-                assert_eq!(result, Err(denied));
+                trace.clone()
             }
+        );
+        assert_eq!(
+            if matches!(
+                provider_operation,
+                "exists" | "delete" | "get_keys" | "delete_many"
+            ) {
+                faults.calls(provider_operation)
+            } else {
+                faults.entity_calls(provider_operation, "custom")
+            },
+            0
+        );
+        if repair {
+            executor
+                .revert(
+                    &worker,
+                    RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                        last_oplog_index: start,
+                    }),
+                )
+                .await?;
+        }
+        authority.revoke();
+        authority.reset_check_cards_count();
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await?,
+            0
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SUSPEND_TIMEOUT)
+            .await?;
+        assert_eq!(
+            authority.check_cards_count(),
+            1,
+            "only the replay-to-live transition may check wallet liveness"
+        );
+        assert_eq!(
+            if matches!(
+                provider_operation,
+                "exists" | "delete" | "get_keys" | "delete_many"
+            ) {
+                faults.calls(provider_operation)
+            } else {
+                faults.entity_calls(provider_operation, "custom")
+            },
+            0,
+            "refusal recovery must not enter storage"
+        );
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(entries.starts_of(&host_function).len(), 1);
+        let ends = entries
+            .call(start)
+            .ends
+            .into_iter()
+            .filter(|entry| !repair || entry.oplog_index > prefix_end)
+            .collect::<Vec<_>>();
+        assert_eq!(ends.len(), 1);
+        let PublicOplogEntry::End(end) = &ends[0].entry else {
+            unreachable!()
+        };
+        let value = end.response.as_ref().expect("denied read response").value();
+        let recorded_error = if matches!(operation, "exists" | "cache_exists") {
+            HostResponseKVDelete::from_value(value)?
+                .result
+                .expect_err("recorded exists denial")
+        } else if matches!(operation, "get" | "cache_get") {
+            HostResponseKVGet::from_value(value)?
+                .result
+                .expect_err("recorded get denial")
+        } else if operation == "get_many" {
+            HostResponseKVGetMany::from_value(value)?
+                .result
+                .expect_err("recorded get-many denial")
+        } else if operation == "get_keys" {
+            HostResponseKVKeys::from_value(value)?
+                .result
+                .expect_err("recorded keys denial")
+        } else {
+            HostResponseKVUnit::from_value(value)?
+                .result
+                .expect_err("recorded set denial")
+        };
+        assert_eq!(recorded_error, trace);
+        if matches!(operation, "exists" | "cache_exists") {
+            let result: Result<bool, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                .await?;
+            assert_eq!(result, Err(denied));
+        } else if matches!(operation, "get" | "cache_get") {
+            let result: Result<Option<Vec<u8>>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                .await?;
+            assert_eq!(result, Err(denied));
+        } else if operation == "get_many" {
+            let result: Result<Vec<Option<Vec<u8>>>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                .await?;
+            assert_eq!(result, Err(denied));
+        } else if operation == "get_keys" {
+            let result: Result<Vec<String>, String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                .await?;
+            assert_eq!(result, Err(denied));
+        } else {
+            let result: Result<(), String> = executor
+                .invoke_and_await_typed_with_key(&component, &agent, &key, &method, args)
+                .await?;
+            assert_eq!(result, Err(denied));
         }
     }
     Ok(())
 }
+
+rust_guest_test!(
+    keyvalue_exists_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("exists")
+);
+rust_guest_test!(
+    keyvalue_get_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("get")
+);
+rust_guest_test!(
+    keyvalue_set_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("set")
+);
+rust_guest_test!(
+    keyvalue_delete_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("delete")
+);
+rust_guest_test!(
+    keyvalue_get_many_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("get_many")
+);
+rust_guest_test!(
+    keyvalue_get_keys_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("get_keys")
+);
+rust_guest_test!(
+    keyvalue_set_many_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("set_many")
+);
+rust_guest_test!(
+    keyvalue_delete_many_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("delete_many")
+);
+rust_guest_test!(
+    keyvalue_cache_get_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("cache_get")
+);
+rust_guest_test!(
+    keyvalue_cache_exists_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("cache_exists")
+);
+rust_guest_test!(
+    keyvalue_cache_set_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("cache_set")
+);
+rust_guest_test!(
+    keyvalue_cache_get_or_set_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("cache_get_or_set")
+);
+rust_guest_test!(
+    keyvalue_cache_delete_denial_preserves_its_trace_through_repair_and_replay,
+    a_keyvalue_denial_preserves_its_trace_through_repair_and_replay("cache_delete")
+);
 
 #[test]
 #[timeout("2m")]
@@ -7492,6 +7936,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7655,6 +8100,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
@@ -7816,6 +8262,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             },
             150 => OplogEntry::StreamSession {
                 timestamp,
@@ -8623,6 +9070,7 @@ impl ForgedRpcEnd {
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 }
             } else if index == Self::SESSION.as_u64() {
                 let value = golem_common::schema::streaming::encode_recursive_stream_value(
@@ -13022,21 +13470,11 @@ async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
         "the pending mapping is not stored before its commit"
     );
 
-    // Shut the executor down while the mapping commit is held, then restart it.
-    gate.abort();
-    let stopped = fixture
-        .executor
-        .shutdown_and_wait_for_invocation_loops()
-        .await
-        .expect_err("the injected pre-commit storage failure stops the status actor");
-    assert!(
-        stopped
-            .to_string()
-            .contains("test checkpoint abandoned at executor shutdown"),
-        "unexpected shutdown failure: {stopped:#}"
-    );
-    drop(gate);
-    let fixture = fixture.restart().await?;
+    // Crash while the mapping commit is held, then retry the invocation with its key.
+    let fixture = SecretDisguiseFixture {
+        executor: fixture.executor.crash_at_gate(gate).await?,
+        ..fixture
+    };
     let results = fixture
         .executor
         .invoke_and_await_typed_with_key::<Vec<Result<String, String>>>(
@@ -14049,6 +14487,7 @@ mod non_serial_imports;
 pub mod secret_egress;
 mod socket_policy;
 mod unreadable_card_replay;
+mod verify_mac;
 mod wallet_boundary;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";

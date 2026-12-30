@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::caller::Caller;
-use golem_common::model::oplog::{OplogEntry, PublicAgentInvocation};
+use golem_common::model::oplog::{OplogEntry, OplogPayload, PublicAgentInvocation};
 use golem_common::model::{
     AgentInvocation, IdempotencyScope, InvocationRequestKey, OwnedInvocationId, ScheduleId,
     ScheduledAction, ShardAssignment, ShardId,
@@ -622,6 +622,7 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
         scope_card,
+        authority: None,
     };
     let changed_card = ScopeCard {
         scope_card_id: CardId::new(),
@@ -1168,6 +1169,7 @@ async fn local_schedule_rejects_recreated_cached_target(
                 invocation_context: InvocationContextStack::fresh(),
                 caller: callers::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
             &target.agent_id,
@@ -1196,7 +1198,15 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.oplog.max_payload_size = 1)),
+            ..Default::default()
+        },
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
@@ -1230,6 +1240,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                         AgentTypeName("ScheduledInvocationClient".to_string()),
                     ),
                     scope_card: None,
+                    authority: None,
                 },
                 due,
             )
@@ -1258,8 +1269,12 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             .expect("the future invocation must remain pending");
 
         if cancel_wins {
+            let request = &status.history.requests[&pending.oplog_index];
+            let OplogPayload::External { payload_id, .. } = &request.payload else {
+                panic!("the scheduled request must require a payload download");
+            };
             let (selected, release_selection) =
-                executor.gate_next_oplog_read(&target.agent_id, pending.oplog_index);
+                executor.gate_next_oplog_payload_read(&target.agent_id, payload_id.clone());
             assert!(
                 jiff::Timestamp::now() < due,
                 "the selection gate must precede the deadline"
@@ -1405,6 +1420,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     let owned = target.clone();
     let key = InvocationId(uuid::Uuid::new_v4());
@@ -1568,6 +1584,7 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
                     AgentTypeName("ScheduledInvocationClient".to_string()),
                 ),
                 scope_card: None,
+                authority: None,
             },
             due,
         )
@@ -1739,6 +1756,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
                     invocation_context: InvocationContextStack::fresh(),
                     caller: callers::agent(caller_id.agent_id, caller.agent_type.clone()),
                     scope_card: None,
+                    authority: None,
                 },
                 due,
             )

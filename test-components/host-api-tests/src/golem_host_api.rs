@@ -20,7 +20,10 @@ use golem_rust::{
 };
 use serde::{Deserialize, Serialize};
 
+// The module is shared with the tool-streaming Rust caller, which also uses its stdout-drained
+// nested calls.
 #[path = "../../tool-streaming/rust-caller/src/nested_call.rs"]
+#[allow(dead_code)]
 mod nested_call;
 use nested_call::NestedRpc;
 
@@ -128,7 +131,7 @@ fn encode_tool_input(
     encode_typed_schema_value(&input).map_err(|error| format!("{error:?}"))
 }
 
-#[agent_definition()]
+#[agent_definition(serial = true)]
 pub trait GolemHostApi {
     fn new(name: String) -> Self;
 
@@ -401,7 +404,7 @@ pub trait GolemHostApi {
     ) -> (Result<(), String>, Vec<u8>, Option<String>);
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralPromise {
     fn new(name: String) -> Self;
     async fn create_and_await_promise(&self) -> Vec<u8>;
@@ -502,7 +505,7 @@ fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
     )
 }
 
-#[agent_definition()]
+#[agent_definition(serial = true)]
 pub trait ToolDiscoveryOther {
     fn new(name: String) -> Self;
 
@@ -1825,15 +1828,21 @@ impl GolemHostApi for GolemHostApiImpl {
             );
         let port = std::env::var("MCP_STDOUT_CHECKPOINT_PORT")
             .expect("MCP_STDOUT_CHECKPOINT_PORT is configured");
-        let response = wasi_fetch::Client::new()
-            .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
-            .send()
-            .await
-            .expect("MCP cancellation checkpoint request failed");
-        assert_eq!(response.status().as_u16(), 200);
-        let _ = response.into_body().bytes().await;
+        let checkpoint = async || {
+            let response = wasi_fetch::Client::new()
+                .get(&format!("http://localhost:{port}/checkpoint/{tool_name}"))
+                .send()
+                .await
+                .expect("MCP cancellation checkpoint request failed");
+            assert_eq!(response.status().as_u16(), 200);
+            let _ = response.into_body().bytes().await;
+        };
+        checkpoint().await;
         result.cancel();
         let result = result.observe().await;
+        // The cancelled call resolves before its body ends. A reader that starts now frees
+        // buffer space, and the body could write more output before it observes the request.
+        checkpoint().await;
         let read = async move {
             let mut bytes = Vec::new();
             while let Some(item) = stdout.next().await {

@@ -39,12 +39,14 @@ fn method(name: &str) -> Option<InvocationOperation> {
 
 fn result(terminal: u64, end: InvocationEnd) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: index(terminal),
         request: Some(index(1)),
         end,
         operation: method("m"),
         accepted_at: Some(Timestamp::from(1)),
         changed_at: Timestamp::from(terminal * 10),
+        creation_record: None,
     }
 }
 
@@ -56,6 +58,7 @@ fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocati
             index: index(started),
             accepted_at: Timestamp::from(1),
             operation: method("m"),
+            creation_record: None,
         },
         Timestamp::from(1),
     );
@@ -73,6 +76,7 @@ fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvoca
         manual_update_target_revision: None,
         operation: method("m"),
         caller_waits: true,
+        creation_record: None,
     }
 }
 
@@ -412,12 +416,14 @@ fn a_withdrawn_duplicate_of_an_older_cancellation_keeps_that_cancellation() {
     let original = result(3, InvocationEnd::Withdrawn);
     super::keep_latest(&mut results, cancelled, original.clone());
     let duplicate_withdrawal = InvocationResultPosition {
+        stderr: Default::default(),
         terminal: index(9),
         request: Some(index(8)),
         end: InvocationEnd::Withdrawn,
         operation: method("m"),
         accepted_at: Some(Timestamp::from(80)),
         changed_at: Timestamp::from(90),
+        creation_record: None,
     };
     super::keep_latest(&mut results, cancelled, duplicate_withdrawal);
 
@@ -433,12 +439,14 @@ fn listed(
     InvocationListEntry {
         key: key(key_value),
         request_index: None,
+        active_request: None,
         operation,
         state,
         accepted_at: Some(Timestamp::from(1)),
         changed_at: Timestamp::from(last_change * 10),
         last_change: index(last_change),
         cancel_requested: false,
+        creation_record: None,
     }
 }
 

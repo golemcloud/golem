@@ -14,20 +14,22 @@
 
 //! Execution state that belongs to one invocation of a Store, keyed by its [`InvocationKey`].
 //!
-//! Host code reads the entry of the invocation it is attributed to (see [`super::attribution`]).
-//! Code that no invocation is attributed to, which is the invocation loop's own code, agent-level
-//! work, and work of a closed invocation, such as a task parked past its invocation, read the
+//! Host code reads the state of the invocation it is attributed to (see [`super::attribution`]),
+//! also after that invocation settled: a task can outlive its invocation, and still belongs to it.
+//! Code that no invocation is attributed to, which is the invocation loop's own code, reads the
 //! entry of the invocation the loop runs or last ran.
 //!
 //! An invocation's entry is open from its begin to its close, at its `AgentInvocationSettled`
-//! or at a terminal that settles it. Closing folds the entry into the
+//! or at a terminal that settles it. Closing keeps a record of the entry for the invocation's own
+//! work until the last of that work ends, and folds the entry into the
 //! [`InvocationKey::AgentLevel`] entry, which then holds the state of the invocation that closed
-//! last. The serial invocation loop closes its previous invocation when it begins the next, so at
-//! most one invocation entry is open next to the agent-level entry.
+//! last for the loop and for the next invocation. The record has no authority of its own: the scope
+//! cards of an invocation end with it ([`Invocations::authority`]).
 
 use super::attribution::InvocationKey;
 use super::cancel_delivery::CancelDelivery;
 use super::durability::{ImportOrdinals, RetryPolicyScope};
+use super::invocation_lifecycle::{InvocationData, InvocationLifecycle};
 use super::stream_outcome::InvocationStreams;
 use super::tail_work::TailWorkTracker;
 use super::{InvocationStrictness, authority_snapshot_is_current_at};
@@ -38,7 +40,7 @@ use golem_common::model::OwnedInvocationId;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
-use golem_common::model::invocation_context::SpanId;
+use golem_common::model::invocation_context::{InvocationContextSpan, SpanId, TraceId};
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -197,10 +199,6 @@ impl<'a> AuthorityView<'a> {
         self.authority.scope_root_cards()
     }
 
-    pub fn scope_interest(&self) -> Option<&'a Arc<CardInterestContribution>> {
-        self.authority.scope_interest()
-    }
-
     pub fn next_expiration(&self) -> Option<jiff::Timestamp> {
         self.authority.next_expiration()
     }
@@ -304,11 +302,6 @@ impl InvocationAuthority {
         self.scope.hidden_card()
     }
 
-    /// Whether the invocation reached its final outcome.
-    pub fn final_outcome_reached(&self) -> bool {
-        matches!(self.scope, ScopeBinding::FinalOutcome { .. })
-    }
-
     /// Replaces the surface with one the caller derived for the invocation.
     pub fn replace_surface(&mut self, surface: EffectiveSurface) {
         self.surface = surface;
@@ -337,13 +330,13 @@ impl InvocationAuthority {
     }
 
     /// Installs the scope the invocation is admitted with, replacing the previous scope. Returns
-    /// the previous scope's wallet handles, which the caller retires in the resource table.
-    pub fn install_scope(
-        &mut self,
-        card: Option<ScopeCard>,
-        root_cards: Vec<StoredCard>,
-        interest: Option<Arc<CardInterestContribution>>,
-    ) -> HashSet<u32> {
+    /// the previous scope's wallet handles.
+    fn install_scope(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        let AcceptedScope {
+            card,
+            root_cards,
+            interest,
+        } = accepted;
         let previous = self.clear_scope();
         self.scope = card.map_or(ScopeBinding::Unscoped, ScopeBinding::Bound);
         self.root_cards = root_cards
@@ -463,11 +456,35 @@ impl InvocationAuthority {
     pub fn forget_scope_handle(&mut self, rep: u32) {
         self.handles.remove(&rep);
     }
+}
 
-    /// Hides the scope card from the invocation's later calls once its export returns, its guest
-    /// call ends or its failure gives up. The surface was derived with the card: it stays as the
-    /// surface of the calls made before, until the caller derives both surfaces again.
-    pub fn reach_final_outcome(&mut self) {
+/// The scope an invocation was accepted with: its scope card, the validated root cards of that
+/// card and the Store's interest in them.
+#[derive(Default)]
+pub struct AcceptedScope {
+    pub card: Option<ScopeCard>,
+    /// Empty for a recorded acceptance: replay and the next liveness check find the live ones.
+    pub root_cards: Vec<StoredCard>,
+    pub interest: Option<Arc<CardInterestContribution>>,
+}
+
+impl InvocationData for InvocationAuthority {
+    type Accepted = AcceptedScope;
+    /// The wallet handles of the previous scope, to retire in the resource table.
+    type Replaced = HashSet<u32>;
+
+    fn on_start(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        self.install_scope(accepted)
+    }
+
+    fn on_recovery(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        self.install_scope(accepted)
+    }
+
+    /// Hides the scope card from the invocation's later calls. The surface was derived with the
+    /// card: it stays as the surface of the calls made before, until the caller derives both
+    /// surfaces again.
+    fn on_final_outcome(&mut self) {
         self.scope = match std::mem::take(&mut self.scope) {
             ScopeBinding::Unscoped => ScopeBinding::FinalOutcome { admitted: None },
             ScopeBinding::Bound(card) => {
@@ -480,9 +497,9 @@ impl InvocationAuthority {
         };
     }
 
-    /// Binds the admitted scope card again for the next invocation, after a reached final
-    /// outcome. The surface was derived without the card, so it is stale.
-    fn rebind_scope(&mut self) {
+    /// Binds the admitted scope card again. The surface was derived without the card, so it is
+    /// stale.
+    fn on_next_invocation(&mut self) {
         self.scope = match std::mem::take(&mut self.scope) {
             ScopeBinding::FinalOutcome { admitted } => {
                 self.invalidate();
@@ -492,33 +509,31 @@ impl InvocationAuthority {
             unchanged => unchanged,
         };
     }
+
+    /// The scope card was lent to the source agent, so the copy has neither the card nor what
+    /// depends on it: the root cards, the handles, the reservations, the card interest and the
+    /// surfaces. The copy derives its surface from its own wallet.
+    fn on_fork(&self) -> Self {
+        Self {
+            scope: self.scope.without_card(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
-    /// The caller of the invocation's call, from the start of the call until the invocation
-    /// finishes. The executor reads it through `invocation_caller`, which keeps it for the
-    /// invocation's tasks that outlive the invocation.
-    pub caller: Option<Caller>,
-    /// The tool that the running middleware layer wraps: the last layer of its call's plan.
-    /// The layer's own calls carry its identity. It goes with the caller.
-    pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
-    /// The call-tree ancestry of the running export call. It goes with the caller.
-    pub ancestors: golem_common::base_model::InvocationAncestors,
-    /// The ID of the running export call, when it is an invocation with an invocation ID.
-    pub invocation_id: Option<OwnedInvocationId>,
+    /// The identity and the restriction of the running export call.
+    pub call: CallIdentity,
     /// The spans of the invocation's invocation context.
     pub invocation_context: InvocationContext,
     /// The span that host calls of the invocation open their spans under.
     pub current_span_id: SpanId,
-    /// Whether the invocation is restricted to read-only side effects. When `ReadOnly`,
-    /// outgoing HTTP and RPC host calls are trapped before any oplog entry is written.
-    pub strictness: InvocationStrictness,
-    /// The agent method invoked under read-only strictness, reported in
-    /// `AgentError::ReadOnlyViolation`.
-    pub read_only_method_name: Option<String>,
+    /// Whether the invocation is a client's call of a read-only tool command. The end of such an
+    /// invocation keeps the stored tool results.
+    pub reads_with_tool: bool,
     /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
     /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
     /// so the batch's host calls skip the agent's permission checks. Set only while the
@@ -548,8 +563,8 @@ pub struct InvocationExecutionState {
     /// change. The retry decision for a guest trap, which names no task, uses them. They are not
     /// carried to the next invocation.
     pub trap_retry_scopes: Vec<RetryPolicyScope>,
-    /// The authority of the invocation.
-    pub authority: InvocationAuthority,
+    /// The authority of the invocation, with the lifecycle hooks that the invocation loop calls.
+    pub authority: InvocationLifecycle<InvocationAuthority>,
     /// Whether the invocation recorded its result at the export's return, so that a failure of
     /// its background work is no longer the outcome of the invocation.
     pub result_recorded_at_return: bool,
@@ -570,6 +585,48 @@ pub struct InvocationExecutionState {
     /// The delivery of the invocation's cancel request to its guest code. Closing the entry
     /// closes it.
     cancel_delivery: Option<Arc<CancelDelivery>>,
+    /// Whether outgoing HTTP requests of the invocation carry its trace context headers. Every
+    /// invocation starts with the headers on.
+    pub forward_trace_context_headers: bool,
+    /// The identity of the export call that ended while the entry stays open. The loop's work
+    /// after the call does not run as the call; the invocation's record gets the identity back at
+    /// the close, for the tasks that the call left.
+    ended_call: Option<Box<CallIdentity>>,
+}
+
+/// The identity and the restriction of an export call. The end of the call saves them as a unit
+/// for the tasks that the call left.
+#[derive(Clone)]
+pub struct CallIdentity {
+    /// The caller of the invocation's call, from the start of the call until the invocation
+    /// finishes. The executor reads it through `invocation_caller`.
+    pub caller: Option<Caller>,
+    /// The tool that the running middleware layer wraps: the last layer of its call's plan.
+    /// The layer's own calls carry its identity. It goes with the caller.
+    pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The call-tree ancestry of the export call. It goes with the caller.
+    pub ancestors: golem_common::base_model::InvocationAncestors,
+    /// The ID of the export call, when it is an invocation with an invocation ID.
+    pub invocation_id: Option<OwnedInvocationId>,
+    /// Whether the invocation is restricted to read-only side effects. When `ReadOnly`,
+    /// outgoing HTTP and RPC host calls are trapped before any oplog entry is written.
+    pub strictness: InvocationStrictness,
+    /// The agent method invoked under read-only strictness, reported in
+    /// `AgentError::ReadOnlyViolation`.
+    pub read_only_method_name: Option<String>,
+}
+
+impl Default for CallIdentity {
+    fn default() -> Self {
+        Self {
+            caller: None,
+            middleware_wrapped_tool: None,
+            ancestors: golem_common::base_model::InvocationAncestors::default(),
+            invocation_id: None,
+            strictness: InvocationStrictness::Normal,
+            read_only_method_name: None,
+        }
+    }
 }
 
 impl InvocationExecutionState {
@@ -612,6 +669,54 @@ impl InvocationExecutionState {
             .then_some(self.processor_config.as_slice())
     }
 
+    /// Ends the export call of the invocation: takes its caller, with the wrapped tool and the
+    /// ancestry, and keeps what the invocation's record needs at the close.
+    pub fn end_call(&mut self) {
+        self.ended_call = Some(Box::new(self.call.clone()));
+        self.set_caller(None);
+    }
+
+    /// The record that the invocation's own work reads once the entry closed. The loop keeps the
+    /// replay state, and agent-level work owns the streams that settle later. The context leaves
+    /// out the `resource_spans` that the current span does not descend from: the work that uses
+    /// such a resource finds its span through [`Invocations::span`].
+    fn closed_record(&self, resource_spans: &HashMap<SpanId, ResourceSpan>) -> Self {
+        let mut record = Self {
+            invocation_context: self
+                .invocation_context
+                .without_spans(&self.current_span_id, |span_id| {
+                    resource_spans.contains_key(span_id)
+                }),
+            authority: InvocationLifecycle::default(),
+            open_replay_anchor: None,
+            replayed_terminal: None,
+            streams: InvocationStreams::default(),
+            ended_call: None,
+            ..self.clone()
+        };
+        record.authorize_by_operator(false);
+        if let Some(call) = self.ended_call.as_deref() {
+            record.call = call.clone();
+        }
+        record
+    }
+
+    /// Ends the span `span_id` in the invocation's context. When it was the current span, its
+    /// nearest open ancestor becomes the current one, or the root when none is open.
+    pub fn end_span(&mut self, span_id: &SpanId) {
+        let context = &mut self.invocation_context;
+        let ended = context.finish_span(span_id);
+        if &self.current_span_id == span_id {
+            let parent = ended.and_then(|span| span.parent());
+            self.current_span_id = std::iter::successors(parent, |span| span.parent())
+                .find(|span| context.get(span.span_id()).is_ok())
+                .map_or_else(
+                    || context.root.span_id().clone(),
+                    |span| span.span_id().clone(),
+                );
+        }
+    }
+
     pub fn streams(&self) -> &InvocationStreams {
         &self.streams
     }
@@ -627,10 +732,10 @@ impl InvocationExecutionState {
     /// entry becomes at its close never lists the invocation's ancestors.
     pub fn set_caller(&mut self, caller: Option<Caller>) {
         if caller.is_none() {
-            self.middleware_wrapped_tool = None;
-            self.ancestors = golem_common::base_model::InvocationAncestors::default();
+            self.call.middleware_wrapped_tool = None;
+            self.call.ancestors = golem_common::base_model::InvocationAncestors::default();
         }
-        self.caller = caller;
+        self.call.caller = caller;
     }
 
     /// The ancestry that a call made by the running export call carries to its target: the
@@ -640,13 +745,13 @@ impl InvocationExecutionState {
         &self,
         agent: golem_common::model::AgentId,
     ) -> golem_common::base_model::InvocationAncestors {
-        let own = match &self.invocation_id {
+        let own = match &self.call.invocation_id {
             Some(invocation_id) => {
                 golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
             }
             None => golem_common::base_model::AncestorInvocation::AgentWork,
         };
-        self.ancestors.extended_with(agent, own)
+        self.call.ancestors.extended_with(agent, own)
     }
 }
 
@@ -656,14 +761,10 @@ impl Default for InvocationExecutionState {
         let current_span_id = invocation_context.root.span_id().clone();
         Self {
             start_index: None,
-            caller: None,
-            middleware_wrapped_tool: None,
-            ancestors: golem_common::base_model::InvocationAncestors::default(),
-            invocation_id: None,
+            call: CallIdentity::default(),
             invocation_context,
             current_span_id,
-            strictness: InvocationStrictness::Normal,
-            read_only_method_name: None,
+            reads_with_tool: false,
             operator_authorized: false,
             processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
@@ -673,7 +774,7 @@ impl Default for InvocationExecutionState {
             tool_invocation_attempt_ordinals: HashMap::new(),
             tail_work: TailWorkTracker::default(),
             trap_retry_scopes: Vec::new(),
-            authority: InvocationAuthority::default(),
+            authority: InvocationLifecycle::default(),
             result_recorded_at_return: false,
             open_replay_anchor: None,
             replayed_terminal: None,
@@ -681,16 +782,34 @@ impl Default for InvocationExecutionState {
             streams: InvocationStreams::default(),
             in_flight: false,
             cancel_delivery: None,
+            forward_trace_context_headers: true,
+            ended_call: None,
         }
     }
+}
+
+/// The span of a guest resource, with the trace it was started in.
+#[derive(Clone)]
+struct ResourceSpan {
+    span: Arc<InvocationContextSpan>,
+    trace_id: TraceId,
+    trace_states: Vec<String>,
 }
 
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
-    /// The anchor and the import ordinals of each invocation whose entry closed while its tasks
-    /// can still make guest calls; see [`Self::closed_numbering`].
-    closed_numbering: HashMap<InvocationKey, (OplogIndex, ImportOrdinals)>,
+    /// The records of the closed invocations whose work can still run.
+    closed: HashMap<InvocationKey, InvocationExecutionState>,
+    /// The closed invocations that left work which can change what tools read.
+    late_writers: HashSet<InvocationKey>,
+    /// The authority of the work of every closed invocation: the agent's own. The scope cards of
+    /// an invocation end with it, so no scope card is ever installed here, and one authority
+    /// serves all closed invocations.
+    closed_authority: InvocationAuthority,
+    /// The spans that a guest resource owns: RPC clients and spans of the context API. Any
+    /// invocation can use the resource, also when another one created it.
+    resource_spans: HashMap<SpanId, ResourceSpan>,
 }
 
 impl Default for Invocations {
@@ -698,7 +817,10 @@ impl Default for Invocations {
         Self {
             loop_key: InvocationKey::AgentLevel,
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
-            closed_numbering: HashMap::new(),
+            closed: HashMap::new(),
+            late_writers: HashSet::new(),
+            closed_authority: InvocationAuthority::default(),
+            resource_spans: HashMap::new(),
         }
     }
 }
@@ -733,7 +855,7 @@ impl Invocations {
         for existing in ended {
             self.close(existing);
         }
-        self.closed_numbering.remove(&key);
+        let closed = self.closed.remove(&key);
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -754,25 +876,39 @@ impl Invocations {
             ..agent_level.clone()
         };
         entry.in_flight = false;
+        entry.ended_call = None;
         if reopening {
             entry.tail_work.reopen();
+            // The invocation's own work counted on its record since the close.
+            if let Some(closed) = closed {
+                entry.import_ordinals = closed.import_ordinals.detached();
+                entry.http_call_count = closed.http_call_count;
+                entry.rpc_call_count = closed.rpc_call_count;
+                entry.scope_card_mint_ordinal = closed.scope_card_mint_ordinal;
+                entry.tool_invocation_attempt_ordinals = closed.tool_invocation_attempt_ordinals;
+                entry.retry_point = entry.retry_point.max(closed.retry_point);
+            }
         } else {
             entry.tail_work = TailWorkTracker::default();
             entry.authorize_by_operator(false);
-            entry.strictness = InvocationStrictness::Normal;
-            entry.read_only_method_name = None;
+            entry.call.strictness = InvocationStrictness::Normal;
+            entry.call.read_only_method_name = None;
+            entry.reads_with_tool = false;
             entry.trap_retry_scopes.clear();
-            entry.authority.rebind_scope();
+            entry.authority.begin_next();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
             entry.close_cancel_delivery();
+            entry.forward_trace_context_headers = true;
         }
         self.entries.insert(key, entry);
     }
 
     /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
-    /// that settles it. Its state becomes the agent-level entry: work that runs before the next
-    /// invocation begins, and work still attributed to the closed invocation, reads it there.
+    /// that settles it. Its state becomes the agent-level entry: work of the loop and agent-level
+    /// work that runs before the next invocation begins reads it there. Work still attributed to
+    /// the closed invocation reads the invocation's record from now on, and has the agent's own
+    /// authority ([`Self::authority`]).
     /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
     /// agent-level work. The schema producers of agent-level work stay in the agent-level entry
     /// until a settlement settles them.
@@ -783,11 +919,9 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
-            if let Some(anchor) = entry.start_index.filter(|index| *index != OplogIndex::NONE) {
-                self.closed_numbering
-                    .insert(key, (anchor, entry.import_ordinals.clone()));
-            }
             entry.close_cancel_delivery();
+            self.closed
+                .insert(key, entry.closed_record(&self.resource_spans));
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -852,6 +986,16 @@ impl Invocations {
             .map(|(key, entry)| (*key, entry))
     }
 
+    /// Records the final outcome of the invocations that a failure of the agent stops for good
+    /// ([`Self::stopped_by_failure`]). Returns whether one of them had none yet.
+    pub fn end_stopped_by_failure(&mut self) -> bool {
+        let stopped: Vec<_> = self.stopped_by_failure().map(|(key, _)| key).collect();
+        stopped.into_iter().fold(false, |ended, key| {
+            let entry = self.entries.get_mut(&key).expect("the invocation is open");
+            entry.authority.reach_final_outcome() || ended
+        })
+    }
+
     /// Whether an open invocation other than `key` is a writer: an invocation that is not
     /// restricted to read-only side effects. A read-only method keeps its strictness until its
     /// call ends, after its drain.
@@ -859,7 +1003,7 @@ impl Invocations {
         self.entries.iter().any(|(open, entry)| {
             *open != InvocationKey::AgentLevel
                 && *open != key
-                && entry.strictness != InvocationStrictness::ReadOnly
+                && entry.call.strictness != InvocationStrictness::ReadOnly
         })
     }
 
@@ -868,78 +1012,247 @@ impl Invocations {
         key != InvocationKey::AgentLevel && self.entries.contains_key(&key)
     }
 
-    /// The invocation `attributed` counts as: `attributed` while its entry is open, otherwise
-    /// the invocation the loop runs or last ran. Agent-level work counts as agent-level work,
-    /// never as the invocation the loop focuses. Unattributed work counts as the invocation the
-    /// loop runs.
+    /// The invocation that work belongs to: the one it is attributed to, or for unattributed work,
+    /// which is the loop's own, the invocation the loop runs or last ran.
     pub fn key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        match attributed {
-            Some(InvocationKey::AgentLevel) => InvocationKey::AgentLevel,
-            attributed => attributed
-                .filter(|key| self.is_open(*key))
-                .unwrap_or(self.loop_key),
-        }
+        attributed.unwrap_or(self.loop_key)
     }
 
-    /// The anchor and the import ordinals of `attributed` when it is an invocation whose entry
-    /// closed. Its work that resumes after it settled still belongs to it, so its guest calls
-    /// continue its own numbering. [`Self::key`] counts such work as the invocation the loop runs
-    /// or last ran, which depends on scheduling.
+    /// Whether `attributed` is an invocation whose entry closed.
+    pub fn is_closed(&self, attributed: Option<InvocationKey>) -> bool {
+        attributed.is_some_and(|key| key != InvocationKey::AgentLevel && !self.is_open(key))
+    }
+
+    /// The record of `key` when it is a closed invocation whose work can still run.
+    pub fn closed(&self, key: InvocationKey) -> Option<&InvocationExecutionState> {
+        self.closed.get(&key).filter(|_| !self.is_open(key))
+    }
+
+    /// The anchor and the import ordinals of `attributed` when it is a closed invocation: its guest
+    /// calls continue its own numbering.
     pub fn closed_numbering(
         &self,
         attributed: Option<InvocationKey>,
     ) -> Option<(OplogIndex, &ImportOrdinals)> {
-        let key = attributed.filter(|key| !self.is_open(*key))?;
-        self.closed_numbering
-            .get(&key)
-            .map(|(anchor, ordinals)| (*anchor, ordinals))
+        let closed = self.closed(attributed?)?;
+        let anchor = closed
+            .start_index
+            .filter(|index| *index != OplogIndex::NONE)?;
+        Some((anchor, &closed.import_ordinals))
     }
 
-    /// The invocation that owns what the guest calls of `attributed` open, such as custom
-    /// durable invocations and their scopes: `attributed` while it is a closed invocation whose
-    /// calls continue its own numbering ([`Self::closed_numbering`]), otherwise [`Self::key`].
-    pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        match attributed {
-            Some(key) if self.closed_numbering(Some(key)).is_some() => key,
-            attributed => self.key(attributed),
+    /// The authority of `attributed`: that of its entry, or the agent's own for the work of an
+    /// invocation whose entry closed, whichever invocation the loop runs.
+    pub fn authority(&self, attributed: Option<InvocationKey>) -> &InvocationAuthority {
+        if self.is_closed(attributed) {
+            &self.closed_authority
+        } else {
+            &self.get(attributed).authority
         }
     }
 
-    /// Forgets the numbering of the closed invocations that `keep` does not keep: those whose
-    /// tasks all exited, so that no guest call of theirs can start anymore.
-    pub fn retain_closed_numbering(&mut self, keep: impl Fn(InvocationKey) -> bool) {
-        self.closed_numbering.retain(|key, _| keep(*key));
+    pub fn authority_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationAuthority {
+        if self.is_closed(attributed) {
+            &mut self.closed_authority
+        } else {
+            &mut self.get_mut(attributed).authority
+        }
     }
 
-    /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
-    /// open, otherwise the agent-level entry, which holds the state of the invocation that
-    /// closed last.
-    fn entry_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        let key = self.key(attributed);
-        if self.entries.contains_key(&key) {
-            key
+    /// Every authority, for reads and changes of what they all derive from the agent's wallet.
+    pub fn authorities(&self) -> impl Iterator<Item = &InvocationAuthority> {
+        self.entries
+            .values()
+            .map(|entry| &*entry.authority)
+            .chain(std::iter::once(&self.closed_authority))
+    }
+
+    /// Every authority, in the order of [`Self::authorities`].
+    pub fn authorities_mut(&mut self) -> impl Iterator<Item = &mut InvocationAuthority> {
+        self.entries
+            .values_mut()
+            .map(|entry| &mut *entry.authority)
+            .chain(std::iter::once(&mut self.closed_authority))
+    }
+
+    /// Keeps the span that a new guest resource of `attributed` owns, for its use by other
+    /// invocations.
+    pub fn keep_resource_span(&mut self, attributed: Option<InvocationKey>, span_id: &SpanId) {
+        let context = &self.get(attributed).invocation_context;
+        if let (Ok(span), Some((trace_id, trace_states))) =
+            (context.get(span_id), context.span_origin(span_id))
+        {
+            self.resource_spans.insert(
+                span_id.clone(),
+                ResourceSpan {
+                    span,
+                    trace_id,
+                    trace_states,
+                },
+            );
+        }
+    }
+
+    /// The span `span_id` for the work of `attributed`: from its context, or the span of a guest
+    /// resource that another invocation created. The lookup does not add the span to the context,
+    /// so parked invocations do not collect the spans that they used.
+    pub fn span(
+        &self,
+        attributed: Option<InvocationKey>,
+        span_id: &SpanId,
+    ) -> Result<Arc<InvocationContextSpan>, String> {
+        let context = &self.get(attributed).invocation_context;
+        context.get(span_id).or_else(|error| {
+            self.resource_spans
+                .get(span_id)
+                .map(|kept| kept.span.clone())
+                .ok_or(error)
+        })
+    }
+
+    /// The trace that the span `span_id` was started in, found as in [`Self::span`].
+    pub fn span_origin(
+        &self,
+        attributed: Option<InvocationKey>,
+        span_id: &SpanId,
+    ) -> Option<(TraceId, Vec<String>)> {
+        let context = &self.get(attributed).invocation_context;
+        context.span_origin(span_id).or_else(|| {
+            self.resource_spans
+                .get(span_id)
+                .map(|kept| (kept.trace_id.clone(), kept.trace_states.clone()))
+        })
+    }
+
+    /// Ends the span `span_id` in the context of every invocation. The task that ends a span can
+    /// belong to another invocation than the one that started it.
+    pub fn end_span(&mut self, span_id: &SpanId) {
+        self.resource_spans.remove(span_id);
+        for state in self.entries.values_mut().chain(self.closed.values_mut()) {
+            state.end_span(span_id);
+        }
+    }
+
+    /// Takes the ordinal of the next scope card that `attributed` derives. `None` once the
+    /// ordinals are exhausted.
+    pub fn take_scope_card_mint_ordinal(
+        &mut self,
+        attributed: Option<InvocationKey>,
+    ) -> Option<u64> {
+        let next = &mut self.get_mut(attributed).scope_card_mint_ordinal;
+        let ordinal = *next;
+        *next = ordinal.checked_add(1)?;
+        Some(ordinal)
+    }
+
+    /// The invocation that owns what the guest calls of `attributed` open, such as custom
+    /// durable invocations and their scopes: `attributed` while its state is kept. What an
+    /// invocation without any work left open belongs to the invocation the loop runs, which cleans
+    /// it up at its end.
+    pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        match attributed {
+            Some(key) if self.entries.contains_key(&key) || self.closed.contains_key(&key) => key,
+            _ => self.loop_key,
+        }
+    }
+
+    /// Forgets the records of the closed invocations that `keep` does not keep: those whose work
+    /// all ended, so that nothing can read them anymore. Returns whether one of them was marked by
+    /// [`Self::mark_late_writer`].
+    pub fn retain_closed(&mut self, keep: impl Fn(InvocationKey) -> bool) -> bool {
+        self.closed.retain(|key, _| keep(*key));
+        let late_writers = self.late_writers.len();
+        self.late_writers
+            .retain(|key| self.closed.contains_key(key));
+        self.late_writers.len() < late_writers
+    }
+
+    /// Marks the closed invocation `key`, whose work can still run, unless the invocation is
+    /// read-only or a client's call of a read-only tool command.
+    pub fn mark_late_writer(&mut self, key: InvocationKey) {
+        if self.closed.get(&key).is_some_and(|closed| {
+            closed.call.strictness != InvocationStrictness::ReadOnly && !closed.reads_with_tool
+        }) {
+            self.late_writers.insert(key);
+        }
+    }
+
+    /// The entry of the invocation the loop runs, or the agent-level entry once it closed.
+    fn loop_entry_key(&self) -> InvocationKey {
+        if self.entries.contains_key(&self.loop_key) {
+            self.loop_key
         } else {
             InvocationKey::AgentLevel
         }
     }
 
+    /// The state that work attributed to `attributed` reads: the open entry of its invocation, or
+    /// the record of its closed invocation. Unattributed work reads the loop's entry. Work whose
+    /// invocation is no longer known reads the agent-level entry, never the entry of the
+    /// invocation the loop runs.
     pub fn get(&self, attributed: Option<InvocationKey>) -> &InvocationExecutionState {
+        let key = attributed.unwrap_or_else(|| self.loop_entry_key());
         self.entries
-            .get(&self.entry_key(attributed))
+            .get(&key)
+            .or_else(|| self.closed.get(&key))
+            .or_else(|| self.entries.get(&InvocationKey::AgentLevel))
             .expect("the agent-level entry always exists")
     }
 
+    /// The state of [`Self::get`].
     pub fn get_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationExecutionState {
-        let key = self.entry_key(attributed);
+        let key = attributed.unwrap_or_else(|| self.loop_entry_key());
+        if !self.entries.contains_key(&key)
+            && let Some(closed) = self.closed.get_mut(&key)
+        {
+            return closed;
+        }
+        let key = if self.entries.contains_key(&key) {
+            key
+        } else {
+            InvocationKey::AgentLevel
+        };
         self.entries
             .get_mut(&key)
             .expect("the agent-level entry always exists")
     }
 
-    /// The entry of exactly the `attributed` invocation, for state that only the invocation's
-    /// own work may write: its open entry, or the agent-level entry while it holds the state of
-    /// the loop's closed invocation. Work of a replaced invocation gets none, so it never writes
-    /// the entry of the invocation the loop runs.
+    /// The streams that work attributed to `attributed` opens. Those of a closed invocation are
+    /// already settled, so its work opens agent-level streams.
+    pub fn streams(&self, attributed: Option<InvocationKey>) -> &InvocationStreams {
+        let attributed = if self.is_closed(attributed) {
+            Some(InvocationKey::AgentLevel)
+        } else {
+            attributed
+        };
+        self.get(attributed).streams()
+    }
+
+    /// The streams of [`Self::streams`].
+    pub fn streams_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationStreams {
+        let attributed = if self.is_closed(attributed) {
+            Some(InvocationKey::AgentLevel)
+        } else {
+            attributed
+        };
+        self.get_mut(attributed).streams_mut()
+    }
+
+    /// The fallback retry point of the work attributed to `attributed`. A trap names no
+    /// invocation to the loop, so once the loop's invocation closed, the loop also looks at the
+    /// retry point of the work which that invocation left.
+    pub fn retry_point(&self, attributed: Option<InvocationKey>) -> OplogIndex {
+        let own = self.get(attributed).retry_point;
+        match (attributed, self.closed.get(&self.loop_key)) {
+            (None, Some(closed)) => own.max(closed.retry_point),
+            _ => own,
+        }
+    }
+
+    /// The entry of exactly the `attributed` invocation, for state that the loop reads for the
+    /// invocation: its open entry, or the agent-level entry while it holds the state of the loop's
+    /// closed invocation. A replaced invocation has none, so its work never writes the entry of the
+    /// invocation the loop runs.
     pub fn own_mut(
         &mut self,
         attributed: Option<InvocationKey>,
@@ -951,22 +1264,6 @@ impl Invocations {
         self.entries.get_mut(&attributed)
     }
 
-    /// Every entry, for changes to state that every invocation derives from the agent's wallet.
-    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut InvocationExecutionState> {
-        self.entries.values_mut()
-    }
-
-    pub fn entries(&self) -> impl Iterator<Item = (&InvocationKey, &InvocationExecutionState)> {
-        self.entries.iter()
-    }
-
-    /// The entry of exactly `key`, which must live.
-    pub fn entry_mut(&mut self, key: InvocationKey) -> &mut InvocationExecutionState {
-        self.entries
-            .get_mut(&key)
-            .expect("the entry was read from the map")
-    }
-
     /// The entry of the loop's invocation, for the invocation loop's own code.
     pub fn loop_entry_mut(&mut self) -> &mut InvocationExecutionState {
         self.get_mut(None)
@@ -976,7 +1273,7 @@ impl Invocations {
     /// that agent-level work registered. A trap (`Err`) stops every invocation in flight, so it
     /// settles their producers too.
     pub fn settle_producers(&mut self, result: Result<(), String>) {
-        let loop_key = self.entry_key(None);
+        let loop_key = self.loop_entry_key();
         let trapped = result.is_err();
         for (key, entry) in &mut self.entries {
             if *key == InvocationKey::AgentLevel || *key == loop_key || (trapped && entry.in_flight)
@@ -1040,16 +1337,17 @@ mod tests {
         invocations.begin(second);
 
         // The second invocation inherits the anchor until its own start is recorded.
-        assert_eq!(invocations.key(Some(first)), second);
         assert_eq!(
             invocations.get(Some(second)).start_index,
             Some(OplogIndex::from_u64(5))
         );
 
+        // Work of the replaced invocation still belongs to it.
         invocations.get_mut(Some(second)).start_index = Some(OplogIndex::from_u64(9));
+        assert_eq!(invocations.key(Some(first)), first);
         assert_eq!(
             invocations.get(Some(first)).start_index,
-            Some(OplogIndex::from_u64(9))
+            Some(OplogIndex::from_u64(5))
         );
         assert_eq!(invocations.key(None), second);
 
@@ -1064,14 +1362,14 @@ mod tests {
             Some(OplogIndex::from_u64(5))
         );
 
-        // Work of the replaced invocation writes no invocation-owned state of the running one.
+        // The loop's entry never stands for the replaced invocation.
         assert!(invocations.own_mut(Some(first)).is_none());
         assert!(invocations.own_mut(None).is_none());
         assert!(invocations.own_mut(Some(second)).is_some());
 
         // Once the loop runs no invocation, the agent-level entry starts from the last one.
         invocations.begin(InvocationKey::AgentLevel);
-        assert_eq!(invocations.key(Some(second)), InvocationKey::AgentLevel);
+        assert_eq!(invocations.key(None), InvocationKey::AgentLevel);
         assert_eq!(
             invocations.get(None).start_index,
             Some(OplogIndex::from_u64(9))
@@ -1095,10 +1393,13 @@ mod tests {
             &IdempotencyKey::from("running"),
         );
         let mut state = InvocationExecutionState {
-            ancestors: [(upstream, upstream_call), (agent, earlier)]
-                .into_iter()
-                .collect(),
-            invocation_id: Some(running.clone()),
+            call: CallIdentity {
+                ancestors: [(upstream, upstream_call), (agent, earlier)]
+                    .into_iter()
+                    .collect(),
+                invocation_id: Some(running.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -1112,7 +1413,7 @@ mod tests {
         assert_eq!(state.outgoing_ancestors(agent), expected);
 
         // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
-        state.invocation_id = None;
+        state.call.invocation_id = None;
         let expected: InvocationAncestors = [
             (upstream, upstream_call),
             (agent, earlier),
@@ -1140,62 +1441,139 @@ mod tests {
         invocations.begin(first);
         let entry = invocations.loop_entry_mut();
         entry.set_caller(Some(Caller::anonymous()));
-        entry.ancestors = ancestors.clone();
+        entry.call.ancestors = ancestors.clone();
 
         // Background work of the invocation, attributed to it while it drains, reads the map.
-        assert_eq!(invocations.get(Some(first)).ancestors, ancestors);
+        assert_eq!(invocations.get(Some(first)).call.ancestors, ancestors);
 
         invocations.loop_entry_mut().set_caller(None);
-        assert!(invocations.get(Some(first)).ancestors.is_empty());
+        assert!(invocations.get(Some(first)).call.ancestors.is_empty());
         invocations.close(first);
 
         assert!(
             invocations
                 .get(Some(InvocationKey::AgentLevel))
+                .call
                 .ancestors
                 .is_empty(),
             "agent-level work must not list the closed invocation's ancestors"
         );
         invocations.begin(second);
         assert!(
-            invocations.get(Some(second)).ancestors.is_empty(),
+            invocations.get(Some(second)).call.ancestors.is_empty(),
             "a new invocation starts without the previous invocation's ancestors"
         );
     }
 
     #[test]
-    fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
+    fn work_of_a_closed_invocation_shares_no_state_with_the_loop_or_the_next_invocation() {
         let mut invocations = Invocations::default();
-        let first = invocation();
-        let second = invocation();
+        let alice = invocation();
+        let bob = invocation();
 
-        invocations.begin(first);
-        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
-        invocations.close(first);
-        assert!(!invocations.is_open(first));
-        assert_eq!(invocations.key(Some(first)), first);
+        invocations.begin(alice);
+        let entry = invocations.loop_entry_mut();
+        entry.retry_point = OplogIndex::from_u64(3);
+        entry.http_call_count = 2;
+        entry.forward_trace_context_headers = false;
+        invocations.close(alice);
+
+        // Before the next invocation begins, the loop's own state stays apart from Alice's work.
+        invocations.get_mut(Some(alice)).http_call_count = 5;
+        invocations.get_mut(Some(alice)).retry_point = OplogIndex::from_u64(6);
+        assert_eq!(invocations.get(None).http_call_count, 2);
         assert_eq!(
-            invocations.get(Some(first)).retry_point,
-            OplogIndex::from_u64(3)
+            invocations.retry_point(None),
+            OplogIndex::from_u64(6),
+            "a trap of Alice's work names no invocation to the loop"
         );
 
-        // The closed invocation's own state is the agent-level entry, and reopening keeps it.
-        invocations.own_mut(Some(first)).unwrap().retry_point = OplogIndex::from_u64(4);
+        invocations.begin(bob);
+        invocations.loop_entry_mut().http_call_count = 1;
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(9);
+        assert!(invocations.get(Some(bob)).forward_trace_context_headers);
+        assert!(!invocations.get(Some(alice)).forward_trace_context_headers);
+        assert_eq!(invocations.get(Some(alice)).http_call_count, 5);
         assert_eq!(
-            invocations.entries[&InvocationKey::AgentLevel].retry_point,
-            OplogIndex::from_u64(4)
+            [
+                invocations.retry_point(Some(alice)),
+                invocations.retry_point(Some(bob)),
+                invocations.retry_point(None),
+            ],
+            [6, 9, 9].map(OplogIndex::from_u64)
         );
-        invocations.begin(first);
-        assert!(invocations.is_open(first));
-        assert_eq!(
-            invocations.entries[&first].retry_point,
-            OplogIndex::from_u64(4)
-        );
+    }
 
-        invocations.begin(second);
-        assert!(!invocations.is_open(first));
-        assert_eq!(invocations.key(Some(first)), second);
-        assert!(invocations.own_mut(Some(first)).is_none());
+    #[test]
+    fn the_end_of_the_call_takes_its_identity_from_the_loop_but_not_from_its_tasks() {
+        // The call of an invocation without streams ends after the invocation closed; the call of
+        // one with streams ends before it.
+        for closes_before_the_end in [true, false] {
+            let mut invocations = Invocations::default();
+            let alice = invocation();
+            invocations.begin(alice);
+            let entry = invocations.loop_entry_mut();
+            entry.set_caller(Some(Caller::anonymous()));
+            entry.call.strictness = InvocationStrictness::ReadOnly;
+            entry.call.read_only_method_name = Some("total".to_string());
+
+            if closes_before_the_end {
+                invocations.close(alice);
+            }
+            let entry = invocations.own_mut(Some(alice)).unwrap();
+            entry.end_call();
+            entry.call.strictness = InvocationStrictness::Normal;
+            entry.call.read_only_method_name = None;
+            if !closes_before_the_end {
+                invocations.close(alice);
+            }
+
+            let late = invocations.get(Some(alice));
+            assert_eq!(late.call.caller, Some(Caller::anonymous()));
+            assert_eq!(late.call.strictness, InvocationStrictness::ReadOnly);
+            assert_eq!(late.call.read_only_method_name.as_deref(), Some("total"));
+            assert_eq!(invocations.get(None).call.caller, None);
+            assert_eq!(
+                invocations.get(None).call.strictness,
+                InvocationStrictness::Normal
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_the_loops_invocation_keeps_what_its_work_counted_since_the_close() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        invocations.begin(alice);
+        invocations.close(alice);
+        let record = invocations.get_mut(Some(alice));
+        record.rpc_call_count = 3;
+        record.scope_card_mint_ordinal = 2;
+
+        invocations.begin(alice);
+        assert!(invocations.is_open(alice));
+        let entry = invocations.get(Some(alice));
+        assert_eq!(
+            (entry.rpc_call_count, entry.scope_card_mint_ordinal),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn work_without_a_record_reads_agent_level_state_and_never_the_running_invocation() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        let bob = invocation();
+        invocations.begin(alice);
+        invocations.close(alice);
+        invocations.begin(bob);
+        invocations.loop_entry_mut().rpc_call_count = 7;
+        invocations.retain_closed(|_| false);
+
+        assert_eq!(invocations.key(Some(alice)), alice);
+        assert_eq!(invocations.get(Some(alice)).rpc_call_count, 0);
+        invocations.get_mut(Some(alice)).rpc_call_count = 1;
+        assert_eq!(invocations.get(Some(bob)).rpc_call_count, 7);
     }
 
     #[test]
@@ -1260,6 +1638,107 @@ mod tests {
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
     }
 
+    /// A shared span ends for its creator, for an invocation that used it and for one that
+    /// settled. A current span that is not the shared one stays, and a captured span is kept.
+    #[test]
+    fn a_span_ends_for_every_invocation_and_leaves_their_other_spans() {
+        let mut invocations = Invocations::default();
+        let (settled, creator, nested) = (invocation(), invocation(), invocation());
+        let start = |state: &mut InvocationExecutionState| {
+            let parent = state.current_span_id.clone();
+            let span = state.invocation_context.start_span(&parent, None).unwrap();
+            state.current_span_id = span.span_id().clone();
+            span
+        };
+
+        invocations.begin(creator);
+        invocations.set_in_flight(creator, true);
+        let outer = start(invocations.get_mut(Some(creator)));
+        let shared = start(invocations.get_mut(Some(creator)));
+        for key in [settled, nested] {
+            invocations.begin(key);
+            invocations.set_in_flight(key, true);
+            let state = invocations.get_mut(Some(key));
+            state.invocation_context.add_span(outer.clone());
+            state.invocation_context.add_span(shared.clone());
+            state.current_span_id = shared.span_id().clone();
+        }
+        let child = start(invocations.get_mut(Some(nested)));
+        invocations.close(settled);
+
+        invocations.end_span(shared.span_id());
+        for key in [settled, creator] {
+            let state = invocations.get(Some(key));
+            assert_eq!(&state.current_span_id, outer.span_id());
+            assert!(state.invocation_context.get(shared.span_id()).is_err());
+        }
+        assert_eq!(
+            &invocations.get(Some(nested)).current_span_id,
+            child.span_id()
+        );
+        assert_eq!(shared.parent().unwrap().span_id(), outer.span_id());
+
+        // The parent of the child has ended, so the next open ancestor becomes current.
+        invocations.end_span(child.span_id());
+        assert_eq!(
+            &invocations.get(Some(nested)).current_span_id,
+            outer.span_id()
+        );
+        invocations.end_span(outer.span_id());
+        let state = invocations.get(Some(creator));
+        assert_eq!(
+            &state.current_span_id,
+            state.invocation_context.root.span_id()
+        );
+    }
+
+    /// Each settled invocation left a task and holds a span of its own. Its record keeps that
+    /// span, which is current, and none of the others, also after a task used another span.
+    #[test]
+    fn a_closed_invocation_keeps_no_resource_span_of_another_one() {
+        let mut invocations = Invocations::default();
+        let held = [invocation(), invocation(), invocation()].map(|key| {
+            invocations.begin(key);
+            let state = invocations.get_mut(Some(key));
+            let (context, root) = InvocationContext::from_stack(
+                golem_common::model::invocation_context::InvocationContextStack::fresh(),
+            )
+            .unwrap();
+            state.invocation_context.switch_to(context);
+            let span = state.invocation_context.start_span(&root, None).unwrap();
+            state.current_span_id = span.span_id().clone();
+            invocations.keep_resource_span(Some(key), span.span_id());
+            invocations.close(key);
+            (key, root, span)
+        });
+
+        for (key, root, span) in &held {
+            let state = invocations.closed(*key).unwrap();
+            assert_eq!(&state.current_span_id, span.span_id());
+            assert!(state.invocation_context.get(root).is_ok());
+            for (_, _, other) in &held {
+                assert_eq!(
+                    state.invocation_context.get(other.span_id()).is_ok(),
+                    other.span_id() == span.span_id()
+                );
+            }
+        }
+
+        let [(first, first_root, first_span), _, (_, _, last_span)] = &held;
+        let used = invocations.span(Some(*first), last_span.span_id()).unwrap();
+        assert_eq!(used.span_id(), last_span.span_id());
+        let (used_trace, _) = invocations
+            .span_origin(Some(*first), last_span.span_id())
+            .unwrap();
+        let context = &invocations.closed(*first).unwrap().invocation_context;
+        assert_ne!(used_trace, context.trace_id);
+        assert!(context.get(last_span.span_id()).is_err());
+
+        invocations.end_span(first_span.span_id());
+        let state = invocations.closed(*first).unwrap();
+        assert_eq!(&state.current_span_id, first_root);
+    }
+
     #[test]
     fn a_new_invocation_starts_with_the_normal_strictness_after_a_read_only_one_closed() {
         let mut invocations = Invocations::default();
@@ -1268,22 +1747,24 @@ mod tests {
 
         invocations.begin(read_only);
         let entry = invocations.loop_entry_mut();
-        entry.strictness = InvocationStrictness::ReadOnly;
-        entry.read_only_method_name = Some("total".to_string());
+        entry.call.strictness = InvocationStrictness::ReadOnly;
+        entry.call.read_only_method_name = Some("total".to_string());
+        entry.reads_with_tool = true;
         invocations.close(read_only);
 
         // Reopening the closed invocation keeps its strictness.
         invocations.begin(read_only);
         assert_eq!(
-            invocations.get(None).strictness,
+            invocations.get(None).call.strictness,
             InvocationStrictness::ReadOnly
         );
         invocations.close(read_only);
 
         invocations.begin(writer);
         let entry = invocations.get(None);
-        assert_eq!(entry.strictness, InvocationStrictness::Normal);
-        assert_eq!(entry.read_only_method_name, None);
+        assert_eq!(entry.call.strictness, InvocationStrictness::Normal);
+        assert_eq!(entry.call.read_only_method_name, None);
+        assert!(!entry.reads_with_tool);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
@@ -1296,6 +1777,125 @@ mod tests {
             upper_negative: Vec::new(),
             expires_at: None,
         }
+    }
+
+    #[test]
+    fn work_of_a_closed_invocation_never_has_the_scope_card_of_an_invocation() {
+        let mut invocations = Invocations::default();
+        let alice = invocation();
+        let bob = invocation();
+        let alices_card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
+        let bobs_card = scope_card(vec![CardId(uuid::Uuid::from_u128(2))]);
+        let install = |invocations: &mut Invocations, card: &ScopeCard| {
+            let authority = &mut invocations.loop_entry_mut().authority;
+            let _ = authority.start(AcceptedScope {
+                card: Some(card.clone()),
+                ..Default::default()
+            });
+        };
+        let admitted = |invocations: &Invocations, key| {
+            invocations
+                .authority(Some(key))
+                .admitted_scope_card()
+                .cloned()
+        };
+
+        invocations.begin(alice);
+        install(&mut invocations, &alices_card);
+        assert_eq!(admitted(&invocations, alice), Some(alices_card));
+
+        // The end of the call clears the card in the loop's entry only after the close.
+        invocations.close(alice);
+        assert_eq!(admitted(&invocations, alice), None);
+
+        invocations.begin(bob);
+        install(&mut invocations, &bobs_card);
+        assert_eq!(admitted(&invocations, alice), None);
+        assert_eq!(admitted(&invocations, bob), Some(bobs_card));
+
+        // What late work synchronizes is not the state of the running invocation.
+        invocations.authority_mut(Some(alice)).synchronize_at(4);
+        assert_eq!(
+            invocations.authority(Some(alice)).synchronized_generation(),
+            4
+        );
+        assert_eq!(
+            invocations.authority(Some(bob)).synchronized_generation(),
+            0
+        );
+
+        // A change to the agent's wallet still reaches the late work.
+        for authority in invocations.authorities_mut() {
+            authority.invalidate();
+            authority.replace_surface(surface_from(3));
+        }
+        let late = invocations.authority(Some(alice));
+        assert!(!late.is_current_at(true, 4, jiff::Timestamp::now()));
+        assert_eq!(
+            AuthorityView::new(late, true).effective_surface(),
+            &surface_from(3)
+        );
+
+        invocations.close(bob);
+        assert_eq!(admitted(&invocations, alice), None);
+        assert_eq!(admitted(&invocations, bob), None);
+    }
+
+    #[test]
+    fn a_closed_invocation_keeps_its_strictness_and_mint_ordinals_until_its_tasks_exit() {
+        let mut invocations = Invocations::default();
+        let reader = invocation();
+        let writer = invocation();
+
+        invocations.begin(reader);
+        let entry = invocations.loop_entry_mut();
+        entry.start_index = Some(OplogIndex::from_u64(5));
+        entry.call.strictness = InvocationStrictness::ReadOnly;
+        entry.call.read_only_method_name = Some("total".to_string());
+        entry.scope_card_mint_ordinal = 2;
+        invocations.close(reader);
+        // The end of the call leaves read-only mode in the loop's entry.
+        invocations.loop_entry_mut().call.strictness = InvocationStrictness::Normal;
+
+        invocations.begin(writer);
+        invocations.loop_entry_mut().scope_card_mint_ordinal = 7;
+        let closed = invocations.closed(reader).expect("the reader closed");
+        assert_eq!(closed.call.strictness, InvocationStrictness::ReadOnly);
+        assert_eq!(closed.call.read_only_method_name.as_deref(), Some("total"));
+        assert!(invocations.closed(writer).is_none());
+
+        let mut take = |key| invocations.take_scope_card_mint_ordinal(Some(key));
+        assert_eq!(
+            [take(reader), take(writer), take(reader), take(writer)],
+            [Some(2), Some(7), Some(3), Some(8)]
+        );
+
+        invocations.retain_closed(|key| key != reader);
+        assert!(invocations.closed(reader).is_none());
+    }
+
+    #[test]
+    fn the_end_of_late_work_is_reported_once_and_only_if_its_invocation_could_write() {
+        let mut invocations = Invocations::default();
+        let mut leave_work = |setup: fn(&mut InvocationExecutionState)| {
+            let key = invocation();
+            invocations.begin(key);
+            setup(invocations.loop_entry_mut());
+            invocations.close(key);
+            invocations.mark_late_writer(key);
+            [
+                invocations.retain_closed(|_| true),
+                invocations.retain_closed(|_| false),
+                invocations.retain_closed(|_| false),
+            ]
+        };
+
+        assert_eq!(leave_work(|_| {}), [false, true, false]);
+        assert_eq!(
+            leave_work(|entry| entry.call.strictness = InvocationStrictness::ReadOnly),
+            [false; 3]
+        );
+        assert_eq!(leave_work(|entry| entry.reads_with_tool = true), [false; 3]);
     }
 
     #[test]
@@ -1372,13 +1972,48 @@ mod tests {
         assert!(!authority.is_current_at(true, 4, jiff::Timestamp::now()));
     }
 
+    /// A waits while B, the invocation the loop acts on, fails the agent for good. Both end, each
+    /// once. C has settled its export call but is still open, so the failure does not stop it.
+    #[test]
+    fn a_failure_of_the_agent_ends_every_invocation_it_stops() {
+        let mut invocations = Invocations::default();
+        let [a, b, c] = [invocation(), invocation(), invocation()];
+        for (key, card) in [(c, 3), (a, 1), (b, 2)] {
+            invocations.focus_agent_level();
+            invocations.begin(key);
+            let _ = invocations.loop_entry_mut().authority.start(AcceptedScope {
+                card: Some(scope_card(vec![CardId(uuid::Uuid::from_u128(card))])),
+                ..Default::default()
+            });
+            invocations.set_in_flight(key, true);
+        }
+        invocations.set_in_flight(c, false);
+        invocations.focus(b);
+        let bound = |invocations: &Invocations| {
+            [a, b, c].map(|key| {
+                invocations.entries[&key]
+                    .authority
+                    .bound_scope_card()
+                    .is_some()
+            })
+        };
+        assert_eq!(bound(&invocations), [true, true, true]);
+
+        assert!(invocations.end_stopped_by_failure());
+        assert_eq!(bound(&invocations), [false, false, true]);
+        assert!(!invocations.end_stopped_by_failure(), "each ends once");
+    }
+
     #[test]
     fn beginning_after_the_final_outcome_binds_the_scope_card_again() {
         let mut invocations = Invocations::default();
         invocations.begin(invocation());
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
         let authority = &mut invocations.loop_entry_mut().authority;
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.synchronize_at(4);
         authority.reach_final_outcome();
         assert!(authority.bound_scope_card().is_none());
@@ -1406,13 +2041,15 @@ mod tests {
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
         let with_card = surface_from(100);
         let without_card = surface_from(1);
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
         authority.replace_surface(with_card.clone());
 
         authority.reach_final_outcome();
-        assert!(authority.final_outcome_reached());
         assert_eq!(authority.hidden_scope_card(), Some(&card));
         let later = AuthorityView::new(&authority, false);
         let earlier = AuthorityView::new(&authority, true);
@@ -1455,8 +2092,11 @@ mod tests {
     #[test]
     fn an_earlier_call_sees_the_current_scope_before_the_final_outcome() {
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.replace_surface(surface_from(100));
         authority.replace_admitted_surface(Some(surface_from(2)));
 
@@ -1474,8 +2114,11 @@ mod tests {
     fn an_unrelated_revocation_keeps_the_scope_and_its_handles() {
         let scope_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![scope_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![scope_root])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![scope_root]);
 
         let removal = authority.remove_scope_for_revoked_roots(&[unrelated]);
@@ -1489,8 +2132,11 @@ mod tests {
     fn a_revoked_root_removes_the_scope_and_only_its_dependent_handles() {
         let revoked_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated_root = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![revoked_root])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![revoked_root]);
         authority.hold_scope_handle(11, vec![unrelated_root]);
         authority.hold_scope_handle(13, vec![revoked_root, unrelated_root]);
@@ -1507,12 +2153,11 @@ mod tests {
 
     #[test]
     fn clearing_the_scope_removes_the_card_and_every_handle() {
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(
-            Some(scope_card(vec![CardId(uuid::Uuid::from_u128(1))])),
-            Vec::new(),
-            None,
-        );
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![CardId(uuid::Uuid::from_u128(1))])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
         authority.hold_scope_handle(11, vec![CardId(uuid::Uuid::from_u128(2))]);
         authority.reach_final_outcome();
@@ -1527,8 +2172,11 @@ mod tests {
     #[test]
     fn a_scope_handle_reservation_stands_until_its_delivery_takes_it() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let reservation = authority.reserve_scope_handle(vec![root]);
         let number = reservation.number;
         assert_eq!(
@@ -1553,8 +2201,11 @@ mod tests {
     fn a_revoked_root_withdraws_only_the_reservations_that_depend_on_it() {
         let revoked_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated_root = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![revoked_root])),
+            ..Default::default()
+        });
         let dependent = authority.reserve_scope_handle(vec![revoked_root, unrelated_root]);
         let independent = authority.reserve_scope_handle(vec![unrelated_root]);
 
@@ -1572,23 +2223,35 @@ mod tests {
     #[test]
     fn a_cleared_or_replaced_scope_withdraws_every_reservation() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let cleared = authority.reserve_scope_handle(vec![root]);
         let _ = authority.clear_scope();
         assert!(!authority.take_scope_handle_reservation(cleared));
 
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let replaced = authority.reserve_scope_handle(vec![root]);
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         assert!(!authority.take_scope_handle_reservation(replaced));
     }
 
     #[test]
     fn a_dropped_reservation_is_removed_and_never_taken() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let dropped = authority.reserve_scope_handle(vec![root]);
         let number = dropped.number;
         drop(dropped);

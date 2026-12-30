@@ -26,4 +26,8 @@ pub struct HttpApiDeploymentDeployProperties {
     pub webhooks_prefix: String,
     pub openapi_prefix: String,
     pub agents: BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions>,
+    pub tools: BTreeMap<
+        golem_common::model::tool::ToolName,
+        golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions,
+    >,
 }

@@ -475,11 +475,12 @@ pub fn Caller::from_wit(c : @common.Caller) -> Caller {
 /// use, during the call, and the answer is kept for the rest of the invocation. Once the call
 /// has ended the host holds another invocation's caller, so a context that has not read it by
 /// then refuses to, and a context that has keeps the value it read.
-pub struct InvocationContext {
-  priv mut cached : Caller?
-  priv mut ended : Bool
-  priv read : () -> Caller
-  priv cancel_signal : CancelSignal
+struct InvocationContext {
+  mut cached : Caller?
+  mut ended : Bool
+  read : () -> Caller
+  cancel_signal : CancelSignal
+  owns_component_task : (() -> Bool)?
 }
 
 ///|
@@ -490,6 +491,7 @@ pub fn InvocationContext::current() -> InvocationContext {
     ended: false,
     read: () => Caller::from_wit(@invocationContext.caller()),
     cancel_signal: { requested: false, },
+    owns_component_task: @async_core.current_component_task_owner(),
   }
 }
 
@@ -501,7 +503,36 @@ pub fn InvocationContext::from_caller(caller : Caller) -> InvocationContext {
     ended: false,
     read: () => caller,
     cancel_signal: { requested: false, },
+    owns_component_task: None,
   }
+}
+
+///|
+/// Background work must start from the component task that owns the context.
+#derive(Debug)
+pub suberror SpawnError {
+  SpawnError(String)
+}
+
+///|
+/// Start background work on this invocation's component task. The work may
+/// continue after the result, with the original caller and shared signal.
+/// New host calls after result return use the agent's own authority without
+/// the invocation's lent scope card or another invocation's scope card. Calls
+/// admitted before the result retain their admitted authority.
+/// A background task may spawn more work after the
+/// result. Calling from another component task raises `SpawnError` before any
+/// caller read or scheduling. Raised callback errors fail the owning component
+/// task after cleanup; cancellation remains a separate outcome.
+pub fn InvocationContext::spawn(
+  self : InvocationContext,
+  f : async () -> Unit,
+) -> Unit raise SpawnError {
+  guard self.owns_component_task is Some(owns) && owns() else {
+    raise SpawnError("spawn requires this InvocationContext's component task")
+  }
+  ignore(self.caller())
+  ignore(@async_core.spawn_cancellable_component_task(f, producer=false))
 }
 
 ///|
@@ -525,7 +556,7 @@ pub fn InvocationContext::end(
   returned_stream~ : Bool = false,
 ) -> Unit {
   if returned_stream && self.cached is None && !self.ended {
-    self.cached = Some((self.read)())
+    ignore(self.caller())
   }
   self.ended = true
 }
@@ -541,8 +572,8 @@ pub fn holds_stream(tree : @types.SchemaValueTree) -> Bool {
 let invocation_context_ended : String = "this InvocationContext belongs to a call that has ended; store ctx.caller().original.principal_ref() instead"
 
 ///|
-/// Who caused the running invocation, or the refusal text when the call has ended and the caller
-/// was never read.
+/// Who caused the invocation, or the refusal text when a first read happens
+/// after the call ended or outside its owning component task.
 pub fn InvocationContext::caller_or_ended(
   self : InvocationContext,
 ) -> Result[Caller, String] {
@@ -552,6 +583,11 @@ pub fn InvocationContext::caller_or_ended(
       if self.ended {
         Err(invocation_context_ended)
       } else {
+        guard self.owns_component_task is Some(owns) && owns() else {
+          return Err(
+            "caller read requires this InvocationContext's component task",
+          )
+        }
         let c = (self.read)()
         self.cached = Some(c)
         Ok(c)
@@ -560,7 +596,8 @@ pub fn InvocationContext::caller_or_ended(
 }
 
 ///|
-/// Who caused the running invocation. A first read after the call has ended aborts.
+/// Who caused the invocation. A first read after the call ended or outside its
+/// owning component task aborts. A cached caller remains available.
 pub fn InvocationContext::caller(self : InvocationContext) -> Caller {
   match self.caller_or_ended() {
     Ok(c) => c

@@ -764,7 +764,7 @@ fn guest_tool_mode_generates_name_aware_error_decoder() {
 
     let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
     for expected in [
-        "(name : String, value : @types.TypedSchemaValue) -> Result[NewError, String]?",
+        "(name : String, value : @model.TypedSchemaValue) -> Result[NewError, String]?",
         "\"first-text\" => {",
         "\"second-text\" => {",
         "\"empty\" => {",
@@ -1263,7 +1263,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
   { handle: raw }
 }
 "#,
-        "Cannot create values of the read-only type: @golemcloud/golem_sdk/permissions.PermissionCard",
+        "@golemcloud/golem_sdk/permissions.PermissionCard, which is a abstract type and not a struct",
     );
     // No constructor turns a raw resource index into a card.
     assert_rejected(
@@ -1281,7 +1281,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
   { uuid, }
 }
 "#,
-        "Cannot create values of the read-only type: @golemcloud/golem_sdk/permissions.CardId",
+        "@golemcloud/golem_sdk/permissions.CardId, which is a abstract type and not a struct",
     );
     // A card has no JSON codec.
     assert_rejected(
@@ -1324,7 +1324,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
   { handle: card.handle }
 }
 "#,
-        "Cannot create values of the read-only type: @golemcloud/golem_sdk/permissions.PolymorphicPermissionCard",
+        "@golemcloud/golem_sdk/permissions.PolymorphicPermissionCard, which is a abstract type and not a struct",
     );
     assert_rejected(
         permissions,

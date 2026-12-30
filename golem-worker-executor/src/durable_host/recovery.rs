@@ -638,9 +638,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 "AgentInitialization for ephemeral initialization replay",
             ));
         }
-        let scope_card = agent_invocation.scope_card().cloned();
         let recorded_scope_card_id = wallet_pin.scope_card_id;
-        let payload_scope_card_id = scope_card.as_ref().map(|card| card.scope_card_id);
+        let payload_scope_card_id = agent_invocation.scope_card().map(|card| card.scope_card_id);
         if payload_scope_card_id != recorded_scope_card_id {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
                 oplog_index,
@@ -662,8 +661,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .as_context_mut()
             .exclusive()?
             .durable_ctx_mut()
-            .install_invocation_scope_card(scope_card, Vec::new(), None)
-            .await;
+            .recover_invocation_authority(&agent_invocation);
 
         let preparation = async {
             store
@@ -739,15 +737,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Err(error);
         }
 
-        debug!("Replaying function {}", &full_function_name);
         debug!(
-            "Replay state: {:?}",
-            store
+            function = %full_function_name,
+            oplog_index = %oplog_index,
+            replay_target = %store
                 .as_context_mut()
                 .exclusive_ref()?
                 .durable_ctx()
                 .state
                 .replay_state
+                .replay_target(),
+            "Replaying function"
         );
         let span = span!(
             Level::INFO,
@@ -1428,7 +1428,33 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
 
                         match attempt {
                             Ok(result) => Ok(result),
-                            Err(failure) => {
+                            Err(mut failure) => {
+                                // An entity body can end the replay of a never-live agent. Its
+                                // stop then reaches this Store before the Store applied the end
+                                // of the replay, which performs the update.
+                                let stopped = matches!(
+                                    &failure,
+                                    AttemptFailure::Replay(ReplayFailure {
+                                        error: WorkerExecutorError::Interrupted {
+                                            kind: InterruptKind::NeverLive,
+                                        },
+                                        ..
+                                    })
+                                );
+                                if stopped
+                                    && let Err(error) = store
+                                        .as_context_mut()
+                                        .exclusive()?
+                                        .durable_ctx_mut()
+                                        .process_pending_replay_events()
+                                        .await
+                                {
+                                    failure = AttemptFailure::Replay(ReplayFailure {
+                                        error,
+                                        diverged: false,
+                                        provenance: None,
+                                    });
+                                }
                                 // A failure before the update point fails the update or retries
                                 // it, as the outcome table decides. A failure after the update
                                 // point consumed the update: the update point performed the

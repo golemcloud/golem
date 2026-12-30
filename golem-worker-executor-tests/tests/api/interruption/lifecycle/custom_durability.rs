@@ -9,7 +9,7 @@ use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::{DurableInvocationId, OplogEntry};
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
-use golem_worker_executor::services::oplog::CommitLevel;
+use golem_worker_executor::services::oplog::{CommitLevel, TEST_READ};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor::workerctx::default::Context;
 use pretty_assertions::assert_eq;
@@ -30,6 +30,7 @@ async fn history(worker: &Worker<Context>) -> anyhow::Result<BTreeMap<OplogIndex
     Ok(worker
         .oplog()
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             worker.oplog().current_oplog_index().await.as_u64(),
         )

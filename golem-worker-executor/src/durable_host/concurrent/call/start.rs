@@ -136,7 +136,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         E: DurableCallTrapError,
     {
         let PreparedContextStart { prepared } = prepared;
-        let host_internal_calls = prepared.claim_options.host_internal_calls;
+        let host_internal_calls = prepared.claim_options.host_internal_calls.are_made();
         if let Err(err) = drain_dropped_call_events_context(store, get_ctx).await {
             return Err(E::from_durable_call_trap(err.into_marked_anyhow()));
         }
@@ -536,6 +536,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let start_idx = prepared.oplog.current_oplog_index().await;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: None,
                     state: SessionState::executing(CallRecording::Unrecorded, live_call_permit),
                     replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
@@ -559,6 +560,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
+                let creation_record = prepared.claim_options.creation_record.take();
                 let function_name = prepared.claim_options.function_name::<Pair>();
                 let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
@@ -665,6 +667,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 observational_owner,
                                 durable_function_type: function_type,
                                 denial,
+                                creation_record,
                             },
                             move |start_index| match request {
                                 StartRequest::Ready(request) => {
@@ -691,7 +694,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .await;
                         drop(boundary);
                         let result = result?;
-                        if custom {
+                        // The body of a tool must not run under a creation record that a crash
+                        // can still lose. An ephemeral agent stores it only at `Always`.
+                        if custom || result.0.has_creation_record() {
                             worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
                         } else if initiation_type == DurableFunctionType::WriteRemote {
                             worker
@@ -702,9 +707,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     }
                     .await;
                     let result =
-                        result.map(|(start_idx, request_upload)| AcceptedAccessStart::<P> {
+                        result.map(|(start, request_upload)| AcceptedAccessStart::<P> {
                             call: Some(DroppedCall {
-                                start_idx,
+                                start_idx: start.index,
+                                start_span_id: start.span().map(|span| span.span_id.clone()),
                                 function_type: initiation_type,
                                 request_upload: request_upload.clone(),
                                 cancellation_recorder: None,
@@ -715,12 +721,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 span_observer: None,
                                 trap_context: DurableCallTrapContext {
                                     retry_from: initiation_scope
-                                        .finish(start_idx)
+                                        .finish(start.index)
                                         .trap_retry_point(),
                                 },
                                 live_call_permit: initiation_permit,
                             }),
-                            result: Some((start_idx, request_upload)),
+                            result: Some((start, request_upload)),
                             marker,
                             sink,
                             cleanup_sink,
@@ -750,9 +756,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 if let Some(cleanup) = &mut cleanup {
                     cleanup.disarm();
                 }
-                let (start_idx, state) = accepted?.into_executing(live_call_permit);
+                let (start, state) = accepted?.into_executing(live_call_permit);
+                let start_idx = start.index;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: Some(start),
                     state,
                     replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
@@ -766,10 +774,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 })
             }
         } else {
-            let replay = replay.expect("a replaying accessor start must claim a recorded Start");
+            let (replay, start) =
+                replay.expect("a replaying accessor start must claim a recorded Start");
             let start_idx = replay.start_idx();
             Ok(ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
                 replay_drop: prepared.claim_options.replay_drop,
                 requires_agent_authority: prepared.requires_agent_authority,
@@ -795,6 +805,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
         let mut session = DurableCallSession {
             start_idx: executed.start_idx,
+            start: executed.start,
             state: executed.state,
             cancellation_span_id: None,
             span_observer: None,
@@ -1038,7 +1049,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     }
 
     async fn start_live_with_host_request_index(
-        self,
+        mut self,
         ctx: &mut DurableWorkerCtx<Ctx>,
         denial: Option<String>,
         build_request: impl FnOnce(
@@ -1053,15 +1064,15 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let snapshotting = self.retry.durable_execution_state().snapshotting_mode;
         // The parent is captured explicitly at initiation, never from temporally-open siblings.
         let parent_start_index = self.execution_scope.parent_start_index;
-        let (start_idx, recording) = if snapshotting {
+        let (start_idx, start, recording) = if snapshotting {
             // Snapshotting persists no durable call records, but the request builder still runs so
             // callers can derive the same in-memory identity shape as a persisted call.
             let oplog = ctx.state.oplog.clone();
             let start_idx = oplog.current_oplog_index().await;
             let _ = build_request(start_idx)?;
-            (start_idx, CallRecording::Unrecorded)
+            (start_idx, None, CallRecording::Unrecorded)
         } else {
-            let (idx, request_upload) = append_start(
+            let (start, request_upload) = append_start(
                 &ctx.state.oplog,
                 StartHeader {
                     parent_start_index,
@@ -1070,6 +1081,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     observational_owner: self.execution_scope.observational_owner,
                     durable_function_type: self.retry.function_type().clone(),
                     denial,
+                    creation_record: self.claim_options.creation_record.take(),
                 },
                 build_request,
                 |_, _| {},
@@ -1081,13 +1093,18 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                     .await?;
             }
-            (idx, CallRecording::Recorded { request_upload })
+            (
+                start.index,
+                Some(start),
+                CallRecording::Recorded { request_upload },
+            )
         };
         let permit = LiveCallPermit::new(ctx.state.live_host_call_counter());
         Ok(DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start,
                 state: SessionState::executing(recording, permit),
                 replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
@@ -1143,13 +1160,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     fn finish_replay(
         self,
         ctx: &mut DurableWorkerCtx<Ctx>,
-        replay: ReplayCallHandle,
+        (replay, start): (ReplayCallHandle, RecordedRequest),
     ) -> DurableCallSession<Pair, P> {
         let start_idx = replay.start_idx();
         DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
                 replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
@@ -1173,13 +1191,15 @@ pub(super) struct StartHeader {
     pub(super) observational_owner: Option<OplogIndex>,
     pub(super) durable_function_type: DurableFunctionType,
     pub(super) denial: Option<String>,
+    pub(super) creation_record: Option<CreationRecordSource>,
 }
 
 /// Appends a call's host-call `Start` in one serialized writer step. `build` runs after the
 /// `Start` index is assigned and returns the request and the span the `Start` records;
 /// `on_appended` sees the entry before the writer pushes it. A big request blob's upload is
 /// begun but not awaited, so concurrent calls' `Start`s stay in initiation order; the returned
-/// upload is awaited before the call's terminal.
+/// upload is awaited before the call's terminal. An error of the creation record's source refuses
+/// the call: nothing is appended, and the error keeps its type.
 pub(super) async fn append_start(
     oplog: &Arc<dyn Oplog>,
     header: StartHeader,
@@ -1191,22 +1211,33 @@ pub(super) async fn append_start(
     > + Send
     + 'static,
     on_appended: impl FnOnce(OplogIndex, &OplogEntry) + Send + 'static,
-) -> Result<(OplogIndex, PendingUpload), WorkerExecutorError> {
-    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None)));
-    let span = built.clone();
-    oplog
+) -> Result<(RecordedRequest, PendingUpload), WorkerExecutorError> {
+    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None, None)));
+    let taken = built.clone();
+    let record_source = header.creation_record;
+    let refusal = Arc::new(std::sync::Mutex::new(None));
+    let refused = refusal.clone();
+    let ordered = oplog
         .add_start_with_indexed_reserved_payload(
             move |start_index| {
                 let (request, span_started) =
                     build(start_index).map_err(|error| error.to_string())?;
-                *built.lock().unwrap() = (start_index, span_started.map(Box::new));
+                let creation_record = record_source
+                    .map(|source| source(start_index))
+                    .transpose()
+                    .map_err(|error| {
+                        let details = error.to_string();
+                        *refused.lock().unwrap() = Some(error);
+                        details
+                    })?
+                    .flatten()
+                    .map(Box::new);
+                *built.lock().unwrap() = (start_index, span_started.map(Box::new), creation_record);
                 Ok(request)
             },
             move |request_payload| {
-                let (start_index, span_started) = {
-                    let mut built = span.lock().unwrap();
-                    (built.0, built.1.take())
-                };
+                let (start_index, span_started, creation_record) =
+                    std::mem::take(&mut *taken.lock().unwrap());
                 let entry = OplogEntry::Start {
                     timestamp: Timestamp::now_utc(),
                     parent_start_index: header.parent_start_index,
@@ -1217,13 +1248,21 @@ pub(super) async fn append_start(
                     durable_function_type: header.durable_function_type,
                     span_started,
                     denial: header.denial,
+                    creation_record,
                 };
                 on_appended(start_index, &entry);
                 entry
             },
         )
         .await
-        .map_err(start_write_error)
+        .map_err(|error| {
+            let refusal = refusal.lock().unwrap().take();
+            refusal.unwrap_or_else(|| start_write_error(error))
+        })?;
+    Ok((
+        RecordedRequest::new(ordered.index, ordered.entry),
+        ordered.pending_upload,
+    ))
 }
 
 /// A durable call's `Start` that could not be written: a refusal keeps its type, so the call traps

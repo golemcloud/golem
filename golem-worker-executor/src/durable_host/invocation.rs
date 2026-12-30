@@ -34,6 +34,29 @@ pub(super) fn stream_session_failure(
     }
 }
 
+/// The invocations whose final outcome is a failure after which the executor gives up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GivenUp {
+    /// None: a resume continues them.
+    Nothing,
+    /// Only the invocation that the failure rejects.
+    Rejected,
+    /// Every invocation that the failure of the agent stops.
+    Stopped,
+}
+
+/// The invocations that the failure `trap_type`, after which the executor gives up, ends on an
+/// agent of `mode`. A `rejection` fails only its own invocation. An interrupt only stops the Store
+/// of a durable agent, but an ephemeral agent is never resumed, so there it ends the invocations.
+pub(super) fn given_up(mode: AgentMode, trap_type: &TrapType, rejection: bool) -> GivenUp {
+    match (mode, trap_type) {
+        (AgentMode::Durable, TrapType::Interrupt(_)) => GivenUp::Nothing,
+        _ if rejection => GivenUp::Rejected,
+        (AgentMode::Ephemeral, TrapType::Interrupt(_))
+        | (_, TrapType::Exit | TrapType::Error { .. }) => GivenUp::Stopped,
+    }
+}
+
 struct TrapRetryPolicies {
     default: NamedRetryPolicy,
     agent_config: Vec<NamedRetryPolicy>,
@@ -114,7 +137,7 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 streaming_session
                     .as_ref()
                     .map(|(key, details)| (key, details.clone())),
-                || async {},
+                |_| async {},
             )
             .await;
         let (decision, rejected) = match outcome {
@@ -190,7 +213,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         if let TrapType::Interrupt(kind) = trap_type {
@@ -292,7 +315,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         on_give_up: F,
     ) -> InvocationFailureDecision
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(GivenUp) -> Fut,
         Fut: std::future::Future<Output = ()> + Send,
     {
         let retry_policy_state = drain_give_up_retry_state(
@@ -418,7 +441,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             )
             || decision == RetryDecision::None;
         if giving_up {
-            on_give_up().await;
+            on_give_up(given_up(self.worker.agent_mode(), trap_type, rejection)).await;
         }
         // Persist the session failure after trap conversion and before notifying observers.
         if let Some((key, details)) = streaming_session
@@ -500,18 +523,55 @@ impl InvocationTerminalReader {
 
 /// Walks the cursor to the recorded `AgentInvocationSettled` of the invocation the loop
 /// replays, which closes its open invocation anchor.
+#[derive(Clone)]
 pub(crate) struct SettlementWalk {
     replay_state: ReplayState,
     anchor: OplogIndex,
     invocation_id: golem_common::model::InvocationId,
+    park: Arc<replay_state::WalkPark>,
 }
 
 impl SettlementWalk {
+    #[cfg(test)]
+    pub(crate) fn new(
+        replay_state: ReplayState,
+        anchor: OplogIndex,
+        invocation_id: golem_common::model::InvocationId,
+    ) -> Self {
+        Self {
+            replay_state,
+            anchor,
+            invocation_id,
+            park: Default::default(),
+        }
+    }
+
     /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
     /// tail.
     pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
         self.replay_state
-            .close_invocation_anchor(self.anchor, &self.invocation_id)
+            .walk_to_settlement(self.anchor, &self.invocation_id, &self.park)
+            .await
+    }
+
+    /// Whether the walk waits at an entry of other work of the agent. Only the agent's idle ends
+    /// that wait when the work never consumes the entry.
+    pub(crate) fn waits_for_other_work(&self) -> bool {
+        self.park.index().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_at(&self) -> Option<OplogIndex> {
+        self.park.index()
+    }
+
+    /// Decides the walk after the agent was idle while it waited for other work: `None` when
+    /// [`Self::run`] goes on.
+    pub(crate) async fn close_at_idle(
+        &self,
+    ) -> Result<Option<replay_state::SettledAt>, WorkerExecutorError> {
+        self.replay_state
+            .close_anchor_at_idle(self.anchor, &self.invocation_id, &self.park)
             .await
     }
 }
@@ -578,12 +638,37 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return false;
         }
         if let Some(entry) = self.state.invocations.own_mut(Some(invocation))
-            && !entry.authority.final_outcome_reached()
+            && entry.authority.reach_final_outcome()
         {
-            entry.authority.reach_final_outcome();
             self.rederive_agent_effective_surface_from_wallet();
         }
         true
+    }
+
+    /// Records that the loop's invocation reached its final outcome.
+    fn reach_loop_final_outcome(&mut self) {
+        if self
+            .state
+            .loop_invocation_state_mut()
+            .authority
+            .reach_final_outcome()
+        {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
+    }
+
+    /// Ends the invocations that a failure ended for good, and the guest call of the loop's
+    /// invocation. An invocation that waits while another one fails the agent never gets a turn
+    /// again, so its final outcome is recorded here.
+    async fn on_failure_given_up(&mut self, given_up: GivenUp) {
+        if given_up == GivenUp::Stopped && self.state.invocations.end_stopped_by_failure() {
+            self.rederive_agent_effective_surface_from_wallet();
+        }
+        self.on_agent_invocation_finished(match given_up {
+            GivenUp::Nothing => GuestCallEnd::Undecided,
+            GivenUp::Rejected | GivenUp::Stopped => GuestCallEnd::FinalOutcome,
+        })
+        .await;
     }
 
     /// Called from the Store's call hook before every host call: applies the cut-off of
@@ -729,6 +814,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             replay_state: self.state.replay_state.clone(),
             anchor,
             invocation_id,
+            park: Arc::default(),
         })
     }
 
@@ -852,6 +938,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .loop_entry_mut()
             .close_cancel_delivery();
         let worker = self.public_state.worker();
+        // The background work can have stored tool results after the invocation's result was
+        // recorded, and then changed what those tools read.
+        if self.state.loop_invocation_state().call.strictness != InvocationStrictness::ReadOnly {
+            worker.tool_results().mutation_finished();
+        }
         worker
             .oplog()
             .add_agent_invocation_settled(invocation_id, consumed_fuel)
@@ -1320,9 +1411,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Call sites should invoke this at the very top of any host function that introduces a
     /// remote side effect (outgoing HTTP, RPC) before any durability machinery runs.
     pub fn check_read_only_allows(&self, host_function: &str) -> Result<(), GolemSpecificWasmTrap> {
-        let state = self.state.invocation_state();
-        if state.strictness == InvocationStrictness::ReadOnly {
-            let method = state.read_only_method_name.clone().unwrap_or_default();
+        let (strictness, method) = self.invocation_strictness_and_method();
+        if strictness == InvocationStrictness::ReadOnly {
+            let method = method.cloned().unwrap_or_default();
             Err(GolemSpecificWasmTrap::WorkerReadOnlyViolation {
                 method,
                 host_function: host_function.to_string(),
@@ -1332,9 +1423,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// Returns the current invocation strictness mode.
+    /// Returns the strictness mode of the invocation the calling code is attributed to.
     pub fn invocation_strictness(&self) -> InvocationStrictness {
-        self.state.invocation_state().strictness
+        self.invocation_strictness_and_method().0
+    }
+
+    /// The strictness of the invocation the calling code is attributed to, with the method that a
+    /// read-only one runs.
+    fn invocation_strictness_and_method(&self) -> (InvocationStrictness, Option<&String>) {
+        let state = self.state.invocation_state();
+        (
+            state.call.strictness,
+            state.call.read_only_method_name.as_ref(),
+        )
     }
 
     /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
@@ -1355,7 +1456,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is
-    /// attributed to.
+    /// attributed to. The operator authorizes a batch only while it runs, so never the work of a
+    /// closed invocation.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
         self.state.invocation_state().operator_authorized()
     }
@@ -1385,7 +1487,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
     async fn set_current_idempotency_key(&mut self, key: golem_common::model::InvocationId) {
-        self.state.set_current_idempotency_key(key);
+        if self.state.set_current_idempotency_key(key) {
+            // The late work can have stored tool results and then changed what those tools read,
+            // after the settlement of its invocation dropped the results.
+            self.public_state
+                .worker()
+                .tool_results()
+                .mutation_finished();
+        }
         if matches!(
             self.state.store_replay_state,
             replay_to_live::StoreReplayState::Primary
@@ -1603,32 +1712,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         if !self.state.durability_is_suppressed() {
             let stack = self.get_current_invocation_context().await;
 
-            let scope_card = match &invocation {
-                AgentInvocation::AgentMethod { scope_card, .. }
-                | AgentInvocation::ExternalTool { scope_card, .. } => scope_card.clone(),
-                _ => None,
-            };
-            let scope_interest = scope_card.as_ref().map(|scope| {
-                self.state
-                    .owner_wallet
-                    .interest
-                    .contribute(None, &scope.root_card_ids)
-            });
-            let scope_root_cards = if let Some(scope_card) = &scope_card {
-                crate::services::card::validate_scope_card(
-                    self.state.card_service.as_ref(),
-                    scope_card,
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            self.install_invocation_scope_card(
-                scope_card.clone(),
-                scope_root_cards,
-                scope_interest,
-            )
-            .await;
+            let scope_card_id = invocation.scope_card().map(|card| card.scope_card_id);
+            self.start_invocation_authority(&invocation).await?;
 
             if let Some(input) = input
                 && !self.secret_holds_allowed_for_value(input).await?
@@ -1659,7 +1744,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             generation: wallet.generation,
                         },
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
-                        scope_card_id: scope_card.map(|card| card.scope_card_id),
+                        scope_card_id,
                     },
                     ancestors,
                     selected_preparation,
@@ -1673,11 +1758,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         Ok(true)
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.state
-            .loop_invocation_state_mut()
-            .authority
-            .reach_final_outcome();
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        if end == GuestCallEnd::FinalOutcome {
+            self.reach_loop_final_outcome();
+        }
         self.clear_invocation_scope_card().await;
     }
 
@@ -1736,13 +1820,15 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 return InvocationFailureDecision::Retry(RetryDecision::None);
             }
             // A `Cancelled` the oplog refused: the agent recovers, or stops with the error.
-            return match err.source {
-                error @ (WorkerExecutorError::RecoveryRequired { .. }
-                | WorkerExecutorError::OplogFailed { .. }) => {
-                    InvocationFailureDecision::Infrastructure(error)
-                }
-                _ => InvocationFailureDecision::Retry(RetryDecision::None),
-            };
+            if matches!(
+                err.source,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::OplogFailed { .. }
+            ) {
+                return InvocationFailureDecision::Infrastructure(err.source);
+            }
+            // Any other error leaves only the dropped call without a terminal, as a crash does.
+            // The failure that ended the invocation is still recorded, so its callers get it.
         }
 
         let retry_from = self
@@ -1757,14 +1843,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 retry_from,
                 &policies,
                 streaming_session,
-                || async {
-                    self.state
-                        .loop_invocation_state_mut()
-                        .authority
-                        .reach_final_outcome();
-                    self.rederive_agent_effective_surface_from_wallet();
-                    self.clear_invocation_scope_card().await;
-                },
+                |given_up| self.on_failure_given_up(given_up),
             )
             .await
     }
@@ -1870,6 +1949,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         // the failure so a following reader cannot reuse the pre-invocation state.
         if worker.agent_method_invalidates_read_only_cache(full_function_name) {
             worker.bump_read_only_cache_epoch();
+            worker.tool_results().mutation_finished();
             self.state.last_state_change = Some(finished_index);
         }
         worker
@@ -1883,22 +1963,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 
     fn enter_read_only_mode(&mut self, method_name: String) {
         let state = self.state.loop_invocation_state_mut();
-        if state.strictness == InvocationStrictness::ReadOnly {
+        if state.call.strictness == InvocationStrictness::ReadOnly {
             warn!(
                 "enter_read_only_mode called while already in read-only mode (current method: {:?}, new method: {})",
-                state.read_only_method_name, method_name
+                state.call.read_only_method_name, method_name
             );
         }
-        state.strictness = InvocationStrictness::ReadOnly;
-        state.read_only_method_name = Some(method_name);
+        state.call.strictness = InvocationStrictness::ReadOnly;
+        state.call.read_only_method_name = Some(method_name);
     }
 
     fn exit_read_only_mode(&mut self) {
         let state = self.state.loop_invocation_state_mut();
-        match state.strictness {
+        match state.call.strictness {
             InvocationStrictness::ReadOnly => {
-                state.strictness = InvocationStrictness::Normal;
-                state.read_only_method_name = None;
+                state.call.strictness = InvocationStrictness::Normal;
+                state.call.read_only_method_name = None;
             }
             InvocationStrictness::Normal => {
                 warn!(
@@ -1962,13 +2042,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         .await?
                 }
             };
-            if let Some((finished_index, recorded_result)) = response {
-                let worker = self.public_state.worker();
-                let refers_to_return = if let OplogEntry::AgentInvocationFinished {
-                    result: golem_common::model::oplog::FinishedResult::Returned(index),
-                    ..
-                } = worker.oplog().read(finished_index).await?
-                {
+            if let Some(replayed) = response {
+                let finished_index = replayed.finished_index;
+                let recorded_result = replayed.result;
+                if let Some(index) = replayed.returned_index {
+                    let worker = self.public_state.worker();
                     let producer = worker.durable_stream_producer().await?;
                     let session_key = producer.qualify_session(
                         &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
@@ -1992,11 +2070,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                             format!("FinishedResult::Returned({index})"),
                         ));
                     }
-                    true
-                } else {
-                    false
-                };
-                if !refers_to_return && !recorded_result.replay_equivalent(&output.result) {
+                } else if !recorded_result.replay_equivalent(&output.result) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         finished_index,
                         format!(
@@ -2045,6 +2119,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             // completion.
             let invalidates_read_only_cache =
                 self.invocation_changes_state(full_function_name, &output.result);
+            let drops_tool_results =
+                invalidates_read_only_cache && !self.state.loop_invocation_state().reads_with_tool;
 
             // Only `AgentMethod` results need the method name persisted so the
             // public oplog renderer can resolve the correct output schema.
@@ -2114,6 +2190,12 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 self.public_state.worker().bump_read_only_cache_epoch();
                 self.state.last_state_change = Some(finished_index);
             }
+            if drops_tool_results {
+                self.public_state
+                    .worker()
+                    .tool_results()
+                    .mutation_finished();
+            }
 
             // Capture the agent's oplog index right after
             // `AgentInvocationFinished` was committed, together with the
@@ -2152,49 +2234,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
+    /// Ends the span for the calling invocation only: an invocation ends its inherited spans with
+    /// it, and another invocation of the agent can own them.
     fn remove_span(&mut self, span_id: &SpanId) -> Result<(), WorkerExecutorError> {
-        if &self.state.invocation_state().current_span_id == span_id {
-            // Walk up to the parent if it still exists in the invocation context;
-            // otherwise fall back to the root.
-            let parent_id = self
-                .state
-                .invocation_state()
-                .invocation_context
-                .get(span_id)
-                .ok()
-                .and_then(|span| span.parent().map(|p| p.span_id().clone()));
-
-            self.state.invocation_state_mut().current_span_id = parent_id
-                .filter(|id| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .get(id)
-                        .is_ok()
-                })
-                .unwrap_or_else(|| {
-                    self.state
-                        .invocation_state()
-                        .invocation_context
-                        .root
-                        .span_id()
-                        .clone()
-                });
-        }
-        let _ = self
-            .state
-            .invocation_state_mut()
-            .invocation_context
-            .finish_span(span_id)
-            .map_err(WorkerExecutorError::runtime);
+        self.state.invocation_state_mut().end_span(span_id);
         Ok(())
     }
 
     fn clone_as_inherited_stack(&self, current_span_id: &SpanId) -> InvocationContextStack {
+        let current = self
+            .state
+            .span(current_span_id)
+            .expect("the span is open in the calling invocation or belongs to an open resource");
         self.state
             .invocation_state()
             .invocation_context
-            .clone_as_inherited_stack(current_span_id)
+            .clone_as_inherited_stack(current)
             .limit_depth(self.state.config.limits.max_invocation_context_stack_depth)
     }
 }

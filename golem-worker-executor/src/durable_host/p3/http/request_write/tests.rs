@@ -229,6 +229,7 @@ async fn record_completed_write(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await?;
     oplog
@@ -251,6 +252,7 @@ async fn reconstruct_write(
     start_index: OplogIndex,
 ) -> anyhow::Result<Resolution> {
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: AgentId::from_parts(7, 1),

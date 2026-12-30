@@ -779,7 +779,7 @@ pub enum SnapshotFault {
     Incompatible,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, BinaryCodec)]
 #[desert(evolution())]
 pub enum DurableFunctionType {
     /// The side-effect reads from the worker's local state (for example local file system,

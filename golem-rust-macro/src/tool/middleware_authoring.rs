@@ -82,12 +82,14 @@ struct MonomorphicArgs {
     version: LitStr,
     constructor: Path,
     parameters: Option<Type>,
+    skip_on_cache_hit: bool,
 }
 
 struct UniversalArgs {
     name: LitStr,
     version: LitStr,
     parameters: Option<Type>,
+    skip_on_cache_hit: bool,
 }
 
 fn parse_monomorphic_args(attrs: TokenStream2) -> syn::Result<MonomorphicArgs> {
@@ -96,6 +98,7 @@ fn parse_monomorphic_args(attrs: TokenStream2) -> syn::Result<MonomorphicArgs> {
     let mut version = None;
     let mut constructor = None;
     let mut parameters = None;
+    let mut skip_on_cache_hit = None;
     for value in values {
         let Some(key) = value.path.get_ident() else {
             return Err(Error::new_spanned(
@@ -130,11 +133,16 @@ fn parse_monomorphic_args(attrs: TokenStream2) -> syn::Result<MonomorphicArgs> {
                 };
                 set_once(&mut parameters, Type::Path(path), key)?;
             }
+            "skip_on_cache_hit" => set_once(
+                &mut skip_on_cache_hit,
+                parse_bool(value.value, "skip_on_cache_hit")?,
+                key,
+            )?,
             other => {
                 return Err(Error::new_spanned(
                     key,
                     format!(
-                        "unknown #[tool_middleware] key `{other}`; expected `name`, `version`, `constructor`, or `parameters`"
+                        "unknown #[tool_middleware] key `{other}`; expected `name`, `version`, `constructor`, `parameters`, or `skip_on_cache_hit`"
                     ),
                 ));
             }
@@ -159,6 +167,7 @@ fn parse_monomorphic_args(attrs: TokenStream2) -> syn::Result<MonomorphicArgs> {
         version,
         constructor,
         parameters,
+        skip_on_cache_hit: skip_on_cache_hit.unwrap_or(false),
     })
 }
 
@@ -167,6 +176,7 @@ fn parse_universal_args(attrs: TokenStream2) -> syn::Result<UniversalArgs> {
     let mut name = None;
     let mut version = None;
     let mut parameters = None;
+    let mut skip_on_cache_hit = None;
     for value in values {
         let Some(key) = value.path.get_ident() else {
             return Err(Error::new_spanned(
@@ -186,11 +196,16 @@ fn parse_universal_args(attrs: TokenStream2) -> syn::Result<UniversalArgs> {
                 };
                 set_once(&mut parameters, Type::Path(path), key)?;
             }
+            "skip_on_cache_hit" => set_once(
+                &mut skip_on_cache_hit,
+                parse_bool(value.value, "skip_on_cache_hit")?,
+                key,
+            )?,
             other => {
                 return Err(Error::new_spanned(
                     key,
                     format!(
-                        "unknown #[universal_tool_middleware] key `{other}`; expected `name`, `version`, or `parameters`"
+                        "unknown #[universal_tool_middleware] key `{other}`; expected `name`, `version`, `parameters`, or `skip_on_cache_hit`"
                     ),
                 ));
             }
@@ -208,6 +223,7 @@ fn parse_universal_args(attrs: TokenStream2) -> syn::Result<UniversalArgs> {
         name,
         version,
         parameters,
+        skip_on_cache_hit: skip_on_cache_hit.unwrap_or(false),
     })
 }
 
@@ -235,6 +251,19 @@ fn parse_string(value: MiddlewareAttributeValue, key: &str) -> syn::Result<LitSt
         ));
     };
     Ok(value)
+}
+
+fn parse_bool(value: MiddlewareAttributeValue, key: &str) -> syn::Result<bool> {
+    match value {
+        MiddlewareAttributeValue::Expr(Expr::Lit(ExprLit {
+            lit: Lit::Bool(value),
+            ..
+        })) => Ok(value.value),
+        other => Err(Error::new_spanned(
+            other,
+            format!("`{key}` must be `true` or `false`"),
+        )),
+    }
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T, key: &Ident) -> syn::Result<()> {
@@ -288,6 +317,7 @@ fn expand_tool_middleware(
     let constructor = &args.constructor;
     let name = &args.name;
     let version = &args.version;
+    let skip_on_cache_hit = args.skip_on_cache_hit;
     let parameter_ty: Type = args
         .parameters
         .clone()
@@ -411,6 +441,7 @@ fn expand_tool_middleware(
                         ),
                     })
                 ),
+                skip_on_cache_hit: #skip_on_cache_hit,
                 parameter_schema: #golem_rust::schema::try_into_schema_graph::<#parameter_ty>()
                     .expect("tool middleware parameter schema build failed"),
             }
@@ -563,6 +594,7 @@ fn expand_universal_tool_middleware(
     let function_ident = &item_fn.sig.ident;
     let name = &args.name;
     let version = &args.version;
+    let skip_on_cache_hit = args.skip_on_cache_hit;
     let parameter_ty: Type = args
         .parameters
         .clone()
@@ -603,6 +635,7 @@ fn expand_universal_tool_middleware(
                     examples: ::std::vec::Vec::new(),
                 },
                 scope: #golem_rust::tool::ToolMiddlewareScope::Universal,
+                skip_on_cache_hit: #skip_on_cache_hit,
                 parameter_schema: #golem_rust::schema::try_into_schema_graph::<#parameter_ty>()
                     .expect("tool middleware parameter schema build failed"),
             }

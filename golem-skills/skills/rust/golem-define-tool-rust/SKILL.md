@@ -31,6 +31,37 @@ declared command error in `Result<T, E>`, derive `golem_rust::ToolError` on `E` 
 variants with `#[tool_error(...)]`. Keep the definition and implementation in provider source;
 never edit macro-generated bindings. A function component can provide functions without defining an actor.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```rust
+#[command(annotations(read_only = true, ttl = "30s"))]
+async fn exchange_rate(&self, currency: String) -> String;
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+The result is also dropped when a method of the actor finishes, or a direct call of a function on the
+actor, unless it is read-only. A result that a method got is thus not reused after that method finishes.
+Work that a method leaves waiting can continue during a later method. Golem drops the results again
+before the first method or direct function call that starts after that work ends. Until then, a call
+can get a result from before a change that this work made.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor. When a method changes an external service and then calls the
+  function again before it finishes, it can get the result from before the change.
+- The TTL of a command also covers the results of other functions that it calls. A shorter TTL of an
+  inner command does not shorten it, so declare a TTL that is correct for the oldest data in the result.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- A new value of a secret, or its deletion, does not drop a stored result. Do not declare a TTL on a
+  command that reads a secret if a rotation or deletion must take effect at once.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
 ## Prompt hints and environment defaults
 
 Put `#[prompt("Use this command to report status.")]` on the function trait method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree methods cannot carry a hint. Omission differs from `#[prompt("")]`. This is discovery metadata, not MCP prompt serving.

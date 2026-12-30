@@ -31,8 +31,8 @@ priv struct ProviderOutputState {
 }
 
 ///|
-pub struct ProviderOutput {
-  priv state : Ref[ProviderOutputState]
+struct ProviderOutput {
+  state : Ref[ProviderOutputState]
 }
 
 ///|
