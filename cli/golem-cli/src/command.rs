@@ -3063,7 +3063,9 @@ pub mod invocation {
         /// The retry needs `invocation : read` on the original and every check of the new
         /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
         /// request from the agent's oplog, which needs `oplog : read` on the agent. Input that
-        /// was streamed to the original after it started is not part of the request.
+        /// was streamed to the original after it started is not part of the request. The retry
+        /// sends nothing when the request started after the retry read the state of the
+        /// invocation, as when a revert lets its idempotency key start it again.
         ///
         /// Before it sends anything, the retry refuses a request that carried permission cards,
         /// secrets, quota tokens or stream inputs, whose values the record does not keep, and an

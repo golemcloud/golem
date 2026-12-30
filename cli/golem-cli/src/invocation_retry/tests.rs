@@ -177,6 +177,9 @@ struct Streams {
 struct Server {
     state: InvocationState,
     cancel_requested: bool,
+    /// The last entries, which the oplog gains after the first read of the invocation's state.
+    after_state_read: u64,
+    state_reads: AtomicU64,
     /// Entry `n` has index `n + 1`; the first one is the `Create` entry.
     entries: Vec<PublicOplogEntryWithIndex>,
     /// The size of each entry that pages omit, by its index.
@@ -190,6 +193,9 @@ struct Server {
     index_reads: AtomicU64,
     /// The page size of the retry's plain reads.
     page_size: u64,
+    /// The first index that the oplog retains. A page that starts before it is expired; the
+    /// read of the `Create` entry is not.
+    retained_start: u64,
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
     tool_invokes: Mutex<Vec<NativeToolInvocationRequest>>,
@@ -209,6 +215,8 @@ impl Server {
         let mut server = Self {
             state: InvocationState::Failed,
             cancel_requested: false,
+            after_state_read: 0,
+            state_reads: AtomicU64::new(0),
             entries: vec![],
             omitted: HashMap::new(),
             growth: 0,
@@ -216,6 +224,7 @@ impl Server {
             searches: AtomicU64::new(0),
             index_reads: AtomicU64::new(0),
             page_size: 100,
+            retained_start: 1,
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
             tool_invokes: Mutex::new(vec![]),
@@ -619,6 +628,7 @@ impl InvocationClient for Server {
         _: Option<&OplogInclude>,
     ) -> Result<Invocation, golem_client::Error<InvocationGetInvocationError>> {
         assert_eq!(*environment_id, ENVIRONMENT);
+        self.state_reads.fetch_add(1, Ordering::SeqCst);
         Ok(Invocation {
             summary: InvocationSummary {
                 invocation_id: invocation_id.to_string(),
@@ -803,9 +813,21 @@ impl WorkerClient for Server {
                     from
                 }
                 (None, Some(cursor)) => cursor.next_oplog_index,
-                _ => panic!("a plain read starts at an index or at a cursor"),
+                (None, None) => self.retained_start,
+                _ => {
+                    panic!("a plain read starts at an index, at a cursor or at the retained start")
+                }
             };
-            let last_index = self.entries.len() as u64;
+            if start < self.retained_start {
+                return Err(not_found(WorkerError::Error404));
+            }
+            let mut last_index = self.entries.len() as u64;
+            if self.searches.load(Ordering::SeqCst) == 0 {
+                last_index -= self.later;
+            }
+            if self.state_reads.load(Ordering::SeqCst) == 0 {
+                last_index -= self.after_state_read;
+            }
             let end = start + count;
             let entries: Vec<_> = self
                 .entries
@@ -1210,6 +1232,51 @@ async fn a_start_that_a_revert_dropped_is_not_retried() {
         assert!(
             matches!(server.refusal().await, RetryError::NotStarted { .. }),
             "omitted revert: {omit_revert}"
+        );
+    }
+}
+
+/// The oplog no longer retains its first entries after the `Create` entry, but it retains the
+/// start of the original. The retry reads the end of the oplog from the retained start, so it
+/// sends the request.
+#[test]
+async fn a_retry_of_an_oplog_with_an_expired_prefix_reads_from_the_retained_start() {
+    let mut server = Server::with_start(2, native(record(vec![SchemaValue::S64(5)])));
+    server.retained_start = 4;
+
+    server.retry().await.unwrap();
+
+    assert_eq!(server.invokes.lock().unwrap().len(), 1);
+}
+
+/// The retry reads attempt A of the original as failed. Then a revert drops A, and the key of A
+/// starts attempt B with the same invocation ID and other arguments, before the search. B also
+/// failed, so its summary equals the one of A. The search finds the start of B, which would send
+/// the request of B on the state of A. The retry sends nothing, for a method and for a hosted
+/// tool.
+#[test]
+async fn an_attempt_that_starts_after_the_state_was_read_is_not_retried() {
+    for hosted_tool in [false, true] {
+        let mut server = Server::new();
+        if hosted_tool {
+            let a = server.push_tool_start(native(SchemaValue::Bool(false)));
+            server.push_entity_start(a, None, Streams::default());
+            server.push_revert(a.as_u64(), a.as_u64() + 1);
+            let b = server.push_tool_start(native(SchemaValue::Bool(true)));
+            server.push_entity_start(b, None, Streams::default());
+            server.after_state_read = 3;
+        } else {
+            server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(5)])));
+            server.push_revert(2, 2);
+            server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(6)])));
+            server.after_state_read = 2;
+        }
+
+        let error = server.refusal().await;
+
+        assert!(
+            matches!(error, RetryError::RequestUnavailable { .. }),
+            "hosted tool: {hosted_tool}: {error:?}"
         );
     }
 }

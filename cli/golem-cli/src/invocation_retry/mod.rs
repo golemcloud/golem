@@ -303,6 +303,34 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient, T: RetryAgentTypes>
         let Some(agent_id) = original.agent_id() else {
             return Err(RetryError::StandaloneTool.into());
         };
+        let incarnation = self.incarnation(agent_id).await?;
+        if incarnation.ephemeral {
+            return Err(RetryError::EphemeralUnsupported {
+                invocation_id: original.to_string(),
+            }
+            .into());
+        }
+        // The end of the oplog before the state read: the attempt that the state read describes
+        // started at or before it. See `recorded_request`. The page starts at the retained start,
+        // because a page from an index that the oplog no longer retains is expired.
+        let fence = self
+            .oplog_reads
+            .get_oplog(
+                &self.environment_id,
+                &agent_id.0,
+                None,
+                1,
+                None,
+                None,
+                None,
+                Some(&incarnation.fingerprint),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_service_error()?
+            .last_index;
         let invocation = self
             .invocations
             .get_invocation(&self.environment_id, &original.to_string(), None)
@@ -324,19 +352,13 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient, T: RetryAgentTypes>
             }
             .into());
         }
-        let incarnation = self.incarnation(agent_id).await?;
-        if incarnation.ephemeral {
-            return Err(RetryError::EphemeralUnsupported {
-                invocation_id: original.to_string(),
-            }
-            .into());
-        }
         let (start_index, recorded) = recorded_request(
             self.oplog_reads,
             &self.environment_id,
             agent_id,
             &incarnation.fingerprint,
             original,
+            fence,
             self.page_size,
             self.max_entry_bytes,
         )
@@ -690,12 +712,18 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient, T: RetryAgentTypes>
 /// reverted invocation gives a later invocation the same ID. So the search also reads the `Revert`
 /// entries, and takes the start that no revert dropped. A revert drops only entries before it, so
 /// the search drops a start when it reads the `Revert` entry, and keeps only the latest start.
+///
+/// `fence` is the last index of the oplog before the retry read the state of the original. A
+/// key starts its invocation ID again only after a revert dropped the earlier start, so a kept
+/// start after `fence` is a later attempt than the one whose state the retry checked, and the
+/// retry is refused.
 async fn recorded_request<W: WorkerClient>(
     oplog_reads: &W,
     environment_id: &Uuid,
     agent_id: &AgentId,
     fingerprint: &Uuid,
     original: &OwnedInvocationId,
+    fence: u64,
     page_size: u64,
     max_entry_bytes: u64,
 ) -> anyhow::Result<(OplogIndex, PublicAgentInvocation)> {
@@ -789,8 +817,15 @@ async fn recorded_request<W: WorkerClient>(
             _ => break,
         }
     }
-    if let Some(kept) = kept {
-        return Ok(kept);
+    if let Some((start_index, invocation)) = kept {
+        if start_index.as_u64() > fence {
+            return Err(RetryError::RequestUnavailable {
+                invocation_id: original.to_string(),
+                reason: "it started again after the retry read its state, as when a revert starts its key again; retry it again".to_string(),
+            }
+            .into());
+        }
+        return Ok((start_index, invocation));
     }
     Err(match too_large.first() {
         Some((_, size)) => RetryError::RequestUnavailable {
