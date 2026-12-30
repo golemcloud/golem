@@ -29,7 +29,8 @@ use golem_test_framework::local_http::read_request_headers;
 use std::sync::Mutex;
 use test_r::{test, timeout};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -110,9 +111,11 @@ impl HandshakePeer {
         let task = tokio::spawn({
             let record = record.clone();
             async move {
+                // Dropping the peer aborts its handlers with it.
+                let mut handlers = JoinSet::new();
                 while let Ok((stream, _)) = listener.accept().await {
                     record.connections.fetch_add(1, Ordering::SeqCst);
-                    tokio::spawn(Self::serve(stream, answer, record.clone(), count.clone()));
+                    handlers.spawn(Self::serve(stream, answer, record.clone(), count.clone()));
                 }
             }
         });
@@ -287,6 +290,52 @@ impl EgressFixture {
                 data_value!(url, headers, reconnect),
             )
             .await
+    }
+
+    /// Invokes `connect_websocket` with `key` without waiting for its result.
+    async fn begin_connect(
+        &self,
+        key: &IdempotencyKey,
+        arguments: TypedSchemaValue,
+    ) -> anyhow::Result<()> {
+        self.executor
+            .invoke_agent_with_key(
+                &self.component,
+                &self.agent,
+                key,
+                "connect_websocket",
+                arguments,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Awaits the `connect_websocket` invocation that began with `key`, and checks that it left
+    /// one connect `Start` in a settled history.
+    async fn finish_connect(
+        &self,
+        key: &IdempotencyKey,
+        arguments: TypedSchemaValue,
+    ) -> anyhow::Result<Result<(), WebsocketFailure>> {
+        let result = within(
+            RECOVERY_TIMEOUT,
+            "the pending connect invocation",
+            self.executor.invoke_and_await_typed_with_key(
+                &self.component,
+                &self.agent,
+                key,
+                "connect_websocket",
+                arguments,
+            ),
+        )
+        .await??;
+        self.assert_settled_history().await?;
+        assert_eq!(
+            self.connect_starts().await?.len(),
+            1,
+            "the connect completes its original Start"
+        );
+        Ok(result)
     }
 
     async fn send_message(&self, message: &str) -> anyhow::Result<Result<(), WebsocketFailure>> {
@@ -906,7 +955,7 @@ async fn a_plain_reconnect_after_the_network_grant_is_revoked_is_denied(
     Ok(())
 }
 
-/// A connect whose peer withholds the answer, ready for a change and a restart.
+/// A connect that has not finished, ready for a change to the secret or the authority.
 struct PendingConnect {
     fixture: EgressFixture,
     peer: HandshakePeer,
@@ -917,91 +966,230 @@ struct PendingConnect {
 }
 
 impl PendingConnect {
-    /// Starts a connect and waits until the peer has its handshake and its `Start` is committed.
-    /// The network grant sits on its own card, so a test can revoke it alone.
-    async fn start(
+    /// Prepares a connect to a peer that answers with `answer`, on an executor whose pool has one
+    /// slot. The network grant sits on its own card, so a test can revoke it alone.
+    async fn prepare(
+        answer: Answer,
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
         wasm: &PrecompiledComponent,
     ) -> anyhow::Result<Self> {
-        let peer = HandshakePeer::start(Answer::WithholdFirst).await?;
+        let peer = HandshakePeer::start(answer).await?;
         let value = marked_value().value;
-        let fixture = EgressFixture::start(
+        let fixture = EgressFixture::start_configured(
             deps,
             last_unique_id,
             wasm,
             &value,
             vec![peer.destination()],
             Vec::new(),
+            |config| config.max_websocket_connections = 1,
         )
         .await?;
         let network_card = fixture.install_network_card(&peer.authority).await?;
         let stand_in = fixture.disguise(&fixture.agent).await?;
         let arguments = data_value!(peer.url("/"), authorization(&stand_in), true);
-        let key = IdempotencyKey::fresh();
-        fixture
-            .executor
-            .invoke_agent_with_key(
-                &fixture.component,
-                &fixture.agent,
-                &key,
-                "connect_websocket",
-                arguments.clone(),
-            )
-            .await?;
-        peer.wait_for_handshake().await?;
-        fixture
-            .executor
-            .wait_for_committed_oplog(
-                &fixture.worker,
-                CALL_TIMEOUT,
-                "the incomplete connect",
-                |oplog| oplog.starts_of(WEBSOCKET_CONNECT).len() == 1,
-            )
-            .await?;
         Ok(Self {
             fixture,
             peer,
             network_card,
-            key,
+            key: IdempotencyKey::fresh(),
             arguments,
             value,
         })
     }
 
-    /// Restarts the executor and awaits the interrupted connect.
-    async fn restart_and_await(self) -> anyhow::Result<RepairedConnect> {
-        let fixture = self.fixture.restart().await?;
-        let result = within(
-            RECOVERY_TIMEOUT,
-            "the interrupted connect invocation",
-            fixture.executor.invoke_and_await_typed_with_key(
-                &fixture.component,
-                &fixture.agent,
-                &self.key,
-                "connect_websocket",
-                self.arguments,
-            ),
-        )
-        .await??;
-        fixture.assert_settled_history().await?;
-        assert_eq!(
-            fixture.connect_starts().await?.len(),
-            1,
-            "the repair completes the original Start"
-        );
-        Ok(RepairedConnect {
+    /// Begins the connect and waits until its `Start` is committed.
+    async fn begin(&self) -> anyhow::Result<()> {
+        self.fixture
+            .begin_connect(&self.key, self.arguments.clone())
+            .await?;
+        self.fixture
+            .executor
+            .wait_for_committed_oplog(
+                &self.fixture.worker,
+                CALL_TIMEOUT,
+                "the incomplete connect",
+                |oplog| oplog.starts_of(WEBSOCKET_CONNECT).len() == 1,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Starts a connect whose peer has its handshake and withholds the answer.
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        wasm: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let pending = Self::prepare(Answer::WithholdFirst, deps, last_unique_id, wasm).await?;
+        pending.begin().await?;
+        pending.peer.wait_for_handshake().await?;
+        Ok(pending)
+    }
+
+    async fn finish(self) -> anyhow::Result<FinishedConnect> {
+        let result = self
+            .fixture
+            .finish_connect(&self.key, self.arguments)
+            .await?;
+        Ok(FinishedConnect {
             peer: self.peer,
             value: self.value,
             result,
         })
     }
+
+    /// Restarts the executor and awaits the interrupted connect.
+    async fn restart_and_finish(self) -> anyhow::Result<FinishedConnect> {
+        let fixture = self.fixture.restart().await?;
+        Self { fixture, ..self }.finish().await
+    }
 }
 
-struct RepairedConnect {
+struct FinishedConnect {
     peer: HandshakePeer,
     value: String,
     result: Result<(), WebsocketFailure>,
+}
+
+/// A new connect that was allowed when it started and waits for the only slot of the pool.
+struct QueuedConnect {
+    pending: PendingConnect,
+    slot: OwnedSemaphorePermit,
+}
+
+impl QueuedConnect {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        wasm: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let pending = PendingConnect::prepare(Answer::Accept, deps, last_unique_id, wasm).await?;
+        let slot = pending
+            .fixture
+            .executor
+            .websocket_connection_pool()
+            .expect("the executor has a WebSocket pool")
+            .acquire()
+            .await?;
+        pending.begin().await?;
+        let starts = pending.fixture.connect_starts().await?;
+        assert!(
+            starts[0].contains(&substitution_marker(AgentSecretRevision::INITIAL)),
+            "the connect was allowed when it started: {}",
+            starts[0]
+        );
+        Ok(Self { pending, slot })
+    }
+
+    /// Frees the slot and awaits the connect.
+    async fn admit(self) -> anyhow::Result<FinishedConnect> {
+        assert_eq!(self.pending.peer.connections(), 0);
+        drop(self.slot);
+        self.pending.finish().await
+    }
+}
+
+/// 5.3 Rule 24: a new connect that loses its network grant while it waits for the pool sends
+/// nothing.
+#[test]
+#[timeout("3m")]
+async fn a_queued_connect_after_the_network_grant_is_revoked_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let queued = QueuedConnect::start(deps, last_unique_id, wasm).await?;
+
+    let PendingConnect {
+        fixture,
+        network_card,
+        ..
+    } = &queued.pending;
+    fixture.authority.revoke_subtree(*network_card);
+    fixture
+        .executor
+        .queue_card_revocation(&fixture.worker.agent_id, *network_card)
+        .await?;
+    let finished = queued.admit().await?;
+
+    assert_eq!(finished.result, refused(EgressAuthKind::Network));
+    assert_eq!(finished.peer.connections(), 0);
+    Ok(())
+}
+
+/// A new connect whose secret rotates while it waits for the pool sends the revision that its
+/// `Start` recorded.
+#[test]
+#[timeout("3m")]
+async fn a_queued_connect_sends_the_recorded_value(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut queued = QueuedConnect::start(deps, last_unique_id, wasm).await?;
+
+    queued.pending.fixture.rotate(&marked_value().value)?;
+    let finished = queued.admit().await?;
+
+    assert_eq!(finished.result, Ok(()));
+    assert_eq!(finished.peer.credentials(), vec![finished.value]);
+    Ok(())
+}
+
+/// A refused connect that a crash leaves without an `End` keeps the refusal that its `Start`
+/// recorded, even when the secret allows the peer after the crash.
+#[test]
+#[timeout("4m")]
+async fn a_refused_connect_keeps_its_error_after_a_crash_before_its_end(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = HandshakePeer::start(Answer::Accept).await?;
+    let mut fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &marked_value().value,
+        vec!["ws://elsewhere.example.com".parse()?],
+        vec![network_grant(&peer.authority)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let arguments = data_value!(peer.url("/"), authorization(&stand_in), true);
+    let key = IdempotencyKey::fresh();
+    let mut gate = fixture
+        .executor
+        .gate_next_call_end(&fixture.worker.agent_id, false)
+        .await;
+    fixture.begin_connect(&key, arguments.clone()).await?;
+    within(
+        GATE_TIMEOUT,
+        "the End of the refused connect",
+        gate.entered(),
+    )
+    .await?;
+    assert_eq!(
+        fixture.connect_starts().await?.len(),
+        1,
+        "the gated End belongs to the connect"
+    );
+
+    fixture.set_destinations(vec![peer.destination()])?;
+    let fixture = EgressFixture {
+        executor: fixture.executor.crash_at_gate(gate).await?,
+        ..fixture
+    };
+    let connected = fixture.finish_connect(&key, arguments).await?;
+
+    assert_eq!(connected, refused(EgressAuthKind::Destination));
+    assert_eq!(peer.connections(), 0);
+    Ok(())
 }
 
 /// W7 (rotated): a repaired connect sends the revision that its `Start` recorded.
@@ -1016,7 +1204,7 @@ async fn a_repaired_connect_sends_the_recorded_value(
     let mut pending = PendingConnect::start(deps, last_unique_id, wasm).await?;
 
     pending.fixture.rotate(&marked_value().value)?;
-    let repaired = pending.restart_and_await().await?;
+    let repaired = pending.restart_and_finish().await?;
 
     assert_eq!(repaired.result, Ok(()));
     assert_eq!(
@@ -1042,7 +1230,7 @@ async fn a_repaired_connect_of_a_deleted_secret_is_refused(
         .fixture
         .environments
         .remove_agent_secret(secret.environment_id, &secret.path);
-    let repaired = pending.restart_and_await().await?;
+    let repaired = pending.restart_and_finish().await?;
 
     assert_eq!(repaired.result, refused(EgressAuthKind::DeletedRevision));
     assert_eq!(repaired.peer.connections(), 1);
@@ -1064,7 +1252,7 @@ async fn a_repaired_connect_after_the_network_grant_is_revoked_is_refused(
         .fixture
         .authority
         .revoke_subtree(pending.network_card);
-    let repaired = pending.restart_and_await().await?;
+    let repaired = pending.restart_and_finish().await?;
 
     assert_eq!(repaired.result, refused(EgressAuthKind::Network));
     assert_eq!(repaired.peer.connections(), 1);

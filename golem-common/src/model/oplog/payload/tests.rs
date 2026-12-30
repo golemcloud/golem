@@ -1088,6 +1088,7 @@ fn websocket_reconstruction_policy_and_session_loss_roundtrip() {
             )]),
             reconstruction_policy,
             substitutions: substitution_fixture(),
+            refused: Some(SerializableWebsocketError::Other("refused".to_string())),
         };
         assert_public_substitutions(request.clone().into());
         for result in [Ok(()), Err(SerializableWebsocketError::SessionLost)] {

@@ -32,6 +32,7 @@ use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy};
 use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::agent_deployments_service::environment_secret_argument;
 use std::sync::{Mutex, OnceLock};
 use test_r::{test, timeout};
@@ -441,6 +442,28 @@ impl EgressFixture {
         destinations: Vec<SecretDestination>,
         network: Vec<PolymorphicPermissionPattern>,
     ) -> anyhow::Result<Self> {
+        Self::start_configured(
+            deps,
+            last_unique_id,
+            wasm,
+            value,
+            destinations,
+            network,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Like [`Self::start`], with `configure` applied to the executor's configuration.
+    pub(super) async fn start_configured(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        wasm: &PrecompiledComponent,
+        value: &str,
+        destinations: Vec<SecretDestination>,
+        network: Vec<PolymorphicPermissionPattern>,
+        configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let authority = Arc::new(ScopeCardAuthority::default());
         let environments = Arc::new(TestEnvironmentStateService::default());
@@ -454,8 +477,9 @@ impl EgressFixture {
         // Recovery replays the oplog instead of loading a snapshot, so the replay of completed
         // sends runs.
         let overrides = TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
+            configure: Some(Arc::new(move |config| {
                 config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+                configure(config);
             })),
             ..scope_card_overrides(&authority)
         }

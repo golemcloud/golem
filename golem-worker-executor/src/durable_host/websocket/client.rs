@@ -21,8 +21,8 @@ use crate::durable_host::concurrent::{
     LeaveIncompleteOnDrop, NotCancellable, access_invocation_id,
 };
 use crate::durable_host::http::egress::{
-    ResolvedRequest, StandInOccurrence, SubstitutionValues, recheck_recorded_request,
-    resolve_new_request, scan_request_head,
+    ResolvedRequest, StandInOccurrence, recheck_recorded_request, resolve_new_request,
+    scan_request_head,
 };
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::websocket::client::{
@@ -204,6 +204,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                             headers: task_headers,
                             reconstruction_policy,
                             substitutions: Vec::new(),
+                            refused: None,
                         };
                         let handshake = Handshake::new(&request);
                         let mut initial_request = request.clone();
@@ -212,8 +213,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                             .as_ref()
                             .map(|handshake| handshake.stand_ins.clone())
                             .unwrap_or_default();
-                        let live_decision = Arc::new(std::sync::Mutex::new(None));
-                        let live_decision_for_start = Arc::clone(&live_decision);
+                        let live_request = Arc::new(std::sync::Mutex::new(None));
+                        let live_request_for_start = Arc::clone(&live_request);
                         let mut call = DurableCallSession::<
                             host_functions::WebsocketClientConnect,
                             NotCancellable,
@@ -228,30 +229,36 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                             move |start, mut access| {
                                 Box::pin(async move {
                                     if start.is_live {
-                                        let decision = decide_with_current_revision(
+                                        match decide_with_current_revision(
                                             &mut access,
                                             target,
                                             stand_ins,
                                         )
-                                        .await?;
-                                        let decision = decision.map(|resolved| {
-                                            initial_request.substitutions = resolved.substitutions;
-                                            resolved.values
-                                        });
-                                        *live_decision_for_start.lock().unwrap() = Some(decision);
+                                        .await?
+                                        {
+                                            Ok(resolved) => {
+                                                initial_request.substitutions =
+                                                    resolved.substitutions;
+                                            }
+                                            Err(refused) => {
+                                                initial_request.refused =
+                                                    Some(error_to_serializable(&refused));
+                                            }
+                                        }
+                                        *live_request_for_start.lock().unwrap() =
+                                            Some(initial_request.clone());
                                     }
                                     Ok(initial_request)
                                 })
                             },
                         )
                         .await?;
-                        let secrets = if call.is_live() {
-                            live_decision
+                        let recorded = if call.is_live() {
+                            live_request
                                 .lock()
                                 .unwrap()
                                 .take()
                                 .expect("a live connect is decided in its initiation")
-                                .map(HandshakeSecrets::Resolved)
                         } else {
                             match call
                                 .replay_access_deferred(accessor, accessor.getter())
@@ -271,19 +278,16 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 }
                                 DeferredCallReplayOutcome::Incomplete(live) => {
                                     call = live;
-                                    let recorded = call
-                                        .recorded_request_access(accessor, accessor.getter())
+                                    call.recorded_request_access(accessor, accessor.getter())
                                         .await
-                                        .map_err(|error| call.trap(error))?;
-                                    Ok(HandshakeSecrets::Recorded(recorded.substitutions))
+                                        .map_err(|error| call.trap(error))?
                                 }
                             }
                         };
                         let result = 'connect: {
-                            let secrets = match secrets {
-                                Ok(secrets) => secrets,
-                                Err(refused) => break 'connect Err(refused),
-                            };
+                            if let Some(refused) = recorded.refused {
+                                break 'connect Err(serializable_error_to_error(refused));
+                            }
                             let handshake = match handshake {
                                 Ok(handshake) => handshake,
                                 Err(error) => break 'connect Err(Error::ConnectionFailure(error)),
@@ -292,7 +296,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 access.get().create_interrupt_signal()
                             });
                             match wait_or_interrupt(
-                                open_connection(accessor, &request.url, handshake, secrets),
+                                open_connection(
+                                    accessor,
+                                    &request.url,
+                                    handshake,
+                                    HandshakeSecrets::Recorded(recorded.substitutions),
+                                ),
                                 interrupt,
                             )
                             .await
@@ -1156,9 +1165,8 @@ impl Handshake {
 
 /// Where the secret values of a handshake come from.
 enum HandshakeSecrets {
-    /// The connect was decided when its `Start` was recorded.
-    Resolved(SubstitutionValues),
-    /// A repaired connect is decided again with the revisions that its `Start` recorded.
+    /// A connect, live or repaired, is decided again with the revisions that its `Start`
+    /// recorded.
     Recorded(Vec<SecretSubstitution>),
     /// A reconnect is decided again with the current revisions.
     Current,
@@ -1221,8 +1229,9 @@ fn egress_error(error: SerializableHttpErrorCode) -> Error {
 }
 
 /// Opens the physical connection of a connect or reconnect: takes a pool permit, decides the
-/// handshake unless its `Start` already did, substitutes the stand-ins and performs the
-/// handshake once. Dropping the future at any point leaves no connection behind.
+/// handshake, substitutes the stand-ins and performs the handshake once. The decision follows
+/// the permit, because the authority can end while the handshake waits for it. Dropping the
+/// future at any point leaves no connection behind.
 async fn open_connection<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     url: &str,
@@ -1243,7 +1252,6 @@ async fn open_connection<U: Send + 'static, Ctx: WorkerCtx>(
     let mut context = AccessorContext::new(accessor, accessor.getter());
     let mut access = InlineInitiationAccess::new(&mut context);
     let decision = match secrets {
-        HandshakeSecrets::Resolved(values) => Ok(values),
         HandshakeSecrets::Current => decide_with_current_revision(&mut access, target, stand_ins)
             .await?
             .map(|resolved| resolved.values),
@@ -1459,6 +1467,7 @@ mod tests {
                 reconstruction_policy:
                     SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
                 substitutions: Vec::new(),
+                refused: None,
             })
             .unwrap()
             .request;

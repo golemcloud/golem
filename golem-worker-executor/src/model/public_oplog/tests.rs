@@ -2740,6 +2740,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                 reconstruction_policy:
                     SerializableWebsocketReconstructionPolicy::ReconnectAutomatically,
                 substitutions: substitutions.clone(),
+                refused: None,
             }
             .into(),
             HostResponseWebsocketConnectResponse {
