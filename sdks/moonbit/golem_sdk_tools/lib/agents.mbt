@@ -161,6 +161,7 @@ pub(all) struct AgentInfo {
   name : String
   description : String
   mode : AgentMode
+  serial : Bool
   snapshotting : AgentSnapshotting
   /// The idle admission pause of an automatic snapshot, in seconds.
   idle_admission_pause : UInt64?
@@ -314,24 +315,43 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
 }
 
 ///|
+/// Extracts the serial admission flag from `#derive.agent` attributes.
+fn extract_agent_serial(
+  attrs : @list.List[@attribute.Attribute],
+) -> Bool raise AgentParseError {
+  let mut serial = false
+  for attr in attrs {
+    if attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) {
+      for prop in props {
+        match prop {
+          Expr(Ident({ name: "serial", qual: None, })) => serial = true
+          Labeled("serial", Bool(value)) => serial = value
+          Labeled("serial", _) =>
+            raise AgentParseError("The serial option must be a Bool")
+          _ => ()
+        }
+      }
+    }
+  }
+  serial
+}
+
+///|
 /// Extracts the snapshotting configuration from `#derive.agent` attributes.
 /// Recognized labeled prop: `snapshotting="disabled"`, `snapshotting="default"`,
 /// `snapshotting="periodic(N)"`, `snapshotting="every_n(N)"`.
 fn extract_agent_snapshotting(
   attrs : @list.List[@attribute.Attribute],
-) -> AgentSnapshotting {
+) -> AgentSnapshotting raise AgentParseError {
   let mut result = Disabled
   attrs.each(fn(attr) {
     match attr.parsed {
       Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
-            Labeled("snapshotting", String(s)) => {
-              let parsed = parse_snapshotting_value(s) catch {
-                e => abort(@debug.to_string(e))
-              }
-              result = parsed
-            }
+            Labeled("snapshotting", String(s)) =>
+              result = parse_snapshotting_value(s)
             _ => ()
           }
         })
@@ -391,6 +411,11 @@ fn parse_snapshotting_value(
     )
     let seconds = parse_duration_seconds(inner) catch {
       e => raise AgentParseError(@debug.to_string(e))
+    }
+    if seconds > max_uint64 / 1_000_000_000 {
+      raise AgentParseError(
+        "Invalid periodic snapshot interval '\{inner}': too long in nanoseconds",
+      )
     }
     Periodic(seconds)
   } else if s.has_prefix("every_n(") && s.has_suffix(")") {
@@ -1541,6 +1566,7 @@ pub fn parse_agents(
 ) -> Array[AgentInfo] raise AgentParseError {
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
+  let agent_serial : Map[String, Bool] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
   let agent_idle_admission_pause : Map[String, UInt64?] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
@@ -1603,6 +1629,7 @@ pub fn parse_agents(
           let snapshotting = extract_agent_snapshotting(type_decl.attrs)
           agent_names[name] = desc
           agent_modes[name] = mode
+          agent_serial[name] = extract_agent_serial(type_decl.attrs)
           agent_snapshotting[name] = snapshotting
           agent_idle_admission_pause[name] = extract_idle_admission_pause(
             type_decl.attrs,
@@ -1960,6 +1987,7 @@ pub fn parse_agents(
           name,
           description,
           mode: agent_modes.get(name).unwrap_or(Durable),
+          serial: agent_serial.get(name).unwrap_or(false),
           snapshotting,
           idle_admission_pause,
           constructor_params: params,

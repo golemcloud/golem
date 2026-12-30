@@ -33,7 +33,7 @@ use crate::preview2::golem_api_1_x;
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
-use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
+use crate::workerctx::{GuestCallEnd, PublicWorkerIo, ResultRecordedAt, WorkerCtx};
 use futures::FutureExt;
 use futures::future::Either;
 use golem_common::model::AgentId;
@@ -258,19 +258,17 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                             request.registrations,
                             topologies,
                             started,
+                            // The acceptance of this invocation is already stored.
+                            |_| Ok(()),
                             request.acceptance_committed,
-                            move |bindings| StreamSessionPreparedRecord {
+                            StreamSessionPreparedRecord {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 session_key: idempotency_key,
                                 public_session_id: request.public_session_id,
                                 route_scope,
                                 expiry_policy: request.expiry_policy,
                                 expiry_deadline_millis: request.expiry_deadline_millis,
-                                stream_mappings: if foreign.is_empty() {
-                                    bindings
-                                } else {
-                                    foreign
-                                },
+                                stream_mappings: foreign,
                                 attempt,
                             },
                         )
@@ -627,7 +625,10 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         .exclusive()?
         .durable_ctx_mut()
         .set_invocation_id(false)?;
-    runtime.exclusive()?.on_agent_invocation_finished().await;
+    runtime
+        .exclusive()?
+        .on_agent_invocation_finished(guest_call_end(&result))
+        .await;
     record_invocation_outcome(was_live, &result);
     result
 }
@@ -742,11 +743,13 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
             Ok(Some(lowered))
         }
         Ok(false) => {
-            ctx.on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished(GuestCallEnd::Undecided)
+                .await;
             Ok(None)
         }
         Err(error) => {
-            ctx.on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished(GuestCallEnd::Undecided)
+                .await;
             record_invocation(was_live_before, "failed");
             Err(error)
         }
@@ -781,6 +784,21 @@ pub async fn invoke_observed_and_traced<Ctx: WorkerCtx>(
     let result = invoke_observed(lowered, &mut store, instance, stream_session, recorder).await;
     record_invocation_outcome(was_live_before, &result);
     result
+}
+
+/// Whether `result`, with which the guest call of an invocation ended, is the final outcome of the
+/// invocation. A trap is not: the failure decision ends the invocation or retries it.
+fn guest_call_end(result: &Result<InvokeResult, WorkerExecutorError>) -> GuestCallEnd {
+    match result {
+        Ok(
+            InvokeResult::Succeeded { .. }
+            | InvokeResult::MethodFailed { .. }
+            | InvokeResult::Exited { .. },
+        ) => GuestCallEnd::FinalOutcome,
+        Ok(InvokeResult::Failed { .. } | InvokeResult::Interrupted { .. }) | Err(_) => {
+            GuestCallEnd::Undecided
+        }
+    }
 }
 
 /// Counts the invocation that ended with `result` in the invocation metrics.
@@ -904,7 +922,10 @@ impl InvocationCall {
         let call = match materialize_call(store, call) {
             Ok(call) => call,
             Err(error) => {
-                store.data_mut().on_agent_invocation_finished().await;
+                store
+                    .data_mut()
+                    .on_agent_invocation_finished(GuestCallEnd::Undecided)
+                    .await;
                 return Err(error);
             }
         };
@@ -921,7 +942,10 @@ impl InvocationCall {
         {
             Ok(primary_body) => primary_body,
             Err(error) => {
-                store.data_mut().on_agent_invocation_finished().await;
+                store
+                    .data_mut()
+                    .on_agent_invocation_finished(GuestCallEnd::Undecided)
+                    .await;
                 return Err(error);
             }
         };
@@ -1187,7 +1211,10 @@ impl InvocationCall {
             .durable_ctx_mut()
             .focus_invocation(self.key)
         {
-            store.data_mut().on_agent_invocation_finished().await;
+            store
+                .data_mut()
+                .on_agent_invocation_finished(guest_call_end(&call_result))
+                .await;
         }
 
         apply_invocation_deadline(store, self.deadline, call_result).await
@@ -1325,7 +1352,7 @@ pub enum Waited {
     /// Its export returned.
     Returned(ReturnedExport),
     /// Its recorded terminal was read: `None` at the replay tail.
-    TerminalRead(Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>),
+    TerminalRead(Box<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>),
     /// Its own work ended, or the agent is idle.
     Drained,
     /// Its recorded result can settle without driving the stopped Store.
@@ -1474,7 +1501,7 @@ impl InFlightInvocation {
                     false,
                 )
                 .await
-                .map(Waited::TerminalRead)
+                .map(|read| Waited::TerminalRead(Box::new(read)))
             }
             InFlightPhase::Draining { .. } => {
                 run_until_settled(store).await.map(|()| Waited::Drained)
@@ -1607,7 +1634,7 @@ impl InFlightInvocation {
                 InFlightPhase::ReadingTerminal { mut result, .. } => {
                     match waited {
                         Ok(Waited::TerminalRead(read)) => {
-                            if let Some(terminal) = read.transpose() {
+                            if let Some(terminal) = (*read).transpose() {
                                 store
                                     .data_mut()
                                     .durable_ctx_mut()
@@ -2459,7 +2486,7 @@ async fn stop_at_idle(
         match reading.take() {
             Some((index, replay_state)) => match replay_state.unconsumed_head().await {
                 Ok(Some(divergence)) | Err(divergence) => {
-                    return (index, Waited::TerminalRead(Err(divergence)));
+                    return (index, Waited::TerminalRead(Box::new(Err(divergence))));
                 }
                 // Replay itself consumes the head.
                 Ok(None) => {}
@@ -2513,7 +2540,10 @@ impl Wait<'_> {
             Self::Return(returned) => Pin::new(&mut **returned)
                 .poll(cx)
                 .map(|received| Waited::Returned(ReturnedExport::received(received))),
-            Self::Terminal(read) => read.as_mut().poll(cx).map(Waited::TerminalRead),
+            Self::Terminal(read) => read
+                .as_mut()
+                .poll(cx)
+                .map(|read| Waited::TerminalRead(Box::new(read))),
             Self::Walk(walk) => walk.as_mut().poll(cx).map(Waited::Walked),
             Self::Materialize(materialized) => Pin::new(&mut **materialized)
                 .poll(cx)

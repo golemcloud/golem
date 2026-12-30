@@ -2415,8 +2415,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .span_started
                         .map(public_span_started_to_raw)
                         .map(Box::new),
-                    denial: start.denial,
-                })
+                    denial: start.denial, creation_record: None, })
             }
             PublicOplogEntry::End(end) => {
                 // The public type carries the response as a `ValueAndType`, but we cannot map it

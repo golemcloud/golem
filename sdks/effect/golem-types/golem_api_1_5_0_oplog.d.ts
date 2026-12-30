@@ -1262,6 +1262,8 @@ declare module 'golem:api/oplog@1.5.0' {
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;
     denial?: string;
+    /** The creation record of a tool invocation, in the encoding of the host. */
+    creationRecord?: Uint8Array;
   };
   export type RawEndParameters = {
     timestamp: Datetime;
@@ -1547,6 +1549,8 @@ declare module 'golem:api/oplog@1.5.0' {
     ancestors: AgentAncestors[];
     /** Whether the caller waits for the result. A trigger does not. */
     callerWaits: boolean;
+    /** The creation record of the invocation, in the encoding of the host. */
+    creationRecord?: Uint8Array;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;

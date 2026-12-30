@@ -1972,6 +1972,7 @@ fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStat
             index: OplogIndex::INITIAL,
             accepted_at: Timestamp::from(0),
             operation: None,
+            creation_record: None,
         },
         Timestamp::from(0),
     );
@@ -2142,6 +2143,7 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
+            creation_record: None,
         }],
         ..AgentStatusRecord::default()
     };
@@ -2170,6 +2172,7 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
+            creation_record: None,
         }],
         ..status_with_current_key(AgentStatus::Running, &current)
     };
@@ -2732,6 +2735,7 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     }
 }
 

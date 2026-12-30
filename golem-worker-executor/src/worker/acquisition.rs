@@ -1359,7 +1359,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         input: agent_id.parameters.value().clone(),
                         ancestors: create_request.ancestors.clone(),
                         invocation_context,
-                        caller,
+                        caller: caller.clone(),
                     },
                     None,
                     true,
@@ -1373,6 +1373,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .state_actor
                 .append_invocation_if_version(
                     entry,
+                    Some(caller),
                     None,
                     None,
                     idempotency_key,

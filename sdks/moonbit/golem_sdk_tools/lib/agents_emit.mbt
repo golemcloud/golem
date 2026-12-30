@@ -62,14 +62,21 @@ fn mode_str(mode : AgentMode) -> String {
 
 ///|
 /// Renders the `@common.Snapshotting` value for an agent.
-fn snapshotting_str(agent : AgentInfo) -> String {
+fn snapshotting_str(agent : AgentInfo) -> String raise AgentParseError {
+  // The WIT `duration` is in nanoseconds.
   let trigger = match agent.snapshotting {
     Disabled => return "@common.Snapshotting::Disabled"
     Default => "Default"
-    Periodic(n) => "Periodic(\{n}UL)"
+    Periodic(n) => {
+      if n > max_uint64 / 1_000_000_000 {
+        raise AgentParseError(
+          "Periodic snapshot interval is too long in nanoseconds",
+        )
+      }
+      "Periodic(\{n * 1000000000UL}UL)"
+    }
     EveryNInvocation(n) => "EveryNInvocation(\{n}U)"
   }
-  // The WIT `duration` is in nanoseconds.
   let pause = match agent.idle_admission_pause {
     Some(seconds) => "Some(\{seconds * 1000000000UL}UL)"
     None => "None"
@@ -150,7 +157,7 @@ fn emit_agent_type_def(
   buf : StringBuilder,
   agent : AgentInfo,
   var_name : String,
-) -> Unit {
+) -> Unit raise AgentParseError {
   buf.write_string("    let schema_encoder = @schema.WireTypeEncoder::new()\n")
   buf.write_string(
     "    let schema_root = schema_encoder.push(@types.RecordType([]))\n",
@@ -202,7 +209,7 @@ fn emit_agent_type_def(
   buf.write_string("      ],\n")
   buf.write_string("      dependencies: [],\n")
   buf.write_string("      mode: \{mode_str(agent.mode)},\n")
-  buf.write_string("      serial: true,\n")
+  buf.write_string("      serial: \{agent.serial},\n")
   buf.write_string("      http_mount: \{http_mount_str(agent.http_mount)},\n")
   buf.write_string("      snapshotting: \{snapshotting_str(agent)},\n")
   buf.write_string("      config: \{config_entries_str(agent)},\n")
@@ -357,7 +364,10 @@ fn emit_load_snapshot(buf : StringBuilder, agent : AgentInfo) -> Unit {
 ///|
 /// Emits a single agent's wire descriptor and
 /// `@agents.register_agent({...})` block.
-fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
+fn emit_register(
+  buf : StringBuilder,
+  agent : AgentInfo,
+) -> Unit raise AgentParseError {
   let var_name = lower_first(agent.name) + "_type_def"
   if agent.config_type is Some(_) {
     buf.write_string("  try {\n")
@@ -378,7 +388,10 @@ fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
 
 ///|
 /// Emits the `init` block that registers every agent.
-fn emit_init(buf : StringBuilder, agents : Array[AgentInfo]) -> Unit {
+fn emit_init(
+  buf : StringBuilder,
+  agents : Array[AgentInfo],
+) -> Unit raise AgentParseError {
   buf.write_string("///|\n")
   buf.write_string("fn init {\n")
   for a in agents {
@@ -491,7 +504,7 @@ fn emit_snapshottable(buf : StringBuilder, agent : AgentInfo) -> Unit {
 #alias(generate_actor_registration)
 pub fn generate_agent_registration(
   agents : Array[AgentInfo],
-) -> @list.List[@syntax.Impl] {
+) -> @list.List[@syntax.Impl] raise AgentParseError {
   let buf = StringBuilder()
   emit_init(buf, agents)
   for a in agents {

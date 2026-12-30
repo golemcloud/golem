@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk_tools/lib"
 
 import {
@@ -35,7 +35,7 @@ pub fn find_config_param(Array[(String, ParamType)]) -> (String, String, Int32)?
 pub fn find_invocation_context_index(Array[(String, ParamType)]) -> Int32?
 
 #alias(generate_actor_registration)
-pub fn generate_agent_registration(Array[AgentInfo]) -> @list.List[@syntax.Impl]
+pub fn generate_agent_registration(Array[AgentInfo]) -> @list.List[@syntax.Impl] raise AgentParseError
 
 pub fn generate_client_code(Array[AgentInfo], value_types? : Array[ValueTypeInfo], config_types? : Array[ConfigTypeInfo], agent_package? : String) -> @list.List[@syntax.Impl] raise AgentParseError
 
@@ -207,6 +207,7 @@ pub(all) struct AgentInfo {
   name : String
   description : String
   mode : AgentMode
+  serial : Bool
   snapshotting : AgentSnapshotting
   idle_admission_pause : UInt64?
   constructor_params : Array[(String, ParamType)]

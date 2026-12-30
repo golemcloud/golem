@@ -337,6 +337,7 @@ fn start_now() -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -379,6 +380,7 @@ fn rejected_tool_reconstruction_start(parent_start_index: OplogIndex) -> OplogEn
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -535,6 +537,7 @@ fn custom_start_with_request(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -1233,6 +1236,7 @@ fn fork_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -3927,6 +3931,7 @@ async fn dropped_scan_ahead_claim_leaves_no_residue_once_cursor_passes() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 
@@ -4133,6 +4138,7 @@ fn start_with_parent(parent_start_index: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -5165,6 +5171,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::Start {
             timestamp: Timestamp::now_utc(),
@@ -5178,6 +5185,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::End {
             timestamp: Timestamp::now_utc(),
@@ -11702,6 +11710,7 @@ fn transaction_scope_start(parent: Option<u64>) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -11898,6 +11907,7 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
             durable_function_type: function_type.clone(),
             span_started: None,
             denial: None,
+            creation_record: None,
         },
     ])
     .await;
@@ -12801,6 +12811,7 @@ fn batched_scope_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -12849,6 +12860,7 @@ fn batched_child_start(parent: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -13690,6 +13702,7 @@ async fn custom_claim_rejects_invocation_id_collision() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         remove_retry_policy(),
@@ -13740,6 +13753,7 @@ async fn entity_owned_scope_claim_requires_the_recorded_parent() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -13793,6 +13807,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
 
     assert!(
@@ -13818,6 +13833,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     assert!(
         StartClaim::unowned(
@@ -15714,6 +15730,7 @@ fn wait_for_start(duration_in_nanos: u64, invocation_id: Option<u64>) -> OplogEn
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -16114,6 +16131,7 @@ fn scope_claim_requires_the_recorded_invocation_id() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let claim = |invocation_id: Option<u64>| {
         StartClaim::scope(&scope_name, &DurableFunctionType::WriteRemote, None)
@@ -20760,6 +20778,7 @@ fn transaction_scope_start_inside_custom_invocation(observer: Option<u64>) -> Op
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -21128,6 +21147,7 @@ async fn quota_credit_follows_retained_end_order_before_and_after_materializatio
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let end = |start_index, credit_after, seconds| OplogEntry::End {
             timestamp: Timestamp::now_utc(),
