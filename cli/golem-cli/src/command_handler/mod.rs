@@ -55,7 +55,7 @@ use crate::command_handler::ssh::NOT_RUN_EXIT;
 use crate::context::{Context, application_source_from_global_flags};
 use crate::error::{ContextInitHintError, HintError, NonSuccessfulExit, PipedExitCode};
 use crate::log::{
-    Output, RawOutputDiagnostics, RawOutputReservation, TracingSuppression, end_on_closed_pipe,
+    Output, RawOutputDiagnostics, RawOutputReservation, end_on_closed_pipe,
     keep_running_on_closed_output, log_anyhow_error, logln, print_bytes, print_line,
     set_log_output, watch_for_closed_stdout,
 };
@@ -209,9 +209,6 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let mut raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
                     RawOutputReservation::new(raw_stdout, raw_stderr)
                 });
-                let _tracing_suppression = raw_outputs
-                    .is_some_and(|(_, raw_stderr)| raw_stderr)
-                    .then(TracingSuppression::new);
                 #[cfg(feature = "server-commands")]
                 let verbosity = if matches!(command.subcommand, GolemCliSubcommand::Server { .. }) {
                     Hooks::override_verbosity(command.global_flags.verbosity())

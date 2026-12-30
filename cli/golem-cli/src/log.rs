@@ -205,6 +205,7 @@ impl Drop for LogOutput {
 pub struct RawOutputReservation {
     stdout: bool,
     stderr: bool,
+    tracing_suppression: Option<TracingSuppression>,
 }
 
 impl RawOutputReservation {
@@ -215,7 +216,11 @@ impl RawOutputReservation {
         if stderr {
             STDERR_RESERVATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        Self { stdout, stderr }
+        Self {
+            stdout,
+            stderr,
+            tracing_suppression: stderr.then(TracingSuppression::new),
+        }
     }
 
     pub(crate) fn narrow_to(&mut self, stdout: bool, stderr: bool) {
@@ -226,6 +231,7 @@ impl RawOutputReservation {
         if self.stderr && !stderr {
             STDERR_RESERVATIONS.fetch_sub(1, Ordering::Relaxed);
             self.stderr = false;
+            self.tracing_suppression.take();
         }
     }
 }

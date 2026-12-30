@@ -1345,9 +1345,15 @@ mod tests {
     #[test]
     fn raw_process_stderr_suppresses_tracing() {
         assert!(matches!(tracing_writer(), TracingWriter::Stderr(_)));
-        {
-            let _suppression = TracingSuppression::new();
+        for (stdout, stderr) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut reservation = RawOutputReservation::new(true, true);
             assert!(matches!(tracing_writer(), TracingWriter::Sink(_)));
+            {
+                let _other_suppression = TracingSuppression::new();
+                reservation.narrow_to(stdout, stderr);
+                assert!(matches!(tracing_writer(), TracingWriter::Sink(_)));
+            }
+            assert_eq!(matches!(tracing_writer(), TracingWriter::Sink(_)), stderr);
         }
         assert!(matches!(tracing_writer(), TracingWriter::Stderr(_)));
     }
