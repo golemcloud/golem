@@ -847,7 +847,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `'disabled'` | Disables automatic snapshot creation. Omitting `snapshotting` also disables it. |
         | `'default'` | Uses the server's default schedule, which may be disabled. |
         | `{ everyNInvocations: 10 }` | Takes a snapshot every 10 successful invocations. |
-        | `{ periodicSeconds: 5 }` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. |
+        | `{ periodicSeconds: 5 }` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. |
 
         For custom byte snapshots, pass the policy directly as `snapshotting` instead of wrapping it in `{ state, policy }`.
     </Tabs.Tab>
@@ -868,7 +868,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | Omit `snapshotting` | Disables automatic snapshot creation. There is no `Snapshot.policy.disabled`. |
         | `Snapshot.policy.default` | Uses the server's default schedule, which may be disabled. |
         | `Snapshot.policy.everyN(10)` | Takes a snapshot every 10 successful invocations. |
-        | `Snapshot.policy.periodic("5 seconds")` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. |
+        | `Snapshot.policy.periodic("5 seconds")` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `#[agent_definition]`:
@@ -882,7 +882,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the attribute argument is omitted. |
         | `"enabled"` | Uses the server's default schedule, which may be disabled. |
         | `"every(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5s)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Durations also accept units such as `1m`. |
+        | `"periodic(5s)"` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. Durations also accept units such as `1m`. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `@agentDefinition`:
@@ -896,7 +896,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the annotation argument is omitted. |
         | `"enabled"` | Uses the server's default schedule, which may be disabled. |
         | `"every(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5 seconds)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Use a finite Scala duration, such as `500 millis` or `1 minute`. |
+        | `"periodic(5 seconds)"` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. Use a finite Scala duration, such as `500 millis` or `1 minute`. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `#derive.agent`:
@@ -910,7 +910,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the attribute argument is omitted. |
         | `"default"` | Uses the server's default schedule, which may be disabled. |
         | `"every_n(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5 seconds)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. A bare number, such as `periodic(5)`, is also measured in seconds. |
+        | `"periodic(5 seconds)"` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. A bare number, such as `periodic(5)`, is also measured in seconds. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `Snapshot` on the actor's `Spec` to one of `golem.SnapshotDisabled`, `golem.SnapshotDefault`, `golem.SnapshotEveryN(n)` or `golem.SnapshotPeriodic(d)`:
@@ -927,11 +927,11 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `golem.SnapshotDisabled` | Disables automatic snapshot creation. This is also the zero value when `Spec.Snapshot` is omitted. |
         | `golem.SnapshotDefault` | Uses the server's default schedule, which may be disabled. |
         | `golem.SnapshotEveryN(10)` | Takes a snapshot every 10 successful invocations. |
-        | `golem.SnapshotPeriodic(5 * time.Second)` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. The argument is a positive `time.Duration`. |
+        | `golem.SnapshotPeriodic(5 * time.Second)` | Takes a snapshot at the next safe point once 5 seconds have passed since the last one, if the state can have changed since then. The argument is a positive `time.Duration`. |
     </Tabs.Tab>
 </Tabs>
 
-A periodic policy takes a snapshot only when the state of the actor can have changed since the last snapshot, that is, when at least one invocation that is not a read-only method completed after it. Once the period has passed since the last snapshot, Golem takes the snapshot at the next safe invocation boundary, also when the actor is idle. An actor that stays idle, or that serves only read-only invocations, takes no more periodic snapshots. A snapshot that a restart cannot use does not count: when the upload of its filesystem snapshot fails, or when a start cannot load it, Golem takes the snapshot again after the next period. The entries of read-only invocations stay in the replay tail until the next state-changing invocation and its snapshot. When the actor starts again after a restart, the state-changing invocations that it replays after its last snapshot count as changes, so the snapshot that was pending before the restart is still taken.
+A periodic policy takes a snapshot only when the state of the actor can have changed since the last snapshot. For an application snapshot, and for a runtime image of an idle actor, this means that at least one invocation that is not a read-only method completed after it. An actor that stays idle, or that completed only read-only invocations, takes no more of these snapshots. For a runtime image during an invocation, the progress of the running invocations counts, also of a read-only method: see [Runtime images during an invocation](#runtime-images-during-an-invocation). Once the period has passed since the last snapshot, Golem takes the snapshot at the next safe point, also when the actor is idle. A snapshot that a restart cannot use does not count: when the upload of its filesystem snapshot fails, or when a start cannot load it, Golem takes the snapshot again after the next period. The entries of read-only invocations stay in the replay tail until a later snapshot covers them. When the actor starts again after a restart, the state-changing invocations that it replays after its last snapshot count as changes, so the snapshot that was pending before the restart is still taken.
 
 ### Choosing what a periodic snapshot holds
 
@@ -949,7 +949,7 @@ Next to its trigger, an agent type can declare the **snapshot kind** of its auto
 
 The exact rule for each SDK is in the tabs below. A declared kind always wins. The executor setting `default_snapshot_kind` (`RuntimeImage` by default) applies only to actor types whose metadata has no kind, such as types built without a current SDK.
 
-With `runtime-image`, Golem takes the image at the same safe invocation boundaries as an application snapshot and does not call the agent's save hook. **The agent therefore needs no save and load hooks for its automatic snapshots.** The SDKs accept a `runtime-image` agent type without hooks or JSON-serializable state.
+With `runtime-image`, Golem does not call the agent's save hook. **The agent therefore needs no save and load hooks for its automatic snapshots.** The SDKs accept a `runtime-image` agent type without hooks or JSON-serializable state. Golem takes the image at the same safe invocation boundaries as an application snapshot, and also [while invocations run](#runtime-images-during-an-invocation).
 
 **The kind chooses only what periodic snapshots hold.** A manual snapshot-based update always uses the save and load that the actor has, generated or custom, whatever its kind, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` actor with snapshot hooks or a derived snapshot therefore takes manual snapshot-based updates in the same way as an `application` actor. Only an actor with neither, such as a Rust struct that does not implement serde, has nothing to save: the save returns an error that says the actor type has no snapshot hooks, and a manual snapshot-based update fails. Because an image cannot restore into another revision, **a snapshot-assisted automatic update needs application snapshots**: it cannot use an image, so an actor with runtime images replays its full oplog into the new revision instead. Declare `application` for an actor with a derived snapshot when its automatic updates must start from a snapshot.
 
@@ -1021,6 +1021,28 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotKindFromState`, chooses from the state type: a state that implements `golem.Snapshotter` or `golem.MultipartSnapshotter` takes `application`, and any other state, also one saved as the JSON of its exported fields, takes `runtime-image`. A kind on `golem.SnapshotDisabled` is a definition error. The kind does not change how a save encodes the state: also for `runtime-image`, a save uses `golem.Snapshotter`, `golem.MultipartSnapshotter` or the JSON of the exported fields.
     </Tabs.Tab>
 </Tabs>
+
+### Runtime images during an invocation
+
+An application snapshot always waits until the actor is idle. **A runtime image does not:** when a snapshot is due and every running invocation waits for something, Golem tries to take an image, and the invocations go on. After a restart, they continue from the image, so a long invocation does not replay its whole history. Golem also tries to take an image before it suspends a waiting actor.
+
+An image during an invocation is possible while the invocations wait for:
+
+- a timer, a promise, or the result of another actor
+- an HTTP request that has no response yet, or the body of a response
+- the next item of a durable stream, or a reader of a stream that the invocation returned
+- a WebSocket message, or data of a TCP connection
+- the result of a database statement outside a transaction
+
+Any other wait postpones the image until it ends. The most common ones are a running tool, an open database transaction and an open [custom durable operation](/next/develop/durability). While an invocation computes without a wait, Golem takes no image.
+
+An image can also be skipped, for example when the executor has no memory for it. The actor does not need the image to go on or to suspend. Without it, a restart uses an earlier snapshot, or none, and replays more of the history.
+
+With a periodic policy, an image is due after each period in which an invocation made progress, also before it completes. With a policy that counts invocations, the invocations that complete beside a running one count.
+
+Your code needs no change for this. An operation that was in progress at a crash behaves as it does without snapshots. For example, Golem can send an HTTP request again that got no response, when it has the whole body of the request.
+
+To take runtime images only of idle actors, set `runtime_images_in_flight = false` in the `[advanced.worker_executor.oplog]` section of the worker executor configuration. Golem can still start from images that it took during an invocation before that change.
 
 ### Runtime images with snapshot hooks for updates
 
@@ -1128,7 +1150,7 @@ Without filesystem snapshots, automatic snapshots work only while the files are 
 
 ## Observability
 
-When an actor with `application` snapshots uses the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes. A runtime image entry shows its kind, the component revision it belongs to, its base, its size, and the earlier entries that were still open when it was taken: the start of each running invocation and the entries of calls in flight. Images are taken of idle actors, so both lists are empty. The entry does not show the image bytes.
+When an actor with `application` snapshots uses the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes. A runtime image entry shows its kind, the component revision it belongs to, its base, its size, and the earlier entries that were still open when it was taken: the start of each running invocation, with its result if it returned and still works in the background, and the entries of calls in flight. Both lists are empty for an image of an idle actor. The entry does not show the image bytes.
 
 <Callout type="info">
     Snapshotting is also used when [updating actors](/next/develop/updating) across incompatible versions, allowing Golem to capture the actor's state before applying the update.

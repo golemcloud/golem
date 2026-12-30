@@ -4011,7 +4011,7 @@ keeps a link without its base is valid, and the image then counts as a miss.
 
 #### Images of invocations in flight
 
-With `oplog.runtime_images_in_flight` (off by default), the loop also takes images while
+With `oplog.runtime_images_in_flight` (on by default), the loop also takes images while
 invocations run (`invocation_loop/busy_period.rs`, `runtime_image/suspended.rs`). An image is due
 when the snapshot policy says so, and when the agent is ready to suspend: the suspension policy
 asks `RuntimeStore::before_suspension`'s hold for each suspension, and the hold gives true while the

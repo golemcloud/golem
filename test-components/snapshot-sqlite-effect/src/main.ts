@@ -3,6 +3,7 @@ import { SqliteClient } from "@golemcloud/effect-golem/sqlite";
 import { Effect, Schema } from "effect";
 import { DatabaseSync } from "node:sqlite";
 import "./image-probe.js";
+import "./in-flight-walker.js";
 
 const schema = Schema.Struct({ count: Schema.Number });
 const databases = ["memory", "temp", "file", "wrappedFile"] as const;
