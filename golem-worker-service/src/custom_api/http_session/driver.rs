@@ -83,9 +83,7 @@ pub(super) async fn run_session(
                 send_error(&events, HttpSessionError::TransportUnavailable).await;
                 return;
             };
-            let deadline = *recovery
-                .deadline
-                .get_or_insert_with(|| Instant::now() + limits.retry_deadline);
+            let deadline = recovery.deadline_after_loss(limits.retry_deadline);
             let started = *recovery.started.get_or_insert_with(Instant::now);
             // A connection can outlive many executors, so only the deadline bounds its recovery.
             let attempts_exhausted =
@@ -283,7 +281,7 @@ pub(super) async fn run_session(
                 .await;
                 return;
             }
-            recovery.finish();
+            recovery.attached();
             accepted = Some(current.clone());
             epoch_step = 0;
         }
@@ -367,7 +365,11 @@ pub(super) async fn run_session(
                 cancelled.cancel();
             }
         }
-        recovery.finish();
+        recovery.attached();
+        // The attempt cap already bounds an exchange, and the first readiness is progress.
+        if owner == SessionOwner::Exchange || !was_ready {
+            recovery.progressed();
+        }
         // A resumed attachment may have persisted frames whose acknowledgements were lost.
         if let Err(error) = inputs.attach(&current) {
             send_error(&events, error).await;
@@ -507,11 +509,14 @@ pub(super) async fn run_session(
                     }
                     match response.response.unwrap() {
                         invocation_response::Response::InputAck(ack) => {
-                            if let Ok(input) = inputs.stream_mut(ack.transport_stream_id) {
-                                input.acknowledge(ack.highest_contiguous_sequence);
+                            if let Ok(input) = inputs.stream_mut(ack.transport_stream_id)
+                                && input.acknowledge(ack.highest_contiguous_sequence)
+                            {
+                                recovery.progressed();
                             }
                         }
                         invocation_response::Response::OutputItem(item) => {
+                            recovery.progressed();
                             let id = uuid_pair(item.durable_stream_id.as_ref().unwrap());
                             output.observe(item.transport_stream_id, id, item.durable_offset.clone());
                             if output.pending_disposals.contains(&item.transport_stream_id) {
@@ -523,13 +528,18 @@ pub(super) async fn run_session(
                             match end.direction() {
                                 StreamDirection::Input => {
                                     if let Ok(input) = inputs.stream_mut(end.transport_stream_id) {
+                                        if !input.terminal || !input.retained.is_empty() {
+                                            recovery.progressed();
+                                        }
                                         input.terminal = true;
                                         input.clear();
                                     }
                                 }
                                 StreamDirection::Output => {
                                     let id = uuid_pair(end.durable_stream_id.as_ref().unwrap());
-                                    output.terminal(end.transport_stream_id, id, end.durable_offset.clone());
+                                    if output.terminal(end.transport_stream_id, id, end.durable_offset.clone()) {
+                                        recovery.progressed();
+                                    }
                                     if let Some(stream_terminal::Terminal::Failed(error)) = end.outcome.as_ref().and_then(|outcome| outcome.terminal.as_ref()) {
                                         let diagnostic = match error.error.as_ref() {
                                             Some(stream_error::Error::Trapped(message)
@@ -563,6 +573,7 @@ pub(super) async fn run_session(
                                 }
                                 continue;
                             }
+                            recovery.progressed();
                             output.result_value = Some(result.result.clone());
                             deliver(permit, HttpSessionEvent::Result(Box::new(result)));
                         }

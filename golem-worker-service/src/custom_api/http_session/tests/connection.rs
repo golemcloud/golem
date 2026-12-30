@@ -318,3 +318,93 @@ async fn a_connection_outlives_more_executor_losses_than_one_exchange_may() {
     }
     assert!(session.events.failure().is_none());
 }
+
+/// Loses the first attachment of a connection, and then each attachment that replaces it: a
+/// replacement answers `answers(epoch)` and is lost after `lifetime`. Returns the number of
+/// replacements before the session gave up, at most `max`.
+async fn lose_every_attachment(
+    window: Duration,
+    lifetime: Duration,
+    max: usize,
+    answers: impl Fn(u64) -> Vec<InvocationResponse>,
+) -> usize {
+    let mut h = harness(max + 1);
+    let mut session = connect_with(
+        &h,
+        start(),
+        HttpSessionLimits {
+            retry_delay: Duration::from_millis(5),
+            retry_deadline: window,
+            ..limits()
+        },
+    );
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    send(&h.response_txs[0], stream_result()).await;
+    event(&mut session).await;
+    drop(h.response_txs.remove(0));
+    let mut replaced = 0;
+    while replaced < max {
+        tokio::select! {
+            biased;
+            event = session.events.recv() => match event {
+                Some(HttpSessionEvent::OutputItem(_)) => {}
+                Some(HttpSessionEvent::Error(HttpSessionError::ResumeExhausted)) => break,
+                event => panic!("unexpected event {event:?}"),
+            },
+            call = call(&mut h.calls) => {
+                let Call::Resume(resume, _tail) = call else {
+                    panic!()
+                };
+                let responses = h.response_txs.remove(0);
+                let accepted = edit_accepted(resumed_accepted(&resume, None), |accepted| {
+                    accepted.stream_mappings.push(output_mapping());
+                });
+                for response in [accepted].into_iter().chain(answers(resume.expected_epoch + 1)) {
+                    // A session that gave up meanwhile receives no response.
+                    let _ = responses.send(Ok(response)).await;
+                }
+                tokio::time::sleep(lifetime).await;
+                replaced += 1;
+            }
+        }
+    }
+    replaced
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_connection_gives_up_on_attachments_that_bring_nothing_new() {
+    let window = Duration::from_millis(200);
+    let max = 300;
+    let replaced = lose_every_attachment(window, Duration::ZERO, max, |_| vec![]).await;
+    assert!(0 < replaced && replaced < max, "{replaced} replacements");
+
+    // A resumed attachment repeats the result that the session has already.
+    let replaced =
+        lose_every_attachment(window, Duration::ZERO, max, |_| vec![stream_result()]).await;
+    assert!(0 < replaced && replaced < max, "{replaced} replacements");
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn a_connection_that_progresses_survives_later_losses() {
+    let window = Duration::from_millis(200);
+    // Each attachment is too short to be healthy, but together they outlast the window.
+    let replaced = lose_every_attachment(window, window / 5, 12, |epoch| {
+        vec![stream_result(), output_bytes(epoch - 2, b"new", epoch)]
+    })
+    .await;
+    assert_eq!(replaced, 12);
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn an_idle_connection_that_stayed_attached_survives_a_later_loss() {
+    let window = Duration::from_millis(100);
+    let replaced = lose_every_attachment(window, window, 4, |_| vec![]).await;
+    assert_eq!(replaced, 4);
+}

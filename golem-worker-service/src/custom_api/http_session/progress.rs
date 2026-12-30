@@ -17,7 +17,7 @@ use golem_schema::proto::golem::schema::SchemaValue;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 use tracing::debug;
 
 use super::driver::{output_cancel_request, request_end_sequence, uuid_pair};
@@ -313,7 +313,9 @@ impl InputProgress {
         request
     }
 
-    pub(super) fn acknowledge(&mut self, sequence: u64) {
+    /// Releases the frames up to `sequence`, and returns whether there were any.
+    pub fn acknowledge(&mut self, sequence: u64) -> bool {
+        let retained = self.retained.len();
         while self
             .retained
             .front()
@@ -321,6 +323,7 @@ impl InputProgress {
         {
             self.retained_bytes -= self.retained.pop_front().unwrap().encoded_bytes;
         }
+        self.retained.len() < retained
     }
 
     pub(super) fn clear(&mut self) {
@@ -362,10 +365,11 @@ impl OutputProgress {
         self.controls.insert(stream_id, durable_id);
     }
 
-    pub(super) fn terminal(&mut self, stream_id: u64, durable_id: (u64, u64), offset: Vec<u8>) {
+    /// Records the end of an output stream, and returns whether it is new.
+    pub fn terminal(&mut self, stream_id: u64, durable_id: (u64, u64), offset: Vec<u8>) -> bool {
         self.observe(stream_id, durable_id, offset);
-        self.terminals.insert(durable_id);
         self.pending_disposals.remove(&stream_id);
+        self.terminals.insert(durable_id)
     }
 
     pub(super) fn discover_result_streams(
@@ -393,31 +397,53 @@ impl OutputProgress {
     }
 }
 
+/// The recovery of a session whose attachment was lost.
 #[derive(Default)]
 pub(super) struct RecoveryProgress {
+    /// When the session gives up. An acceptance alone does not move it, because an executor that
+    /// loses each attachment that it accepts would otherwise be retried without an end.
     pub(super) deadline: Option<Instant>,
     pub(super) started: Option<Instant>,
     pub(super) attempts: usize,
     /// The executor may commit this attempt before its acceptance reaches us. Transport loss is
     /// therefore ambiguous: replay the exact request until an acceptance or definite rejection.
     pub(super) pending: Option<ResumeAttach>,
+    /// When the executor accepted the current attachment.
+    attached_at: Option<Instant>,
 }
 
 impl RecoveryProgress {
-    /// Ends the recovery, if one runs, because the executor accepted the attachment.
-    pub fn finish(&mut self) {
-        if self.deadline.take().is_none() {
-            return;
+    /// The deadline of the recovery from the loss of the current attachment. An attachment that
+    /// lasted for half of `window` was healthy even without traffic, so its loss starts a new one.
+    /// The loss of a shorter one does not move the deadline.
+    pub fn deadline_after_loss(&mut self, window: Duration) -> Instant {
+        let healthy = self
+            .attached_at
+            .take()
+            .is_some_and(|attached_at| attached_at.elapsed() >= window / 2);
+        if healthy {
+            self.deadline = None;
         }
+        *self.deadline.get_or_insert_with(|| Instant::now() + window)
+    }
+
+    /// The executor accepted an attachment.
+    pub fn attached(&mut self) {
         self.pending = None;
-        crate::metrics::record_http_session_reattach_outcome(
-            "accepted",
-            self.started.take().unwrap_or_else(Instant::now).elapsed(),
-        );
+        self.attached_at.get_or_insert_with(Instant::now);
+        let Some(started) = self.started.take() else {
+            return;
+        };
+        crate::metrics::record_http_session_reattach_outcome("accepted", started.elapsed());
         debug!(
             attempts = self.attempts,
             outcome = "accepted",
             "HTTP session reattach finished"
         );
+    }
+
+    /// The session got something that it did not have before the loss.
+    pub fn progressed(&mut self) {
+        self.deadline = None;
     }
 }
