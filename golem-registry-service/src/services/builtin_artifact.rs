@@ -18,6 +18,7 @@ use crate::config::{BuiltinArtifactsConfig, ResolvedBuiltinArtifact};
 use crate::startup::{BuiltinArtifactKind, StartupPhase, StartupProgress};
 use anyhow::{Context, anyhow};
 use fd_lock::RwLock;
+use golem_common::model::RetryConfig;
 use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use sha2::{Digest, Sha256};
@@ -32,6 +33,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
+
+// The longest one download attempt may take, unless less of the total download time remains.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
 // Bump when metadata extraction semantics or its serialized representation changes.
 const METADATA_CACHE_REVISION: u32 = 2;
@@ -112,6 +116,8 @@ pub struct BuiltinArtifactResolver {
     cache_dir: PathBuf,
     sources: BTreeMap<String, ResolvedBuiltinArtifact>,
     client: reqwest::Client,
+    retries: RetryConfig,
+    max_download_time: Duration,
     in_process_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     startup_progress: StartupProgress,
     shutdown: BuiltinArtifactShutdown,
@@ -132,7 +138,6 @@ impl BuiltinArtifactResolver {
                 "golem-registry-service/",
                 env!("CARGO_PKG_VERSION")
             ))
-            .timeout(Duration::from_secs(600))
             .build()
             .context("failed to create built-in artifact HTTP client")?;
 
@@ -140,6 +145,8 @@ impl BuiltinArtifactResolver {
             cache_dir: config.resolved_cache_dir()?,
             sources: config.resolved_artifacts()?,
             client,
+            retries: config.retries.clone(),
+            max_download_time: config.max_download_time,
             in_process_locks: Arc::new(Mutex::new(HashMap::new())),
             startup_progress,
             shutdown,
@@ -247,6 +254,8 @@ impl BuiltinArtifactResolver {
 
         let cache_dir = self.cache_dir.clone();
         let client = self.client.clone();
+        let retries = self.retries.clone();
+        let max_download_time = self.max_download_time;
         let artifact_id = artifact_id.to_string();
         let handle = Handle::current();
         let startup_progress = self.startup_progress.clone();
@@ -261,6 +270,8 @@ impl BuiltinArtifactResolver {
                 resolve_locked(
                     &handle,
                     &client,
+                    &retries,
+                    max_download_time,
                     &startup_progress,
                     &cancellation,
                     &cache_dir,
@@ -415,6 +426,8 @@ fn cache_key(url: &Url, expected_sha256: Option<&[u8; 32]>) -> String {
 fn resolve_locked(
     handle: &Handle,
     client: &reqwest::Client,
+    retries: &RetryConfig,
+    max_download_time: Duration,
     startup_progress: &StartupProgress,
     cancellation: &CancellationToken,
     cache_dir: &Path,
@@ -481,47 +494,66 @@ fn resolve_locked(
         }
     }
 
-    tracing::info!(artifact_id, "Downloading built-in artifact");
-    let response = handle
-        .block_on(async {
-            tokio::select! {
-                result = client.get(url.clone()).send() => result.map_err(anyhow::Error::new),
-                () = cancellation.cancelled() => Err(anyhow::Error::new(Cancelled)),
-            }
-        })
-        .with_context(|| format!("failed to download built-in artifact '{artifact_id}'"))?
-        .error_for_status()
-        .with_context(|| format!("failed to download built-in artifact '{artifact_id}'"))?;
+    // Measured from the start rather than as a deadline `Instant`, which a very large
+    // `max_download_time` would overflow.
+    let start = std::time::Instant::now();
+    let remaining = || max_download_time.saturating_sub(start.elapsed());
+    let mut attempts = 0;
+    let (temporary, actual_sha256) = loop {
+        attempts += 1;
+        tracing::info!(
+            artifact_id,
+            attempt = attempts,
+            "Downloading built-in artifact"
+        );
+        let timeout = remaining().min(ATTEMPT_TIMEOUT);
+        let error = match download_once(
+            handle,
+            client,
+            timeout,
+            startup_progress,
+            cancellation,
+            cache_dir,
+            url,
+        ) {
+            Ok(downloaded) => break downloaded,
+            Err(error) => error,
+        };
+        let failed = || {
+            format!(
+                "failed to download built-in artifact '{artifact_id}' after {attempts} attempt(s)"
+            )
+        };
+        let Some(delay) = is_transient_download_error(&error)
+            .then(|| golem_common::retries::get_delay(retries, attempts))
+            .flatten()
+        else {
+            return Err(error.context(failed()));
+        };
+        if delay >= remaining() {
+            return Err(error.context(format!(
+                "{} within the download time limit of {max_download_time:?}",
+                failed()
+            )));
+        }
+        tracing::warn!(
+            artifact_id,
+            attempt = attempts,
+            max_attempts = retries.max_attempts,
+            retry_in = ?delay,
+            error = format!("{error:#}"),
+            "Built-in artifact download failed, retrying"
+        );
+        handle
+            .block_on(async {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => Ok(()),
+                    () = cancellation.cancelled() => Err(anyhow::Error::new(Cancelled)),
+                }
+            })
+            .with_context(failed)?;
+    };
 
-    let mut response = response;
-    let mut temporary = tempfile::NamedTempFile::new_in(cache_dir).with_context(|| {
-        format!(
-            "failed to create temporary file in built-in artifact cache '{}'",
-            cache_dir.display()
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = handle
-        .block_on(async {
-            tokio::select! {
-                result = response.chunk() => result.map_err(anyhow::Error::new),
-                () = cancellation.cancelled() => Err(anyhow::Error::new(Cancelled)),
-            }
-        })
-        .with_context(|| format!("failed while downloading built-in artifact '{artifact_id}'"))?
-    {
-        hasher.update(&chunk);
-        startup_progress.builtin_artifact_bytes_downloaded(chunk.len() as u64);
-        temporary
-            .write_all(&chunk)
-            .with_context(|| format!("failed to cache built-in artifact '{artifact_id}'"))?;
-    }
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .with_context(|| format!("failed to flush built-in artifact '{artifact_id}'"))?;
-
-    let actual_sha256: [u8; 32] = hasher.finalize().into();
     verify_sha256(artifact_id, expected_sha256.as_ref(), &actual_sha256)?;
     temporary.persist(&cache_path).map_err(|error| {
         anyhow!(
@@ -538,6 +570,79 @@ fn resolve_locked(
         "Cached built-in artifact"
     );
     read_and_verify(&cache_path, artifact_id, expected_sha256.as_ref())
+}
+
+/// One download into a fresh temporary file in `cache_dir`, returning the file and the SHA-256
+/// of its content. `timeout` bounds the whole attempt, including the body. A failed attempt
+/// drops its temporary file.
+fn download_once(
+    handle: &Handle,
+    client: &reqwest::Client,
+    timeout: Duration,
+    startup_progress: &StartupProgress,
+    cancellation: &CancellationToken,
+    cache_dir: &Path,
+    url: &Url,
+) -> anyhow::Result<(tempfile::NamedTempFile, [u8; 32])> {
+    let mut response = handle.block_on(async {
+        tokio::select! {
+            result = client.get(url.clone()).timeout(timeout).send() => {
+                result.and_then(|response| response.error_for_status()).map_err(redact_url)
+            }
+            () = cancellation.cancelled() => Err(anyhow::Error::new(Cancelled)),
+        }
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(cache_dir).with_context(|| {
+        format!(
+            "failed to create temporary file in built-in artifact cache '{}'",
+            cache_dir.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = handle
+        .block_on(async {
+            tokio::select! {
+                result = response.chunk() => result.map_err(redact_url),
+                () = cancellation.cancelled() => Err(anyhow::Error::new(Cancelled)),
+            }
+        })
+        .context("failed while reading the response body")?
+    {
+        hasher.update(&chunk);
+        startup_progress.builtin_artifact_bytes_downloaded(chunk.len() as u64);
+        temporary
+            .write_all(&chunk)
+            .context("failed to write the download to the built-in artifact cache")?;
+    }
+    temporary
+        .as_file_mut()
+        .sync_all()
+        .context("failed to flush the download to the built-in artifact cache")?;
+    Ok((temporary, hasher.finalize().into()))
+}
+
+/// Drops the URL from a download error before it is logged or propagated: a configured source
+/// or a redirect target, such as a signed release asset URL, can carry credentials.
+fn redact_url(error: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(error.without_url())
+}
+
+/// Whether another attempt may succeed: connection, timeout, request and body errors, and HTTP
+/// 429 and 5xx statuses. Invalid requests, redirect errors, other statuses, local I/O errors and
+/// cancellation are final.
+fn is_transient_download_error(error: &anyhow::Error) -> bool {
+    let Some(error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    else {
+        return false;
+    };
+    match error.status() {
+        Some(status) => {
+            status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
+        None => !error.is_builder() && !error.is_redirect(),
+    }
 }
 
 fn read_and_verify(
@@ -699,6 +804,7 @@ mod tests {
                     sha256: None,
                 },
             )]),
+            ..Default::default()
         };
         let resolver = BuiltinArtifactResolver::new(
             &config,
@@ -817,6 +923,7 @@ mod tests {
                     sha256: Some(expected.clone()),
                 },
             )]),
+            ..Default::default()
         };
         let resolver = BuiltinArtifactResolver::new(
             &config,
@@ -839,6 +946,7 @@ mod tests {
                     sha256: Some(expected),
                 },
             )]),
+            ..Default::default()
         };
         let offline_resolver = BuiltinArtifactResolver::new(
             &offline_config,
@@ -908,6 +1016,7 @@ mod tests {
                     sha256: None,
                 },
             )]),
+            ..Default::default()
         };
         let shutdown = BuiltinArtifactShutdown::new();
         let resolver =
@@ -996,6 +1105,7 @@ mod tests {
                         sha256: Some(hex::encode(Sha256::digest(&payload))),
                     },
                 )]),
+                ..Default::default()
             },
             progress.clone(),
             BuiltinArtifactShutdown::never(),
@@ -1079,7 +1189,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     poem::Response::builder()
-                        .status(poem::http::StatusCode::INTERNAL_SERVER_ERROR)
+                        .status(poem::http::StatusCode::NOT_FOUND)
                         .finish()
                 }
             }
@@ -1112,6 +1222,7 @@ mod tests {
                         },
                     ),
                 ]),
+                ..Default::default()
             },
             StartupProgress::default(),
             shutdown.clone(),
@@ -1190,6 +1301,7 @@ mod tests {
                         sha256: Some(expected.clone()),
                     },
                 )]),
+                ..Default::default()
             },
             StartupProgress::default(),
             BuiltinArtifactShutdown::never(),
@@ -1241,6 +1353,7 @@ mod tests {
                         sha256: Some(expected),
                     },
                 )]),
+                ..Default::default()
             },
             StartupProgress::default(),
             BuiltinArtifactShutdown::never(),
@@ -1251,5 +1364,333 @@ mod tests {
         assert_eq!(std::fs::read(cache_path).unwrap(), payload);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    /// A test HTTP server that answers each connection with the next scripted raw response,
+    /// repeating the last one. An empty response holds the connection without answering. After
+    /// writing, it waits until the client closes the connection. Dropping it stops and joins
+    /// its thread, which closes the listener.
+    struct ScriptedServer {
+        port: u16,
+        /// Requests whose headers arrived.
+        requests: Arc<AtomicUsize>,
+        /// Connections that the client closed after it got its response.
+        finished: Arc<AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedServer {
+        fn start(responses: Vec<Vec<u8>>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let finished = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread = std::thread::spawn({
+                let requests = requests.clone();
+                let finished = finished.clone();
+                let stop = stop.clone();
+                move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(_) => return,
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(50)))
+                            .unwrap();
+                        let index = match read_request_headers(&mut stream, &stop) {
+                            Some(()) => requests.fetch_add(1, Ordering::SeqCst),
+                            None => continue,
+                        };
+                        let response = &responses[index.min(responses.len() - 1)];
+                        if !response.is_empty() {
+                            let _ = stream.write_all(response);
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                        if wait_for_client_close(&mut stream, &stop) {
+                            finished.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            Self {
+                port,
+                requests,
+                finished,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for ScriptedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    fn read_request_headers(
+        stream: &mut std::net::TcpStream,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Option<()> {
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            match std::io::Read::read(stream, &mut byte) {
+                Ok(1) => request.push(byte[0]),
+                Err(error) if is_read_timeout(&error) && !stop.load(Ordering::SeqCst) => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Returns true once the client closes the connection, or false when the server stops.
+    fn wait_for_client_close(
+        stream: &mut std::net::TcpStream,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let mut buffer = [0u8; 1024];
+        loop {
+            match std::io::Read::read(stream, &mut buffer) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(error) if is_read_timeout(&error) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn is_read_timeout(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    }
+
+    fn http_response(status: &str, declared_length: usize, body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn scripted_resolver(
+        cache: &Path,
+        server: &ScriptedServer,
+        sha256: Option<String>,
+        retries: RetryConfig,
+        max_download_time: Duration,
+        shutdown: BuiltinArtifactShutdown,
+    ) -> BuiltinArtifactResolver {
+        BuiltinArtifactResolver::new(
+            &BuiltinArtifactsConfig {
+                cache_dir: Some(cache.to_path_buf()),
+                source_overrides: BTreeMap::from([(
+                    "test".to_string(),
+                    BuiltinArtifactSource {
+                        url: format!(
+                            "http://127.0.0.1:{}/artifact.wasm?token=secret",
+                            server.port
+                        ),
+                        sha256,
+                    },
+                )]),
+                retries,
+                max_download_time,
+            },
+            StartupProgress::default(),
+            shutdown,
+        )
+        .unwrap()
+    }
+
+    fn fast_retries(max_attempts: u32) -> RetryConfig {
+        RetryConfig {
+            max_attempts,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(10),
+            multiplier: 2.0,
+            max_jitter_factor: Some(0.0),
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn transient_download_failures_are_retried() {
+        let payload = b"component payload".to_vec();
+        let expected = hex::encode(Sha256::digest(&payload));
+        let server = ScriptedServer::start(vec![
+            http_response("503 Service Unavailable", 0, b""),
+            http_response("429 Too Many Requests", 0, b""),
+            // The connection closes after 7 of the 1000 declared body bytes.
+            http_response("200 OK", 1000, b"partial"),
+            http_response("200 OK", payload.len(), &payload),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = scripted_resolver(
+            cache.path(),
+            &server,
+            Some(expected.clone()),
+            fast_retries(10),
+            // A deadline `Instant` this far ahead would overflow.
+            Duration::MAX,
+            BuiltinArtifactShutdown::never(),
+        );
+
+        assert_eq!(resolver.resolve("test").await.unwrap().as_slice(), payload);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            std::fs::read(cache.path().join(format!("{expected}.wasm"))).unwrap(),
+            payload
+        );
+        let leftovers = std::fs::read_dir(cache.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".wasm") && !name.ends_with(".lock"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn exhausted_retries_report_the_last_status_without_the_url() {
+        let server = ScriptedServer::start(vec![http_response("503 Service Unavailable", 0, b"")]);
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = scripted_resolver(
+            cache.path(),
+            &server,
+            None,
+            fast_retries(3),
+            LONG,
+            BuiltinArtifactShutdown::never(),
+        );
+
+        let error = resolver
+            .resolve("test")
+            .await
+            .unwrap_err()
+            .context("Failed to provision built-in tools");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+        let report = format!("{error:?}");
+        assert!(
+            report.contains("failed to download built-in artifact 'test' after 3 attempt(s)")
+                && report.contains("503 Service Unavailable"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("secret") && !report.contains("127.0.0.1"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn permanent_download_failures_are_not_retried() {
+        let server = ScriptedServer::start(vec![
+            http_response("404 Not Found", 0, b""),
+            http_response("200 OK", 7, b"payload"),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = scripted_resolver(
+            cache.path(),
+            &server,
+            None,
+            fast_retries(10),
+            LONG,
+            BuiltinArtifactShutdown::never(),
+        );
+
+        let error = resolver.resolve("test").await.unwrap_err();
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert!(format!("{error:#}").contains("404 Not Found"), "{error:#}");
+    }
+
+    /// The server never answers, so the first attempt can only end through its timeout. The
+    /// total download time must cut that timeout and leave no time for another attempt.
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn download_time_limit_bounds_a_stalled_attempt() {
+        let server = ScriptedServer::start(vec![Vec::new()]);
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = scripted_resolver(
+            cache.path(),
+            &server,
+            None,
+            fast_retries(10),
+            Duration::from_millis(500),
+            BuiltinArtifactShutdown::never(),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(5), resolver.resolve("test"))
+            .await
+            .expect("the download time limit must stop the stalled attempt")
+            .unwrap_err();
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert!(
+            format!("{error:#}").contains("within the download time limit of 500ms"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn shutdown_stops_a_download_waiting_to_retry() {
+        let server = ScriptedServer::start(vec![http_response("503 Service Unavailable", 0, b"")]);
+        let cache = tempfile::tempdir().unwrap();
+        let shutdown = BuiltinArtifactShutdown::new();
+        let resolver = scripted_resolver(
+            cache.path(),
+            &server,
+            None,
+            RetryConfig {
+                min_delay: LONG,
+                max_delay: LONG,
+                ..fast_retries(10)
+            },
+            Duration::from_secs(3600),
+            shutdown.clone(),
+        );
+
+        let resolve = tokio::spawn(async move { resolver.resolve("test").await });
+        // The client closes the connection only after it has read the 503, so from here on the
+        // first attempt has failed and the resolver is on its way into the backoff.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.finished.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first attempt never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), shutdown.shutdown())
+            .await
+            .expect("shutdown must not wait for the retry delay");
+        let error = resolve.await.unwrap().unwrap_err();
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert!(
+            error.chain().any(|cause| cause.is::<Cancelled>())
+                && format!("{error:#}").contains("after 1 attempt(s)"),
+            "{error:#}"
+        );
     }
 }
