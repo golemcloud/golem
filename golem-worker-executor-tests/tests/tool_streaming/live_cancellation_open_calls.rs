@@ -22,7 +22,11 @@ use super::support::{
     wait_for_promise_checkpoint_to_await,
 };
 use super::*;
+use crate::non_serial::await_settled;
+use golem_common::model::PromiseId;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::oplog::{HostRequest, OplogPayload};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
@@ -141,6 +145,7 @@ async fn cancel_body_with_open_call(
         agent_type,
         mode,
         open_function,
+        TestExecutorOverrides::default(),
     )
     .await?;
     open.fixture
@@ -165,6 +170,7 @@ async fn cancel_body_with_open_call(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_body_with_open_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -173,6 +179,7 @@ async fn open_body_with_open_call(
     agent_type: &str,
     mode: &str,
     open_function: &str,
+    overrides: TestExecutorOverrides,
 ) -> anyhow::Result<OpenBody> {
     let websocket_peer = start_held_websocket_peer().await;
     let http_peer = start_held_http_peer().await;
@@ -181,7 +188,7 @@ async fn open_body_with_open_call(
         last_unique_id,
         provider,
         caller,
-        TestExecutorOverrides::default().with_agent_sockets(),
+        overrides.with_agent_sockets(),
     )
     .await?;
     fixture.deploy(fixture.provider_deployment_bound_to(agent_type));
@@ -475,6 +482,7 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
         CALLER_AGENT_TYPE,
         "open-nested-invoke-wait",
         ENTITY_INVOKE_FN,
+        TestExecutorOverrides::default(),
     )
     .await?;
     let executor = open.fixture.executor.clone();
@@ -622,6 +630,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         CALLER_AGENT_TYPE,
         "open-transmit-wait",
         BODY_TRANSMISSION_FN,
+        TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1),
     )
     .await?;
     let executor = &open.fixture.executor;
@@ -636,6 +645,15 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         .collect::<Vec<_>>();
     let [observer] = observers.as_slice() else {
         anyhow::bail!("expected one pending tool-result observer: {observers:?}");
+    };
+    // Replay already has the Start. Only the external request needs storage during validation.
+    let stored = executor.stored_oplog(&open.worker_id.agent_id).await;
+    let OplogEntry::Start {
+        request: Some(OplogPayload::External { payload_id, .. }),
+        ..
+    } = &stored[observer.previous().as_u64() as usize]
+    else {
+        anyhow::bail!("expected an external observer request at {observer}");
     };
     within(
         SETTLE_TIMEOUT,
@@ -664,7 +682,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         }
     }).await??;
     let (validating, release_validation) =
-        executor.gate_next_oplog_read(&open.worker_id.agent_id, *observer);
+        executor.gate_next_oplog_payload_read(&open.worker_id.agent_id, payload_id.clone());
     claimed.release();
     within(
         RESTART_CALL_TIMEOUT,
@@ -722,4 +740,226 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
     );
     executor.delete_worker(&open.worker_id).await?;
     Ok(())
+}
+
+/// Alice's invocation of the streaming tool's caller called the tool, left a task that waits on
+/// in-guest state, and settled.
+struct ParkedEcho {
+    fixture: RustProviderFixture,
+    agent: ParsedAgentKey,
+    owner: OwnedAgentId,
+}
+
+impl ParkedEcho {
+    /// The task waits for `release` once it is woken, when `holds` is set.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        holds: bool,
+    ) -> anyhow::Result<(Self, Option<PromiseId>)> {
+        let fixture = RustProviderFixture::start(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            TestExecutorOverrides::default(),
+        )
+        .await?;
+        fixture.deploy(fixture.provider_deployment_bound_to(CONCURRENT_CALLER_AGENT_TYPE));
+        let agent = agent_key!("ConcurrentStreamingCaller", "late-echo");
+        let owner = fixture
+            .executor
+            .start_agent(&fixture.caller.id, agent.clone())
+            .await?;
+        let parked = Self {
+            fixture,
+            agent,
+            owner,
+        };
+        let release = if holds {
+            Some(parked.invoke("create_release", data_value!()).await?)
+        } else {
+            None
+        };
+        let early: String = parked
+            .invoke("echo_and_leave_echo", data_value!(release.clone()))
+            .await?;
+        assert_eq!(early, "early");
+        await_settled(
+            &parked.fixture.executor,
+            &parked.owner,
+            "echo_and_leave_echo",
+        )
+        .await?;
+        Ok((parked, release))
+    }
+
+    async fn invoke<T: FromSchema + Send>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.fixture
+            .executor
+            .invoke_and_await_typed(&self.fixture.caller, &self.agent, method, params)
+            .await
+    }
+
+    async fn wake(&self, wait: bool) -> anyhow::Result<()> {
+        self.fixture
+            .executor
+            .invoke_and_await_agent(
+                &self.fixture.caller,
+                &self.agent,
+                "wake_echo",
+                data_value!(wait),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the task's tool call ended. Returns the number of invocations that had started
+    /// and not settled at the `Start` of that call. It reads the oplog, so no invocation runs on
+    /// the agent meanwhile.
+    async fn unsettled_at_late_call(&self) -> anyhow::Result<usize> {
+        let oplog = poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the end of the task's tool call".to_string(),
+            || async {
+                let executor = &self.fixture.executor;
+                // No invocation commits the entries of the idle agent's work.
+                executor.commit_oplog(&self.owner.agent_id).await?;
+                let oplog = executor.get_oplog(&self.owner, OplogIndex::INITIAL).await?;
+                let ended = oplog
+                    .starts_of(ENTITY_INVOKE_FN)
+                    .get(1)
+                    .is_some_and(|late| oplog.call(late.oplog_index).terminal_count() == 1);
+                Ok(if ended {
+                    Ok(oplog)
+                } else {
+                    Err("no second call has ended".to_string())
+                })
+            },
+        )
+        .await?;
+        let late = oplog.starts_of(ENTITY_INVOKE_FN)[1].oplog_index;
+        let before = |kind: fn(&PublicOplogEntry) -> bool| {
+            oplog
+                .iter()
+                .filter(|entry| entry.oplog_index < late && kind(&entry.entry))
+                .count()
+        };
+        Ok(
+            before(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
+                - before(|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_))),
+        )
+    }
+
+    /// Checks that the task's call is its own call: it got its own input and its own stream
+    /// session. A real restart replays both calls.
+    async fn assert_calls_are_distinct_and_replay(self) -> anyhow::Result<()> {
+        // The end of the call in the oplog comes before the task saves the result.
+        let echoes = poll_until(
+            SETTLE_TIMEOUT,
+            OPEN_CALL_POLL_INTERVAL,
+            "the task to save the result of its tool call".to_string(),
+            || async {
+                let echoes: Vec<String> = self.invoke("late_echoes", data_value!()).await?;
+                Ok(if echoes.is_empty() {
+                    Err("no result is saved".to_string())
+                } else {
+                    Ok(echoes)
+                })
+            },
+        )
+        .await?;
+        assert_eq!(echoes, ["late"]);
+        let Self {
+            fixture,
+            agent,
+            owner,
+        } = self;
+        let mut sessions = Vec::new();
+        for entry in fixture.executor.stored_oplog(&owner.agent_id).await {
+            if let OplogEntry::Start {
+                function_name,
+                request: Some(request),
+                ..
+            } = entry
+                && function_name.to_string() == ENTITY_INVOKE_FN
+                && let HostRequest::EntityInvocation(request) = fixture
+                    .executor
+                    .stored_payload(&owner.agent_id, request)
+                    .await?
+            {
+                sessions.push(request.stream_session_idempotency_key);
+            }
+        }
+        assert_eq!(sessions.len(), 2, "the agent called the tool twice");
+        assert_ne!(
+            sessions[0], sessions[1],
+            "each call has a stream session of its own"
+        );
+
+        let executor = fixture.executor.restart(Teardown::Drop).await?;
+        let replayed: Vec<String> = executor
+            .invoke_and_await_typed(&fixture.caller, &agent, "late_echoes", data_value!())
+            .await?;
+        assert_eq!(replayed, ["late"]);
+        Ok(())
+    }
+}
+
+/// The woken task calls the tool while the invocation that woke it waits for it.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_beside_a_running_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (parked, _) = ParkedEcho::start(last_unique_id, deps, provider, caller, false).await?;
+    parked.wake(true).await?;
+
+    assert_eq!(
+        parked.unsettled_at_late_call().await?,
+        1,
+        "the waker runs when the task calls the tool"
+    );
+    parked.assert_calls_are_distinct_and_replay().await
+}
+
+/// The woken task calls the tool after the invocation that woke it settled.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn a_tool_call_of_a_settled_invocations_task_while_no_invocation_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (parked, release) = ParkedEcho::start(last_unique_id, deps, provider, caller, true).await?;
+    let release = release.expect("the task holds before its call");
+    parked.wake(false).await?;
+    await_settled(&parked.fixture.executor, &parked.owner, "wake_echo").await?;
+    parked
+        .fixture
+        .executor
+        .complete_promise(&parked.owner.environment_id, &release, vec![1])
+        .await?;
+
+    assert_eq!(
+        parked.unsettled_at_late_call().await?,
+        0,
+        "no invocation runs when the task calls the tool"
+    );
+    parked.assert_calls_are_distinct_and_replay().await
 }

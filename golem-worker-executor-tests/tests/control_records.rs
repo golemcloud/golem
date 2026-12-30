@@ -593,7 +593,7 @@ async fn a_resume_that_continues_no_interrupted_invocation_records_resume_reques
 }
 
 /// Controls that have no effect write no entry: an interrupt and a simulated crash of an idle
-/// agent, a cancel of an unknown or a running invocation, and a refused resume of a failed agent.
+/// agent, a cancel of an unknown or an ended invocation, and a refused resume of a failed agent.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -638,19 +638,17 @@ async fn controls_without_an_effect_write_no_requester(
         .next()
         .map(|running| *running.key())
         .expect("a running invocation");
-    assert!(
-        as_alice
-            .cancel_invocation(&worker_id, &running)
-            .await
-            .is_err()
-    );
     call.await??;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(20))
         .await?;
-    assert_eq!(
-        requested(&executor.stored_oplog(&worker_id.agent_id).await),
-        vec![]
+    assert!(!as_alice.cancel_invocation(&worker_id, &running).await?);
+    let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+    assert_eq!(requested(&oplog), vec![]);
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::InvocationCancelRequested { .. }))
     );
 
     let failing = agent_key!("FailingCounter", "refused-resume");

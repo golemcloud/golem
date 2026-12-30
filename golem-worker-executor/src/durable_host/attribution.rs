@@ -46,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use tracing::{debug, error, warn};
 use wasmtime::component::{
@@ -80,6 +80,8 @@ struct GroupState {
     instantiating: Option<InvocationKey>,
     groups: HashMap<TaskGroupId, InvocationKey>,
     current: Option<TaskGroupId>,
+    /// The host work of each invocation that runs outside its task groups; see [`HostWork`].
+    host_work: HashMap<InvocationKey, Weak<()>>,
     /// The return signal of each invocation whose export call can return; see
     /// [`ExportReturned`].
     returned: HashMap<InvocationKey, ExportReturned>,
@@ -96,6 +98,13 @@ struct GroupState {
 #[derive(Clone, Default)]
 pub struct InvocationAttribution {
     state: Arc<Mutex<GroupState>>,
+}
+
+/// Keeps an invocation among [`InvocationAttribution::working_invocations`] while host work that
+/// is attributed to it can still run, also after its last guest task exited.
+#[derive(Clone)]
+struct HostWork {
+    _alive: Arc<()>,
 }
 
 /// The scoped attribution of one Store: its invocation, the context slot value of the task
@@ -316,15 +325,35 @@ impl InvocationAttribution {
         self.has_task_group_of(|group| group == key)
     }
 
-    /// The invocations that have an export task, or a subtask of one, that has not exited yet.
-    pub fn task_group_keys(&self) -> HashSet<InvocationKey> {
-        self.state
-            .lock()
-            .unwrap()
+    /// The invocations whose work can still run: those that have an export task, or a subtask of
+    /// one, that has not exited yet, and those that a store task, a host stream or a host future
+    /// still belongs to.
+    pub fn working_invocations(&self) -> HashSet<InvocationKey> {
+        let mut state = self.host_work_state();
+        state.host_work.retain(|_, work| work.strong_count() > 0);
+        state
             .groups
             .values()
+            .chain(state.host_work.keys())
             .copied()
             .collect()
+    }
+
+    /// The state, for the marks of host work: each is one map entry, so a panic of another holder
+    /// of the lock leaves them usable.
+    fn host_work_state(&self) -> MutexGuard<'_, GroupState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn host_work(&self, key: InvocationKey) -> HostWork {
+        let mut state = self.host_work_state();
+        let known = state.host_work.get(&key).and_then(Weak::upgrade);
+        let alive = known.unwrap_or_else(|| {
+            let alive = Arc::new(());
+            state.host_work.insert(key, Arc::downgrade(&alive));
+            alive
+        });
+        HostWork { _alive: alive }
     }
 
     /// Whether an export task, or a subtask of one, of an invocation that `of` accepts has not
@@ -371,6 +400,7 @@ impl InvocationAttribution {
             key,
             context: self.guest_task_context(),
             before_cut_off,
+            _work: key.map(|key| self.host_work(key)),
         }
     }
 
@@ -398,8 +428,8 @@ impl InvocationAttribution {
     }
 
     /// Forgets the return signals of every invocation that `keep` does not keep, when the loop
-    /// begins an invocation: work of an invocation whose entry closed reads the entry of the
-    /// invocation the loop runs.
+    /// begins an invocation: work of an invocation whose entry closed has the agent's own
+    /// authority, which no return cuts off.
     pub(crate) fn retain_export_returned(&self, keep: impl Fn(InvocationKey) -> bool) {
         self.state
             .lock()
@@ -485,6 +515,7 @@ pub struct CapturedAttribution {
     key: Option<InvocationKey>,
     context: Option<Arc<GuestTaskContext>>,
     before_cut_off: bool,
+    _work: Option<HostWork>,
 }
 
 impl CapturedAttribution {
@@ -586,6 +617,7 @@ impl TaskGroupHook for AttributionHook {
 pub struct Attributed<P> {
     attribution: InvocationAttribution,
     last: Option<InvocationKey>,
+    work: Option<HostWork>,
     context: Option<Arc<GuestTaskContext>>,
     inner: Pin<Box<P>>,
 }
@@ -595,6 +627,7 @@ impl<P> Attributed<P> {
         Self {
             attribution,
             last: None,
+            work: None,
             context: None,
             inner: Box::pin(inner),
         }
@@ -608,10 +641,13 @@ impl<P> Attributed<P> {
         let this = self.get_mut();
         // A poll from a guest thread names the invocation that reads or writes. A later poll
         // that the event loop makes keeps that invocation, whichever invocation the loop runs.
-        match this.attribution.guest_thread_key() {
-            Some(key) => this.last = Some(key),
-            None if this.last.is_none() => this.last = this.attribution.resolve(),
-            None => {}
+        let reader = match this.attribution.guest_thread_key() {
+            Some(key) => Some(key),
+            None => this.last.or_else(|| this.attribution.resolve()),
+        };
+        if this.last != reader {
+            this.last = reader;
+            this.work = reader.map(|key| this.attribution.host_work(key));
         }
         if this.attribution.state.lock().unwrap().current.is_some() {
             this.context = store
@@ -654,6 +690,7 @@ where
         let Self {
             attribution,
             last,
+            work,
             context,
             inner,
         } = *Pin::into_inner(me);
@@ -661,6 +698,7 @@ where
             Box::pin(Self {
                 attribution,
                 last,
+                work,
                 context,
                 inner,
             })
@@ -788,7 +826,7 @@ mod tests {
     fn the_return_signal_is_set_by_the_wake_of_the_result_before_the_next_poll() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (counter, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -810,7 +848,7 @@ mod tests {
     fn the_return_signal_is_set_when_the_result_sender_is_dropped() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (counter, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -828,7 +866,7 @@ mod tests {
     fn the_return_signal_forwards_the_wake_to_the_latest_poller() {
         let returned = ExportReturned::default();
         let (sender, receiver) = futures::channel::oneshot::channel::<u32>();
-        let mut call = Box::pin(returned.observe(receiver));
+        let mut call = std::pin::pin!(returned.observe(receiver));
         let (first, first_waker) = counting_waker();
         let (second, second_waker) = counting_waker();
 
@@ -984,5 +1022,26 @@ mod tests {
             !plain.before_cut_off,
             "without the import's activity, the capture sees only the current cut-off state"
         );
+    }
+
+    #[test]
+    fn an_invocation_works_until_its_last_captured_host_work_ends() {
+        let attribution = InvocationAttribution::default();
+        let [alice, bob] =
+            [(); 2].map(|()| InvocationKey::Invocation(InvocationId(uuid::Uuid::new_v4())));
+        let task = attribution.with_scope(Some(alice), || attribution.capture());
+        let sibling = task.clone();
+        let other = attribution.with_scope(Some(bob), || attribution.capture());
+        assert_eq!(
+            attribution.working_invocations(),
+            HashSet::from([alice, bob])
+        );
+
+        drop(task);
+        drop(other);
+        assert_eq!(attribution.working_invocations(), HashSet::from([alice]));
+
+        drop(sibling);
+        assert!(attribution.working_invocations().is_empty());
     }
 }

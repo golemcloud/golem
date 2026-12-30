@@ -41,12 +41,13 @@ pub use status::{
     DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
     EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
     FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationCancelScope, InvocationEnd,
-    InvocationOperation, InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
-    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
-    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
-    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot, WebhookRecord, WebhookState,
+    InvocationOperation, InvocationPayloadRef, InvocationRequestRef, InvocationResultBloom,
+    InvocationResultMembership, InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES,
+    OpenEntityReplayScope, OplogProcessorCheckpointState, PendingCardEventRef,
+    PendingInvocationContext, PendingUpdateKind, PendingUpdateRef, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, RecordedError, RpcWaiter, RunningInvocation, RunningInvocations,
+    RunningPhase, SnapshotFiles, SnapshotRecord, StderrHistory, SuccessfulUpdateRecord,
+    UsableAutomaticSnapshot, WebhookRecord, WebhookState, WorkerHistory,
 };
 
 #[cfg(test)]

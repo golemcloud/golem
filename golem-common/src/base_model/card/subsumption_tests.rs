@@ -25,6 +25,7 @@ use RecipientPattern as AgentRecipientPattern;
 use RecipientPattern as EnvironmentRecipientPattern;
 use jiff::Timestamp as JiffTimestamp;
 use pretty_assertions::assert_matches;
+use std::collections::HashSet;
 use test_r::core::{DynamicTestRegistration, TestProperties};
 use test_r::{add_test, test, test_gen};
 use uuid::Uuid;
@@ -2609,6 +2610,73 @@ fn negative_grants_override_positive_grants() {
 
     assert!(surface.allows(&public).unwrap());
     assert!(!surface.allows(&secret).unwrap());
+}
+
+#[test]
+fn request_authority_covers_the_grants_and_not_the_cards_that_hold_them() {
+    let target = |file: &str| {
+        fs_target(
+            "acme/shop/prod/cart/00000007-0000-8000-8000-000000000002",
+            fs_path(vec![fs_lit("data"), fs_lit(file)]),
+        )
+    };
+    let grants = |positive: Vec<PermissionTarget>, negative: Vec<PermissionTarget>| GrantSurface {
+        positive,
+        negative,
+    };
+    let base = EffectiveSurface {
+        source_card_ids: vec![CardId(Uuid::from_u128(1))],
+        lower: vec![
+            grants(vec![target("a")], Vec::new()),
+            grants(vec![target("c")], Vec::new()),
+        ],
+        upper: Vec::new(),
+    };
+    let from_other_cards = EffectiveSurface {
+        source_card_ids: vec![CardId(Uuid::from_u128(2))],
+        lower: base.lower.iter().rev().cloned().collect(),
+        ..base.clone()
+    };
+    assert_eq!(
+        base.request_authority(),
+        from_other_cards.request_authority()
+    );
+
+    let others = [
+        EffectiveSurface {
+            lower: vec![grants(vec![target("b")], Vec::new())],
+            ..base.clone()
+        },
+        EffectiveSurface {
+            lower: vec![
+                grants(vec![target("a")], vec![target("a")]),
+                grants(vec![target("c")], Vec::new()),
+            ],
+            ..base.clone()
+        },
+        EffectiveSurface {
+            lower: vec![
+                grants(vec![target("a")], Vec::new()),
+                grants(vec![target("c")], vec![target("a")]),
+            ],
+            ..base.clone()
+        },
+        EffectiveSurface {
+            lower: Vec::new(),
+            upper: base.lower.clone(),
+            ..base.clone()
+        },
+    ];
+    let digests: HashSet<_> = others
+        .iter()
+        .chain([&base])
+        .map(EffectiveSurface::request_authority)
+        .collect();
+    assert_eq!(digests.len(), others.len() + 1);
+    assert_ne!(
+        EffectiveSurface::default().request_authority(),
+        RequestAuthority::system()
+    );
 }
 
 #[test]

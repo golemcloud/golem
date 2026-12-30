@@ -212,6 +212,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                         version: "1.0.0".into(),
                         aliases: vec![],
                         doc: Doc::default(),
+                        skip_on_cache_hit: false,
                         parameter_schema: SchemaGraph::empty(),
                         scope: ToolMiddlewareScope::Monomorphic(Box::new(
                             MonomorphicToolMiddlewareScope {

@@ -238,14 +238,23 @@ object ToolMiddlewareOwnershipSpec extends ZIOSpecDefault {
           outcome      <- ZIO.fromFuture(_ => result)
         } yield assertTrue(pendingResult, pendingDrains, pendingStderr, outcome == Right(empty), gets == 1, drops == 1)
       },
-      test("underlying cancellation and resource exhaustion remain distinct until wire encoding") {
+      test("underlying cancellation and resource exhaustion remain distinct") {
         ZIO
           .foreach(
             List(
-              (ToolUnderlyingError.Cancelled, ToolInvokeError.Cancelled),
-              (ToolUnderlyingError.ResourceExhausted("quota"), ToolInvokeError.ResourceExhausted("quota"))
+              (
+                ToolUnderlyingError.Cancelled,
+                ToolInvokeError.Cancelled,
+                golem.tool.wire.WitToolError.Cancelled
+              ),
+              (
+                ToolUnderlyingError.ResourceExhausted("quota"),
+                ToolInvokeError.ResourceExhausted("quota"),
+                golem.tool.wire.WitToolError
+                  .ConstraintViolation("underlying invocation exhausted resources: quota")
+              )
             )
-          ) { case (underlyingError, expected) =>
+          ) { case (underlyingError, expected, expectedWire) =>
             val admission = ToolUnderlyingAdmission[Nothing, ToolMiddlewareResult](
               None,
               None,
@@ -270,7 +279,7 @@ object ToolMiddlewareOwnershipSpec extends ZIOSpecDefault {
             } yield assertTrue(
               observed == Left(expected),
               tracked == observed,
-              ToolInvokeError.toWire(expected).isInstanceOf[golem.tool.wire.WitToolError.ConstraintViolation]
+              ToolInvokeError.toWire(expected) == expectedWire
             )
           }
           .map(results => results.reduce(_ && _))

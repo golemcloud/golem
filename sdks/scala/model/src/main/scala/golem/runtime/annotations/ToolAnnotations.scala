@@ -36,18 +36,26 @@ final class toolDefinition(
  */
 final class toolImplementation() extends StaticAnnotation
 
-/** Marks a concrete class as a monomorphic tool middleware implementation. */
+/**
+ * Marks a concrete class as a monomorphic tool middleware implementation.
+ * `skipOnCacheHit = true` lets a reused tool result skip this middleware.
+ */
 final class toolMiddleware(
   val name: String,
   val version: String = "0.0.0",
-  val aliases: Array[String] = Array()
+  val aliases: Array[String] = Array(),
+  val skipOnCacheHit: Boolean = false
 ) extends StaticAnnotation
 
-/** Marks a concrete class as a universal tool middleware implementation. */
+/**
+ * Marks a concrete class as a universal tool middleware implementation.
+ * `skipOnCacheHit = true` lets a reused tool result skip this middleware.
+ */
 final class universalToolMiddleware(
   val name: String,
   val version: String = "0.0.0",
-  val aliases: Array[String] = Array()
+  val aliases: Array[String] = Array(),
+  val skipOnCacheHit: Boolean = false
 ) extends StaticAnnotation
 
 /**
@@ -74,12 +82,17 @@ final class command(
 /**
  * MCP-style behavioral hints for a command body. Defaults follow the MCP
  * untrusted-default convention.
+ *
+ * `cache = "ttl(<duration>)"` (for example `"ttl(30 seconds)"`) lets the host
+ * reuse a successful result for the same call for that long. It needs
+ * `readOnly = true`. Without it every call runs.
  */
 final class annotations(
   val readOnly: Boolean = false,
   val destructive: Boolean = true,
   val idempotent: Boolean = false,
-  val openWorld: Boolean = true
+  val openWorld: Boolean = true,
+  val cache: String = ""
 ) extends StaticAnnotation
 
 /**

@@ -51,7 +51,7 @@ async fn wallet_card(
     None
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait WalletReplayProbe {
     fn new(name: String, #[agent_config] _config: Config<WalletReplayConfig>) -> Self;
     async fn create_release_promise(&self) -> PromiseId;
@@ -111,7 +111,7 @@ pub struct WalletSnapshotConfig {
     pub control: Option<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait WalletSnapshotProbe {
     fn new(name: String, #[agent_config] _config: Config<WalletSnapshotConfig>) -> Self;
     fn arm_snapshot_change(

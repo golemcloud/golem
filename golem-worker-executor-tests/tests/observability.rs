@@ -932,19 +932,29 @@ async fn check_drop_schedule(
     Ok(())
 }
 
-#[test]
-#[timeout("2m")]
-async fn guest_span_reconstructs_completed_and_incomplete_operations(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    for cut in 0..7 {
-        check_span_cut(last_unique_id, deps, fixture, cut).await?;
-    }
-    Ok(())
+/// Declares a test of [`check_span_cut`] for one cut.
+macro_rules! span_cut_test {
+    ($name:ident, $cut:literal) => {
+        #[test]
+        #[timeout("2m")]
+        async fn $name(
+            last_unique_id: &LastUniqueId,
+            deps: &WorkerExecutorTestDependencies,
+            #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
+            _tracing: &Tracing,
+        ) -> anyhow::Result<()> {
+            check_span_cut(last_unique_id, deps, fixture, $cut).await
+        }
+    };
 }
+
+span_cut_test!(guest_span_is_reconstructed_from_its_creation_start, 0);
+span_cut_test!(guest_span_is_reconstructed_from_its_creation_end, 1);
+span_cut_test!(guest_span_is_reconstructed_from_its_attributes_start, 2);
+span_cut_test!(guest_span_is_reconstructed_from_its_attributes_end, 3);
+span_cut_test!(guest_span_is_reconstructed_from_its_finish_start, 4);
+span_cut_test!(guest_span_is_reconstructed_from_its_finish_end, 5);
+span_cut_test!(guest_span_is_reconstructed_without_a_revert, 6);
 
 /// Runs `span_roundtrip`, reverts the agent to the `cut`-th `Start` or `End` of its span host
 /// calls (no revert when `cut` is past them), restarts the executor and checks that the
@@ -983,7 +993,7 @@ async fn check_span_cut(
         })
         .collect();
     assert_eq!(starts.len(), 3, "creation, attributes, and one finish only");
-    let mut boundaries: Vec<_> = starts
+    let boundaries: Vec<_> = starts
         .iter()
         .flat_map(|start| {
             let ends: Vec<_> = oplog
@@ -995,8 +1005,11 @@ async fn check_span_cut(
             std::iter::once(*start).chain(ends)
         })
         .collect();
-    boundaries.sort();
     assert_eq!(boundaries.len(), 6);
+    assert!(
+        boundaries.is_sorted(),
+        "each span call ends before the next one starts"
+    );
     let mut retained = None;
     if cut < boundaries.len() {
         let index = boundaries[cut];

@@ -41,8 +41,9 @@ use crate::model::oplog::payload::external_durable_stream::{
 };
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
-    SecretEgressError, SecretRevealAudit, SecretRevealError, SecretSubstitution,
-    SerializableDateTime, SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
+    SecretEgressError, SecretMacAlgorithm, SecretMacVerdict, SecretRevealAudit, SecretRevealError,
+    SecretSignatureEncoding, SecretSubstitution, SecretVerifyMacError, SerializableDateTime,
+    SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
     SerializableFileLockError, SerializableFileStat, SerializableP3FileSystemError,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
     SerializableP3UdpEndpoint, SerializablePermissionCardLiveness, SerializablePermissionError,
@@ -486,6 +487,12 @@ oplog_payload! {
             identity: SecretStandInIdentity,
             config_key: Option<Vec<String>>,
         },
+        SecretVerifyMac {
+            identity: SecretStandInIdentity,
+            config_key: Option<Vec<String>>,
+            algorithm: SecretMacAlgorithm,
+            encoding: Option<SecretSignatureEncoding>,
+        },
         GolemToolGetTool {
             name: String
         },
@@ -922,6 +929,9 @@ oplog_payload! {
         SecretDisguised {
             result: Result<SecretStandInRef, SecretEgressError>,
         },
+        SecretMacVerified {
+            result: Result<SecretMacVerdict, SecretVerifyMacError>,
+        },
         GolemApiCard {
             result: Result<Uuid, String>
         },
@@ -1283,6 +1293,7 @@ pub mod host_functions {
         (P3HttpRequestTrailersWrite => "http::types::request", "trailers-write", P3HttpRequestBodyWrite, P3HttpRequestBodyWrite),
         (GolemSecretsReveal => "golem::secrets::reveal", "reveal", SecretReveal, SecretRevealed),
         (GolemSecretsDisguise => "golem::secrets::disguise", "disguise", SecretDisguise, SecretDisguised),
+        (GolemSecretsVerifyMac => "golem::secrets::verify-mac", "verify-mac", SecretVerifyMac, SecretMacVerified),
         (GolemApiDeriveCard => "golem::api", "derive-card", GolemApiCard, GolemApiCard),
         (GolemApiInstallCard => "golem::api", "install-card", GolemApiCard, GolemApiInstallCard),
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),
@@ -1452,6 +1463,33 @@ impl<T: BinaryCodec + Debug + Clone + PartialEq> Debug for OplogPayload<T> {
 }
 
 impl<T: BinaryCodec + Debug + Clone + PartialEq> OplogPayload<T> {
+    /// Keep the stored representation without pinning the writer's decoded value in a projection.
+    pub fn reference(&self) -> Self {
+        match self {
+            Self::Inline(value) => match serialize(value) {
+                Ok(bytes) => Self::SerializedInline {
+                    bytes,
+                    cached: None,
+                },
+                // Preserve a serialization failure for the writer to report.
+                Err(_) => self.clone(),
+            },
+            Self::SerializedInline { bytes, .. } => Self::SerializedInline {
+                bytes: bytes.clone(),
+                cached: None,
+            },
+            Self::External {
+                payload_id,
+                md5_hash,
+                ..
+            } => Self::External {
+                payload_id: payload_id.clone(),
+                md5_hash: md5_hash.clone(),
+                cached: None,
+            },
+        }
+    }
+
     pub fn try_into_raw(self) -> Result<RawOplogPayload, String> {
         match self {
             OplogPayload::Inline(data) => {

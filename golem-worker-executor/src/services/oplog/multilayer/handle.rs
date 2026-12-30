@@ -103,7 +103,6 @@ impl MultiLayerOplog {
         let result = Arc::new(Self {
             owned_agent_id: owned_agent_id.clone(),
             agent_mode,
-            fingerprint,
             primary: primary.clone(),
             lower: lower.clone(),
             retired: Arc::new(AtomicBool::new(false)),
@@ -450,7 +449,6 @@ impl Drop for MultiLayerOplog {
         let service = self.multi_layer_oplog_service.clone();
         let owned_agent_id = self.owned_agent_id.clone();
         let agent_mode = self.agent_mode;
-        let fingerprint = self.fingerprint;
         let span = tracing::info_span!(
             "oplog_release",
             agent_id = %owned_agent_id.agent_id,
@@ -464,7 +462,6 @@ impl Drop for MultiLayerOplog {
                     &service,
                     &owned_agent_id,
                     agent_mode,
-                    fingerprint,
                     &primary,
                     &lower,
                 )
@@ -507,7 +504,6 @@ impl MultiLayerOplog {
         service: &MultiLayerOplogService,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
         primary: &Arc<dyn Oplog>,
         lower: &NEVec<Arc<dyn OplogArchive + Send + Sync>>,
     ) -> Result<bool, String> {
@@ -527,14 +523,10 @@ impl MultiLayerOplog {
         if bottom.length().await.map_err(|error| error.to_string())? == 0 {
             return Ok(false);
         }
-        let retention = read_stored_oplog_retention(
-            retention_storage.as_ref(),
-            owned_agent_id,
-            agent_mode,
-            fingerprint,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let retention =
+            read_stored_oplog_retention(retention_storage.as_ref(), owned_agent_id, agent_mode)
+                .await
+                .map_err(|error| error.to_string())?;
         // The bottom level confirms, writing nothing, that its epoch record is still this
         // handle's: a handle that a newer owner replaced, or whose agent was deleted, leaves the
         // rows alone. The check runs before the retention record moves, which no epoch guards.
@@ -548,7 +540,6 @@ impl MultiLayerOplog {
                 retention_storage.as_ref(),
                 owned_agent_id,
                 agent_mode,
-                fingerprint,
                 retention,
             )
             .await
@@ -570,7 +561,6 @@ impl MultiLayerOplog {
                     retention_storage.as_ref(),
                     owned_agent_id,
                     agent_mode,
-                    fingerprint,
                     retention,
                 )
                 .await
@@ -667,8 +657,12 @@ impl Oplog for MultiLayerOplog {
         tasks_result.and(result).and(primary_result)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
-        self.primary.enqueue_add(entry)
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
+        self.primary.enqueue_add_with_assignment(entry, assigned)
     }
 
     async fn add_atomic_batch(
@@ -763,6 +757,10 @@ impl Oplog for MultiLayerOplog {
         self.primary.try_current_oplog_index().await
     }
 
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.primary.stream_tail().await
+    }
+
     async fn raw_durable_stream_session_status(
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
@@ -782,6 +780,7 @@ impl Oplog for MultiLayerOplog {
 
     async fn read_exact(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -789,7 +788,7 @@ impl Oplog for MultiLayerOplog {
         let mut read = OplogRead::new(idx, n).map_err(unreadable)?;
 
         if let Some((start, count)) = read.next_range() {
-            let entries = self.primary.read_source(start, count).await?;
+            let entries = self.primary.read_source(permit, start, count).await?;
             read.add_source(OplogReadSource::Primary, entries)
                 .map_err(unreadable)?;
         }
@@ -809,10 +808,11 @@ impl Oplog for MultiLayerOplog {
 
     async fn try_read_source(
         &self,
+        permit: &crate::services::oplog::ReadPermit,
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        self.primary.try_read_source(idx, n).await
+        self.primary.try_read_source(permit, idx, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {

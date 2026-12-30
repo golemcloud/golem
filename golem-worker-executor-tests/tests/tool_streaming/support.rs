@@ -66,7 +66,9 @@ use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component as ComponentMetadata;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, StoreComponentBuilder, TestDsl, spin_until, within,
+};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::component::ComponentService;
@@ -1366,6 +1368,8 @@ pub(super) async fn wait_for_completed_entity_terminal(
         SETTLE_TIMEOUT,
         what,
         spin_until(SETTLE_TIMEOUT, what, || async {
+            // An entity `End` does not commit, and a sibling that waits commits nothing after it.
+            executor.commit_oplog(worker_id).await?;
             let oplog = executor
                 .get_oplog(
                     &OwnedAgentId::new(executor.context.default_environment_id, worker_id),
@@ -1762,6 +1766,20 @@ impl ToolCallerFixture {
         caller: &PrecompiledComponent,
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
+        Self::start_with_caller(deps, last_unique_id, caller, overrides, |builder| builder).await
+    }
+
+    /// Starts the executor like [`Self::start`], and stores `caller` after `configure` changed
+    /// its builder, for example the caller's grants. Tool entities use the grants of their owner.
+    pub(super) async fn start_with_caller(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        caller: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        configure: impl FnOnce(
+            StoreComponentBuilder<'_, TestWorkerExecutor>,
+        ) -> StoreComponentBuilder<'_, TestWorkerExecutor>,
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
         let executor = start_with_overrides(
@@ -1770,8 +1788,7 @@ impl ToolCallerFixture {
             overrides.with_environment_state(&environment_state),
         )
         .await?;
-        let caller = executor
-            .component_dep(&context.default_environment_id, caller)
+        let caller = configure(executor.component_dep(&context.default_environment_id, caller))
             .store()
             .await?;
         Ok(Self {

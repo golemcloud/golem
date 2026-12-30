@@ -102,16 +102,29 @@ fn walk_dir(
     }
     packages.push(PackageInfo::{ rel_path, dir, })
   }
-  let entries = @fs.read_dir(dir)
+  guard exists_during(dir, () => @fs.read_dir(dir)) is Some(entries) else {
+    return
+  }
   entries.sort_by((left, right) => left.compare(right))
   for entry in entries {
     if skip_dirs.contains(entry) {
       continue
     }
     let full_path = "\{dir}/\{entry}"
-    if @fs.is_dir(full_path) {
+    if exists_during(full_path, () => @fs.is_dir(full_path)) is Some(true) {
       walk_dir(rel_base, full_path, packages, visited)
     }
+  }
+}
+
+///|
+/// Runs `read` on `path`. Returns `None` when `path` does not exist afterwards.
+///
+/// A project can hold components of other languages, whose builds create and remove files while
+/// this tool walks the project, and links with a missing target.
+fn[T] exists_during(path : String, read : () -> T raise) -> T? raise {
+  Some(read()) catch {
+    error => if @fs.path_exists(path) { raise error } else { None }
   }
 }
 

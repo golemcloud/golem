@@ -1,6 +1,6 @@
 use golem_rust::{agent_definition, agent_implementation, endpoint};
 
-#[agent_definition(mount = "/rust/{name}")]
+#[agent_definition(serial = true, mount = "/rust/{name}")]
 trait RustBenchmarkAgent {
     fn new(name: String) -> Self;
 
@@ -50,7 +50,7 @@ impl RustBenchmarkAgent for RustBenchmarkAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait RustEphemeralBenchmarkAgent {
     fn new(name: String) -> Self;
     fn echo(&mut self, message: String) -> String;
@@ -86,7 +86,7 @@ impl RustEphemeralBenchmarkAgent for RustEphemeralBenchmarkAgentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait RustRpcBenchmarkAgent {
     fn new(name: String) -> Self;
     async fn echo(&mut self, message: String) -> String;
@@ -127,7 +127,7 @@ impl RustRpcBenchmarkAgent for RustRpcBenchmarkAgentImpl {
 }
 
 /// A serial agent whose `wait` waits on a timer without blocking the instance.
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait RustSerialWaitAgent {
     fn new(name: String) -> Self;
     async fn wait(&mut self, millis: u64) -> bool;

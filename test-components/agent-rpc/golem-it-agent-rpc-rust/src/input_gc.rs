@@ -4,7 +4,7 @@ use golem_rust::agentic::AgentStream;
 use golem_rust::{PromiseId, agent_definition, agent_implementation};
 use serde::{Deserialize, Serialize};
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait InputGc {
     fn new(name: String) -> Self;
     /// Drop before the next host call (0), after it (1), or retain the stream (2).

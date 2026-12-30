@@ -5,7 +5,7 @@ use golem_rust::agentic::{
 use golem_rust::{agent_definition, agent_implementation, prompt};
 
 // These agent methods are tools, since they take arguments, but with constructor params
-#[agent_definition]
+#[agent_definition(serial = true)]
 trait WeatherAgent {
     #[prompt("You are a weather agent. Help the user get weather information for cities.")]
     fn new(name: String) -> Self;

@@ -1033,6 +1033,7 @@ fn durable_stream_initial_attachment_records_malformed_pending_relationship() {
 
 fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end: golem_common::model::InvocationEnd::Completed,
@@ -2482,6 +2483,7 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
         ancestors: Default::default(),
+        authority: None,
     };
     let (_, payload, _, _) = invocation.into_parts();
     let encoded = serialize(&payload).unwrap();

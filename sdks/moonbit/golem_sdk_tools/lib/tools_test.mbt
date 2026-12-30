@@ -46,6 +46,7 @@ test "tool names, version, root, subcommand, and pure dispatcher" {
       #|        destructive: None,
       #|        idempotent: None,
       #|        open_world: None,
+      #|        cache_ttl_nanos: None,
       #|        params: [],
       #|        args: [],
       #|        success_type: Some(Simple("String")),
@@ -70,6 +71,7 @@ test "tool names, version, root, subcommand, and pure dispatcher" {
       #|        destructive: None,
       #|        idempotent: None,
       #|        open_world: None,
+      #|        cache_ttl_nanos: None,
       #|        params: [("limit", Public(Simple("Int")))],
       #|        args: [],
       #|        success_type: Some(List(Simple("String"))),
@@ -288,6 +290,42 @@ test "strict tool parser diagnostics" {
       "#derive.tool\nstruct Bad {}\npub fn Bad::run(p : InvocationContext) -> Unit {}\n",
     ),
     content="Hidden SDK type 'InvocationContext' must use its exact qualified name",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(ttl=\"30000000000\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="#derive.command ttl on Bad::run needs read_only=true: only the result of a read-only command can be reused",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(read_only=false, idempotent=true, ttl=\"30000000000\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="#derive.command ttl on Bad::run needs read_only=true: only the result of a read-only command can be reused",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(read_only=true, ttl=\"0\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="#derive.command ttl on Bad::run must not be zero; leave it out to run every call",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(read_only=true, ttl=\"-5\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="Invalid #derive.command ttl value '-5' on Bad::run: must be a positive integer of nanoseconds that fits UInt64",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(read_only=true, ttl=\"18446744073709551616\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="Invalid #derive.command ttl value '18446744073709551616' on Bad::run: must be a positive integer of nanoseconds that fits UInt64",
+  )
+  inspect(
+    parse_error(
+      "#derive.tool\nstruct Bad {}\n#derive.command(read_only=true, ttl=\"1\", ttl=\"2\")\npub fn Bad::run() -> Unit {}\n",
+    ),
+    content="Duplicate 'ttl' property",
   )
 }
 

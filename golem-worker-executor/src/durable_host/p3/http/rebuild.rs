@@ -18,11 +18,11 @@ use super::request_body::{
     RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
 };
 use super::send::{HttpResendAccess, recheck_recorded_values};
-use crate::durable_host::concurrent::{Cancellable, DurableAccess, DurableCallSession};
-use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
+use crate::durable_host::concurrent::{Cancellable, DurableCallSession, RecordedRequest};
+use crate::durable_host::p3::{durable_worker_ctx, wasi_http_view};
+use crate::durable_host::replay_state::HttpRequestFrames;
 use crate::workerctx::WorkerCtx;
 use bytes::Bytes;
-use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpScheme,
@@ -43,19 +43,28 @@ pub(crate) struct P3HttpSendRebuild {
     /// The recorded response status, used only to log divergence of the fresh
     /// response's status; the recorded head stays authoritative for the guest.
     pub(super) recorded_status: u16,
-    /// The send's `Start` index — the `parent_start_index` key of its recorded request-body frames.
-    pub(super) recorded_request_body: OplogIndex,
-    /// The live send's in-memory request-body recorder, present only in the
-    /// session that performed the send (a replayed response carries `None`).
-    /// A resend in the same session drains and replays through this handle,
-    /// which also covers a recording whose terminal frame has not landed in
-    /// the oplog yet; after a restart the body is reconstructed from the
-    /// recorded frames instead.
-    pub(super) durable_body: Option<DurableRequestBody>,
+    pub body: ResendBody,
     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
     /// the send terminal. It proves the final reproduced body length and trailer presence after
     /// healing; missing-scope recovery must validate the recording against it before re-issuing.
     pub(super) replayed_request_body_drain: Option<ReplayedRequestBodyDrainReadiness>,
+}
+
+pub enum ResendBody {
+    Live(DurableRequestBody),
+    Replayed {
+        request: RecordedRequest,
+        frames: HttpRequestFrames,
+    },
+}
+
+impl P3HttpSendRebuild {
+    pub fn durable_body(&self) -> Option<&DurableRequestBody> {
+        match &self.body {
+            ResendBody::Live(body) => Some(body),
+            ResendBody::Replayed { .. } => None,
+        }
+    }
 }
 
 /// Aborts the spawned I/O task of a re-issued request when dropped, bounding
@@ -112,25 +121,20 @@ pub(super) enum ResendOutcome {
 /// Builds the readiness check used only after replay has proved the response-body scope is missing.
 /// It verifies that the replayed send has a complete request-body recording before recovery may
 /// re-issue it. The check performs no network I/O and writes no oplog entries.
-pub(super) fn recorded_request_body_replayability<Ctx: WorkerCtx, U: 'static>(
-    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
+pub fn recorded_request_body_replayability(
     rebuild: &mut P3HttpSendRebuild,
     recovery: RequestBodyRecovery,
     has_live_continuation: bool,
 ) -> impl std::future::Future<Output = Result<(), WorkerExecutorError>> + Send + 'static {
-    let durable_body_present = rebuild.durable_body.is_some();
     let replayed_request_body_drain = rebuild.replayed_request_body_drain.take();
-    let send_start_index = rebuild.recorded_request_body;
-    let oplog = accessor.with(|mut access| {
-        durable_worker_ctx::<Ctx, U>(access.data_mut())
-            .state
-            .oplog
-            .clone()
-    });
+    let frames = match &rebuild.body {
+        ResendBody::Live(_) => None,
+        ResendBody::Replayed { frames, .. } => Some(frames.clone()),
+    };
     async move {
-        if durable_body_present {
+        let Some(frames) = frames else {
             return Ok(());
-        }
+        };
 
         let reproduced = match replayed_request_body_drain {
             Some(drain) => Some(
@@ -152,7 +156,7 @@ pub(super) fn recorded_request_body_replayability<Ctx: WorkerCtx, U: 'static>(
             ),
             None => None,
         };
-        let scan = scan_recorded_request_body_frames(oplog, send_start_index)
+        let scan = scan_recorded_request_body_frames(&frames)
             .await
             .map_err(|error| {
                 let cause = error
@@ -340,82 +344,81 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     extra_headers: &[(String, String)],
 ) -> ResendOutcome {
     let recovery = rebuild
-        .durable_body
-        .as_ref()
+        .durable_body()
         .map(|body| body.recovery.clone())
         .unwrap_or_default();
     let mut head = rebuild.request.clone();
-    let body = if let Some(durable_body) = &rebuild.durable_body {
-        // Same-session resend: drain the guest body to its terminal through
-        // the live recorder (completing a recording whose terminal frame has
-        // not landed yet) and stream the replay view. The previous attempt's
-        // live view may still be registered if its connection was torn down
-        // without dropping the body — abandon it so the drain can proceed.
-        durable_body.abandon_active_live_view();
-        let drained = durable_body.drain_to_terminal().await;
-        if let Some(error) = recovery.error() {
-            return ResendOutcome::RecoveryRequired(error);
-        }
-        match drained {
-            DurableRequestBodyDrainOutcome::Replayable => durable_body.replayer().boxed_unsync(),
-            DurableRequestBodyDrainOutcome::NotReplayable => {
-                return ResendOutcome::Refused(
-                    "the request body could not be replayed (guest body error or a \
-                     frame-recording failure)"
-                        .to_string(),
-                );
-            }
-        }
-    } else {
-        let send_start_index = rebuild.recorded_request_body;
-        // A replayed response does not read its claimed `Start` request: a completed send must
-        // replay even when that payload is unavailable. Only a resend needs the recorded
-        // substitution metadata, so it loads it here.
-        match DurableCallSession::<P3HttpClientSend, Cancellable>::recorded_request_at_access(
-            send_start_index,
-            accessor,
-            durable_worker_ctx::<Ctx, U>,
-        )
-        .await
-        {
-            Ok(recorded) => head.substitutions = recorded.request.substitutions,
-            Err(error) => return ResendOutcome::RecoveryRequired(error),
-        }
-        let oplog = accessor.with(|mut access| {
-            let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-            ctx.state.oplog.clone()
-        });
-        let scan = match scan_recorded_request_body_frames(oplog.clone(), send_start_index).await {
-            Ok(scan) => scan,
-            Err(super::request_body::RecordedFrameError::Infrastructure(message)) => {
-                return ResendOutcome::RecoveryRequired(
-                    golem_service_base::error::worker_executor::WorkerExecutorError::recovery_required(message),
-                );
-            }
-            // The oplog failed for good: the agent fails with it.
-            Err(super::request_body::RecordedFrameError::OplogFailed(error)) => {
+    let body = match &rebuild.body {
+        ResendBody::Live(durable_body) => {
+            // Same-session resend: drain the guest body to its terminal through
+            // the live recorder (completing a recording whose terminal frame has
+            // not landed yet) and stream the replay view. The previous attempt's
+            // live view may still be registered if its connection was torn down
+            // without dropping the body — abandon it so the drain can proceed.
+            durable_body.abandon_active_live_view();
+            let drained = durable_body.drain_to_terminal().await;
+            if let Some(error) = recovery.error() {
                 return ResendOutcome::RecoveryRequired(error);
             }
-            Err(error) => {
-                return ResendOutcome::Refused(format!(
-                    "the recorded request-body frames could not be read back: {error}"
-                ));
+            match drained {
+                DurableRequestBodyDrainOutcome::Replayable => {
+                    durable_body.replayer().boxed_unsync()
+                }
+                DurableRequestBodyDrainOutcome::NotReplayable => {
+                    return ResendOutcome::Refused(
+                        "the request body could not be replayed (guest body error or a \
+                     frame-recording failure)"
+                            .to_string(),
+                    );
+                }
             }
-        };
-        match scan.terminal {
-            Some(RecordedRequestBodyTerminal::End) => {
-                recorded_request_body_replay(oplog, &scan, recovery.clone())
+        }
+        ResendBody::Replayed { request, frames } => {
+            // A replayed response does not read its claimed `Start` request: a completed send must
+            // replay even when that payload is unavailable. Only a resend needs the recorded
+            // substitution metadata, so it loads it here.
+            match DurableCallSession::<P3HttpClientSend, Cancellable>::recorded_request_at_access(
+                request.clone(),
+                accessor,
+                durable_worker_ctx::<Ctx, U>,
+            )
+            .await
+            {
+                Ok(recorded) => head.substitutions = recorded.request.substitutions,
+                Err(error) => return ResendOutcome::RecoveryRequired(error),
             }
-            Some(RecordedRequestBodyTerminal::Error(error)) => {
-                return ResendOutcome::Refused(format!(
-                    "the recorded request body ended with a guest body error: {error:?}"
-                ));
-            }
-            None => {
-                return ResendOutcome::Refused(
-                    "the recorded request body is incomplete (no terminal frame was recorded)"
-                        .to_string(),
+            let scan = match scan_recorded_request_body_frames(frames).await {
+                Ok(scan) => scan,
+                Err(super::request_body::RecordedFrameError::Infrastructure(message)) => {
+                    return ResendOutcome::RecoveryRequired(
+                    golem_service_base::error::worker_executor::WorkerExecutorError::recovery_required(message),
                 );
+                }
+                // The oplog failed for good: the agent fails with it.
+                Err(super::request_body::RecordedFrameError::OplogFailed(error)) => {
+                    return ResendOutcome::RecoveryRequired(error);
+                }
+                Err(error) => {
+                    return ResendOutcome::Refused(format!(
+                        "the recorded request-body frames could not be read back: {error}"
+                    ));
+                }
+            };
+            match scan.terminal {
+                Some(RecordedRequestBodyTerminal::End) => {
+                    recorded_request_body_replay(frames.clone(), &scan, recovery.clone())
+                }
+                Some(RecordedRequestBodyTerminal::Error(error)) => {
+                    return ResendOutcome::Refused(format!(
+                        "the recorded request body ended with a guest body error: {error:?}"
+                    ));
+                }
+                None => {
+                    return ResendOutcome::Refused(
+                        "the recorded request body is incomplete (no terminal frame was recorded)"
+                            .to_string(),
+                    );
+                }
             }
         }
     };
@@ -553,22 +556,15 @@ mod tests {
             first_byte_timeout_nanos: None,
             between_bytes_timeout_nanos: Some(2_000_000_000),
         });
-        let rebuild = P3HttpSendRebuild {
-            request: head,
-            injected_headers: vec![
-                ("idempotency-key".to_string(), "derived-key".to_string()),
-                ("traceparent".to_string(), "00-abc-def-01".to_string()),
-            ],
-            recorded_status: 200,
-            recorded_request_body: OplogIndex::INITIAL,
-            durable_body: None,
-            replayed_request_body_drain: None,
-        };
+        let injected_headers = [
+            ("idempotency-key".to_string(), "derived-key".to_string()),
+            ("traceparent".to_string(), "00-abc-def-01".to_string()),
+        ];
 
         let request = build_rebuilt_request(
             wasmtime_wasi_http::default_hooks(),
-            &rebuild.request,
-            &rebuild.injected_headers,
+            &head,
+            &injected_headers,
             &[("range".to_string(), "bytes=100-".to_string())],
             Empty::<Bytes>::new()
                 .map_err(|never| match never {})

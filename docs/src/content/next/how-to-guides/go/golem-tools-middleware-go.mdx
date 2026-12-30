@@ -134,3 +134,14 @@ Parameter keys are the canonical field names (`MaxAdjust` → `maxAdjust`).
 | [`golem-define-tool-go`](/next/how-to-guides/go/golem-define-tool-go) | Defining the functions a middleware wraps |
 | [`golem-call-tool-go`](/next/how-to-guides/go/golem-call-tool-go) | Calling a function through its middleware chain |
 | [`golem-edit-manifest`](/next/how-to-guides/common/golem-edit-manifest) | Function bindings and middleware installation |
+
+## Run on each call, or let a reused result skip the middleware
+
+Golem can reuse the result of a read-only command that declares a TTL. Middleware still runs on each
+call by default, also when the result of the function is reused, so audits, approvals and rate limits
+see every call. Set `SkipOnCacheHit: true` in `tool.MiddlewareSpec`
+only if nobody depends on the middleware running, for example when it only reformats a result.
+
+Golem then stores the result of the middleware too, if each call that the middleware made to the
+underlying function had a reusable result, and the stored result expires with the first of them. A
+later call skips this middleware only if every middleware between it and the function also allows it.

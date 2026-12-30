@@ -4,7 +4,7 @@ mod benchmark;
 mod parity;
 mod quota;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait P3FileSystem {
     fn new(name: String) -> Self;
     /// Runs the same filesystem operations through both the WASI 0.2 and WASI 0.3 imports

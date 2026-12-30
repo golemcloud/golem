@@ -488,11 +488,7 @@ impl<D: Send + 'static> FutureConsumer<D> for ProducerOutcomeConsumer {
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Registers a schema producer of the invocation the calling code belongs to.
     pub fn register_schema_producer(&mut self) -> Arc<ProducerOutcome> {
-        let body = self
-            .state
-            .invocation_state_mut()
-            .streams_mut()
-            .producers_mut();
+        let body = self.state.streams_mut().producers_mut();
         self.schema_producers.register(body)
     }
 
@@ -524,7 +520,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
         Ok(self
             .state
-            .invocation_state()
             .streams()
             .outputs
             .upgrade()
@@ -535,7 +530,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// created at its first use.
     fn schema_outputs(&mut self) -> Result<Arc<NativeReconstructionTasks>, WorkerExecutorError> {
         let closed = || WorkerExecutorError::runtime("schema output task owner is closed");
-        let streams = self.state.invocation_state_mut().streams_mut();
+        let streams = self.state.streams_mut();
         let mut owners = self.schema_output_tasks.lock().unwrap();
         let owners = owners.as_mut().ok_or_else(closed)?;
         if let Some(outputs) = streams.outputs.upgrade() {

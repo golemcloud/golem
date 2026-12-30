@@ -4,7 +4,7 @@ use std::time::Duration;
 // 512 MB allocation
 const DATA_SIZE: usize = 536_870_912;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LargeInitialMemoryAgent {
     fn new(name: String) -> Self;
     fn run(&self) -> u64;
