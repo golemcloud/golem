@@ -639,14 +639,14 @@ impl RecordedRequest {
         }
     }
 
-    /// A recorded `Start` that a runtime image kept.
+    /// The recorded `Start` at `index`, which a restore from a runtime image read back.
     pub(crate) fn restored(index: OplogIndex, entry: OplogEntry) -> Self {
         Self::new(index, entry)
     }
 
-    /// The index and the entry of the `Start`, which a runtime image records.
-    pub(crate) fn parts(&self) -> (OplogIndex, &OplogEntry) {
-        (self.index, &self.entry)
+    /// The index of the `Start`.
+    pub(crate) fn index(&self) -> OplogIndex {
+        self.index
     }
 
     pub fn payload_for<Pair: HostPayloadPair>(

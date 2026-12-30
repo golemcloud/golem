@@ -17,8 +17,9 @@
 //! Replay of a connect pushes a placeholder without a socket that keeps the connect request and
 //! its recorded `Start`. The first use of the placeholder follows the connect's reconstruction
 //! policy: it reports the session as lost, or it reconnects with the substitutions recorded at
-//! that `Start`. The recipe recreates an open connection, live or a placeholder, as that
-//! placeholder, with the request and the `Start` that the connection holds.
+//! that `Start`. The recipe records the index of the connect's `Start` and recreates an open
+//! connection, live or a placeholder, as that placeholder, with the `Start` read back from the
+//! oplog.
 //! A connection that a recorded failure or close ended is terminal; replay marks it terminal
 //! from the recorded error, and the recipe keeps that error.
 
@@ -26,24 +27,28 @@ use super::client::{
     ConnectRequest, TerminalWebSocketError, WebSocketConnectionEntry, WebSocketConnectionState,
 };
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::concurrent::RecordedRequest;
 use crate::durable_host::runtime_image::codec::Decline;
+use crate::durable_host::runtime_image::read_recorded_entry;
 use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use futures::future::BoxFuture;
-use crate::durable_host::concurrent::RecordedRequest;
-use golem_common::model::oplog::payload::types::SerializableWebsocketCloseInfo;
-use golem_common::model::oplog::{HostRequestWebsocketConnect, OplogEntry, OplogIndex};
+use golem_common::model::oplog::payload::types::{
+    SerializableWebsocketCloseInfo, SerializableWebsocketReconstructionPolicy,
+};
+use golem_common::model::oplog::{HostRequestWebsocketConnect, OplogIndex};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use wasmtime::component::{Resource, ResourceType};
 
 #[derive(BinaryCodec)]
 struct WebSocketRecord {
-    request: HostRequestWebsocketConnect,
-    /// The `Start` of a replayed connect whose substitutions the connection has not loaded yet.
-    recorded_start: Option<(OplogIndex, OplogEntry)>,
+    url: String,
+    headers: Option<Vec<(String, String)>>,
+    reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+    connect_start: OplogIndex,
     state: WebSocketStateRecord,
 }
 
@@ -99,11 +104,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
             };
             let request = entry.0.request.lock().map_err(declined)?;
             Recorded::new(&WebSocketRecord {
-                request: request.request.clone(),
-                recorded_start: request.recorded_start.as_ref().map(|start| {
-                    let (index, entry) = start.parts();
-                    (index, entry.clone())
-                }),
+                url: request.request.url.clone(),
+                headers: request.request.headers.clone(),
+                reconstruction_policy: request.request.reconstruction_policy,
+                connect_start: request.connect_start,
                 state,
             })
         })
@@ -133,11 +137,19 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
                     WebSocketConnectionState::Terminal(TerminalWebSocketError::SessionLost)
                 }
             };
+            let oplog = ctx.state.oplog.clone();
+            let start = read_recorded_entry(&*oplog, record.connect_start)
+                .await
+                .map_err(|error| error.to_string())?;
             let request = ConnectRequest {
-                request: record.request,
-                recorded_start: record
-                    .recorded_start
-                    .map(|(index, entry)| RecordedRequest::restored(index, entry)),
+                request: HostRequestWebsocketConnect {
+                    url: record.url,
+                    headers: record.headers,
+                    reconstruction_policy: record.reconstruction_policy,
+                    substitutions: Vec::new(),
+                },
+                recorded_start: Some(RecordedRequest::restored(record.connect_start, start)),
+                connect_start: record.connect_start,
             };
             ctx.table()
                 .push_resource(WebSocketConnectionEntry::new(state, request))

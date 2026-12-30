@@ -19,8 +19,9 @@
 //!
 //! A response that `client.send` gave the guest is recreated as the replay of the send makes it:
 //! the recorded status and headers with an empty placeholder body, registered with the send's
-//! span, its request head and its `Start`, so that the first read of the body sends the
-//! recorded request again. The send's span goes back into the agent's invocation context with
+//! span, its request head, its `Start` and its recorded request-body frames, which the record
+//! names by index and the restore reads back from the oplog, so that the first read of the body
+//! sends the recorded request again. The send's span goes back into the agent's invocation context with
 //! its ancestors. A response whose request body is still being recorded, or whose replayed
 //! request body drain did not prove the recording and end cleanly, declines, and so does one
 //! whose span closure is claimed. A restore does not run the guest's body again, so the
@@ -29,10 +30,12 @@
 //! declines.
 
 use super::send::P3HttpSendSpan;
-use super::{OpenP3HttpResponseState, P3HttpSendRebuild};
+use super::{OpenP3HttpResponseState, P3HttpSendRebuild, ResendBody};
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::concurrent::RecordedRequest;
 use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_copies};
 use crate::durable_host::runtime_image::codec::Decline;
+use crate::durable_host::runtime_image::read_recorded_entry;
 use crate::durable_host::runtime_image::recipes::{
     CaptureScope, Copies, Declining, Plain, Recipe, Recorded, declined, decode, delete, fixed,
 };
@@ -74,7 +77,10 @@ struct ResendRecord {
     request: SerializableP3HttpClientSend,
     injected_headers: Vec<(String, String)>,
     recorded_status: u16,
-    recorded_request_body: OplogIndex,
+    /// The `Start` of the send, whose request a resend loads.
+    send: OplogIndex,
+    /// The entries of the request-body frames that the send recorded.
+    frames: Vec<OplogIndex>,
 }
 
 #[derive(BinaryCodec)]
@@ -197,6 +203,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                             .sum(),
                     )
                     + Copies::slots::<(String, String)>(resend.injected_headers.len())
+                    + Copies::slots::<OplogIndex>(resend_frames(resend).1.len())
             }
             None => Copies::default(),
         };
@@ -232,8 +239,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                 None => None,
                 Some(resend) => {
                     if resend
-                        .durable_body
-                        .as_ref()
+                        .durable_body()
                         .is_some_and(|body| !body.recording_complete())
                     {
                         return Err(Decline(
@@ -251,11 +257,13 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                                 .to_string(),
                         ));
                     }
+                    let (send, frames) = resend_frames(resend);
                     Some(ResendRecord {
                         request: resend.request.clone(),
                         injected_headers: resend.injected_headers.clone(),
                         recorded_status: resend.recorded_status,
-                        recorded_request_body: resend.recorded_request_body,
+                        send,
+                        frames,
                     })
                 }
             };
@@ -284,6 +292,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
     ) -> BoxFuture<'a, Result<u32, String>> {
         Box::pin(async move {
             let record = decode::<ResponseRecord>(payload)?;
+            let resend = match record.resend {
+                None => None,
+                Some(resend) => Some(restore_resend(ctx, resend).await?),
+            };
             let span = restore_span(ctx, record.span)?;
             let mut response = http::Response::new(Empty::<bytes::Bytes>::new());
             *response.status_mut() =
@@ -307,14 +319,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                     ),
                     method: record.method,
                     uri: record.uri,
-                    resend: record.resend.map(|resend| P3HttpSendRebuild {
-                        request: resend.request,
-                        injected_headers: resend.injected_headers,
-                        recorded_status: resend.recorded_status,
-                        recorded_request_body: resend.recorded_request_body,
-                        durable_body: None,
-                        replayed_request_body_drain: None,
-                    }),
+                    resend,
                     body_is_placeholder: true,
                     observational_owner: record.observational_owner,
                 },
@@ -328,6 +333,47 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
         ctx.state.open_p3_http_responses.remove(&rep);
         Ok(())
     }
+}
+
+/// The `Start` of the send and the request-body frames that it recorded.
+fn resend_frames(resend: &P3HttpSendRebuild) -> (OplogIndex, Vec<OplogIndex>) {
+    let frames = match &resend.body {
+        ResendBody::Live(body) => body.frames(),
+        ResendBody::Replayed { frames, .. } => frames,
+    };
+    (frames.send(), frames.indices())
+}
+
+/// Rebuilds the resend of a response as the replay of its send makes it: the recorded `Start`
+/// and the recorded request-body frames, read back from the oplog.
+async fn restore_resend<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    resend: ResendRecord,
+) -> Result<P3HttpSendRebuild, String> {
+    let oplog = ctx.state.oplog.clone();
+    let start = read_recorded_entry(&*oplog, resend.send)
+        .await
+        .map_err(|error| error.to_string())?;
+    let frames = ctx.state.replay_state.live_http_request_frames(resend.send);
+    for index in resend.frames {
+        let entry = read_recorded_entry(&*oplog, index)
+            .await
+            .map_err(|error| error.to_string())?;
+        frames
+            .restore(index, &entry)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(P3HttpSendRebuild {
+        request: resend.request,
+        injected_headers: resend.injected_headers,
+        recorded_status: resend.recorded_status,
+        body: ResendBody::Replayed {
+            request: RecordedRequest::restored(resend.send, start),
+            frames,
+        },
+        replayed_request_body_drain: None,
+    })
 }
 
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {

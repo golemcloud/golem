@@ -41,7 +41,7 @@ use golem_common::model::oplog::{
     HostRequestWebsocketReceive, HostRequestWebsocketReceiveWithTimeout, HostRequestWebsocketSend,
     HostResponseWebsocketCloseResponse, HostResponseWebsocketConnectResponse,
     HostResponseWebsocketReceiveResponse, HostResponseWebsocketReceiveWithTimeoutResponse,
-    HostResponseWebsocketSendResponse,
+    HostResponseWebsocketSendResponse, OplogIndex,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -110,6 +110,8 @@ pub(super) struct WebSocketConnection {
 pub(super) struct ConnectRequest {
     pub(super) request: HostRequestWebsocketConnect,
     pub(super) recorded_start: Option<RecordedRequest>,
+    /// The `Start` of the connect, which a runtime image records for the replayed connect.
+    pub(super) connect_start: OplogIndex,
 }
 
 pub(super) enum WebSocketConnectionState {
@@ -239,6 +241,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 }).map_err(serializable_error_to_error);
                                 let request = ConnectRequest {
                                     request,
+                                    connect_start: start.index(),
                                     recorded_start: Some(start),
                                 };
                                 return Ok((result, request, delivery));
@@ -302,10 +305,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                     let response = HostResponseWebsocketConnectResponse {
                         result: result.as_ref().map(|_| ()).map_err(error_to_serializable),
                     };
+                    let connect_start = call.start_index();
                     let (_, delivery) = call.complete_access_deferred(accessor, accessor.getter(), response).await?;
                     let request = ConnectRequest {
                         request,
                         recorded_start: None,
+                        connect_start,
                     };
                     Ok((result, request, delivery))
                 }.await;

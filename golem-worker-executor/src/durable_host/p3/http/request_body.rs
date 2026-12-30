@@ -202,6 +202,13 @@ impl DurableRequestBodyState {
 }
 
 impl DurableRequestBody {
+    /// The frames that the body recorded, which a runtime image names by index.
+    pub(super) fn frames(&self) -> &HttpRequestFrames {
+        &self.frames
+    }
+}
+
+impl DurableRequestBody {
     pub(super) fn new(
         body: UnsyncBoxBody<Bytes, ErrorCode>,
         frames: HttpRequestFrames,

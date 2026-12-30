@@ -3,6 +3,7 @@ use crate::services::oplog::{Oplog, OplogError, OplogOps, OplogPayloadDownloadEr
 use golem_common::model::oplog::{
     HostRequest, HostStreamKind, OplogEntry, OplogIndex, OplogPayload,
 };
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -147,6 +148,32 @@ impl HttpRequestFrames {
         let index = self.oplog.add(entry).await?;
         self.index.lock().unwrap().insert(index, frame);
         Ok(index)
+    }
+
+    /// Puts back the recorded request-body frame `entry` at `index` of this send, for a send whose
+    /// response a runtime image restores. The forward pass of the replay starts after the image,
+    /// so it does not index the frames before it.
+    pub async fn restore(
+        &self,
+        index: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<(), WorkerExecutorError> {
+        match entry {
+            OplogEntry::HostStreamFrame {
+                parent_start_index,
+                kind: HostStreamKind::P3HttpRequestBody,
+                ..
+            } if *parent_start_index == self.send => {}
+            _ => {
+                return Err(WorkerExecutorError::runtime(format!(
+                    "expected a request-body frame at {index} for send {}",
+                    self.send
+                )));
+            }
+        }
+        let frame = self.store.store_frame(entry).await?;
+        self.index.lock().unwrap().insert(index, frame);
+        Ok(())
     }
 
     pub async fn request(
