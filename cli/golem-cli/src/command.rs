@@ -3066,11 +3066,18 @@ pub mod invocation {
         /// was streamed to the original after it started is not part of the request.
         ///
         /// Before it sends anything, the retry refuses a request that carried permission cards,
-        /// secrets, quota tokens or stream inputs, whose values the record does not keep, and
-        /// an idempotency key that names the original. The record keeps such a value as a
-        /// placeholder string, so a request with a string argument equal to a placeholder, such
-        /// as `<redacted: secret>`, is refused too. The check of the key reads the invocations
-        /// of the agent under that key, which needs `agent : view` on the agent.
+        /// secrets, quota tokens or stream inputs, whose values the record does not keep, and an
+        /// idempotency key that names the original. The record keeps such a value as a placeholder string, so a request with a
+        /// string argument equal to a placeholder, such as `<redacted: secret>`, is refused too.
+        /// The check of the key reads the invocations of the agent under that key, which needs
+        /// `agent : view` on the agent.
+        ///
+        /// The retry receives no stream, so it also refuses a method whose result contains a
+        /// stream (GOL-2387). This check finds the component of the agent type in the current
+        /// deployment, which needs `environment : view`, `environment : view-deployment` and
+        /// `environment : view-agent-types`, and reads the agent type of the component revision
+        /// that the agent runs, which needs `agent : view` on the agent and `component : view`
+        /// on its component.
         ///
         /// The retry of a tool invocation hosted by an agent starts the same tool command again,
         /// as a hosted exec, on the incarnation of the agent that ran the original. It needs

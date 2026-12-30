@@ -19,12 +19,14 @@ use crate::api::tool_env_overlay::{
 };
 use async_trait::async_trait;
 use golem_cli::error::service::ServiceError;
-use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
+use golem_cli::invocation_retry::{
+    InvocationRetry, RetriedInvocation, RetryError, ServiceAgentTypes,
+};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use golem_client::ErrorInfo;
 use golem_client::api::{
-    AgentClient, AgentClientLive, AgentError, InvocationClient, InvocationClientLive,
-    RegistryServiceClient,
+    AgentClient, AgentClientLive, AgentError, ComponentClientLive, EnvironmentClientLive,
+    InvocationClient, InvocationClientLive, RegistryServiceClient,
 };
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, AgentInvocationResult, AgentKeyRequest,
@@ -62,6 +64,7 @@ use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::invocation_session::{SessionTerminal, key_target};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, build_ifs_archive, component_update};
 use golem_test_framework::model::IFSEntry;
 use integration_tests::agents::lookup_keyed_agent;
@@ -170,14 +173,47 @@ async fn retry(
     original: &OwnedInvocationId,
     key: &IdempotencyKey,
 ) -> anyhow::Result<RetriedInvocation> {
+    let agents = deps.worker_service().agent_http_client(token).await;
+    retry_with(deps, env, token, &agents, original, key).await
+}
+
+/// Retries `original` with the clients of `token` and the agent client `agents`.
+async fn retry_with<A: AgentClient>(
+    deps: &EnvBasedTestDependencies,
+    env: &Environment,
+    token: &TokenSecret,
+    agents: &A,
+    original: &OwnedInvocationId,
+    key: &IdempotencyKey,
+) -> anyhow::Result<RetriedInvocation> {
     let worker_service = deps.worker_service();
     let invocations = worker_service.invocation_http_client(token).await;
     let oplog_reads = worker_service.worker_http_client(token).await;
-    let agents = worker_service.agent_http_client(token).await;
+    let registry = deps.registry_service();
+    let deployment_revision = registry
+        .client(token)
+        .await
+        .get_environment(&env.id.0)
+        .await?
+        .current_deployment
+        .map(|deployment| deployment.deployment_revision);
+    let environments = EnvironmentClientLive {
+        context: registry.client_context(token).await,
+    };
+    let components = ComponentClientLive {
+        context: registry.client_context(token).await,
+    };
     InvocationRetry {
         invocations: &invocations,
         oplog_reads: &oplog_reads,
-        agents: &agents,
+        agents,
+        agent_types: &ServiceAgentTypes {
+            environments: &environments,
+            components: &components,
+            agents: &oplog_reads,
+            environment_id: env.id.0,
+            deployment_revision,
+        },
         environment_id: env.id.0,
         page_size: PAGE_SIZE,
         max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -529,6 +565,58 @@ async fn tool_invocations(
     .len())
 }
 
+/// The retry receives no stream, so it refuses a method whose result contains a stream before it
+/// sends anything, also when the request has no stream inputs.
+#[test]
+#[timeout("4m")]
+async fn a_method_with_a_stream_result_needs_stream_result(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const METHOD: &str = "fail_stream_after_dropping_rpc";
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_sdk_rust_release")
+        .store()
+        .await?;
+    let key = agent_key!("RustMethodFailure", "retry-stream-result");
+    let agent = user.start_agent(&component.id, key.clone()).await?;
+    let start = user
+        .invocation(&component, METHOD)
+        .target(key_target(&key)?)
+        .input_record(vec![])
+        .allow_streams()
+        .fresh_attempt()
+        .with_component_id()
+        .build()?;
+    let outcome = user.open_session(start).await?.collect().await?;
+    assert!(
+        matches!(outcome.terminal, SessionTerminal::Failed(_)),
+        "the method fails after it drops a call: {:?}",
+        outcome.terminal
+    );
+    let original = only_invocation(deps, &user.token, &env, &agent, Some(METHOD), None).await?;
+
+    let refused = retry(deps, &env, &user.token, &original, &IdempotencyKey::fresh())
+        .await
+        .expect_err("the retry of a method with a stream result is refused");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NeedsStreamResult { .. }),
+        "the retry refuses a stream result",
+    );
+    assert_eq!(
+        invocations_of(deps, &user.token, &env, &agent, Some(METHOD), None)
+            .await?
+            .len(),
+        1,
+        "the refused retry submits nothing"
+    );
+    Ok(())
+}
+
 /// The retry of a hosted tool refuses the key of the original, and with another key starts the
 /// recorded command again on the agent, as a new invocation.
 #[test]
@@ -754,27 +842,24 @@ async fn a_deployment_after_the_description_refuses_the_hosted_tool_retry(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = hosted_tool_invocation(deps).await?;
-    let worker_service = deps.worker_service();
-    let invocations = worker_service
-        .invocation_http_client(&fixture.user.token)
-        .await;
-    let oplog_reads = worker_service.worker_http_client(&fixture.user.token).await;
     let agents = RedeployAfterDescribe {
         deps,
         fixture: &fixture,
-        agents: worker_service.agent_http_client(&fixture.user.token).await,
+        agents: deps
+            .worker_service()
+            .agent_http_client(&fixture.user.token)
+            .await,
         redeployed: Mutex::new(None),
     };
 
-    let refused = InvocationRetry {
-        invocations: &invocations,
-        oplog_reads: &oplog_reads,
-        agents: &agents,
-        environment_id: fixture.env.id.0,
-        page_size: PAGE_SIZE,
-        max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
-    }
-    .retry(&fixture.original, &IdempotencyKey::fresh())
+    let refused = retry_with(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &agents,
+        &fixture.original,
+        &IdempotencyKey::fresh(),
+    )
     .await
     .expect_err("the deployment changed after the description");
 
@@ -1606,6 +1691,8 @@ async fn a_retrier_without_invoke_is_denied_and_retries_under_its_own_authority(
         "retry-without-invoke",
         vec![
             format!("environment({prefix}) @ {email} : view :"),
+            format!("environment({prefix}) @ {email} : view-deployment :"),
+            format!("environment({prefix}) @ {email} : view-agent-types :"),
             format!("component({prefix}/*) @ {email} : view : *"),
             format!("agent({prefix}/*/*) @ {email} : view : *"),
             format!(
@@ -1691,5 +1778,89 @@ async fn a_retrier_without_invoke_is_denied_and_retries_under_its_own_authority(
         original.caller,
         new.caller
     );
+    Ok(())
+}
+
+/// The retry checks the result of the method with a read of the agent type, which needs
+/// `environment : view-deployment`. Without it, the retry stops before it sends anything, also
+/// for a retrier that may invoke the method: the check is never skipped.
+#[test]
+#[timeout("4m")]
+async fn a_retrier_that_cannot_read_the_agent_type_is_stopped(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let failed = failed_invocation(deps, "retry-agent-type").await?;
+    let retrier = deps.user().await?;
+    let prefix = env_path(&failed.user, &failed.env);
+    let email = retrier.account_email.as_str();
+    share_permissions(
+        &failed.user,
+        &retrier,
+        "retry-without-deployment",
+        vec![
+            format!("environment({prefix}) @ {email} : view :"),
+            format!("environment({prefix}) @ {email} : view-agent-types :"),
+            format!("component({prefix}/*) @ {email} : view : *"),
+            format!("agent({prefix}/*/*) @ {email} : view : *"),
+            format!("agent({prefix}/*/*) @ {email} : invoke : *"),
+            format!(
+                "oplog({prefix}/{}/{}) @ {email} : read : *",
+                failed.component.component_name.0, failed.agent.agent_id
+            ),
+        ],
+    )
+    .await?;
+    let invocations_of_agent = async || -> anyhow::Result<usize> {
+        Ok(invocations_of(
+            deps,
+            &failed.user.token,
+            &failed.env,
+            &failed.agent,
+            Some("fail_once"),
+            None,
+        )
+        .await?
+        .len())
+    };
+
+    let stopped = retry(
+        deps,
+        &failed.env,
+        &retrier.token,
+        &failed.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("a retrier that cannot read the agent type is stopped");
+
+    assert!(
+        stopped.downcast_ref::<ServiceError>().is_some(),
+        "the read of the agent type fails: {stopped:?}"
+    );
+    assert_eq!(
+        invocations_of_agent().await?,
+        1,
+        "the stopped retry submits nothing"
+    );
+
+    share_permissions(
+        &failed.user,
+        &retrier,
+        "retry-with-deployment",
+        vec![format!(
+            "environment({prefix}) @ {email} : view-deployment :"
+        )],
+    )
+    .await?;
+    let retried = retry(
+        deps,
+        &failed.env,
+        &retrier.token,
+        &failed.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+    assert_eq!(method_result(&retried)?, FAIL_ONCE_VALUE);
     Ok(())
 }

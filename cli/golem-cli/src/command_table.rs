@@ -808,8 +808,14 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // A retry reads the original's record and invokes its method again, on the agent that owns
     // it. The retry of an ephemeral agent is refused before it sends anything. The CLI reads the
-    // recorded request from the agent's oplog, a request of its own that needs `oplog : read`. The check that the idempotency key does not name the original reads
-    // the agent's invocations under the key, a request of its own that needs `agent : view`.
+    // recorded request from the agent's oplog, a request of its own that needs `oplog : read`.
+    // The check that the idempotency key does not name the original reads the agent's
+    // invocations under the key, a request of its own that needs `agent : view`. The check that
+    // the method's result contains no stream finds the component of the agent type in the
+    // current deployment, a request of its own that needs `environment : view`,
+    // `environment : view-deployment` and `environment : view-agent-types`, and reads the
+    // agent's metadata (`agent : view`) and the component revision that the agent runs
+    // (`component : view`).
     // When the record holds a command of a tool hosted by the agent, the retry starts that
     // command again, a hosted exec; no catalog operation retries a hosted tool, so the read of
     // the original is a request of its own there too. Before the start, the CLI describes the

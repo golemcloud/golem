@@ -29,10 +29,20 @@
 //!
 //! An ephemeral agent runs one invocation only, and GOL-1085 removes ephemeral agents, so the
 //! retry refuses every invocation of an ephemeral agent before it describes or starts anything.
+//!
+//! The retry sends the request with the scalar invoke, which cannot receive a stream. So before it
+//! sends anything, it reads the agent type that the retry runs on, and refuses a method whose
+//! result contains a stream. This is the agent type of the component revision that the
+//! incarnation runs.
 
+use crate::error::HintError;
 use crate::error::service::MapServiceError;
+use anyhow::bail;
+use async_trait::async_trait;
 use golem_client::ErrorInfo;
-use golem_client::api::{AgentClient, InvocationClient, WorkerClient};
+use golem_client::api::{
+    AgentClient, ComponentClient, EnvironmentClient, InvocationClient, WorkerClient,
+};
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationBackgroundFailure, InvocationKind,
     InvocationMethodResult, InvocationOutcome, InvocationState, InvocationToolResult,
@@ -40,11 +50,15 @@ use golem_client::model::{
 };
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{AgentMode, AgentTypeName, PublicMethodInput};
+use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicEntityInvocation, PublicEntityInvocationOperation,
     PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, IdempotencyKey, InvocationId, OwnedInvocationId};
+use golem_common::schema::AgentTypeSchema;
+use golem_common::schema::agent::contains_stream_in_graph;
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, HostManagedKind, ResultValuePayload,
     SchemaValue, TypedSchemaValue,
@@ -100,6 +114,10 @@ pub enum RetryError {
     )]
     NeedsStreamOutput { invocation_id: String },
     #[error(
+        "the method of invocation {invocation_id} returns a stream, which a retry cannot receive yet (GOL-2387)"
+    )]
+    NeedsStreamResult { invocation_id: String },
+    #[error(
         "the idempotency key {idempotency_key} is the key of invocation {invocation_id}, so it would return the original; retry with another key"
     )]
     ReusesOriginalKey {
@@ -126,6 +144,7 @@ impl RetryError {
             RetryError::NeedsHostValues { .. } => "retry-needs-host-values",
             RetryError::NeedsStreamInput { .. } => "retry-needs-stream-input",
             RetryError::NeedsStreamOutput { .. } => "retry-needs-stream-output",
+            RetryError::NeedsStreamResult { .. } => "retry-needs-stream-result",
             RetryError::ReusesOriginalKey { .. } => "retry-reuses-original-key",
             RetryError::ReadsToolFiles { .. } => "retry-reads-tool-files",
         }
@@ -145,11 +164,98 @@ pub struct RetriedInvocation {
     pub result: Option<InvocationOutcome>,
 }
 
+/// The reads that find the agent type a retry runs on. An error of a read, such as a missing
+/// agent type or a missing permission, stops the retry, so that its checks are never skipped.
+#[async_trait]
+pub trait RetryAgentTypes {
+    /// The component that implements `agent_type` in the current deployment.
+    async fn implementer(&self, agent_type: &AgentTypeName) -> anyhow::Result<ComponentId>;
+    /// The component revision that the incarnation `fingerprint` of `agent_id` runs.
+    async fn agent_revision(
+        &self,
+        agent_id: &AgentId,
+        fingerprint: Uuid,
+    ) -> anyhow::Result<ComponentRevision>;
+    /// The agent types of `revision` of `component_id`.
+    async fn component_revision(
+        &self,
+        component_id: &ComponentId,
+        revision: ComponentRevision,
+    ) -> anyhow::Result<Vec<AgentTypeSchema>>;
+}
+
+/// The registry and agent reads of [`RetryAgentTypes`] in one environment.
+pub struct ServiceAgentTypes<'a, E, C, W> {
+    pub environments: &'a E,
+    pub components: &'a C,
+    pub agents: &'a W,
+    pub environment_id: Uuid,
+    /// The current deployment of the environment; an environment without one has no agent types,
+    /// so the read of an agent type fails.
+    pub deployment_revision: Option<DeploymentRevision>,
+}
+
+#[async_trait]
+impl<E, C, W> RetryAgentTypes for ServiceAgentTypes<'_, E, C, W>
+where
+    E: EnvironmentClient + Sync,
+    C: ComponentClient + Sync,
+    W: WorkerClient + Sync,
+{
+    async fn implementer(&self, agent_type: &AgentTypeName) -> anyhow::Result<ComponentId> {
+        let Some(deployment_revision) = self.deployment_revision else {
+            bail!(HintError::EnvironmentHasNoDeployment);
+        };
+        Ok(self
+            .environments
+            .get_deployment_agent_type(
+                &self.environment_id,
+                deployment_revision.into(),
+                &agent_type.0,
+            )
+            .await
+            .map_service_error()?
+            .implemented_by
+            .component_id)
+    }
+
+    async fn agent_revision(
+        &self,
+        agent_id: &AgentId,
+        fingerprint: Uuid,
+    ) -> anyhow::Result<ComponentRevision> {
+        Ok(self
+            .agents
+            .get_worker_metadata(&self.environment_id, &agent_id.0, Some(&fingerprint))
+            .await
+            .map_service_error()?
+            .component_revision)
+    }
+
+    async fn component_revision(
+        &self,
+        component_id: &ComponentId,
+        revision: ComponentRevision,
+    ) -> anyhow::Result<Vec<AgentTypeSchema>> {
+        Ok(self
+            .components
+            .get_component_revision(&component_id.0, revision.into())
+            .await
+            .map_service_error()?
+            .metadata
+            .agent_types
+            .into_iter()
+            .map(|agent_type| agent_type.declaration)
+            .collect())
+    }
+}
+
 /// The requests of a retry in one environment.
-pub struct InvocationRetry<'a, I, W, A> {
+pub struct InvocationRetry<'a, I, W, A, T> {
     pub invocations: &'a I,
     pub oplog_reads: &'a W,
     pub agents: &'a A,
+    pub agent_types: &'a T,
     pub environment_id: Uuid,
     /// The number of oplog entries per page of the search for the recorded request.
     pub page_size: u64,
@@ -185,7 +291,9 @@ struct Incarnation {
     ephemeral: bool,
 }
 
-impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I, W, A> {
+impl<I: InvocationClient, W: WorkerClient, A: AgentClient, T: RetryAgentTypes>
+    InvocationRetry<'_, I, W, A, T>
+{
     /// Invokes the recorded request of `original` again under `idempotency_key`.
     pub async fn retry(
         &self,
@@ -246,6 +354,13 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         })?;
         match request {
             RetryRequest::Method { method, parameters } => {
+                let agent_type = self.agent_type(original, agent_id, &incarnation).await?;
+                if returns_stream(&agent_type, &method) {
+                    return Err(RetryError::NeedsStreamResult {
+                        invocation_id: original.to_string(),
+                    }
+                    .into());
+                }
                 self.refuse_original_key(
                     original,
                     agent_id,
@@ -391,6 +506,37 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                 .result
                 .map(|result| InvocationOutcome::Tool(InvocationToolResult { result })),
         })
+    }
+
+    /// The agent type that the retry runs on. The agent runs the component revision of its
+    /// incarnation, which can be older than the current deployment.
+    async fn agent_type(
+        &self,
+        original: &OwnedInvocationId,
+        agent_id: &AgentId,
+        incarnation: &Incarnation,
+    ) -> anyhow::Result<AgentTypeSchema> {
+        let name = &incarnation.agent_type_name;
+        let component_id = self.agent_types.implementer(name).await?;
+        let unavailable = |reason: String| RetryError::RequestUnavailable {
+            invocation_id: original.to_string(),
+            reason,
+        };
+        let revision = self
+            .agent_types
+            .agent_revision(agent_id, incarnation.fingerprint)
+            .await?;
+        self.agent_types
+            .component_revision(&component_id, revision)
+            .await?
+            .into_iter()
+            .find(|agent_type| &agent_type.type_name == name)
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "revision {revision} of the component that implements the agent type {name} does not declare it"
+                ))
+                .into()
+            })
     }
 
     async fn retry_method(
@@ -644,6 +790,18 @@ async fn recorded_request<W: WorkerClient>(
         },
     }
     .into())
+}
+
+/// Whether the result of `method` of `agent_type` contains a stream, which the scalar invoke cannot
+/// receive. A method that the agent type does not declare returns no stream here: the invoke then
+/// refuses the request itself.
+fn returns_stream(agent_type: &AgentTypeSchema, method: &str) -> bool {
+    agent_type
+        .methods
+        .iter()
+        .find(|declared| declared.name == method)
+        .and_then(|declared| declared.output_schema.schema())
+        .is_some_and(|output| contains_stream_in_graph(&agent_type.schema, output))
 }
 
 /// The root entity invocation of the hosted tool command that the `AgentInvocationStarted` entry

@@ -20,7 +20,7 @@ use crate::command_handler::Handlers;
 use crate::context::Context;
 use crate::error::service::MapServiceError;
 use crate::error::{NonSuccessfulExit, PipedExitCode};
-use crate::invocation_retry::InvocationRetry;
+use crate::invocation_retry::{InvocationRetry, ServiceAgentTypes};
 use crate::log::{log_action, log_error};
 use crate::model::agent::RawAgentId;
 use crate::model::environment::EnvironmentResolveMode;
@@ -125,10 +125,22 @@ impl InvocationCommandHandler {
             ),
         );
         let clients = self.ctx.golem_clients().await?;
+        let deployment_revision = environment
+            .server_environment
+            .current_deployment
+            .as_ref()
+            .map(|deployment| deployment.deployment_revision);
         let retried = InvocationRetry {
             invocations: &clients.invocation,
             oplog_reads: &clients.worker,
             agents: &clients.agent,
+            agent_types: &ServiceAgentTypes {
+                environments: &clients.environment,
+                components: &clients.component,
+                agents: &clients.worker,
+                environment_id: environment.environment_id.0,
+                deployment_revision,
+            },
             environment_id: environment.environment_id.0,
             page_size: self.ctx.http_batch_size(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,

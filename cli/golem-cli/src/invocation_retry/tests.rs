@@ -36,8 +36,9 @@ use golem_common::base_model::error::ErrorBody;
 use golem_common::model::Timestamp;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::Snapshotting;
 use golem_common::model::caller::{PublicCaller, PublicPrincipal};
-use golem_common::model::component::ComponentRevision;
+use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::CompiledQuery;
@@ -56,7 +57,11 @@ use golem_common::model::oplog::{
     OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
 };
 use golem_common::model::regions::OplogRegion;
-use golem_common::schema::IntoTypedSchemaValue;
+use golem_common::schema::agent::AgentTypeKind;
+use golem_common::schema::{
+    AgentConstructorSchema, AgentMethodSchema, InputSchema, IntoTypedSchemaValue, OutputSchema,
+    SchemaGraph, SchemaType,
+};
 use golem_schema::Empty;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -146,6 +151,9 @@ const ORIGINAL: Uuid = Uuid::from_u128(0x10);
 /// Another invocation of the agent, whose start the search for the original also returns.
 const DECOY: Uuid = Uuid::from_u128(0x11);
 const AGENT_TYPE: &str = "RustMethodFailure";
+const COMPONENT: ComponentId = ComponentId(Uuid::from_u128(0xc0));
+/// The component revision that the incarnation runs, older than the current deployment.
+const RUNNING_REVISION: ComponentRevision = ComponentRevision::INITIAL;
 const METHOD: &str = "fail_once";
 const TOOL: &str = "streaming";
 const COMMAND: &str = "no-stream";
@@ -190,6 +198,8 @@ struct Server {
     tool_provisions_files: bool,
     /// The number of next descriptions that fail as unavailable.
     describe_failures: Mutex<u32>,
+    /// The agent types of the component revision that the incarnation runs.
+    running: Vec<AgentTypeSchema>,
 }
 
 impl Server {
@@ -210,6 +220,7 @@ impl Server {
             tool_describes: Mutex::new(vec![]),
             tool_provisions_files: false,
             describe_failures: Mutex::new(0),
+            running: vec![agent_type(AgentMode::Durable, false)],
         };
         server.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -252,25 +263,26 @@ impl Server {
 
     /// Adds the start of the method invocation `invocation_id`.
     fn push_start(&mut self, invocation_id: Uuid, method: &str, function_input: TypedSchemaValue) {
+        self.push_started(
+            invocation_id,
+            PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
+                invocation_id: InvocationId(invocation_id),
+                method_name: method.to_string(),
+                function_input,
+                trace_id: TraceId::generate(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: anonymous(),
+            }),
+        );
+    }
+
+    fn push_started(&mut self, invocation_id: Uuid, invocation: PublicAgentInvocation) {
         self.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
                 invocation_id: InvocationId(invocation_id),
-                invocation: PublicAgentInvocation::AgentMethodInvocation(
-                    AgentMethodInvocationParameters {
-                        invocation_id: InvocationId(invocation_id),
-                        method_name: method.to_string(),
-                        function_input,
-                        trace_id: TraceId::generate(),
-                        trace_states: vec![],
-                        invocation_context: vec![],
-                        caller: PublicCaller {
-                            original: PublicPrincipal::Anonymous(Empty {}),
-                            immediate: PublicPrincipal::Anonymous(Empty {}),
-                            tokens: vec![],
-                        },
-                    },
-                ),
+                invocation,
                 wallet_pin: PublicInvocationWalletPin {
                     wallet_token: WalletVersionToken {
                         wallet_id_hash: [0; 32],
@@ -458,6 +470,7 @@ impl Server {
             invocations: self,
             oplog_reads: self,
             agents: self,
+            agent_types: self,
             environment_id: ENVIRONMENT,
             page_size: self.page_size,
             max_entry_bytes: MAX_ENTRY_BYTES,
@@ -484,6 +497,78 @@ impl Server {
             .downcast_ref::<RetryError>()
             .unwrap_or_else(|| panic!("a typed refusal: {error:?}"))
             .clone()
+    }
+}
+
+#[async_trait]
+impl RetryAgentTypes for Server {
+    async fn implementer(&self, agent_type: &AgentTypeName) -> anyhow::Result<ComponentId> {
+        assert_eq!(agent_type.0, AGENT_TYPE);
+        Ok(COMPONENT)
+    }
+
+    async fn agent_revision(
+        &self,
+        agent_id: &AgentId,
+        fingerprint: Uuid,
+    ) -> anyhow::Result<ComponentRevision> {
+        assert_eq!((agent_id, fingerprint), (&AGENT, FINGERPRINT));
+        Ok(RUNNING_REVISION)
+    }
+
+    async fn component_revision(
+        &self,
+        component_id: &ComponentId,
+        revision: ComponentRevision,
+    ) -> anyhow::Result<Vec<AgentTypeSchema>> {
+        assert_eq!((component_id, revision), (&COMPONENT, RUNNING_REVISION));
+        Ok(self.running.clone())
+    }
+}
+
+/// The agent type `AGENT_TYPE` in `mode`, whose method `METHOD` returns a stream or an `s64`.
+fn agent_type(mode: AgentMode, stream_result: bool) -> AgentTypeSchema {
+    let output = if stream_result {
+        SchemaType::stream(Some(SchemaType::string()))
+    } else {
+        SchemaType::s64()
+    };
+    AgentTypeSchema {
+        kind: AgentTypeKind::Regular,
+        type_name: AgentTypeName(AGENT_TYPE.to_string()),
+        description: String::new(),
+        source_language: String::new(),
+        schema: SchemaGraph::empty(),
+        constructor: AgentConstructorSchema {
+            name: None,
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::Parameters(vec![]),
+        },
+        methods: vec![AgentMethodSchema {
+            name: METHOD.to_string(),
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::Parameters(vec![]),
+            output_schema: OutputSchema::Single(Box::new(output)),
+            http_endpoint: vec![],
+            read_only: None,
+        }],
+        dependencies: vec![],
+        mode,
+        serial: true,
+        http_mount: None,
+        snapshotting: Snapshotting::Disabled(Empty {}),
+        config: vec![],
+        a2a: None,
+    }
+}
+
+fn anonymous() -> PublicCaller {
+    PublicCaller {
+        original: PublicPrincipal::Anonymous(Empty {}),
+        immediate: PublicPrincipal::Anonymous(Empty {}),
+        tokens: vec![],
     }
 }
 
@@ -1484,6 +1569,37 @@ async fn a_root_tool_start_larger_than_the_limit_is_not_read() {
             "the retry does not fetch the body of an entity start larger than the limit"
         );
     }
+}
+
+/// The scalar invoke cannot receive a stream, so the retry refuses a method whose result contains
+/// one before it sends anything, also when the request has no stream inputs. The agent runs the
+/// component revision of its incarnation, so the agent type of that revision decides.
+#[test]
+async fn a_durable_retry_checks_the_result_of_the_revision_that_the_agent_runs() {
+    for running in [true, false] {
+        let mut server = Server::with_start(0, native(record(vec![SchemaValue::S64(5)])));
+        server.running = vec![agent_type(AgentMode::Durable, running)];
+        if running {
+            assert!(matches!(
+                server.refusal().await,
+                RetryError::NeedsStreamResult { .. }
+            ));
+        } else {
+            server.retry().await.unwrap();
+            assert_eq!(server.invokes.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+/// A revision that does not declare the agent type is not the one the agent runs.
+#[test]
+async fn a_revision_without_the_agent_type_is_unavailable() {
+    let mut server = Server::with_start(0, native(record(vec![SchemaValue::S64(5)])));
+    server.running = vec![];
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::RequestUnavailable { .. }
+    ));
 }
 
 /// An ephemeral agent runs one invocation only, and GOL-1085 removes ephemeral agents, so the
