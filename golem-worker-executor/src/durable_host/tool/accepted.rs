@@ -19,12 +19,14 @@ use super::{
     InvocationExecutionMode, Mutex, OwnedToolEndpoints, RecordedEntityTerminal,
     SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
     SessionError, ToolBodyStdin, ToolCaller, ToolExecution, ToolInvokeResponse,
-    ToolOutputWriterEntry, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx, WorkerExecutorError,
-    anyhow, attachment, decode_tool_terminal, invoke_native_tool, oneshot, operation,
-    publish_output_completions, resource_exhausted_terminal, streams,
+    ToolOutputWriterEntry, ToolResultLookup, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx,
+    WorkerExecutorError, anyhow, attachment, decode_tool_terminal, invoke_native_tool, oneshot,
+    operation, publish_output_completions, resource_exhausted_terminal, streams,
 };
 #[cfg(test)]
 use super::{SkippedToolAttachmentEndpoints, ToolStdinEntry};
+use crate::worker::tool_result_cache::ToolResultCacheEntry;
+use golem_common::model::oplog::payload::types::RecordedToolResult;
 use operation::TerminalResolution;
 
 pub(super) fn recorded_tool_body_is_skipped(recorded: &RecordedEntityTerminal) -> bool {
@@ -225,8 +227,6 @@ pub(super) async fn complete_resource_exhausted_without_body<Ctx>(
 where
     Ctx: WorkerCtx,
 {
-    let start = durability.scope().invocation_id().start_index();
-    let _reconstruction = durability.historical_reconstruction_hold();
     let admission_rejection_preselected = operation
         .take_live_attachment_admission_rejection()
         .await
@@ -236,12 +236,38 @@ where
             "tool invocation was fenced before no-body completion"
         ));
     }
-    let terminal = Arc::new(resource_exhausted_terminal(
-        SerializableEntityBodyExecution::Skipped,
-    ));
+    complete_reserved_without_body(
+        accessor,
+        durability,
+        operation,
+        resource_exhausted_terminal(SerializableEntityBodyExecution::Skipped),
+        stdin,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+/// Records `terminal` as the result of an operation whose body does not start. The operation has
+/// reserved its ordinary terminal.
+async fn complete_reserved_without_body<Ctx>(
+    accessor: &ToolCaller<Ctx>,
+    durability: EntityInvocationDurability,
+    operation: operation::OwnerToolOperation,
+    terminal: SerializableToolOperationTerminal,
+    stdin: Option<&AttachmentController>,
+    stdout: Option<&AttachmentController>,
+    stderr: Option<&AttachmentController>,
+) -> anyhow::Result<ToolInvokeResponse>
+where
+    Ctx: WorkerCtx,
+{
+    let start = durability.scope().invocation_id().start_index();
+    let _reconstruction = durability.historical_reconstruction_hold();
     let response = HostResponseEntityInvocation {
-        terminal: (*terminal).clone(),
+        terminal: terminal.clone(),
     };
+    let terminal = Arc::new(terminal);
     let outcome = durability
         .complete_without_body_owned(&accessor.settlement, response)
         .await;
@@ -429,6 +455,42 @@ where
         }
     };
     operation.settle().await?;
+    Ok(response)
+}
+
+/// Settles a tool call whose body has not started with the reused result of an earlier call.
+async fn complete_with_reused_result<Ctx>(
+    accessor: &ToolCaller<Ctx>,
+    durability: EntityInvocationDurability,
+    operation: operation::OwnerToolOperation,
+    entry: &ToolResultCacheEntry,
+) -> anyhow::Result<ToolInvokeResponse>
+where
+    Ctx: WorkerCtx,
+{
+    if !operation.begin_ordinary() {
+        return cancel_tool_before_body(accessor, durability, operation, None, None, None).await;
+    }
+    let caching = operation.context().caching.clone();
+    let terminal = SerializableToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Skipped,
+        admission_refusal: None,
+        result: RecordedToolResult::Success(entry.result.clone()),
+    };
+    if !operation.settle_without_body() {
+        operation
+            .resolve_ordinary(Arc::new(terminal), TerminalResolution::RolledBack)
+            .await?;
+        return Err(anyhow!(
+            "tool invocation was fenced before its result was reused"
+        ));
+    }
+    let response =
+        complete_reserved_without_body(accessor, durability, operation, terminal, None, None, None)
+            .await?;
+    if response.is_ok() {
+        caching.report_reusable(entry.expires_at);
+    }
     Ok(response)
 }
 
@@ -704,10 +766,27 @@ where
         .await?
     {
         if recorded_tool_body_is_skipped(&recorded) {
-            return execute_recorded_skipped_tool_call(
+            // Keep the reconstruction fence until the owner has failed, so that a failed replay
+            // cannot publish live.
+            let _reconstruction = durability.historical_reconstruction_hold();
+            // No body starts. The caller must go on, because the recorded `End` can come after
+            // later calls of that caller.
+            if let Some(started) = completed_supervisor_started.take() {
+                let _ = started.send(());
+            }
+            let failed_operation = operation.clone();
+            let result = execute_recorded_skipped_tool_call(
                 accessor, durability, operation, endpoints, recorded,
             )
             .await;
+            if let Err(error) = &result {
+                let error = error
+                    .downcast_ref::<WorkerExecutorError>()
+                    .cloned()
+                    .unwrap_or_else(|| WorkerExecutorError::runtime(error.to_string()));
+                let _ = failed_operation.select_infrastructure(error).await;
+            }
+            return result;
         }
         if let RecordedEntityTerminal::Completed(response) = &recorded
             && let Some(refusal) = response.terminal.admission_refusal.clone()
@@ -815,6 +894,18 @@ where
             }
         }
     }
+
+    let caching = operation.context().caching.clone();
+    let missing_result = match caching.look_up(&accessor.primary, &accessor.wallet).await {
+        ToolResultLookup::Reused(entry) => {
+            return Box::pin(complete_with_reused_result(
+                accessor, durability, operation, &entry,
+            ))
+            .await;
+        }
+        ToolResultLookup::Missing(freshness) => Some(freshness),
+        ToolResultLookup::NotCached => None,
+    };
 
     if let Some(stdin) = &stdin_controller {
         stdin.configure_live();
@@ -1072,6 +1163,7 @@ where
             let terminal = terminal.lock().unwrap().take().ok_or_else(|| {
                 anyhow!("completed tool body did not select an operation terminal")
             })?;
+            let recorded_terminal = terminal.clone();
             let trapped = terminal.body_execution == SerializableEntityBodyExecution::Trapped;
             let failure = skipped_attachment_failure(&terminal);
             let resources = match resources {
@@ -1142,6 +1234,16 @@ where
                 stdout_controller.as_ref(),
                 stderr_controller.as_ref(),
             );
+            if let Some(freshness) = missing_result {
+                caching
+                    .store(
+                        &accessor.primary,
+                        &accessor.wallet,
+                        freshness,
+                        &recorded_terminal,
+                    )
+                    .await;
+            }
             let response = streams::restore_response(
                 &result_streams,
                 response.terminal.result.clone(),

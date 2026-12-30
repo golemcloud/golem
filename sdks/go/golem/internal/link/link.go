@@ -92,6 +92,9 @@ var (
 	ScopeCardHandle func(card any) witTypes.Option[*types.PermissionCard]
 	// ReleaseCard gives a permission-card handle back to the host.
 	ReleaseCard func(*types.PermissionCard)
+	// CachePolicyTTL reads a golem.CachePolicy: its time-to-live, and whether
+	// it was built with golem.CacheFor.
+	CachePolicyTTL func(policy any) (ttl time.Duration, isTTL bool)
 )
 
 // InvocationOps are the operations of the handle of one accepted agent

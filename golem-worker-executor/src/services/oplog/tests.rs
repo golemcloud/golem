@@ -6809,6 +6809,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -7139,6 +7140,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         },
     ];
     for invocation in invocations {
@@ -7247,6 +7249,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),
@@ -9089,6 +9092,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             },
             InvocationContextStack::fresh_rounded(),
             invocation_wallet_pin(),

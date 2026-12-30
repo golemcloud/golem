@@ -50,6 +50,7 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
     stderr: bool,
     caller: golem_common::model::caller::Caller,
     env_overlay: golem_common::model::entity::EnvOverlay,
+    authority: Option<golem_common::model::card::RequestAuthority>,
 ) -> anyhow::Result<super::ToolInvokeResponse> {
     let (result, received) = super::oneshot::channel();
     let task = NativeToolTask {
@@ -62,6 +63,7 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
         result,
     };
     let access = super::access::NativeToolAccess::new(context.clone(), tasks.clone());
@@ -497,6 +499,7 @@ impl NativeToolTask {
             stderr: has_stderr,
             caller,
             env_overlay,
+            authority,
             result,
         } = self;
         let (worker, key) = accessor.with_tool(|mut access| {
@@ -636,6 +639,7 @@ impl NativeToolTask {
                 Some(activation),
                 caller,
                 Some(env_overlay),
+                authority,
             )
             .await
             .map_err(|error| {

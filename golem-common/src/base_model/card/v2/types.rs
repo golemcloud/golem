@@ -17,6 +17,7 @@ use crate::base_model::account::AccountId;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::authority::{CardTokenId, EntityIdText, SessionRef};
 use crate::base_model::caller::Pair;
+use crate::base_model::entity::EntityInvocationRef;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
@@ -92,7 +93,9 @@ pub enum Bound {
 }
 
 /// An invocation ID and its placement. An invocation of an agent is pinned to that agent's
-/// lifetime; a tool invocation has no agent lifetime.
+/// lifetime; a standalone tool invocation has no agent lifetime. An invocation of a tool or a
+/// tool middleware that an agent hosts is named by its owner's lifetime, its entity and its
+/// `Start` index, so two invocations of one entity under one owner stay distinct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
@@ -107,6 +110,7 @@ pub enum InvocationRef {
         tool_name: ToolName,
         invocation_id: InvocationId,
     },
+    Entity(EntityInvocationRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -257,11 +261,16 @@ pub struct CreationRecord {
     pub entity: EntityRef,
     pub issuance: u32,
     pub creator: Option<Pair>,
+    /// The invocation that holds the creation card: a tool invocation that created the entity,
+    /// or an agent invocation to which the card is confined.
     pub creating_instance: Option<InvocationRef>,
     pub grants: Vec<Grant>,
+    pub except: Vec<Grant>,
     pub bounds: Vec<Bound>,
     pub conditions: Vec<Condition>,
     pub token_permission: bool,
+    /// The invocation that alone may use the creation card, inherited from the admitting cards.
+    pub confinement: Option<InvocationRef>,
     pub revoked_at: Option<Timestamp>,
 }
 

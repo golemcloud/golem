@@ -38,6 +38,9 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/bytes/{count}?delay_ms={delay_ms}")]
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8>;
 
+    /// Streams `count` items in its `Ok` case, or returns `Err` without a stream when `refuse`.
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String>;
+
     #[endpoint(put = "/trapped-output")]
     fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
 
@@ -155,6 +158,17 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     fn json(&self, count: u32, delay_ms: u64) -> AgentStream<String> {
         stream_with_delay((0..count).map(|i| format!("message-{i:04}")), delay_ms)
+    }
+
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String> {
+        if refuse {
+            Err("refused".to_string())
+        } else {
+            Ok(stream_with_delay(
+                (0..count).map(|i| format!("message-{i:04}")),
+                0,
+            ))
+        }
     }
 
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8> {

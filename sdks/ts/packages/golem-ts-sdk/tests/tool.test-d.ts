@@ -1146,11 +1146,32 @@ universalToolMiddleware({
   invoke: async () => 'invalid',
 });
 
+toolDefinition('cached').annotations({
+  readOnly: { cache: { ttlNanos: 30_000_000_000n } },
+  openWorld: false,
+});
+middlewareEntry
+  .functionDefinition('cached-function')
+  .annotations({ readOnly: { cache: { ttlNanos: 1n } } });
+// @ts-expect-error a tool command caches only for a time-to-live
+toolDefinition('until-write').annotations({ readOnly: { cache: 'until-write' } });
+// @ts-expect-error a tool command caches only for a time-to-live
+toolDefinition('no-cache').annotations({ readOnly: { cache: 'no-cache' } });
+// @ts-expect-error the time-to-live is a bigint number of nanoseconds
+toolDefinition('number-ttl').annotations({ readOnly: { cache: { ttlNanos: 30 } } });
+universalToolMiddleware({ name: 'skips-on-hit', skipOnCacheHit: true, invoke: () => ({}) });
+middlewareEntry.universalFunctionMiddleware({
+  name: 'function-skips-on-hit',
+  skipOnCacheHit: true,
+  invoke: () => ({}),
+});
+
 const middlewareSubpathDefinition = middlewareEntry
   .toolDefinition('middleware-subpath')
   .body((body) => body.returns(z.string()));
 middlewareSubpathDefinition.middleware({
   name: 'middleware-subpath-registration',
+  skipOnCacheHit: true,
   implementation: {
     'middleware-subpath': async (_args, { underlying }) => underlying['middleware-subpath']({}),
   },

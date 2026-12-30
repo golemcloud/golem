@@ -120,6 +120,7 @@ async fn invoke_blob_tool(
             caller,
             None,
             Default::default(),
+            None,
         )
         .await
         .map(|output| output.result)

@@ -285,6 +285,7 @@ fn native_command_body(body: &ExtendedCommandBody) -> Result<native::CommandBody
                 destructive: annotations.destructive,
                 idempotent: annotations.idempotent,
                 open_world: annotations.open_world,
+                cache_ttl_nanos: annotations.cache_ttl_nanos,
             }),
         prompt_hint: body.prompt_hint.clone(),
     })

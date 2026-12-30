@@ -735,8 +735,16 @@ describe('component exports', () => {
         doc,
       })),
     ).toEqual(expectedRender.body.errors.map(({ payload: _payload, ...error }) => error));
-    expect(render.body.annotations).toEqual(expectedRender.body.annotations);
-    expect(statusNode.body.annotations).toEqual(expectedStatus.body.annotations);
+    for (const [actual, expected] of [
+      [render, expectedRender],
+      [statusNode, expectedStatus],
+    ]) {
+      const { cacheTtlNanos, ...annotations } = expected.body.annotations;
+      expect(actual.body.annotations).toEqual({
+        ...annotations,
+        cacheTtlNanos: cacheTtlNanos === null ? undefined : BigInt(cacheTtlNanos),
+      });
+    }
 
     const schemaTag = (index) => metadata.schema.typeNodes[index].body.tag;
     expect(schemaTag(render.body.positionals.fixed[0].type)).toBe('record-type');

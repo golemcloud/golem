@@ -250,7 +250,7 @@ object ToolMiddlewareInvokerSpec extends ZIOSpecDefault {
     }
   }
 
-  @toolMiddleware(name = "transparent-policy", version = "1.2.3", aliases = Array("transparent"))
+  @toolMiddleware(name = "transparent-policy", version = "1.2.3", aliases = Array("transparent"), skipOnCacheHit = true)
   @description("Transparent policy middleware")
   final class TransparentMiddleware extends MiddlewareEchoMiddleware {
     TransparentMiddleware.constructions += 1
@@ -385,7 +385,12 @@ object ToolMiddlewareInvokerSpec extends ZIOSpecDefault {
     }
   }
 
-  @universalToolMiddleware(name = "universal-policy", version = "3.4.5", aliases = Array("universal"))
+  @universalToolMiddleware(
+    name = "universal-policy",
+    version = "3.4.5",
+    aliases = Array("universal"),
+    skipOnCacheHit = true
+  )
   @description("Universal policy middleware")
   final class UniversalMiddleware extends UniversalToolMiddleware {
     UniversalMiddleware.constructions += 1
@@ -599,6 +604,7 @@ object ToolMiddlewareInvokerSpec extends ZIOSpecDefault {
           descriptor.name == "transparent-policy",
           descriptor.version == "1.2.3",
           descriptor.aliases == List("transparent"),
+          descriptor.skipOnCacheHit,
           descriptor.doc.description == "Transparent policy middleware",
           descriptor.scope == ToolMiddlewareScope.Monomorphic(
             presented.tryToTool.toOption.get,
@@ -813,6 +819,7 @@ object ToolMiddlewareInvokerSpec extends ZIOSpecDefault {
           presented.toolName == "middleware-echo",
           expected.toolName == "backend-echo",
           descriptor.version == "2.3.4",
+          !descriptor.skipOnCacheHit,
           descriptor.scope == ToolMiddlewareScope.Monomorphic(
             presented.tryToTool.toOption.get,
             Some(expected.tryToTool.toOption.get)
@@ -1155,6 +1162,7 @@ object ToolMiddlewareInvokerSpec extends ZIOSpecDefault {
           universalHandle.descriptor.name == "universal-policy",
           universalHandle.descriptor.version == "3.4.5",
           universalHandle.descriptor.aliases == List("universal"),
+          universalHandle.descriptor.skipOnCacheHit,
           universalHandle.descriptor.doc.description == "Universal policy middleware",
           universalHandle.descriptor.scope == ToolMiddlewareScope.Universal,
           observed.toolName == "runtime-tool",

@@ -5750,6 +5750,7 @@ async fn multiple_reverts() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -5799,6 +5800,7 @@ async fn cancel_pending_invocation() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .pending_invocation(AgentInvocation::AgentMethod {
             ancestors: Default::default(),
@@ -5809,6 +5811,7 @@ async fn cancel_pending_invocation() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .cancel_pending_invocation(k1)
         .build();
@@ -5829,6 +5832,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .rejected_pending_invocation(
             idempotency_key,
@@ -5881,6 +5885,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         })
         .rejected_pending_invocation(
             idempotency_key,

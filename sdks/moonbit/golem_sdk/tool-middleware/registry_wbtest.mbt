@@ -37,6 +37,7 @@ fn universal_middleware(
     aliases,
     doc: registry_doc(name),
     scope: Universal,
+    skip_on_cache_hit: false,
     parameter_schema: empty_parameter_schema(),
   }
 }
@@ -92,6 +93,7 @@ test "middleware registry sorts discovery and keeps aliases out of lookup" {
         presented: registry_tool("presented"),
         expected: Some(registry_tool("expected")),
       }),
+      skip_on_cache_hit: true,
       parameter_schema: empty_parameter_schema(),
     },
     empty_registry_invoker,
@@ -100,6 +102,8 @@ test "middleware registry sorts discovery and keeps aliases out of lookup" {
   assert_eq(discovered.length(), 2)
   assert_eq(discovered[0].name, "alpha-policy")
   assert_eq(discovered[1].name, "zeta-policy")
+  assert_true(discovered[0].skip_on_cache_hit)
+  assert_false(discovered[1].skip_on_cache_hit)
   match discovered[0].scope {
     @toolCommon.ToolMiddlewareScope::Monomorphic(scope) => {
       assert_eq(scope.presented.commands.nodes[0].name, "presented")

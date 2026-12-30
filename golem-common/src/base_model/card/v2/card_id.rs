@@ -15,6 +15,7 @@
 use super::{EntityRef, InvocationRef, TypeOrTool};
 use crate::base_model::authority::EntityIdText;
 use crate::base_model::caller::Pair;
+use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
@@ -190,6 +191,18 @@ fn write_invocation(out: &mut Vec<u8>, invocation: &InvocationRef) {
             write_text(out, tool_name.as_str());
             out.extend(invocation_id.0.as_bytes());
         }
+        InvocationRef::Entity(invocation) => {
+            out.push(2);
+            out.extend(invocation.environment_id().0.as_bytes());
+            out.extend(invocation.agent_id().as_uuid().as_bytes());
+            out.extend(invocation.fingerprint().0.as_bytes());
+            out.push(match invocation.entity() {
+                AgentEntity::Tool(_) => 0,
+                AgentEntity::ToolMiddleware(_) => 1,
+            });
+            write_text(out, invocation.entity().name());
+            out.extend(invocation.start_index().as_u64().to_be_bytes());
+        }
     }
 }
 
@@ -335,6 +348,32 @@ impl<'a> IdReader<'a> {
                 tool_name: self.tool_name()?,
                 invocation_id: InvocationId(self.uuid()?),
             },
+            2 => {
+                let environment_id = EnvironmentId(self.uuid()?);
+                let agent_id = self.agent()?;
+                let fingerprint = AgentFingerprint(self.uuid()?);
+                let entity = match self.array::<1>()?[0] {
+                    0 => AgentEntity::Tool(self.tool_name()?),
+                    1 => AgentEntity::ToolMiddleware(
+                        self.text()?
+                            .as_str()
+                            .try_into()
+                            .map_err(|_| CardIdError::Payload)?,
+                    ),
+                    _ => return Err(CardIdError::Payload),
+                };
+                let start_index = OplogIndex::from_u64(u64::from_be_bytes(self.array()?));
+                InvocationRef::Entity(
+                    EntityInvocationRef::new(
+                        environment_id,
+                        agent_id,
+                        fingerprint,
+                        entity,
+                        start_index,
+                    )
+                    .map_err(|_| CardIdError::Payload)?,
+                )
+            }
             _ => return Err(CardIdError::Payload),
         })
     }
