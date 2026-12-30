@@ -4232,6 +4232,7 @@ async fn mounted_create_keeps_its_resolved_component_across_a_deployment_change(
         &harness.agent_type_name,
         harness.create_request(false),
         None,
+        None,
         Caller::anonymous(),
         Surface::Rest,
     );
@@ -4285,6 +4286,7 @@ async fn a_create_route_scopes_the_idempotency_key_by_its_caller() {
                     &harness.agent_type_name,
                     harness.create_request(false),
                     Some(key),
+                    None,
                     caller,
                     Surface::HttpRoute,
                 )
@@ -8895,6 +8897,7 @@ async fn mcp_description_and_canonicalization_apply_declaration_middleware() {
             version: "1.0.0".into(),
             aliases: vec![],
             doc: Doc::default(),
+            skip_on_cache_hit: false,
             parameter_schema: SchemaGraph::empty(),
             scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
                 presented: presented.clone(),

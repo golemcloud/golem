@@ -5977,6 +5977,10 @@ components:
           type: boolean
         open_world:
           type: boolean
+        cache_ttl_nanos:
+          type: integer
+          format: uint64
+          nullable: true
     CommandBody:
       type: object
       required:

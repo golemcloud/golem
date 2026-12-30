@@ -793,6 +793,7 @@ impl TestWorkerExecutor {
                 caller,
                 scope_card,
                 env_overlay,
+                Some(self.auth_ctx().request_authority()),
             )
             .await
     }

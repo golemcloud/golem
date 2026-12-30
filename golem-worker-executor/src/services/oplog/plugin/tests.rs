@@ -2451,6 +2451,7 @@ fn standalone_metadata(
                     aliases: vec![],
                     doc: Default::default(),
                     scope: ToolMiddlewareScope::Universal,
+                    skip_on_cache_hit: false,
                     parameter_schema: SchemaGraph::empty(),
                 },
                 provision: Default::default(),

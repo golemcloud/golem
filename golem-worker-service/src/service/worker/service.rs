@@ -40,6 +40,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateStreamSessionRequest, CreateStreamSessionSuccess, DurableStreamAttachmentControlRequest,
     ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotSuccess,
+    StreamSlotReadAdmission,
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
@@ -1067,6 +1068,20 @@ pub struct WorkerService {
     /// builds do not compile this field.
     #[cfg(test)]
     decisions: Arc<std::sync::Mutex<Vec<AuthorizationRequest>>>,
+}
+
+/// One page of a [`WorkerService::read_invocation_stream_slot`] read.
+pub struct InvocationStreamSlotRead {
+    /// The method that the invocation called. A read of another method's invocation finds
+    /// nothing.
+    pub method: String,
+    pub slot: String,
+    /// The encoded offset to read after, or empty to read from the start.
+    pub from_offset: Vec<u8>,
+    pub max_items: u32,
+    pub max_bytes: u64,
+    /// How long to wait for a new item. `0` returns the committed items at once.
+    pub wait_millis: u64,
 }
 
 pub struct PublicAgentSessionStart {
@@ -4165,6 +4180,36 @@ impl WorkerService {
         self.worker_client.read_stream_slot(agent_id, request).await
     }
 
+    /// Reads one page of a stream slot of the invocation `invocation_id`, without a public
+    /// Durable Streams session. The read neither starts the agent nor changes any session. It
+    /// runs as the system and authorizes nothing, so its caller must decide the read first.
+    pub async fn read_invocation_stream_slot(
+        &self,
+        agent_id: &OwnedAgentId,
+        invocation_id: InvocationId,
+        read: InvocationStreamSlotRead,
+    ) -> WorkerResult<Option<ReadStreamSlotSuccess>> {
+        self.read_stream_slot(
+            &agent_id.agent_id,
+            ReadStreamSlotRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                session: String::new(),
+                route_scope: String::new(),
+                slot: read.slot,
+                from_offset: read.from_offset,
+                max_items: read.max_items,
+                max_bytes: read.max_bytes,
+                wait_millis: read.wait_millis,
+                expected_method: read.method,
+                admission: StreamSlotReadAdmission::Invocation as i32,
+                invocation_key: Some(invocation_id.into()),
+            },
+        )
+        .await
+    }
+
     pub async fn fork_stream_slot(
         &self,
         agent_id: &AgentId,
@@ -5132,7 +5177,10 @@ impl WorkerService {
     /// Creates an unkeyed agent for an authenticated mount using the shared REST create policy.
     /// `caller` is the caller of the route's verified session, and it is the scope of the
     /// idempotency key: the retry of a signed-in caller reaches the agent that its first attempt
-    /// made. An anonymous caller has no scope, so its key is ignored.
+    /// made. An anonymous caller has no scope, so its key is ignored. A caller that decided on
+    /// the agent before it creates it gives that `agent_id`, which must be the ID that the key
+    /// derives when the caller has a scope.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_mounted_agent(
         &self,
         component_id: ComponentId,
@@ -5140,6 +5188,7 @@ impl WorkerService {
         agent_type: &AgentTypeName,
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
+        agent_id: Option<AgentId>,
         caller: Caller,
         surface: Surface,
     ) -> WorkerResult<AgentReference> {
@@ -5162,6 +5211,7 @@ impl WorkerService {
             &component,
             request,
             idempotency_key,
+            agent_id,
             scope,
             AuthCtx::System,
             caller,
@@ -5194,6 +5244,7 @@ impl WorkerService {
             &component,
             request,
             idempotency_key,
+            None,
             scope,
             auth,
             caller,
@@ -5202,12 +5253,14 @@ impl WorkerService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_resolved_agent(
         &self,
         registered: &RegisteredAgentType,
         component: &Component,
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
+        agent_id: Option<AgentId>,
         scope: Option<IdempotencyScope>,
         auth: AuthCtx,
         caller: Caller,
@@ -5220,16 +5273,35 @@ impl WorkerService {
                 registered.agent_type.type_name
             )));
         }
+        if request.keyed && agent_id.is_some() {
+            return Err(WorkerServiceError::Internal(
+                "A keyed create derives its agent from its parameters, so it takes no agent ID"
+                    .to_string(),
+            ));
+        }
         let constructor = Self::rest_constructor(registered, request.parameters)?;
         let request_key = InvocationRequestKey::external(scope, idempotency_key.as_ref());
         let target = if request.keyed {
             RoutedTarget::keyed(environment_id, registered.type_id, component, &constructor)?
         } else {
-            let agent_id = match &request_key {
-                InvocationRequestKey::External { scope, key } => {
-                    AgentId::idempotent_create(environment_id, registered.type_id, scope, key)
+            let derived =
+                match &request_key {
+                    InvocationRequestKey::External { scope, key } => Some(
+                        AgentId::idempotent_create(environment_id, registered.type_id, scope, key),
+                    ),
+                    _ => None,
+                };
+            let agent_id = match (agent_id, derived) {
+                (Some(given), derived)
+                    if given.type_id() != Some(registered.type_id)
+                        || derived.is_some_and(|derived| derived != given) =>
+                {
+                    return Err(WorkerServiceError::Internal(format!(
+                        "The agent {given} of the create is not an agent that its type and idempotency key allow"
+                    )));
                 }
-                _ => AgentId::random(registered.type_id),
+                (Some(given), _) => given,
+                (None, derived) => derived.unwrap_or_else(|| AgentId::random(registered.type_id)),
             };
             RoutedTarget::unkeyed(agent_id, component, &constructor)?
         };

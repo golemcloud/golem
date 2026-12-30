@@ -12,6 +12,7 @@ pub mod http_gc;
 pub mod invocation_context;
 pub mod io;
 pub mod key_value;
+pub mod line_client;
 pub mod logging;
 pub mod networking;
 pub mod quota_api;

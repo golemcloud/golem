@@ -2770,6 +2770,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     let acceptance = crate::grpc::capture_session_acceptance(
         &golem_api_grpc::proto::golem::worker::InvocationStart::default(),
@@ -2902,6 +2903,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
                     golem_common::model::invocation_context::InvocationContextStack::fresh(),
                 caller: golem_common::model::caller::Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             };
             let (committed, notified) = tokio::sync::oneshot::channel();
             let mut durable = crate::grpc::build_durable_streaming_request(
@@ -3037,6 +3039,7 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
+            authority: None,
         };
         let durable = crate::grpc::build_durable_streaming_request(
             &request,

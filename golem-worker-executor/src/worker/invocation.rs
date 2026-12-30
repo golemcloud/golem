@@ -398,6 +398,7 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
     } = call
     else {
         return Err(WorkerExecutorError::runtime(
@@ -494,6 +495,7 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         )
         .await;
         drop(context);
@@ -3757,6 +3759,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         stderr,
         caller,
         env_overlay,
+        authority,
     } = call
     {
         // The tool's body runs in its own entity Store; the task that drives it is host code,
@@ -3775,6 +3778,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         };
         let (sender, receiver) = futures::channel::oneshot::channel();
         store
@@ -4511,6 +4515,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         } => {
             let _usage = store.data().durable_ctx().begin_guest_resource_usage();
             store.data().durable_ctx().activate_live_resource_usage();
@@ -4526,6 +4531,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 stderr,
                 caller,
                 env_overlay,
+                authority,
             )
             .await;
             let consumed_fuel =
@@ -5214,6 +5220,7 @@ enum LoweredCall {
         stderr: bool,
         caller: golem_common::model::caller::Caller,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<golem_common::model::card::RequestAuthority>,
     },
 }
 
@@ -5261,6 +5268,7 @@ enum PreparedCall {
         stderr: bool,
         caller: golem_common::model::caller::Caller,
         env_overlay: golem_common::model::entity::EnvOverlay,
+        authority: Option<golem_common::model::card::RequestAuthority>,
     },
 }
 
@@ -5384,6 +5392,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         } => PreparedCall::ExternalTool {
             activation: std::sync::Arc::from(activation),
             tool_name,
@@ -5394,6 +5403,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stderr,
             caller,
             env_overlay,
+            authority,
         },
     })
 }
@@ -5439,6 +5449,7 @@ pub(crate) fn validate_fresh_invocation(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     lower_invocation(invocation, component_metadata, owner_context, None).map(|_| ())
 }
@@ -5556,6 +5567,7 @@ pub fn lower_invocation<'a>(
             activation,
             caller,
             env_overlay,
+            authority,
             ..
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
@@ -5571,6 +5583,7 @@ pub fn lower_invocation<'a>(
                 stderr,
                 caller,
                 env_overlay,
+                authority,
             },
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
@@ -6398,6 +6411,7 @@ mod tests {
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
             scope_card: None,
+            authority: None,
         }
     }
 
@@ -7070,6 +7084,7 @@ mod tests {
             caller: accepted.caller.clone(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
             ancestors: Default::default(),
         };
         assert!(invocation_uses_streams(&invocation, None, None));
@@ -7119,6 +7134,7 @@ mod tests {
                 stderr: true,
                 caller: Caller::anonymous(),
                 env_overlay: Default::default(),
+                authority: None,
             },
         };
         assert!(!lowered.records_result_at_return());

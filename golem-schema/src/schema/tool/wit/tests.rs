@@ -33,8 +33,12 @@ fn tool_wit_roundtrip_preserves_filesystem_requirement() {
 }
 
 #[test]
-fn tool_metadata_roundtrip_preserves_prompt_and_environment_annotations() {
-    for prompt_hint in [None, Some("Use the current directory"), Some("")] {
+fn tool_metadata_roundtrip_preserves_prompt_environment_and_cache_annotations() {
+    for (prompt_hint, cache_ttl_nanos) in [
+        (None, Some(u64::MAX)),
+        (Some("Use the current directory"), Some(1)),
+        (Some(""), None),
+    ] {
         let mut tool = tool("directory", "1");
         tool.commands.nodes[0].body = Some(CommandBody {
             positionals: Positionals {
@@ -69,13 +73,23 @@ fn tool_metadata_roundtrip_preserves_prompt_and_environment_annotations() {
             stderr: None,
             result: None,
             errors: vec![],
-            annotations: None,
+            annotations: Some(CommandAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+                cache_ttl_nanos,
+            }),
             prompt_hint: prompt_hint.map(str::to_string),
         });
         assert_eq!(validation::validate_tool(&tool), Ok(()));
         let wire = wire::Tool::try_from(&tool).unwrap();
         let body = wire.commands.nodes[0].body.as_ref().unwrap();
         assert_eq!(body.prompt_hint.as_deref(), prompt_hint);
+        assert_eq!(
+            body.annotations.as_ref().unwrap().cache_ttl_nanos,
+            cache_ttl_nanos
+        );
         assert_eq!(body.options[0].env_var.as_deref(), Some("PWD"));
         assert_eq!(body.flags[0].env_var.as_deref(), Some("VERBOSE"));
         assert_eq!(Tool::try_from(&wire).unwrap(), tool);
@@ -102,6 +116,7 @@ fn tool_middleware_roundtrip_preserves_independent_versions() {
             presented: tool("public-tool", "presented-2"),
             expected: Some(tool("private-tool", "expected-9")),
         })),
+        skip_on_cache_hit: false,
         parameter_schema: SchemaGraph::anonymous(SchemaType::String {
             metadata: Default::default(),
         }),
@@ -119,6 +134,7 @@ fn universal_middleware_roundtrip_preserves_its_version() {
         aliases: vec![],
         doc: Doc::default(),
         scope: ToolMiddlewareScope::Universal,
+        skip_on_cache_hit: true,
         parameter_schema: SchemaGraph::empty(),
     };
 
@@ -137,6 +153,7 @@ fn malformed_embedded_tool_is_rejected() {
             presented: tool("public-tool", "1"),
             expected: None,
         })),
+        skip_on_cache_hit: false,
         parameter_schema: SchemaGraph::empty(),
     };
     let mut wire = tool_middleware_to_wit(&middleware).unwrap();

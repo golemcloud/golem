@@ -276,7 +276,7 @@ impl StreamSession {
                 let canonical_handle_index = u64::try_from(pending.len())
                     .map_err(|_| "durable output handle index overflow".to_string())?;
                 let slot = match path {
-                    [] => Some("$result"),
+                    [] | [StreamValuePathStep::ResultOk] => Some("$result"),
                     [StreamValuePathStep::RecordField(index)] => {
                         match graph
                             .resolve_ref(&root)

@@ -8,8 +8,10 @@ use brush_core::{
     SourceInfo,
 };
 
+use super::input::Cancelled;
 use super::{
-    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, prompt, stateless,
+    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, Work, prompt,
+    stateless,
 };
 
 /// The most text one command may hold. A longer command is refused and none of it runs.
@@ -49,10 +51,12 @@ impl Session {
     /// Runs the session until its shell exits or its input ends: writes the prompt, reads a
     /// command (with the continuation prompt for each further line it needs), and runs it, which
     /// writes its output as it runs. The command that runs reads what follows it on `input`. At
-    /// the end of the input the shell exits with the last command's status, after `exit` on
-    /// stderr, as bash does; when the input hung up, it exits as bash does on SIGHUP. Returns the
-    /// status the shell exits with. Once a reader has gone, the session goes on without writing
-    /// to it, as bash does when its terminal has gone.
+    /// the end of the input, or at an end of input on an empty line, the shell exits with the last
+    /// command's status, after `exit` on stderr, as bash does; when the input hung up, it exits as
+    /// bash does on SIGHUP. The caller's control items come through `input`, in order with its
+    /// bytes (see [`SessionInput::control`]), and act on the session from start to end. Returns
+    /// the status the shell exits with. Once a reader has gone, the session goes on without
+    /// writing to it, as bash does when its terminal has gone.
     ///
     /// A command longer than 1 MiB is refused with status 2. In a here-document's body the reader
     /// drops the body up to its delimiter and reads on, so no line of the refused command runs.
@@ -64,8 +68,11 @@ impl Session {
         output: &mut impl SessionOutput,
     ) -> u8 {
         self.input = Some(input.clone());
+        #[cfg(target_arch = "wasm32")]
+        input.interrupt_in(self.shell.processes().clone());
         let _ = self.shell.start_interactive_session();
-        loop {
+        'commands: loop {
+            input.new_command();
             if let Some(status) = self.write_prompt(false, identity, output).await {
                 return status;
             }
@@ -74,8 +81,18 @@ impl Session {
             let mut refused = false;
             let mut empty = false;
             let at_end = loop {
-                let Some((line, cut)) = read_whole_line(&input).await else {
-                    break true;
+                let (line, cut) = match read_whole_line(&input).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break true,
+                    // As in bash, the unfinished command is dropped and a new prompt starts,
+                    // unless a hang-up ended the shell meanwhile.
+                    Err(Cancelled) => {
+                        let status = self.execute_program(Work::Cancelled, output).await;
+                        if self.ended {
+                            return status;
+                        }
+                        continue 'commands;
+                    }
                 };
                 let line = String::from_utf8_lossy(&line);
                 if let Some(body) = &mut document {
@@ -142,7 +159,10 @@ impl Session {
                 let exit_code = if empty {
                     0
                 } else {
-                    self.run_with_output(&command, output).await
+                    input.line_started();
+                    let exit_code = self.run_with_output(&command, output).await;
+                    input.line_ended();
+                    exit_code
                 };
                 self.shell.increment_interactive_line_offset(lines);
                 if self.ended {
@@ -190,7 +210,15 @@ impl Session {
     /// output. Returns the status the shell exits with.
     async fn exit(&mut self, output: &mut impl SessionOutput) -> u8 {
         self.ended = true;
-        self.run_with_output("", output).await
+        // The exit runs as a line does, so a cancel stops its EXIT trap.
+        if let Some(input) = &self.input {
+            input.line_started();
+        }
+        let status = self.run_with_output("", output).await;
+        if let Some(input) = &self.input {
+            input.line_ended();
+        }
+        status
     }
 
     /// Runs one command the session read, as `bash -i` runs it: an error ends the command, not the
@@ -219,8 +247,9 @@ impl Session {
             self.run_warning_of_here_documents(command, here_document_warnings, params)
                 .await
         };
-        if result.as_ref().is_ok_and(ExecutionResult::is_exit) {
+        if let Some(exit) = result.as_ref().ok().filter(|result| result.is_exit()) {
             self.ended = true;
+            self.exit_status = exit.exit_code.into();
             return self.shell.exit_with_trap(result).await;
         }
         result
@@ -380,17 +409,20 @@ impl HereDocumentBody {
 }
 
 /// The next line of the session's input, with its newline, read in parts when it is longer than
-/// the input holds; `None` at the end of the input. A line longer than [`MAX_COMMAND_BYTES`] is
-/// read and dropped, and the flag says so. In its place comes what a here-document's reader
-/// needs of it: a NUL, which no delimiter holds, then a backslash if the line ends in an odd run
-/// of them, then its newline.
-async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
-    let mut line = input.read_line().await?;
+/// the input holds; `None` at the end of the input, and [`Cancelled`] at a cancel that comes once
+/// part of a command is read, which drops what was read of the line. A line longer than
+/// [`MAX_COMMAND_BYTES`] is read and dropped, and the flag says so. In its place comes what a
+/// here-document's reader needs of it: a NUL, which no delimiter holds, then a backslash if the
+/// line ends in an odd run of them, then its newline.
+async fn read_whole_line(input: &SessionInput) -> Result<Option<(Vec<u8>, bool)>, Cancelled> {
+    let Some(mut line) = input.read_line().await? else {
+        return Ok(None);
+    };
     // Once the line is cut: whether what was read of it ends in an odd run of backslashes.
     let mut cut = None;
     let mut ends = line.last() == Some(&b'\n');
     while !ends {
-        let Some(part) = input.read_line().await else {
+        let Some(part) = input.read_line().await? else {
             break;
         };
         ends = part.last() == Some(&b'\n');
@@ -404,7 +436,7 @@ async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
         };
     }
     let Some(odd) = cut else {
-        return Some((line, false));
+        return Ok(Some((line, false)));
     };
     let mut stand_in = vec![0];
     if odd {
@@ -413,7 +445,7 @@ async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
     if ends {
         stand_in.push(b'\n');
     }
-    Some((stand_in, true))
+    Ok(Some((stand_in, true)))
 }
 
 /// Whether text ends in an odd run of backslashes once `part` follows it, given whether it did

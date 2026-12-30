@@ -5,10 +5,15 @@
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
 use super::support::{
-    CALLER_AGENT_TYPE, ToolCallerFixture, assert_no_error_entries, describe_public_entry,
-    merge_deployment, set_filesystem_access,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, assert_no_error_entries,
+    describe_public_entry, merge_deployment, set_filesystem_access,
 };
 use super::*;
+use crate::socket_replay::driver_reconnect::{
+    HOST, LineSession, NODE_NET_RECEIVE, NODE_NET_RECEIVE_LOSS, REQUESTS, assert_settled_history,
+    assert_the_driver_reconnected_once, grant_only_localhost, line_peer,
+    wait_for_the_pending_reply,
+};
 use golem_common::model::Timestamp;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::PublicDurableFunctionType;
@@ -43,6 +48,16 @@ impl NodeToolOwner {
         agent_name: String,
     ) -> anyhow::Result<Self> {
         let fixture = ToolCallerFixture::start(deps, last_unique_id, caller, overrides).await?;
+        Self::start_in(fixture, deps, javascript_tools, agent_name).await
+    }
+
+    /// Starts the owner in `fixture`, with the tools of `javascript_tools` bound to it.
+    async fn start_in(
+        fixture: ToolCallerFixture,
+        deps: &WorkerExecutorTestDependencies,
+        javascript_tools: &PrecompiledComponent,
+        agent_name: String,
+    ) -> anyhow::Result<Self> {
         let provider = fixture.store_provider(deps, javascript_tools).await?;
         let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
         set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
@@ -338,6 +353,172 @@ await new Promise((resolve, reject) => {{
     assert_eq!(result.exit_code, 0, "{result:?}");
     assert_eq!(result.stdout, b"ack-one-4b1d,ack-two-4b1d,ack-three-4b1d\n");
     assert_eq!(received, vec!["one-4b1d", "two-4b1d", "three-4b1d"]);
+    Ok(())
+}
+
+/// The `node:net` line client as a Node tool script, the same client as the `LineClient`
+/// agents: it sends each request as one line, reads one reply line for it, and connects again
+/// and resends the request after a connection error. It prints the session as JSON.
+const LINE_CLIENT_SCRIPT: &str = r#"
+const dns = require('node:dns');
+const net = require('node:net');
+const ATTEMPTS_PER_REQUEST = 3;
+// The runtime's `dns.lookup` answers `localhost` itself, so the executor would see no lookup
+// for the hostname grant; `resolve4` always asks the host resolver.
+const lookup = (hostname, options, callback) => dns.resolve4(hostname, (error, addresses) => {
+    if (error) callback(error);
+    else if (options.all) callback(null, addresses.map(address => ({ address, family: 4 })));
+    else callback(null, addresses[0], 4);
+});
+const open = () => new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: __HOST__, port: __PORT__, lookup });
+    const connection = { socket, buffered: '', failure: undefined, waiting: undefined };
+    const fail = error => {
+        connection.failure ??= error;
+        const waiting = connection.waiting;
+        connection.waiting = undefined;
+        waiting?.reject(connection.failure);
+    };
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => { connection.buffered += chunk; deliver(connection); });
+    socket.on('error', fail);
+    socket.on('close', () => fail(new Error('the peer closed the connection before the reply')));
+    connection.waiting = { resolve: () => {}, reject };
+    socket.once('connect', () => { connection.waiting = undefined; resolve(connection); });
+});
+const deliver = connection => {
+    const end = connection.buffered.indexOf('\n');
+    if (end < 0 || !connection.waiting) return;
+    const line = connection.buffered.slice(0, end);
+    connection.buffered = connection.buffered.slice(end + 1);
+    const waiting = connection.waiting;
+    connection.waiting = undefined;
+    waiting.resolve(line);
+};
+const request = (connection, line) => new Promise((resolve, reject) => {
+    if (connection.failure) { reject(connection.failure); return; }
+    connection.waiting = { resolve, reject };
+    connection.socket.write(`${line}\n`);
+    deliver(connection);
+});
+const session = { replies: [], errors: [], connections: 0 };
+let connection;
+for (const line of __REQUESTS__) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            if (!connection) { connection = await open(); session.connections++; }
+            session.replies.push(await request(connection, line));
+            break;
+        } catch (error) {
+            session.errors.push(`${error.code ?? error.name}: ${error.message}`);
+            connection?.socket.destroy();
+            connection = undefined;
+            if (attempt === ATTEMPTS_PER_REQUEST) throw new Error(`request ${line} failed: ${session.errors}`);
+        }
+    }
+}
+connection?.socket.destroy();
+console.log(JSON.stringify(session));
+"#;
+
+/// The `node:net` line client in a Node tool body, crashed with its owner while it waits for the
+/// reply to the held request. After the restart the tool body replays the first exchange, gets
+/// the error of the lost connection, reconnects through its `localhost` grant and completes.
+#[test]
+#[timeout("5m")]
+async fn builtin_node_net_tool_reconnects_after_a_crash_between_request_and_reply(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = line_peer().await?;
+    let port = peer.port;
+    // A tool body connects with the grants of its owner, so the owner's only network grant is
+    // the hostname grant.
+    let fixture = ToolCallerFixture::start_with_caller(
+        deps,
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::agent_sockets_enabled(),
+        |builder| {
+            builder.update_agent_provision_config(CALLER_AGENT_TYPE, |config| {
+                grant_only_localhost(&mut config.initial_permissions, port)
+            })
+        },
+    )
+    .await?;
+    let owner = NodeToolOwner::start_in(
+        fixture,
+        deps,
+        javascript_tools,
+        "node-net-tool-reconnect".to_string(),
+    )
+    .await?;
+    let script = |requests: &[&str]| {
+        LINE_CLIENT_SCRIPT
+            .replace("__HOST__", &format!("'{HOST}'"))
+            .replace("__PORT__", &port.to_string())
+            .replace("__REQUESTS__", &format!("{requests:?}"))
+    };
+    // The JavaScript tools component starts far slower than the peer waits for a request. An
+    // empty session returns once the tool runs and opens no connection.
+    let empty = owner.run_node(&script(&[])).await?;
+    assert_eq!(empty.exit_code, 0, "{empty:?}");
+    assert_eq!(
+        serde_json::from_slice::<LineSession>(&empty.stdout)?,
+        LineSession::default(),
+        "an empty session"
+    );
+    assert!(
+        peer.connections().is_empty(),
+        "an empty session connects to nobody"
+    );
+
+    let session_script = script(&REQUESTS);
+    let invocation = owner.run_node(&session_script);
+    let crash = async {
+        let receive = wait_for_the_pending_reply(
+            &peer,
+            &owner.fixture.executor,
+            &owner.worker_id,
+            NODE_NET_RECEIVE,
+        )
+        .await?;
+        owner
+            .fixture
+            .executor
+            .simulated_crash(&owner.worker_id)
+            .await?;
+        Ok::<_, anyhow::Error>(receive)
+    };
+    let (result, receive) = tokio::try_join!(invocation, crash)?;
+
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let session: LineSession = serde_json::from_slice(&result.stdout)?;
+    assert_the_driver_reconnected_once(&session, NODE_NET_RECEIVE_LOSS, &peer).await?;
+    let oplog = assert_settled_history(&owner.fixture.executor, &owner.worker_id).await?;
+    assert_no_error_entries(&oplog, "the recovery of the tool body");
+    let bodies = oplog.starts_of(ENTITY_INVOKE_FN);
+    let (before_crash, after_crash): (Vec<&PublicOplogEntryWithIndex>, Vec<_>) = bodies
+        .into_iter()
+        .partition(|start| start.oplog_index < receive);
+    assert!(
+        after_crash.is_empty(),
+        "the recovery continues the tool body that the crash interrupted: {}",
+        oplog.describe()
+    );
+    let interrupted = before_crash
+        .last()
+        .expect("the session's tool body")
+        .oplog_index;
+    assert_eq!(
+        oplog.call(interrupted).terminal_count(),
+        1,
+        "the interrupted tool body has one terminal"
+    );
     Ok(())
 }
 
