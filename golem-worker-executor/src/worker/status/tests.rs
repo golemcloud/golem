@@ -1890,13 +1890,98 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
     assert_eq!(exited.underlying_status(), Some(AgentStatus::Exited));
 }
 
+/// A status computed from a region with a backlog of schedules, in descending order of their
+/// deadlines, counts the due invocations as one that folds the same entries one at a time or in
+/// small chunks.
+#[test]
+fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
+    let retry = RetryConfig::default();
+    let scheduled = |index: u128, deadline: u64| {
+        let mut entry = pending_invocation_entry(&InvocationId(Uuid::from_u128(index)));
+        let OplogEntry::PendingAgentInvocation { not_before, .. } = &mut entry else {
+            unreachable!()
+        };
+        *not_before = Some(Timestamp::from(deadline));
+        entry
+    };
+    // Deadlines 1000, 900, ..., 100, then one invocation without a deadline.
+    let mut entries = BTreeMap::from([(OplogIndex::from_u64(1), create_with_mark(false))]);
+    for step in 0..10u64 {
+        entries.insert(
+            OplogIndex::from_u64(2 + step),
+            scheduled(100 + step as u128, 1_000 - 100 * step),
+        );
+    }
+    entries.insert(
+        OplogIndex::from_u64(12),
+        pending_invocation_entry(&InvocationId(Uuid::from_u128(200))),
+    );
+
+    let at_once = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries.clone(),
+        &retry,
+    )
+    .unwrap();
+    // Chunks fold the way a reconstruction reads the oplog: each chunk appends the deadlines of
+    // its schedules unordered, also a chunk's only one, and only the reconstruction orders them,
+    // after its last chunk. The status answers the same before and after that.
+    let in_chunks = |size: usize| {
+        let entries = entries.clone().into_iter().collect::<Vec<_>>();
+        entries
+            .chunks(size)
+            .fold(AgentStatusRecord::default(), |status, chunk| {
+                super::update_status_with_new_entries_internal(
+                    AgentMode::Durable,
+                    status,
+                    chunk.iter().cloned().collect(),
+                    &retry,
+                    true,
+                    super::DeadlineOrder::Deferred,
+                )
+                .unwrap()
+                .unwrap()
+            })
+    };
+    let mut folds = (1..=4).map(in_chunks).collect::<Vec<_>>();
+    for (status, size) in folds.iter().zip(1..) {
+        assert!(
+            !status.pending_invocations.deadlines_in_order(),
+            "chunks of {size} entry leave the descending deadlines to the reconstruction's sort, \
+             not to an ordered insertion each"
+        );
+    }
+    assert!(
+        at_once.pending_invocations.deadlines_in_order(),
+        "a commit orders the deadlines after its fold"
+    );
+    folds.extend(folds.clone().into_iter().map(|mut status| {
+        status.pending_invocations.order_deadlines();
+        status
+    }));
+
+    for (now, due) in [(50, 1), (100, 2), (550, 6), (999, 10), (1_000, 11)] {
+        for status in std::iter::once(&at_once).chain(&folds) {
+            let pending = &status.pending_invocations;
+            assert!(
+                pending.due_count_reaches(due, Timestamp::from(now)),
+                "{due} invocations are due at {now}"
+            );
+            assert!(
+                !pending.due_count_reaches(due + 1, Timestamp::from(now)),
+                "only {due} invocations are due at {now}"
+            );
+        }
+    }
+}
+
 /// A pending entry keeps only the part of its call-tree ancestry that names the agent holding it,
 /// and the fold takes that agent from `Create` even when `Create` was folded earlier.
 #[test]
 fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
     use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
     use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
-    use std::collections::BTreeSet;
 
     let retry = RetryConfig::default();
     let here = AgentId::from_parts(7, 1);
@@ -1943,12 +2028,83 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
 
     assert_eq!(
         status.pending_invocations[0].ancestors_here,
-        BTreeSet::from([
+        [
             AncestorInvocation::Invocation(own_invocation),
             AncestorInvocation::AgentWork,
-        ]),
+        ]
+        .into_iter()
+        .collect(),
         "the entry keeps the target's own ancestors and drops the other agent's"
     );
+}
+
+/// An invocation ends only when it can never run or settle again: a retry or an agent trap
+/// records a result for an invocation that keeps running, and a finish that awaits settlement
+/// keeps it settling.
+#[test]
+fn an_invocation_ends_only_when_it_neither_runs_nor_settles() {
+    let retrying = InvocationId(Uuid::from_u128(1));
+    let finished = InvocationId(Uuid::from_u128(2));
+    let in_function_retry = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        Some(retrying),
+        AgentError::TransientError("retried in the call".to_string()),
+        OplogIndex::from_u64(2),
+        Some(RetryPolicyState::Counter(1)),
+        Some(Timestamp::from(2_000)),
+        None,
+    );
+    let agent_trap = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        Some(retrying),
+        AgentError::TransientError("trapped".to_string()),
+        OplogIndex::from_u64(2),
+        Some(RetryPolicyState::Counter(1)),
+        None,
+        None,
+    );
+    let settled = OplogEntry::AgentInvocationSettled {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: retrying,
+        consumed_fuel: 0,
+    };
+    let steps = [
+        (started_invocation(&retrying), false),
+        (in_function_retry, false),
+        (agent_trap, false),
+        (finished_awaiting(&retrying), false),
+        (settled, true),
+    ];
+
+    let mut status = AgentStatusRecord::default();
+    for (offset, (entry, ended)) in steps.into_iter().enumerate() {
+        status = update_status_with_new_entries(
+            AgentMode::Durable,
+            status,
+            BTreeMap::from([(OplogIndex::from_u64(offset as u64 + 1), entry)]),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            status.invocation_results.contains_key(&retrying) || offset == 0,
+            "step {offset} records a result"
+        );
+        assert_eq!(status.has_ended(&retrying), ended, "step {offset}");
+    }
+
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        status,
+        BTreeMap::from([
+            (OplogIndex::from_u64(6), started_invocation(&finished)),
+            (OplogIndex::from_u64(7), finished_invocation(&finished)),
+        ]),
+        &RetryConfig::default(),
+    )
+    .unwrap();
+    assert!(status.has_ended(&finished));
 }
 
 fn fold_marked_method_failure(recovery_error: Option<OplogEntry>) -> AgentStatusRecord {
@@ -8170,7 +8326,9 @@ impl TestCaseBuilder {
                 expect_started(&mut status, idempotency_key, operation, timestamp);
                 status.status = AgentStatus::Running;
                 if !status.pending_invocations.is_empty() {
-                    status.pending_invocations.pop();
+                    status
+                        .pending_invocations
+                        .remove(status.pending_invocations.len() - 1);
                 }
                 status
             },
@@ -8456,11 +8614,7 @@ impl TestCaseBuilder {
             _ => None,
         };
         let operation = invocation.clone().into_parts().1.operation();
-        let ancestors_here = invocation
-            .ancestors()
-            .on(&self.owned_agent_id.agent_id())
-            .cloned()
-            .collect();
+        let ancestors_here = invocation.ancestors().on(&self.owned_agent_id.agent_id());
         self.add(entry.clone(), move |mut status| {
             status.pending_invocations.push(PendingInvocationRef {
                 ancestors_here,
@@ -11925,6 +12079,7 @@ fn regions_without_updates(deleted: DeletedRegions) -> super::FoldedRegions<'sta
         skipped: DeletedRegions::new(),
         steps: &NO_STEPS,
         promoted: None,
+        order: super::DeadlineOrder::PerRegion,
     }
 }
 
@@ -13242,7 +13397,7 @@ mod update_entry_sequences {
             status.successful_updates.clone(),
             status.skipped_regions.clone(),
             status.deleted_regions.clone(),
-            status.pending_invocations.clone(),
+            status.pending_invocations.to_vec(),
             status.authoritative_snapshot.clone(),
             (
                 status.component_revision,
@@ -15126,6 +15281,7 @@ mod status_baseline {
                             unreplayed: skipped.clone(),
                             steps: &BTreeMap::new(),
                             promoted: None,
+                            order: super::super::DeadlineOrder::PerRegion,
                         },
                         VecDeque::new(),
                     )

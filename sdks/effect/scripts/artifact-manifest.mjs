@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { delimiter, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 import { templateMatrix } from "./template-matrix.mjs"
@@ -54,6 +54,8 @@ export function currentProvenance() {
     toolchain: {
       node: process.version,
       wasmRquickjs: versionOf("wasm-rquickjs", ["--version"]),
+      // Builds from different git revisions report the same version.
+      wasmRquickjsBinary: binaryHash("wasm-rquickjs"),
       rustc: versionOf("rustc", ["--version", "--verbose"]),
       cargo: versionOf("cargo", ["--version"]),
       nameTableOptimizer: nameTableOptimizer(),
@@ -114,4 +116,18 @@ function versionOf(command, args) {
   if (result.error) return null
   if (result.status !== 0) return null
   return result.stdout.trim()
+}
+
+/** The SHA-256 of the executable `command` that PATH resolves, or null when there is none. */
+function binaryHash(command) {
+  const names = process.platform === "win32" ? [`${command}.exe`, command] : [command]
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    for (const name of names) {
+      const path = join(directory, name)
+      if (existsSync(path) && statSync(path).isFile()) {
+        return createHash("sha256").update(readFileSync(path)).digest("hex")
+      }
+    }
+  }
+  return null
 }
