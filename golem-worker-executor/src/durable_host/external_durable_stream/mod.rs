@@ -839,6 +839,13 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         Ok(url) => url,
         Err(error) => return Ok((Err(error), None)),
     };
+    let auth = match auth {
+        Some(DurableStreamAuth {
+            revision: Err(error),
+            ..
+        }) => return Ok((Err(error), None)),
+        auth => auth,
+    };
     if tokio::time::Instant::now() >= deadline {
         return Ok((Err(timed_out()), None));
     }
