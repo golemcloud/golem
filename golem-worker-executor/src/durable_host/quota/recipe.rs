@@ -26,7 +26,7 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::quota::types::{QuotaTokenHandle, ReservationEntry};
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Recipe, Recorded, declined, decode, delete, parent,
+    Recipe, Recorded, RecreateError, declined, decode, delete, parent, recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
@@ -101,8 +101,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for QuotaTokenRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<QuotaTokenRecord>(payload)?;
             ctx.restore_quota_token(&record.snapshot, record.id)
                 .map(|token| token.rep())
@@ -170,8 +170,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ReservationRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<ReservationRecord>(payload)?;
             let token_rep = parent(depends)?;
             let token = token_handle(ctx.table(), token_rep)

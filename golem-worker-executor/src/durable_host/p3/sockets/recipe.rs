@@ -19,7 +19,9 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, decode, delete};
+use crate::durable_host::runtime_image::recipes::{
+    Recipe, Recorded, RecreateError, decode, delete, recreated,
+};
 use crate::durable_host::sockets::recipe::{SocketRecord, Transport, entry_record};
 use crate::workerctx::WorkerCtx;
 use futures::future::BoxFuture;
@@ -57,8 +59,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for TcpSocketRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<SocketRecord>(payload)?;
             let socket = {
                 let mut wasi = ctx.as_wasi_view();
@@ -136,8 +138,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for UdpSocketRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<SocketRecord>(payload)?;
             let socket = {
                 let mut wasi = ctx.as_wasi_view();

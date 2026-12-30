@@ -34,10 +34,12 @@ use super::{OpenP3HttpResponseState, P3HttpSendRebuild, ResendBody};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::RecordedRequest;
 use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_copies};
+use crate::durable_host::replay_state::HttpRequestFrames;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::read_recorded_entry;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Copies, Declining, Plain, Recipe, Recorded, declined, decode, delete, fixed,
+    CaptureScope, Copies, Declining, Plain, Recipe, Recorded, RecreateError, declined, decode,
+    delete, fixed,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
@@ -47,6 +49,7 @@ use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpScheme,
 };
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::Empty;
 use std::marker::PhantomData;
@@ -194,6 +197,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
         };
         let resend = match &open.resend {
             Some(resend) => {
+                // A settled send records no more frames, so the count holds until the record.
+                check_settled(resend)?;
                 request_copies(&resend.request)?
                     + Copies::bytes(
                         resend
@@ -203,7 +208,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
                             .sum(),
                     )
                     + Copies::slots::<(String, String)>(resend.injected_headers.len())
-                    + Copies::slots::<OplogIndex>(resend_frames(resend).1.len())
+                    + Copies::slots::<OplogIndex>(resend_frames(resend).frame_count())
             }
             None => Copies::default(),
         };
@@ -238,32 +243,14 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
             let resend = match &open.resend {
                 None => None,
                 Some(resend) => {
-                    if resend
-                        .durable_body()
-                        .is_some_and(|body| !body.recording_complete())
-                    {
-                        return Err(Decline(
-                            "the request body of the send is still being recorded".to_string(),
-                        ));
-                    }
-                    if resend
-                        .replayed_request_body_drain
-                        .as_ref()
-                        .is_some_and(|drain| !drain.progress.ended_cleanly())
-                    {
-                        return Err(Decline(
-                            "the replayed request body drain of the send did not prove its \
-                             recording and end cleanly"
-                                .to_string(),
-                        ));
-                    }
-                    let (send, frames) = resend_frames(resend);
+                    check_settled(resend)?;
+                    let frames = resend_frames(resend);
                     Some(ResendRecord {
                         request: resend.request.clone(),
                         injected_headers: resend.injected_headers.clone(),
                         recorded_status: resend.recorded_status,
-                        send,
-                        frames,
+                        send: frames.send(),
+                        frames: frames.indices(),
                     })
                 }
             };
@@ -289,7 +276,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
         Box::pin(async move {
             let record = decode::<ResponseRecord>(payload)?;
             let resend = match record.resend {
@@ -335,13 +322,36 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
     }
 }
 
+/// Declines while the send can still record request-body frames.
+fn check_settled(resend: &P3HttpSendRebuild) -> Result<(), Decline> {
+    if resend
+        .durable_body()
+        .is_some_and(|body| !body.recording_complete())
+    {
+        return Err(Decline(
+            "the request body of the send is still being recorded".to_string(),
+        ));
+    }
+    if resend
+        .replayed_request_body_drain
+        .as_ref()
+        .is_some_and(|drain| !drain.progress.ended_cleanly())
+    {
+        return Err(Decline(
+            "the replayed request body drain of the send did not prove its recording and end \
+             cleanly"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The `Start` of the send and the request-body frames that it recorded.
-fn resend_frames(resend: &P3HttpSendRebuild) -> (OplogIndex, Vec<OplogIndex>) {
-    let frames = match &resend.body {
+fn resend_frames(resend: &P3HttpSendRebuild) -> &HttpRequestFrames {
+    match &resend.body {
         ResendBody::Live(body) => body.frames(),
         ResendBody::Replayed { frames, .. } => frames,
-    };
-    (frames.send(), frames.indices())
+    }
 }
 
 /// Rebuilds the resend of a response as the replay of its send makes it: the recorded `Start`
@@ -349,20 +359,23 @@ fn resend_frames(resend: &P3HttpSendRebuild) -> (OplogIndex, Vec<OplogIndex>) {
 async fn restore_resend<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     resend: ResendRecord,
-) -> Result<P3HttpSendRebuild, String> {
+) -> Result<P3HttpSendRebuild, RecreateError> {
     let oplog = ctx.state.oplog.clone();
-    let start = read_recorded_entry(&*oplog, resend.send)
-        .await
-        .map_err(|error| error.to_string())?;
+    let start = read_recorded_entry(&*oplog, resend.send).await?;
     let frames = ctx.state.replay_state.live_http_request_frames(resend.send);
     for index in resend.frames {
-        let entry = read_recorded_entry(&*oplog, index)
-            .await
-            .map_err(|error| error.to_string())?;
+        let entry = read_recorded_entry(&*oplog, index).await?;
+        // The replay frame store refuses a frame while it has no budget or its scratch storage
+        // fails, which a later restore can pass.
         frames
             .restore(index, &entry)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                WorkerExecutorError::RecoveryRequired { .. } => {
+                    RecreateError::Unavailable(error.to_string())
+                }
+                error => error.to_string().into(),
+            })?;
     }
     Ok(P3HttpSendRebuild {
         request: resend.request,

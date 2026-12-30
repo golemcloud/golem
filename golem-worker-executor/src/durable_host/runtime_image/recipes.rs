@@ -31,12 +31,53 @@ use super::codec::Decline;
 use super::codec::{HostResourceRecord, ImageMiss};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::resources::PushResource;
+use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::WorkerCtx;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use wasmtime::component::ResourceType;
 use wasmtime::snapshot::HandleInfo;
+
+/// Why a recipe did not recreate a resource.
+#[derive(Debug)]
+pub enum RecreateError {
+    /// The record cannot be recreated, and a later restore gives the same answer.
+    Miss(ImageMiss),
+    /// The oplog did not give an entry that the record names, and a later restore can pass.
+    Unavailable(String),
+}
+
+impl From<ImageMiss> for RecreateError {
+    fn from(miss: ImageMiss) -> Self {
+        Self::Miss(miss)
+    }
+}
+
+impl From<String> for RecreateError {
+    fn from(reason: String) -> Self {
+        Self::Miss(ImageMiss::Shape(reason))
+    }
+}
+
+impl From<UnreadableOplog> for RecreateError {
+    fn from(error: UnreadableOplog) -> Self {
+        let reason = format!("a recorded entry cannot be read: {error}");
+        if error.is_transient() {
+            Self::Unavailable(reason)
+        } else {
+            Self::Miss(ImageMiss::Shape(reason))
+        }
+    }
+}
+
+/// The recreation of a recipe that reads nothing from the oplog, so each of its failures is a
+/// miss.
+pub(crate) fn recreated<'a>(
+    recreation: impl Future<Output = Result<u32, String>> + Send + 'a,
+) -> BoxFuture<'a, Result<u32, RecreateError>> {
+    Box::pin(async move { Ok(recreation.await?) })
+}
 
 /// What a recipe records of one resource.
 pub struct Recorded {
@@ -129,7 +170,7 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>>;
+    ) -> BoxFuture<'a, Result<u32, RecreateError>>;
 
     /// Deletes the resource at `rep` and the executor state that belongs to it: one that
     /// [`Recipe::recreate`] made after a later recreation failed, or one that the core initializer
@@ -392,13 +433,13 @@ pub async fn record<Ctx: WorkerCtx>(
 /// must have one record. A record whose recipe is unknown, that depends on a resource no record
 /// recreates or on one of another type than its recipe expects, is a miss found before anything
 /// is recreated. When a recreation fails, the resources recreated before it are deleted, the last
-/// first.
+/// first, and the failure stays unavailable when the oplog did not give an entry.
 pub async fn recreate<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     recipes: &[Box<dyn Recipe<Ctx>>],
     records: &[HostResourceRecord],
     handles: &[HandleInfo],
-) -> Result<HashMap<(u32, u32), u32>, ImageMiss> {
+) -> Result<HashMap<(u32, u32), u32>, RecreateError> {
     let chosen = records
         .iter()
         .map(|record| {
@@ -459,10 +500,18 @@ pub async fn recreate<Ctx: WorkerCtx>(
                 } else {
                     format!("; the rollback could not delete {}", leaked.join(", "))
                 };
-                return Err(ImageMiss::Shape(format!(
-                    "handle {} of instance {} cannot be recreated by {}: {error}{leaked}",
-                    record.handle, record.instance, record.recipe
-                )));
+                let reason = |error: &dyn std::fmt::Display| {
+                    format!(
+                        "handle {} of instance {} cannot be recreated by {}: {error}{leaked}",
+                        record.handle, record.instance, record.recipe
+                    )
+                };
+                return Err(match error {
+                    RecreateError::Miss(miss) => {
+                        RecreateError::Miss(ImageMiss::Shape(reason(&miss)))
+                    }
+                    RecreateError::Unavailable(error) => RecreateError::Unavailable(reason(&error)),
+                });
             }
         }
     }
@@ -681,8 +730,8 @@ impl<Ctx: WorkerCtx, T: Send + 'static> Recipe<Ctx> for Stateless<Ctx, T> {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         _payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             (self.make)(ctx)
                 .map(|resource| resource.rep())
                 .map_err(|error| error.to_string())
@@ -725,8 +774,8 @@ impl<Ctx: WorkerCtx, T: Send + 'static> Recipe<Ctx> for Declining<T> {
         _ctx: &'a mut DurableWorkerCtx<Ctx>,
         _payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move { Err(self.reason.to_string()) })
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move { Err(self.reason.to_string()) })
     }
 
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
@@ -806,8 +855,8 @@ where
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let resource = (self.recreate)(ctx, decode(payload)?)?;
             ctx.table()
                 .push_resource(resource)

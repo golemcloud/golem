@@ -30,7 +30,9 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::RecordedRequest;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::read_recorded_entry;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
+use crate::durable_host::runtime_image::recipes::{
+    CaptureScope, Copies, Recipe, Recorded, RecreateError, declined, decode, delete,
+};
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -69,6 +71,39 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<WebSocketConnectionEntry>()
+    }
+
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let entry = ctx
+            .table()
+            .get(&Resource::<WebSocketConnectionEntry>::new_borrow(rep))
+            .map_err(declined)?;
+        let terminal = match &*entry.0.state.lock().map_err(declined)? {
+            WebSocketConnectionState::Terminal(TerminalWebSocketError::ConnectionFailure(
+                reason,
+            )) => Copies::bytes(reason.len()),
+            WebSocketConnectionState::Terminal(TerminalWebSocketError::Closed(close_info)) => {
+                Copies::tree(close_info)?
+            }
+            _ => Copies::default(),
+        };
+        let request = entry.0.request.lock().map_err(declined)?;
+        let headers = request.request.headers.as_deref().unwrap_or_default();
+        (terminal
+            + Copies::bytes(
+                request.request.url.len()
+                    + headers
+                        .iter()
+                        .map(|(name, value)| name.len() + value.len())
+                        .sum::<usize>(),
+            )
+            + Copies::slots::<(String, String)>(headers.len()))
+        .bound()
     }
 
     fn record<'a>(
@@ -118,7 +153,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
         Box::pin(async move {
             let record = decode::<WebSocketRecord>(payload)?;
             let state = match record.state {
@@ -138,9 +173,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
                 }
             };
             let oplog = ctx.state.oplog.clone();
-            let start = read_recorded_entry(&*oplog, record.connect_start)
-                .await
-                .map_err(|error| error.to_string())?;
+            let start = read_recorded_entry(&*oplog, record.connect_start).await?;
             let request = ConnectRequest {
                 request: HostRequestWebsocketConnect {
                     url: record.url,
@@ -154,7 +187,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for WebSocketRecipe {
             ctx.table()
                 .push_resource(WebSocketConnectionEntry::new(state, request))
                 .map(|entry| entry.rep())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string().into())
         })
     }
 

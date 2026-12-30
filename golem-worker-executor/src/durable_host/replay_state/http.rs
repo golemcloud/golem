@@ -109,6 +109,10 @@ impl HttpRequestFrames {
         self.send
     }
 
+    pub fn frame_count(&self) -> usize {
+        self.index.lock().unwrap().len()
+    }
+
     pub fn indices(&self) -> Vec<OplogIndex> {
         self.index.lock().unwrap().keys().copied().collect()
     }

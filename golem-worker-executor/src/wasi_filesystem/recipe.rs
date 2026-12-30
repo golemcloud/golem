@@ -28,7 +28,7 @@
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Copies, Recipe, Recorded, declined, decode, delete,
+    CaptureScope, Copies, Recipe, Recorded, RecreateError, declined, decode, delete, recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::agent_filesystem::{
@@ -216,8 +216,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DescriptorRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let descriptor = recreate_descriptor(ctx, &decode(payload)?).await?;
             push_agent_descriptor::<Descriptor>(ctx, descriptor)
                 .map(|resource| resource.rep())
@@ -338,8 +338,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let entries = decode::<Vec<DirectoryEntryRecord>>(payload)?
                 .into_iter()
                 .map(|entry| {

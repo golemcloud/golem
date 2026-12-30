@@ -307,7 +307,10 @@ async fn restore_with<Ctx: WorkerCtx>(
         &image_handles,
     )
     .await
-    .map_err(RestoreFailure::Miss)?;
+    .map_err(|error| match error {
+        recipes::RecreateError::Miss(miss) => RestoreFailure::Miss(miss),
+        recipes::RecreateError::Unavailable(reason) => RestoreFailure::Unavailable(reason),
+    })?;
     drop(records_grant);
     let recipes_time = started.elapsed();
 

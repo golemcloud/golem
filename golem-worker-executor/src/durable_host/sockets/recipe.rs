@@ -25,7 +25,7 @@
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Recipe, Recorded, Stateless, declined, decode, delete, parent,
+    Recipe, Recorded, RecreateError, Stateless, declined, decode, delete, parent, recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::sockets::udp::{
@@ -215,8 +215,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for TcpSocketRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<SocketRecord>(payload)?;
             let socket = {
                 let mut wasi = ctx.as_wasi_view();
@@ -295,8 +295,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for UdpSocketRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<SocketRecord>(payload)?;
             let socket = {
                 let mut wasi = ctx.as_wasi_view();
@@ -382,8 +382,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for IncomingDatagramStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             if decode::<DatagramStreamRecord>(payload)?.permit.is_some() {
                 return Err("the record of an incoming datagram stream has a permit".to_string());
             }
@@ -446,8 +446,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutgoingDatagramStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<DatagramStreamRecord>(payload)?;
             let socket = parent(depends)?;
             ctx.table()
@@ -519,8 +519,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResolveAddressStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let addresses = decode::<SerializableIpAddresses>(payload)?
                 .0
                 .into_iter()

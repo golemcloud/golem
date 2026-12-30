@@ -34,7 +34,8 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Copies, Plain, Recipe, Recorded, declined, decode, delete,
+    CaptureScope, Copies, Plain, Recipe, Recorded, RecreateError, declined, decode, delete,
+    recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::RdbmsType;
@@ -137,8 +138,8 @@ where
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<TransactionRecord>(payload)?;
             let entry = RdbmsTransactionEntry::<T>::new(
                 record.pool_key,
@@ -258,8 +259,8 @@ where
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let record = decode::<ResultStreamRecord>(payload)?;
             // A stream whose transaction the guest dropped names no table entry; reads of a lost
             // stream never reach the transaction.

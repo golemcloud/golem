@@ -32,7 +32,7 @@ use crate::durable_host::io::error::debug_string_without_backtrace;
 use crate::durable_host::io::{ManagedStdErr, ManagedStdIn, ManagedStdOut};
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Recipe, Recorded, declined, decode, delete, parent,
+    Recipe, Recorded, RecreateError, declined, decode, delete, parent, recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::sockets::tcp::{LostTcpInputStream, LostTcpOutputStream, OpenTcpStream};
@@ -206,8 +206,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for InputStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             match decode::<InputStreamRecord>(payload)? {
                 InputStreamRecord::Stdin => stdin::Host::get_stdin(ctx)
                     .map(|stream| stream.rep())
@@ -294,8 +294,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutputStreamRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             match decode::<OutputStreamRecord>(payload)? {
                 OutputStreamRecord::Stdout => stdout::Host::get_stdout(ctx)
                     .map(|stream| stream.rep())
@@ -382,8 +382,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for PollableRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let pollable = match decode::<PollableRecord>(payload)? {
                 PollableRecord::InputStream => {
                     HostInputStream::subscribe(ctx, Resource::new_borrow(parent(depends)?))
@@ -485,8 +485,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ErrorRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         _depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let error = rebuilt_error(decode::<ErrorRecord>(payload)?);
             ctx.table()
                 .push_resource(error)

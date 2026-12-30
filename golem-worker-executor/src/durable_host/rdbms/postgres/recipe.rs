@@ -42,7 +42,7 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    CaptureScope, Copies, RECORD_CAP, Recipe, Recorded, declined, decode,
+    CaptureScope, Copies, RECORD_CAP, Recipe, Recorded, RecreateError, declined, decode, recreated,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::postgres::types as postgres_types;
@@ -595,8 +595,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyValueRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let mut depends = depends.iter().copied();
             let rep = recreate_value(ctx.table(), decode(payload)?, &mut depends)?;
             match depends.next() {
@@ -688,8 +688,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyColumnTypeRecipe {
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
         depends: &'a [u32],
-    ) -> BoxFuture<'a, Result<u32, String>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Result<u32, RecreateError>> {
+        recreated(async move {
             let mut depends = depends.iter().copied();
             let rep = recreate_column_type(ctx.table(), decode(payload)?, &mut depends)?;
             match depends.next() {
