@@ -28,7 +28,7 @@ use super::{
     ToolStdinEntry, ToolStdinWriterEntry, UnderlyingInvokeResultEntry, UnderlyingToolEntry,
     tool_rpc_for_current_owner,
 };
-use crate::durable_host::runtime_image::recipes::{Declining, Plain, Recipe, fixed};
+use crate::durable_host::runtime_image::recipes::{Copies, Declining, Plain, Recipe};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::OwnedAgentId;
@@ -48,7 +48,10 @@ const ENTITY: &str = "the resource exists only in the store of a tool entity, wh
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, ToolRpcEntry, ToolRpcRecord> {
         name: "golem:tool/host.tool-rpc",
-        copies: fixed,
+        copies: |_, entry| {
+            Ok(Copies::bytes(entry.tool_name.to_string().len())
+                + Copies::tree(&entry.owner.owner_id)?)
+        },
         record: |_, entry| {
             Ok(ToolRpcRecord {
                 tool_name: entry.tool_name.to_string(),

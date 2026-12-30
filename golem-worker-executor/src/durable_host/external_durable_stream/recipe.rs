@@ -27,7 +27,8 @@ use super::{
     DurableStreamReaderEntry, DurableStreamWriterEntry, HostRequestDurableStreamReaderOpen,
     HostRequestDurableStreamWriterOpen, StreamAuth, StreamDescriptor,
 };
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe, fixed};
+use crate::durable_host::runtime_image::codec::Decline;
+use crate::durable_host::runtime_image::recipes::{Copies, Plain, Recipe};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::oplog::payload::external_durable_stream::{
@@ -65,6 +66,19 @@ fn record_auth(auth: &Option<StreamAuth>) -> AuthRecord {
 }
 
 /// The authentication that the identity of the entry holds, and the authentication of the entry.
+/// What a [`StreamRecord`] copies of a stream entry.
+fn stream_copies<O: desert_rust::BinarySerializer>(
+    resource_id: &str,
+    options: &O,
+    auth: &Option<StreamAuth>,
+) -> Result<Copies, Decline> {
+    let auth = match auth {
+        Some(auth) => Copies::tree(&auth.secret)?,
+        None => Copies::default(),
+    };
+    Ok(Copies::bytes(resource_id.len()) + Copies::tree(options)? + auth)
+}
+
 fn recreate_auth(auth: AuthRecord) -> (Option<DurableStreamAuth>, Option<StreamAuth>) {
     match auth {
         AuthRecord::None => (None, None),
@@ -90,7 +104,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         StreamRecord<DurableStreamReaderOptions>,
     > {
         name: "golem:agent/durable-streams.durable-stream-reader",
-        copies: fixed,
+        copies: |_, entry| stream_copies(&entry.resource_id, &entry.options, &entry.auth),
         record: |_, entry| {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),
@@ -117,7 +131,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         StreamRecord<DurableStreamWriterOptions>,
     > {
         name: "golem:agent/durable-streams.durable-stream-writer",
-        copies: fixed,
+        copies: |_, entry| stream_copies(&entry.resource_id, &entry.options, &entry.auth),
         record: |_, entry| {
             Ok(StreamRecord {
                 resource_id: entry.resource_id.clone(),

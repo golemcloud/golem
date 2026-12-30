@@ -31,17 +31,19 @@
 use super::send::P3HttpSendSpan;
 use super::{OpenP3HttpResponseState, P3HttpSendRebuild};
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
+use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_copies};
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Declining, Plain, RECORD_ALLOWANCE, Recipe, Recorded, declined, decode, delete, fixed,
+    CaptureScope, Copies, Declining, Plain, Recipe, Recorded, declined, decode, delete, fixed,
 };
 use crate::durable_host::runtime_image::resources::PushResource;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use futures::future::BoxFuture;
 use golem_common::model::oplog::OplogIndex;
-use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
+use golem_common::model::oplog::payload::types::{
+    SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpScheme,
+};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::Empty;
 use std::marker::PhantomData;
@@ -101,6 +103,39 @@ fn field_bytes(map: &HeaderMap) -> usize {
         .sum()
 }
 
+/// What [`field_entries`] copies of `map`: its names and values, and a slot of the entry list
+/// for each.
+fn field_copies(map: &HeaderMap) -> Copies {
+    Copies::bytes(field_bytes(map)) + Copies::slots::<(String, Vec<u8>)>(map.len())
+}
+
+/// What a clone of `request` copies: its texts, the names and values of its headers with a slot
+/// of each list entry, and its secret substitutions by their encoded size.
+fn request_copies(request: &SerializableP3HttpClientSend) -> Result<Copies, Decline> {
+    let method = match &request.method {
+        SerializableHttpMethod::Other(method) => method.len(),
+        _ => 0,
+    };
+    let scheme = match &request.scheme {
+        Some(SerializableP3HttpScheme::Other(scheme)) => scheme.len(),
+        _ => 0,
+    };
+    let texts = method
+        + scheme
+        + request.authority.as_ref().map_or(0, String::len)
+        + request.path_with_query.as_ref().map_or(0, String::len);
+    let header_bytes: usize = request
+        .headers
+        .iter()
+        .map(|(name, values)| name.len() + values.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    let header_values: usize = request.headers.iter().map(|(_, values)| values.len()).sum();
+    Ok(Copies::bytes(texts + header_bytes)
+        + Copies::slots::<(String, Vec<Vec<u8>>)>(request.headers.len())
+        + Copies::slots::<Vec<u8>>(header_values)
+        + Copies::tree(&request.substitutions)?)
+}
+
 fn header_map(entries: FieldEntries) -> Result<HeaderMap, String> {
     let mut map = HeaderMap::new();
     for (name, value) in entries {
@@ -134,12 +169,42 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
         ResourceType::host::<Response>()
     }
 
-    fn record_bound(&self, ctx: &DurableWorkerCtx<Ctx>, rep: u32) -> Result<u64, Decline> {
-        let table = ctx.table.lock().map_err(declined)?;
-        let response = table
-            .get(&Resource::<Response>::new_borrow(rep))
-            .map_err(declined)?;
-        Ok(RECORD_ALLOWANCE + 2 * field_bytes(&response.headers) as u64)
+    fn record_bound(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+        _scope: &CaptureScope,
+    ) -> Result<u64, Decline> {
+        let headers = {
+            let response = ctx
+                .table()
+                .get(&Resource::<Response>::new_borrow(rep))
+                .map_err(declined)?;
+            field_copies(&response.headers)
+        };
+        let ctx = &*ctx;
+        let Some(open) = ctx.state.open_p3_http_responses.get(&rep) else {
+            return headers.bound();
+        };
+        let resend = match &open.resend {
+            Some(resend) => {
+                request_copies(&resend.request)?
+                    + Copies::bytes(
+                        resend
+                            .injected_headers
+                            .iter()
+                            .map(|(name, value)| name.len() + value.len())
+                            .sum(),
+                    )
+                    + Copies::slots::<(String, String)>(resend.injected_headers.len())
+            }
+            None => Copies::default(),
+        };
+        (headers
+            + Copies::bytes(open.method.len() + open.uri.len())
+            + resend
+            + span_copies(ctx, &open.span.span_id))
+        .bound()
     }
 
     fn record<'a>(
@@ -268,7 +333,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResponseRecipe {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, FieldMap, FieldsRecord> {
         name: "wasi:http/types.fields",
-        copies: |fields| field_bytes(fields),
+        copies: |_, fields| Ok(field_copies(fields)),
         record: |_, fields| {
             Ok(FieldsRecord {
                 entries: field_entries(fields),
