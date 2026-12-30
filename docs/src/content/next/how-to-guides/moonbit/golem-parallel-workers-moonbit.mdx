@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem actors process invocations **sequentially**. Async work within one invocation can overlap cooperatively, but this does not provide CPU-thread parallelism. Distribute independent CPU work across **multiple actor instances**. This skill covers two approaches:
+MoonBit actors admit **overlapping invocations by default**. Methods share state and can interleave across waits. Use `#derive.agent(serial)` for sequential admission or `@actors.Mutex` to protect shared state across waits. Cooperative overlap does not provide CPU-thread parallelism. Distribute independent CPU work across **multiple actor instances**. This skill covers two approaches:
 
 1. **Child actors via `AgentClient::scoped_upsert`** — spawn separate actor instances, dispatch work, and collect results
 2. **`@api.fork()`** — clone the current actor at the current execution point for lightweight parallel execution

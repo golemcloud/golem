@@ -120,6 +120,7 @@ fn oracle_fixture() -> OplogSnapshot {
             denial: None,
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: Some(Box::new(span.clone())),
+            creation_record: None,
         },
         OplogEntry::End {
             timestamp,

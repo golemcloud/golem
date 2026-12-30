@@ -4374,6 +4374,7 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -6416,6 +6417,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
         Vec::new(),
         Default::default(),
         true,
+        None,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6428,8 +6430,9 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                     vec![(29, output_registration), (17, registration)],
                     Vec::new(),
                     pending,
+                    |_| Ok(()),
                     committed,
-                    move |bindings| StreamSessionPreparedRecord {
+                    StreamSessionPreparedRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
                         public_session_id: session_key.idempotency_key.to_string(),
                         route_scope: None,
@@ -6457,7 +6460,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                             effective_identity: vec![3],
                             live_join_buffer_events: 8,
                         },
-                        stream_mappings: bindings,
+                        stream_mappings: Vec::new(),
                     },
                 )
                 .await
@@ -6620,6 +6623,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
         Vec::new(),
         Default::default(),
         true,
+        None,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6633,8 +6637,9 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
                 Vec::new(),
                 vec![topology],
                 pending,
+                |_| Ok(()),
                 committed,
-                move |_| prepared,
+                prepared,
             )
             .await
         }

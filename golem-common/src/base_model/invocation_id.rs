@@ -1288,6 +1288,15 @@ pub enum AncestorInvocation {
     AgentWork,
 }
 
+/// The creation record of an invocation, which the acceptance hook of the worker context supplies.
+///
+/// It is stored in the acceptance entry of the invocation and in the invocation's status record,
+/// as bytes that only the supplier of the record decodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(transparent))]
+pub struct InvocationCreationRecord(pub Vec<u8>);
+
 /// The call-tree ancestry of an invocation: for each agent, the invocations on that agent that
 /// the invocation descends from through awaited calls, `trigger` and creation.
 ///

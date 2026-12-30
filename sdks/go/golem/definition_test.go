@@ -15,10 +15,12 @@
 package golem
 
 import (
-	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	guestExports "github.com/golemcloud/golem/sdks/go/golem/internal/exports/export_golem_agent_guest"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 )
 
@@ -57,6 +59,29 @@ func TestAgentDefErrorsFiltersByAgentAndGlobal(t *testing.T) {
 			t.Errorf("Unrelated agent errors = %q", got)
 		}
 	})
+}
+
+func TestAdmissionMetadata(t *testing.T) {
+	for _, serial := range []bool{false, true} {
+		t.Run(fmt.Sprint(serial), func(t *testing.T) {
+			withDefs(t, func(d *definitions) {
+				previous := defs
+				defs = d
+				defer func() { defs = previous }()
+				def := DefineAgent[struct{}](Spec{Name: "Admission", Serial: serial})
+				method := def.Method[Unit, Unit]("run")
+				impl := def.Implement(func(struct{}) *struct{} { return &struct{}{} })
+				impl.Handle(method, func(*Context[struct{}], Unit) Unit { return Unit{} })
+				result := guestExports.DiscoverAgentTypes()
+				if result.IsErr() {
+					t.Fatalf("discover: %v", result.Err())
+				}
+				if types := result.Ok(); len(types) != 1 || types[0].Serial != serial {
+					t.Fatalf("admission metadata = %v, want Serial=%v", types, serial)
+				}
+			})
+		})
+	}
 }
 
 func TestPublicAccessors(t *testing.T) {
