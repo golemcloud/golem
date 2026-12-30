@@ -70,6 +70,21 @@ fn leaked_fields() -> &'static Mutex<Vec<String>> {
     LEAKS.get_or_init(Default::default)
 }
 
+/// Checks captured log and span fields for a secret marked with [`MARKER_PREFIX`].
+pub(crate) fn assert_no_logged_secret(id: &str) {
+    let leaks = leaked_fields()
+        .lock()
+        .expect("leak list lock poisoned")
+        .iter()
+        .filter(|field| field.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        leaks.is_empty(),
+        "no log or span field may contain the secret value: {leaks:?}"
+    );
+}
+
 struct LeakVisitor(Vec<String>);
 
 impl Visit for LeakVisitor {
@@ -644,17 +659,7 @@ impl EgressFixture {
                 "the raw oplog entry {entry:?} must not contain the secret value"
             );
         }
-        let leaks = leaked_fields()
-            .lock()
-            .expect("leak list lock poisoned")
-            .iter()
-            .filter(|field| field.contains(id))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            leaks.is_empty(),
-            "no log or span field may contain the secret value: {leaks:?}"
-        );
+        assert_no_logged_secret(id);
         Ok(())
     }
 }

@@ -257,7 +257,11 @@ Stream retention and expiry are controlled by the external service, not Golem. A
 
 ## Authentication
 
-Every SDK accepts an optional string-valued Golem secret handle for bearer authentication. The host borrows the capability and sends the credential without revealing plaintext to guest code. The descriptor records pinned secret identity, not the borrowed handle or plaintext. The actor still needs network permission, secret `Reveal` authority, and the applicable binding scope.
+Every SDK accepts an optional string-valued Golem secret handle for bearer authentication. The host borrows the capability and sends the credential without revealing plaintext to guest code. Authentication requires secret `Hold` authority, network permission, and a destination on the selected secret revision that matches the stream URL. `Reveal` authority and revealable-key scope do not authorize this flow. Tool and entity authentication is not supported yet and fails closed before a secret lookup or HTTP request.
+
+Opening a reader or writer records its own authentication selection and stable secret identity. It performs no HTTP and retains neither plaintext nor the borrowed handle. This constructor selection does not pin later operations: each new read or append independently selects the Current revision through the executor's existing cache policy. Rotation and deletion become visible after cache invalidation or refresh, not necessarily when the registry acknowledges the change.
+
+An incomplete operation keeps its recorded revision, checkpoint or producer tuple, and exact body. Before a physical resend, the host resolves that fixed revision in Live mode and checks Hold, network permission, and its destinations again. Completed replay performs no authorization, secret lookup, or HTTP. One attempt's timeout covers Current selection, send admission, and HTTP together; repairing an incomplete operation starts a new attempt budget without changing its recorded inputs.
 
 ## External streams or method streams?
 
