@@ -1006,6 +1006,8 @@ message CreateStreamSessionRequest {
 
 message CreateStreamSessionSuccess {
   string session = 1;
+  // Another request created the session. A repeat of the creating request, which has the same
+  // invocation attempt ID, is not a replay.
   bool replayed = 2;
   optional uint64 component_revision = 3;
   golem.common.UUID invocation_key = 4;

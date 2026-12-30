@@ -4186,6 +4186,40 @@ async fn an_append_that_loses_the_creation_race_refuses_an_expiry_policy() {
     }
 }
 
+/// Another request creates the session between the two reads of an append, so the append goes to
+/// an existing session: it creates nothing, and an expiry header is refused.
+#[test]
+async fn an_append_that_finds_a_new_session_goes_to_it() {
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let append = creating_requests(&session).pop().unwrap();
+    assert_eq!(append.method, http::Method::POST);
+    let ready = append.reads.last().unwrap().clone();
+    for (expiry, status, appends) in [
+        (true, StatusCode::BAD_REQUEST, 0),
+        (false, StatusCode::NO_CONTENT, 1),
+    ] {
+        let (handler, harness) = request_handler_and_harness();
+        harness.script_durable_stream_reads(vec![
+            None,
+            Some(resolved_session(None)),
+            ready.clone(),
+        ]);
+        let mut request = durable_stream_request(append.method.clone(), &append.path)
+            .content_type(append.content_type);
+        if expiry {
+            request = request.header("stream-ttl", "60");
+        }
+        let response = handler
+            .handle_request(request.body(append.body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let sessions = harness.native_sessions.lock().unwrap();
+        assert_eq!(sessions.appends.len(), appends);
+        assert!(sessions.starts.is_empty());
+    }
+}
+
 /// An output takes no append, so a request on one never creates its session.
 #[test]
 async fn an_append_to_an_output_of_an_unknown_session_is_not_found() {

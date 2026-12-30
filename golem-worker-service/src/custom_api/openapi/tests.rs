@@ -1151,6 +1151,15 @@ fn durable_stream_deployment_spec_snapshots() {
                         "{path}"
                     );
                 }
+                // A slot or session operation that can create the session finds its ID in use for
+                // a different request.
+                assert_eq!(
+                    operation["responses"]["422"]["content"].is_object(),
+                    accepting
+                        && path.contains("/invocations/")
+                        && (url_bound || !path.contains("/streams/")),
+                    "{method} {path}"
+                );
                 for response in operation["responses"].as_object().unwrap().values() {
                     assert_eq!(
                         response["headers"]["Golem-Invocation-Id"].is_object(),
@@ -1368,6 +1377,7 @@ fn durable_stream_operations_have_concrete_typed_slots() {
             {
                 responses.remove("default");
                 // A fork append never creates its session.
+                responses.remove("422");
                 responses["400"]["description"] =
                     json!("Invalid body or producer headers. Error responses may be bodyless.");
                 responses["409"]["description"] =

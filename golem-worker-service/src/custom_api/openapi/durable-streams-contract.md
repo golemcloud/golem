@@ -10,7 +10,7 @@ must not be advertised as implemented operations.
 | Resource | Method | Success | Request / response |
 | --- | --- | --- | --- |
 | Method base | PUT | 201 | Compiled non-stream request body and arguments; optional expiry policy; empty response with the Location of a fresh session |
-| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared; an expired session is 409 with the same body shape and the error `idempotency-key-expired` |
+| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared; an expired session is 409 with the same body shape and the error `idempotency-key-expired`, unless the request's own `Stream-Expires-At` has passed, which is 400 |
 | Invocation session | HEAD | 200 | No body; JSON Content-Type, Cache-Control: no-store, Stream-Closed: true only when all slots are closed or deleted, and configured expiry policy |
 | Invocation session | GET | 200 | Manifest: session, streams, closed |
 | Invocation session | DELETE | 204 | Cooperative cancellation; repeated cancellation succeeds; history remains readable |
@@ -30,6 +30,12 @@ Slot PUT can create a session only when all non-stream method parameters are
 bound from path/query. Otherwise clients must PUT the session first. Lazy POST
 has the same prerequisite and returns a 404 problem response when it is unmet.
 Missing-session slot PUT instead returns 400 in that case.
+Both return 422 with the `idempotency-key-conflict` body when they name a session
+ID that was already used for a different request: a slot PUT whose arguments
+differ, also on an existing slot, and a lazy creation that loses a race to a
+request with another policy or other arguments. A slot PUT on an existing slot
+with another policy is 409. An input POST that finds the session appends to it, or
+returns 400 when it has an expiry header.
 Session creation bodies follow RequestBodySchema: JSON, text, binary, or absent;
 they are not necessarily JSON argument objects. Base/session PUT consumes those
 arguments; session and slot GET/HEAD/DELETE do not. Existing-slot POST does not
@@ -77,7 +83,10 @@ Do not apply REST option/result status or text/binary response lowering to slots
 - SSE data events contain a JSON array or base64-encoded byte batch and are
   omitted for empty batches. Control events contain streamNextOffset (string)
   and upToDate (boolean), plus streamClosed: true when closed and up-to-date,
-  otherwise streamCursor (string). Base64 encoding applies only to data events.
+  otherwise streamCursor (string). At the EOF of a cancelled stream, the control
+  event also has streamCancelled: true. A slot DELETE ends an open SSE response
+  without a final control event; the reconnect returns 410. Base64 encoding
+  applies only to data events.
 - Manifest stream entries contain name, contentType, nextOffset, closed,
   cancelled and deleted. A closed or deleted stream slot also has terminal:
   finished, failed with its stream-error, or consumer-cancelled. A value slot,
@@ -140,6 +149,8 @@ route scope, the operation and the session ID, so every replica resolves the sam
 session without a stored binding. After expiry every request on the session's URLs
 returns 404, as for an unknown session, except a creating request, which returns 409
 with an application/problem+json body whose `error` is `idempotency-key-expired`.
+A creating request whose own Stream-Expires-At has passed returns 400 first, also
+for an expired session.
 The expiry is recorded in the agent's oplog, so the ID is never used again. Export-fork retries use the immutable target creation
 receipt, so an already-created target remains discoverable after the source
 advances, expires, is tombstoned or is deleted.

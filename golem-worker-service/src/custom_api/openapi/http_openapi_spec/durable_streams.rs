@@ -313,6 +313,7 @@ pub(super) fn emit(
                 "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
                 "content": {"application/problem+json": {"schema": reference(EXPIRED)}},
             });
+            add_idempotency_key_conflict(&mut r);
         }
         for code in ["201", "200"] {
             r[code]["headers"] = metadata_headers(false, true);
@@ -508,6 +509,7 @@ pub(super) fn emit(
                     );
                     responses["409"]["content"] =
                         json!({"application/problem+json": {"schema": reference(EXPIRED)}});
+                    add_idempotency_key_conflict(&mut responses);
                     add_invocation_response_headers(&mut responses);
                 } else {
                     // Only a request that creates the session sets its expiry policy.

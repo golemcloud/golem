@@ -126,37 +126,42 @@ impl DurableStreamsHandler {
                     .await?
                     .is_some()
                 {
-                    return Ok(response(StatusCode::NOT_FOUND));
-                }
-                if !arguments_come_from_url(behaviour) {
-                    let path = request
-                        .underlying
-                        .uri()
-                        .path()
-                        .rsplit_once("/streams/")
-                        .map(|(session_path, _)| session_path)
-                        .unwrap_or_default();
-                    let path = super::resource_url(request, route, behaviour, path)?;
-                    return Ok(problem(
-                        StatusCode::NOT_FOUND,
-                        "$",
-                        &format!(
-                            "Create the session with PUT {path} and its non-stream arguments first"
-                        ),
-                    ));
-                }
-                let sets_expiry = expiry_policy.is_some();
-                match self
-                    .create(request, route, behaviour, target, session, expiry_policy)
-                    .await?
-                {
-                    // Another request created the session after the reads above.
-                    Ok(created) if created.replayed && sets_expiry => {
-                        request.accepted_invocation = None;
+                    // Another request created the session after the read of the slot, so this
+                    // append goes to an existing session.
+                    if expiry_policy.is_some() {
                         return Ok(response(StatusCode::BAD_REQUEST));
                     }
-                    Ok(_) => {}
-                    Err(denied) => return Ok(denied),
+                } else {
+                    if !arguments_come_from_url(behaviour) {
+                        let path = request
+                            .underlying
+                            .uri()
+                            .path()
+                            .rsplit_once("/streams/")
+                            .map(|(session_path, _)| session_path)
+                            .unwrap_or_default();
+                        let path = super::resource_url(request, route, behaviour, path)?;
+                        return Ok(problem(
+                            StatusCode::NOT_FOUND,
+                            "$",
+                            &format!(
+                                "Create the session with PUT {path} and its non-stream arguments first"
+                            ),
+                        ));
+                    }
+                    let sets_expiry = expiry_policy.is_some();
+                    match self
+                        .create(request, route, behaviour, target, session, expiry_policy)
+                        .await?
+                    {
+                        // Another request created the session after the reads above.
+                        Ok(created) if created.replayed && sets_expiry => {
+                            request.accepted_invocation = None;
+                            return Ok(response(StatusCode::BAD_REQUEST));
+                        }
+                        Ok(_) => {}
+                        Err(denied) => return Ok(denied),
+                    }
                 }
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,

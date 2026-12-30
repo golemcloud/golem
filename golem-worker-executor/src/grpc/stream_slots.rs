@@ -393,7 +393,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .method_name
             .clone()
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
-        request.attempt_id = Some(uuid::Uuid::new_v4().into());
+        let attempt_id = golem_common::model::durable_stream::AttemptId(
+            request
+                .attempt_id
+                .ok_or_else(|| WorkerExecutorError::invalid_request("attempt_id not found"))?
+                .into(),
+        );
         request.expected_callee_fingerprint =
             Some(worker.get_initial_worker_metadata().fingerprint.0.into());
         let invocation = AgentInvocation::AgentMethod {
@@ -422,12 +427,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .get(),
         )?;
         let result = worker
-            .create_stream_session(
-                invocation,
-                acceptance,
-                golem_common::model::durable_stream::AttemptId(request.attempt_id.unwrap().into()),
-                admission,
-            )
+            .create_stream_session(invocation, acceptance, attempt_id, admission)
             .await?;
         Ok(result.into())
     }

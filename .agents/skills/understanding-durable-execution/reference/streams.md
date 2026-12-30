@@ -212,6 +212,10 @@ The HTTP edge answers `409 idempotency-key-expired`. Every other request answers
 session, and nothing starts a second invocation under the same derived key, apart from
 a revert that removes the original invocation.
 
+The worker service repeats a creation whose answer it lost with the same attempt ID. The retained
+attachment holds the attempt ID of the creating request, so `create_stream_session` reports
+`replayed` only when another request created the session, also after a restart.
+
 `ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the
 status whose deadline it expected and triggers stream cancellation. Every scheduled
 `ScheduledAction::ExpireDurableStreamSession` carries the agent fingerprint, invocation key and

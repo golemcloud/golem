@@ -1000,6 +1000,7 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
                 kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
             }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     &agent,
                 )),
@@ -1203,6 +1204,7 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                     kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
                 }),
                 invocation: Some(InvocationStart {
+                    attempt_id: Some(uuid::Uuid::new_v4().into()),
                     target: Some(golem_test_framework::dsl::invocation_session::id_target(
                         &agent,
                     )),
@@ -1388,6 +1390,7 @@ async fn create_route_session(
             route_scope: route_scope.into(),
             expiry_policy: Some(StreamSessionExpiryPolicy { kind: Some(expiry) }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     agent,
                 )),
@@ -1690,6 +1693,7 @@ async fn a_route_session_slot_read_reports_its_terminal_and_the_invocation_outco
                 kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
             }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     &agent,
                 )),

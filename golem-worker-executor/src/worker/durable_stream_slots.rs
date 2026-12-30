@@ -916,6 +916,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Commits the original invocation and route claim without selecting an execution schema.
+    ///
+    /// The result is `replayed` when another request created the session. A caller repeats a
+    /// request whose answer it lost with the same `attempt_id`, and that repeat gets the answer of
+    /// the creation.
     pub async fn create_stream_session(
         self: &Arc<Self>,
         invocation: AgentInvocation,
@@ -937,9 +941,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let expiry_policy = admission.expiry_policy;
         let expiry_deadline_millis = admission.expiry_deadline_millis;
         let (committed, _) = tokio::sync::oneshot::channel();
-        let (_, replayed) = self
+        let (attached, retained) = self
             .accept_queued_method(invocation, acceptance, attempt_id, committed, None)
             .await?;
+        let replayed = retained && attached.attempt_id != attempt_id;
         let component_revision = self
             .prepared_stream_session(&invocation_key)
             .await?

@@ -648,6 +648,7 @@ impl SlotSession {
             .input_record(vec![stream_reference(0)])
             .build()?;
         start.auth_ctx = Some(AuthCtx::System.into());
+        start.attempt_id = Some(Uuid::new_v4().into());
         Ok(CreateStreamSessionRequest {
             route_scope: ROUTE_SCOPE.into(),
             public_session_id: self.session.clone(),
@@ -914,12 +915,14 @@ async fn create_and_read_phase(
         environment_id: component.environment_id,
         session: Uuid::new_v4().to_string(),
     };
-    let create_request = slot.create(
-        executor,
-        &component,
-        Some(ExpiryKind::TtlSeconds(LONG_TTL_SECONDS)),
-    )?;
-    let created = create_session(executor, create_request.clone()).await?;
+    let create_request = || {
+        slot.create(
+            executor,
+            &component,
+            Some(ExpiryKind::TtlSeconds(LONG_TTL_SECONDS)),
+        )
+    };
+    let created = create_session(executor, create_request()?).await?;
     assert_eq!(created.session, slot.session);
     assert_ne!(
         InvocationId::from(
@@ -931,7 +934,7 @@ async fn create_and_read_phase(
         slot.session,
         "durable public session IDs must not become invocation idempotency keys"
     );
-    let replayed = create_session(executor, create_request).await?;
+    let replayed = create_session(executor, create_request()?).await?;
     assert!(replayed.replayed);
     assert_eq!(replayed.invocation_key, created.invocation_key);
     assert_eq!(
@@ -2847,6 +2850,57 @@ async fn session_creation_with_an_expected_fingerprint_requires_that_incarnation
     Ok(())
 }
 
+/// A worker service that loses the answer of a creation sends the same request again, also to an
+/// executor that restarted. The answer is the one of the creation, and only another request gets a
+/// replay.
+#[test]
+#[timeout("120s")]
+async fn a_repeat_of_the_creating_request_is_not_a_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "repeated-creation"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let expiry = Some(ExpiryKind::TtlSeconds(LONG_TTL_SECONDS));
+    let request = slot.create(&executor, &component, expiry)?;
+    let other_request = slot.create(&executor, &component, expiry)?;
+
+    let created = create_session(&executor, request.clone()).await?;
+    let repeated = create_session(&executor, request.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let repeated_after_restart = create_session(&executor, request).await?;
+    let other = create_session(&executor, other_request).await?;
+
+    assert!(!created.replayed);
+    assert!(!repeated.replayed);
+    assert!(!repeated_after_restart.replayed);
+    assert!(other.replayed);
+    for answer in [&repeated, &repeated_after_restart, &other] {
+        assert_eq!(answer.invocation_key, created.invocation_key);
+        assert_eq!(
+            answer.expiry_deadline_millis,
+            created.expiry_deadline_millis
+        );
+    }
+    Ok(())
+}
+
 /// A session that expires while its invocation is queued never starts: once the agent is free,
 /// it cancels the pending invocation.
 #[test]
@@ -3523,6 +3577,7 @@ async fn start_guarded_json_session(
         .input(data_value!(JSON_ITEMS, refuse))?
         .build()?;
     start.auth_ctx = Some(AuthCtx::System.into());
+    start.attempt_id = Some(Uuid::new_v4().into());
     let created = create_session(
         executor,
         CreateStreamSessionRequest {
