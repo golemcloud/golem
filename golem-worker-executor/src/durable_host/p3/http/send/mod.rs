@@ -43,7 +43,7 @@ use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
-    SerializableP3HttpScheme, SerializableResponseHeaders,
+    SerializableResponseHeaders,
 };
 use golem_common::model::oplog::{
     AttributeMap, DeniablePair, DurableFunctionType, HostRequestP3HttpClientSend,
@@ -266,7 +266,7 @@ where
     };
     // Initiation evaluates these targets only for a new claim; historical calls use
     // their recorded permission decision, including when today's target is invalid.
-    let targets = http_target(&outgoing_http_request_uri(&serialized_request))
+    let targets = http_target(&serialized_request)
         .map(|target| vec![target.permission])
         .map_err(|error| error.to_string());
     let (permission_check, permission_decision) = AccessPermissionCheck::new(targets);

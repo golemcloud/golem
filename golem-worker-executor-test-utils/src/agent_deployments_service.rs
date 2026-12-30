@@ -143,6 +143,7 @@ pub struct TestEnvironmentStateService {
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
+    agent_secret_cache_calls: AtomicUsize,
     agent_deployments: RwLock<HashMap<(EnvironmentId, AgentTypeName), AgentDeploymentDetails>>,
     agent_deployment_calls: AtomicUsize,
     agent_deployment_gate: RwLock<Option<Arc<tokio::sync::Notify>>>,
@@ -287,6 +288,10 @@ impl TestEnvironmentStateService {
                     *environment != environment_id || *id != secret.id
                 });
         }
+    }
+
+    pub fn agent_secret_cache_calls(&self) -> usize {
+        self.agent_secret_cache_calls.load(Ordering::SeqCst)
     }
 
     pub fn agent_secret_revision_calls(&self) -> usize {
@@ -583,6 +588,21 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .get(&environment_id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        self.agent_secret_cache_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .agent_secrets
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .and_then(|secrets| secrets.get(path))
+            .cloned())
     }
 
     async fn get_agent_secret_revision(

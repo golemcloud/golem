@@ -13,13 +13,7 @@
 // limitations under the License.
 
 use super::*;
-
-/// Reconstructs the outgoing URI from the recorded request head.
-pub(in crate::durable_host::p3::http) fn outgoing_http_request_uri(
-    request: &SerializableP3HttpClientSend,
-) -> String {
-    request_uri(request, request.authority.as_deref().unwrap_or(""))
-}
+use crate::durable_host::http::egress::request_uri;
 
 /// Projects the original URI for telemetry and retry policies without exposing user info.
 /// Strip through the last '@' even for an invalid authority; validation belongs to the send.
@@ -31,23 +25,6 @@ pub(in crate::durable_host::p3::http) fn outgoing_http_observation_uri(
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     request_uri(request, authority)
-}
-
-fn request_uri(request: &SerializableP3HttpClientSend, authority: &str) -> String {
-    let scheme = match request
-        .scheme
-        .as_ref()
-        .unwrap_or(&SerializableP3HttpScheme::Https)
-    {
-        SerializableP3HttpScheme::Http => "http",
-        SerializableP3HttpScheme::Https | SerializableP3HttpScheme::Other(_) => "https",
-    };
-    format!(
-        "{}://{}{}",
-        scheme,
-        authority,
-        request.path_with_query.as_deref().unwrap_or("")
-    )
 }
 
 /// Span attributes for the `outgoing-http-request` invocation-context span.
@@ -99,6 +76,7 @@ pub(in crate::durable_host::p3::http) fn apply_headers_to_request_resource(
 mod tests {
     use super::*;
     use golem_common::model::PredicateValue;
+    use golem_common::model::oplog::payload::types::SerializableP3HttpScheme;
     use test_r::test;
 
     #[test]
@@ -143,7 +121,7 @@ mod tests {
             }
             assert_eq!(head.authority.as_deref(), authority);
             assert_eq!(
-                outgoing_http_request_uri(&head),
+                request_uri(&head, head.authority.as_deref().unwrap_or("")),
                 format!("http://{}/p%2Fkeep@path?q=u@v&n=2", authority.unwrap_or(""))
             );
         }

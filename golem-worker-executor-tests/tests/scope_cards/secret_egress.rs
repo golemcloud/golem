@@ -938,6 +938,7 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
     let padded_basic = format!(" \t{} \t", basic_authorization("user", &stand_in));
+    let cache_reads_before_send = fixture.environments.agent_secret_cache_calls();
     let basic =
         OutgoingRequest::get(&server.authority(), "/basic").header("authorization", &padded_basic);
     let username = OutgoingRequest::get(&server.authority(), "/username").header(
@@ -967,6 +968,7 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         ok("ok")
     );
 
+    assert!(fixture.environments.agent_secret_cache_calls() > cache_reads_before_send);
     let received = server.received();
     assert_eq!(received.len(), 5);
     for (path, expected) in [
@@ -1043,8 +1045,9 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         .map(|path| server.url(path))
         .to_vec();
     assert_eq!(fixture.recorded_span_uris().await, expected_uris);
-    let fixture = fixture.restart().await?;
     let lookups = fixture.environments.agent_secret_revision_calls();
+    let cache_reads = fixture.environments.agent_secret_cache_calls();
+    let fixture = fixture.restart().await?;
     let saved: Option<String> = fixture
         .executor
         .invoke_and_await_typed(
@@ -1056,6 +1059,7 @@ async fn basic_auth_and_raw_user_info_send_clean_hosts_and_replay_without_secret
         .await?;
     assert_eq!(saved, Some(stand_in));
     assert_eq!(fixture.environments.agent_secret_revision_calls(), lookups);
+    assert_eq!(fixture.environments.agent_secret_cache_calls(), cache_reads);
     assert_eq!(fixture.recorded_span_uris().await, expected_uris);
     assert_eq!(
         server.count(),

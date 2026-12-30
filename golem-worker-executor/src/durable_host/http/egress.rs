@@ -37,7 +37,7 @@ use golem_common::model::card::network_target::{NetworkTargetError, NormalizedHt
 use golem_common::model::oplog::payload::egress_auth::{EgressAuthContext, EgressAuthKind};
 use golem_common::model::oplog::payload::types::{
     SecretEgressError, SecretSubstitution, SecretSubstitutionLocation, SerializableHttpErrorCode,
-    SerializableP3HttpClientSend,
+    SerializableP3HttpClientSend, SerializableP3HttpScheme,
 };
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -170,23 +170,38 @@ fn user_info(authority: &str) -> Option<UserInfo<'_>> {
 
 /// HTTP alone may authorize a credential-free target when its user info carries a stand-in.
 /// The common target parser still rejects literal-only user info and all WebSocket user info.
-pub fn http_target(uri: &str) -> Result<NormalizedHttpTarget, NetworkTargetError> {
+pub fn http_target(
+    request: &SerializableP3HttpClientSend,
+) -> Result<NormalizedHttpTarget, NetworkTargetError> {
     let invalid = || NetworkTargetError::InvalidUrl("outgoing HTTP target".into());
-    let parsed: Uri = uri.parse().map_err(|_| invalid())?;
-    if let Some(info) = parsed.authority().and_then(|a| user_info(a.as_str()))
+    let mut authority = request.authority.as_deref().unwrap_or("");
+    if let Some(info) = user_info(authority)
         && info.has_stand_in
     {
         // A second '@' is ambiguous, not part of the destination. No secret value is needed.
         if info.host.contains('@') {
             return Err(invalid());
         }
-        let authority = info.host.parse().map_err(|_| invalid())?;
-        let mut parts = parsed.into_parts();
-        parts.authority = Some(authority);
-        let projected = Uri::from_parts(parts).map_err(|_| invalid())?;
-        return golem_common::model::card::network_target::http_target(&projected.to_string());
+        authority = info.host;
     }
-    golem_common::model::card::network_target::http_target(uri)
+    golem_common::model::card::network_target::http_target(&request_uri(request, authority))
+}
+
+pub(crate) fn request_uri(request: &SerializableP3HttpClientSend, authority: &str) -> String {
+    let scheme = match request
+        .scheme
+        .as_ref()
+        .unwrap_or(&SerializableP3HttpScheme::Https)
+    {
+        SerializableP3HttpScheme::Http => "http",
+        SerializableP3HttpScheme::Https | SerializableP3HttpScheme::Other(_) => "https",
+    };
+    format!(
+        "{}://{}{}",
+        scheme,
+        authority,
+        request.path_with_query.as_deref().unwrap_or("")
+    )
 }
 
 /// Preserve malformed escapes during discovery so an adjacent stand-in still receives the
@@ -807,9 +822,7 @@ fn percent_encode_component(value: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::oplog::payload::types::{
-        SerializableHttpMethod, SerializableP3HttpScheme,
-    };
+    use golem_common::model::oplog::payload::types::SerializableHttpMethod;
     use test_r::test;
 
     fn stand_in(seed: char) -> String {
@@ -1190,7 +1203,9 @@ mod tests {
             ),
             (format!("{a}@api.example.com"), "api.example.com", 443),
         ] {
-            let target = http_target(&format!("https://{authority}/p?q=1")).unwrap();
+            let mut request = head(&[], "/p?q=1");
+            request.authority = Some(authority);
+            let target = http_target(&request).unwrap();
             assert_eq!(
                 (target.host.as_str(), target.port),
                 (expected_host, expected_port)
@@ -1198,16 +1213,59 @@ mod tests {
             assert_eq!(target.scheme, "https");
             assert_eq!(target.path, "/p");
         }
-        assert!(http_target("https://user:pw@api.example.com:443/").is_err());
-        assert!(http_target(&format!("https://user:pw@api.example.com:443/{a}")).is_err());
-        assert!(http_target(&format!("https://user:{a}@other@api.example.com:443/")).is_err());
-        assert!(http_target(&format!("ftp://user:{a}@api.example.com:443/")).is_err());
+        for (authority, path) in [
+            ("user:pw@api.example.com:443".to_string(), "/".to_string()),
+            ("user:pw@api.example.com:443".to_string(), format!("/{a}")),
+            (
+                format!("user:{a}@other@api.example.com:443"),
+                "/".to_string(),
+            ),
+        ] {
+            let mut request = head(&[], &path);
+            request.authority = Some(authority);
+            assert!(http_target(&request).is_err());
+        }
+        assert!(
+            golem_common::model::card::network_target::http_target("ftp://api.example.com/")
+                .is_err()
+        );
         assert!(
             golem_common::model::card::network_target::websocket_target(&format!(
                 "wss://user:{a}@api.example.com:443/"
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn http_targets_preserve_long_builder_created_requests() {
+        let credential_authority = format!("user:{}@127.0.0.1:8080", stand_in('a'));
+        for authority in ["127.0.0.1:8080", credential_authority.as_str()] {
+            for total_len in [65_534, 65_535, 65_630] {
+                if total_len == 65_630 && authority == "127.0.0.1:8080" {
+                    continue;
+                }
+                let path = format!(
+                    "/{}",
+                    "x".repeat(total_len - "http://".len() - authority.len() - 1)
+                );
+                let uri = Uri::builder()
+                    .scheme("http")
+                    .authority(authority)
+                    .path_and_query(path.as_str())
+                    .build()
+                    .unwrap();
+                assert_eq!(uri.to_string().len(), total_len);
+                let mut request = head(&[], uri.path_and_query().unwrap().as_str());
+                request.scheme = Some(SerializableP3HttpScheme::Http);
+                request.authority = Some(uri.authority().unwrap().to_string());
+                let target = http_target(&request).unwrap();
+                assert_eq!(target.scheme, "http");
+                assert_eq!(target.host, "127.0.0.1");
+                assert_eq!(target.port, 8080);
+                assert_eq!(target.path, path);
+            }
+        }
     }
 
     #[test]
@@ -1229,7 +1287,7 @@ mod tests {
                 }]
             );
             let uri = format!("https://{credentials}@api.example.com:8443/p?q=1");
-            let target = http_target(&uri).unwrap();
+            let target = http_target(&recorded).unwrap();
             assert_eq!(target.host, "api.example.com");
             assert_eq!(target.port, 8443);
             let mut values = SubstitutionValues::default();
