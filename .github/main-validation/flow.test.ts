@@ -18,7 +18,7 @@ for (const name of ["misc", "group1", "group2", "group3", "group4", "group5", "t
 }
 for (
   const name
-    of "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime core"
+    of "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime websocket-conformance core"
       .split(" ")
 ) {
   actualWorkloads.push(`cli-integration-tests-${name}`)
