@@ -1025,6 +1025,8 @@ message ReadStreamSlotRequest {
   // The public Durable Streams session. Every admission requires it except an invocation read,
   // which must leave it empty.
   string session = 4;
+  // The empty name reads the first slot of the invocation's method in the component revision that
+  // the invocation runs: its input streams come first, then its outputs.
   string slot = 5;
   bytes from_offset = 6;
   uint32 max_items = 7;

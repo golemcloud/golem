@@ -4029,7 +4029,7 @@ async fn an_allowed_durable_stream_read_touches_only_the_decided_invocation() {
     }
 }
 
-/// The invocation that [`sse_events`] starts, as the executor reads its output.
+/// The read after the last item of an invocation that an `sse` route started.
 fn sse_batch() -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         StreamSlotInvocationOutcome, stream_slot_invocation_outcome::Outcome,
@@ -4037,7 +4037,7 @@ fn sse_batch() -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSl
     golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
         closed: true,
         up_to_date: true,
-        next_offset: vec![9],
+        next_offset: vec![9; 24],
         element_schema: Some(SchemaGraph::anonymous(SchemaType::string()).into()),
         terminal: Some(
             golem_common::model::durable_stream::StreamTerminal::Finished
@@ -4051,19 +4051,49 @@ fn sse_batch() -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSl
     }
 }
 
-/// Starts an invocation on the `sse` route and returns the IDs of its start and its end event.
+/// Starts an invocation on the `sse` route at `url` and returns the IDs of its start event, its one
+/// item and its end event.
 async fn sse_event_ids(
     handler: &RequestHandler,
     harness: &InvocationHarness,
     url: &str,
-) -> [String; 2] {
+) -> [String; 3] {
+    let (ids, body) = sse_start_ending_with(handler, harness, url, sse_batch()).await;
+    assert!(body.contains("event: end\n"), "{body}");
+    ids
+}
+
+/// Like [`sse_event_ids`], with `last` as the read after the item. Also returns the body.
+async fn sse_start_ending_with(
+    handler: &RequestHandler,
+    harness: &InvocationHarness,
+    url: &str,
+    last: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess,
+) -> ([String; 3], String) {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{StreamSlotItem, stream_slot_item};
+    use prost::Message;
     harness.durable_stream_creations.lock().unwrap().push_back(
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
             invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
             ..Default::default()
         },
     );
-    harness.script_durable_stream_reads(vec![Some(sse_batch())]);
+    let item = golem_common::schema::schema_value_to_proto_with_streams(
+        golem_common::schema::SchemaValue::String("item".into()),
+        |stream| stream.take_host_endpoint::<u64>(),
+    )
+    .unwrap();
+    let items = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+        items: vec![StreamSlotItem {
+            offset: vec![8; 24],
+            content: Some(stream_slot_item::Content::Value(item.encode_to_vec())),
+        }],
+        next_offset: vec![8; 24],
+        terminal: None,
+        outcome: None,
+        ..sse_batch()
+    };
+    harness.script_durable_stream_reads(vec![Some(items), Some(last)]);
     let response = handler
         .handle_request(durable_stream_request(http::Method::GET, url).finish())
         .await
@@ -4083,10 +4113,9 @@ async fn sse_event_ids(
         .map(str::to_string)
         .collect::<Vec<_>>();
     assert!(body.starts_with(&format!("id: {}\n\n", ids[0])), "{body}");
-    assert!(body.contains("event: end\n"), "{body}");
     harness.durable_stream_read_requests.lock().unwrap().clear();
     harness.native_sessions.lock().unwrap().starts.clear();
-    ids.try_into().unwrap()
+    (ids.try_into().unwrap(), body)
 }
 
 fn sse_resume(path: &str, event_id: &str) -> Request {
@@ -4100,7 +4129,7 @@ async fn a_denied_sse_request_answers_as_an_unknown_invocation() {
     use golem_common::model::authority::CatalogOperation;
 
     let (starter, harness) = request_handler_and_harness();
-    let [start_id, end_id] = sse_event_ids(&starter, &harness, "/events").await;
+    let [start_id, _, end_id] = sse_event_ids(&starter, &harness, "/events").await;
 
     // The executor does not know the invocation of a valid ID.
     harness.script_durable_stream_reads(vec![None]);
@@ -4183,7 +4212,6 @@ fn deployed_sse_routes(
     suffix: Option<PathSegment>,
     parameter: golem_service_base::custom_api::MethodParameter,
 ) -> (RequestHandler, InvocationHarness) {
-    let harness = invocation_harness();
     let mut routes = durable_stream_routes().routes;
     for route in &mut routes {
         if let RouteBehaviour::CallAgent(call) = &mut route.behavior
@@ -4196,6 +4224,13 @@ fn deployed_sse_routes(
             call.method_parameters = vec![parameter.clone()];
         }
     }
+    request_handler_of_routes(routes)
+}
+
+fn request_handler_of_routes(
+    routes: Vec<golem_service_base::custom_api::CompiledRoute>,
+) -> (RequestHandler, InvocationHarness) {
+    let harness = invocation_harness();
     let handler = request_handler_with_worker(
         crate::custom_api::route_resolver::tests::test_resolver(routes),
         Arc::new(InitialAgentFilesService::new(Arc::new(
@@ -4212,7 +4247,7 @@ async fn assert_sse_resumes_after_redeploy(
     first: (RequestHandler, InvocationHarness),
     second: &(RequestHandler, InvocationHarness),
 ) {
-    let [start_id, _] = sse_event_ids(&first.0, &first.1, url).await;
+    let [start_id, ..] = sse_event_ids(&first.0, &first.1, url).await;
     let (handler, harness) = second;
     harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
     let resumed = handler
@@ -4271,7 +4306,7 @@ async fn an_sse_resume_ignores_a_renamed_path_variable() {
 #[test]
 async fn an_sse_event_id_resumes_only_its_own_invocation() {
     let (handler, harness) = request_handler_and_harness();
-    let [start_id, _] = sse_event_ids(&handler, &harness, "/events").await;
+    let [start_id, ..] = sse_event_ids(&handler, &harness, "/events").await;
     harness.script_durable_stream_reads(vec![None]);
     let unknown = answer(
         handler
@@ -4321,4 +4356,86 @@ async fn an_sse_event_id_resumes_only_its_own_invocation() {
             .is_empty()
     );
     assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_stream_resumes_on_a_route_with_any_path() {
+    // The encoded text of the second path is longer than an event ID may be.
+    for literal in [None, Some("é".repeat(1100))] {
+        let mut routes = durable_stream_routes().routes;
+        let route = routes
+            .iter_mut()
+            .find(|route| route.route_id == 40)
+            .unwrap();
+        route.path = literal
+            .iter()
+            .map(|value| PathSegment::Literal {
+                value: value.clone(),
+            })
+            .collect();
+        let url = format!(
+            "/{}",
+            urlencoding::encode(literal.as_deref().unwrap_or_default())
+        );
+        let (handler, harness) = request_handler_of_routes(routes);
+        let ids = sse_event_ids(&handler, &harness, &url).await;
+        for id in &ids[..2] {
+            harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
+            let resumed = handler.handle_request(sse_resume(&url, id)).await.unwrap();
+            assert_eq!(resumed.status(), StatusCode::OK, "{url}");
+            let (_, _, body) = answer(resumed).await;
+            assert!(String::from_utf8(body).unwrap().contains(&ids[2]), "{url}");
+        }
+        harness.script_durable_stream_reads(vec![Some(sse_batch())]);
+        let ended = handler
+            .handle_request(sse_resume(&url, &ids[2]))
+            .await
+            .unwrap();
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{url}");
+        assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+    }
+}
+
+#[test]
+async fn an_sse_stream_ends_when_its_failure_exceeds_the_public_json_limit() {
+    use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+    use golem_common::model::invocation_session_public::MAX_COLLECTION_SIZE;
+    use golem_common::schema::{BinaryValuePayload, SchemaValue, TypedSchemaValue};
+    for (size, kind) in [
+        (MAX_COLLECTION_SIZE, "failed"),
+        (MAX_COLLECTION_SIZE + 1, "resource-exhausted"),
+    ] {
+        let declared = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::binary(Default::default())),
+            SchemaValue::Binary(BinaryValuePayload {
+                bytes: vec![7; size],
+                mime_type: None,
+            }),
+        );
+        let failed = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+            terminal: Some(
+                StreamTerminal::Failed(StreamError::Failed(Box::new(declared)))
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..sse_batch()
+        };
+        let (handler, harness) = request_handler_and_harness();
+        let ([.., last_id], body) =
+            sse_start_ending_with(&handler, &harness, "/events", failed.clone()).await;
+        let (_, failure) = body.split_once("event: failure\n").unwrap();
+        let data = failure
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["kind"], kind, "{size}");
+
+        harness.script_durable_stream_reads(vec![Some(failed)]);
+        let ended = handler
+            .handle_request(sse_resume("/events", &last_id))
+            .await
+            .unwrap();
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{size}");
+    }
 }

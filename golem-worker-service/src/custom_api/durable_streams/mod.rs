@@ -13,6 +13,7 @@ mod load;
 mod read;
 mod session;
 mod sse;
+mod sse_events;
 
 use super::call_agent::{CallAgentHandler, route_agent_binding, validate_query_parameters};
 use super::error::RequestHandlerError;
@@ -42,6 +43,8 @@ use load::{DurableStreamLoadLimiter, LoadRejection};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+pub use sse::SseTarget;
 
 const MAX_ITEMS: u32 = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;

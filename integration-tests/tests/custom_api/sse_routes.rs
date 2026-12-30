@@ -19,6 +19,8 @@ use super::stream_requests::header;
 use super::{assert_invocation_receipt, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
 use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_test_framework::config::dsl_impl::fixture_agent_secret_defaults;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::sse::{SseEvent, SseReader};
 use pretty_assertions::assert_eq;
 use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -272,6 +274,56 @@ async fn a_stream_with_an_oversized_failure_still_resumes_and_ends(
     let ended = agent.resume(&route, id(failure)).await?;
     assert_eq!(ended.status(), StatusCode::NO_CONTENT);
     assert_eq!(agent.invocations().await?, 1);
+    Ok(())
+}
+
+/// The new deployment gives the output stream another field name, and the invocation keeps running
+/// the component revision that it started on.
+#[test]
+#[timeout("2 minutes")]
+async fn a_stream_resumes_after_a_deployment_renames_its_output_field(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let http = HttpTestContext::builder("it_agent_update_v1_release", "it:agent-update")
+        .agents(["SseRenameTest"])
+        .build(deps)
+        .await?;
+    let path = |id: &str, method: &str| format!("/sse-rename-agents/{id}/{method}");
+    let stream = path("renamed", "stream");
+    let events = SseReader::new(http.get(&stream).send().await?)
+        .rest()
+        .await?;
+    assert_eq!(items(&events)?, expected_items(1..=3));
+    let end = json!({"outcome": {"kind": "completed"}, "result": {"label": "report"}});
+    assert_ends_with(&events, "end", end)?;
+
+    http.user
+        .update_component(&http.component_id, "it_agent_update_v2_release")
+        .await?;
+    http.user
+        .deploy_environment_with(http.env_id, |deployment| {
+            deployment.agent_secret_defaults =
+                fixture_agent_secret_defaults("it_agent_update_v2_release");
+        })
+        .await?;
+    // A new agent runs the deployed revision.
+    loop {
+        let agent = Uuid::new_v4().to_string();
+        let revision = http.get(&path(&agent, "revision")).send().await?;
+        if revision.status() == StatusCode::OK && revision.json::<u32>().await? == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let resume = |event: &SseEvent| http.get(&stream).header("Last-Event-ID", id(event)).send();
+    for seen in [0, 2] {
+        let resumed = resume(&events[seen]).await?;
+        assert_eq!(resumed.status(), StatusCode::OK);
+        assert_eq!(SseReader::new(resumed).rest().await?, events[seen + 1..]);
+    }
+    let ended = resume(events.last().unwrap()).await?;
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT);
     Ok(())
 }
 

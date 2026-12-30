@@ -285,17 +285,75 @@ pub struct CursorTokenPayload {
 /// every resume whether the request's caller may read the invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteCursor {
-    /// The path template of the route, with encoded literals and without the names of its variables.
-    pub route: String,
-    /// The deployment revision and the ID that the route had when it started the invocation.
-    pub deployment_revision: u64,
-    pub route_id: u64,
-    pub session: String,
-    pub invocation_id: Uuid,
+    route: [u8; 32],
+    deployment_revision: u64,
+    route_id: u64,
+    session: String,
+    invocation_id: Uuid,
+    offset: Vec<u8>,
+    ended: bool,
+}
+
+impl RouteCursor {
+    /// The position before the first item. `route` is the digest of the route's path, so the size
+    /// of a token does not depend on the path. `deployment_revision` and `route_id` are the ones
+    /// that the route had when it started the invocation.
+    pub fn new(
+        route: [u8; 32],
+        deployment_revision: u64,
+        route_id: u64,
+        session: String,
+        invocation_id: Uuid,
+    ) -> Self {
+        Self {
+            route,
+            deployment_revision,
+            route_id,
+            session,
+            invocation_id,
+            offset: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// The position after the item at `offset` of the same invocation. `ended` says that the
+    /// reader then has the event that ends the stream.
+    pub fn at(&self, offset: &[u8], ended: bool) -> Self {
+        Self {
+            offset: offset.to_vec(),
+            ended,
+            ..self.clone()
+        }
+    }
+
+    pub fn route(&self) -> &[u8; 32] {
+        &self.route
+    }
+
+    pub fn deployment_revision(&self) -> u64 {
+        self.deployment_revision
+    }
+
+    pub fn route_id(&self) -> u64 {
+        self.route_id
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn invocation_id(&self) -> Uuid {
+        self.invocation_id
+    }
+
     /// The offset of the last item that the reader has; empty before the first one.
-    pub offset: Vec<u8>,
-    /// The reader has the event that ends the stream.
-    pub ended: bool,
+    pub fn offset(&self) -> &[u8] {
+        &self.offset
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,7 +459,7 @@ impl InvocationSessionTokenKeyring {
             &self.active_key_id,
             InvocationSessionTokenKind::RouteCursor,
             |encoded| {
-                write_text(encoded, 64, &cursor.route)?;
+                write_field(encoded, 64, &cursor.route)?;
                 write_u64(encoded, 65, cursor.deployment_revision);
                 write_u64(encoded, 66, cursor.route_id);
                 write_text(encoded, 67, &cursor.session)?;
@@ -423,7 +481,9 @@ impl InvocationSessionTokenKeyring {
             _ => return Err(token_invalid("invalid route cursor position")),
         };
         Ok(RouteCursor {
-            route: read_text(&fields, 64)?.to_string(),
+            route: read_field(&fields, 64)?
+                .try_into()
+                .map_err(|_| token_invalid("invalid route cursor route"))?,
             deployment_revision: read_u64(&fields, 65)?,
             route_id: read_u64(&fields, 66)?,
             session: read_text(&fields, 67)?.to_string(),
@@ -1033,28 +1093,20 @@ mod tests {
     }
 
     fn route_cursor() -> RouteCursor {
-        RouteCursor {
-            route: "/chat/{}/events".to_string(),
-            deployment_revision: 3,
-            route_id: 9,
-            session: "8c4c5a0e-8d3c-4f5e-9a55-0f0f0f0f0f0f".to_string(),
-            invocation_id: uuid("11111111-1111-4111-8111-111111111111"),
-            offset: sequential::<24>(0).to_vec(),
-            ended: false,
-        }
+        RouteCursor::new(
+            sequential(0x40),
+            3,
+            9,
+            "8c4c5a0e-8d3c-4f5e-9a55-0f0f0f0f0f0f".to_string(),
+            uuid("11111111-1111-4111-8111-111111111111"),
+        )
+        .at(&sequential::<24>(0), false)
     }
 
     #[test]
     fn route_cursor_round_trips_every_field() {
         let keyring = keyring(&fixture());
-        for cursor in [
-            route_cursor(),
-            RouteCursor {
-                offset: vec![],
-                ended: true,
-                ..route_cursor()
-            },
-        ] {
+        for cursor in [route_cursor(), route_cursor().at(&[], true)] {
             let token = keyring.sign_route_cursor(&cursor).unwrap();
             assert_eq!(keyring.verify_route_cursor(&token).unwrap(), cursor);
         }

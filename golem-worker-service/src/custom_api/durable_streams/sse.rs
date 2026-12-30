@@ -18,13 +18,17 @@
 //! Such an invocation is a stream session whose ID only the event IDs carry. An event ID is a
 //! signed [`RouteCursor`]. An ID that this route did not issue, an invocation that no longer
 //! exists, and a caller without the read grant all get the same answer.
+//!
+//! [`DurableStreamsHandler::handle_sse`] owns this protocol for every kind of target. An
+//! [`SseTarget`] owns what depends on the target: its arguments, its agent and its access
+//! decisions.
 
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{ResponseBody, RichRequest, RouteExecutionResult};
-use super::encoding::{sse_events, sse_start_event};
 use super::load::LiveReaderPermit;
 use super::read::sse_body;
+use super::sse_events::{sse_events, sse_start_event};
 use super::{
     DurableStreamsHandler, MAX_BYTES, MAX_ITEMS, rejection_response, response,
     route_stream_load_key,
@@ -32,41 +36,190 @@ use super::{
 use crate::custom_api::call_agent::validate_query_parameters;
 use crate::invocation_session_token::RouteCursor;
 use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
-use crate::service::worker::AcceptedInvocation;
+use crate::service::worker::{AcceptedInvocation, RoutedTarget};
 use futures::StreamExt;
+use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    ReadStreamSlotRequest, StreamSlotReadAdmission,
+    ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSlotReadAdmission,
 };
 use golem_common::model::durable_stream::durable_stream_route_scope;
 use golem_common::model::invocation_session_public::new_durable_stream_session_id;
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId};
-use golem_common::schema::{OutputSchema, SchemaType};
 use golem_service_base::custom_api::{CallAgentBehaviour, PathSegment};
 use golem_service_base::model::auth::AuthCtx;
 use http::{HeaderName, HeaderValue, StatusCode};
+use sha2::{Digest, Sha256};
+use std::future::Future;
 use uuid::Uuid;
 
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 
+/// What an `sse` route invokes. Its invocations are stream sessions with one output stream.
+///
+/// A start calls [`prepare_start`](Self::prepare_start), [`decide_start`](Self::decide_start) and
+/// [`accept_start`](Self::accept_start), in this order. A resume calls
+/// [`find_agent`](Self::find_agent) and [`decide_read`](Self::decide_read). Both decisions return
+/// the answer of a denial.
+pub trait SseTarget: Sync {
+    /// A prepared start.
+    type Start: Send;
+
+    /// The method that the route invokes. A read finds only invocations of this method.
+    fn method_name(&self) -> &str;
+
+    /// Reads the arguments of a new invocation in `session`, and selects the agent that runs it.
+    /// Starts nothing.
+    fn prepare_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        session: &str,
+    ) -> impl Future<Output = Result<(AgentId, Self::Start), RequestHandlerError>> + Send;
+
+    fn decide_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        agent_id: &AgentId,
+        start: &mut Self::Start,
+    ) -> impl Future<Output = Result<Option<RouteExecutionResult>, RequestHandlerError>> + Send;
+
+    /// Starts the invocation and returns its ID.
+    fn accept_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        session: &str,
+        start: Self::Start,
+    ) -> impl Future<Output = Result<Uuid, RequestHandlerError>> + Send;
+
+    /// The agent that the URL of `request` selects for the invocation of `session` in `scope`.
+    fn find_agent(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        scope: &str,
+        session: &str,
+    ) -> impl Future<Output = Result<AgentId, RequestHandlerError>> + Send;
+
+    /// Decides whether the caller may read the invocation that `resolved` describes.
+    fn decide_read(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        agent_id: &AgentId,
+        resolved: &ReadStreamSlotSuccess,
+    ) -> impl Future<Output = Result<Option<RouteExecutionResult>, RequestHandlerError>> + Send;
+}
+
+impl SseTarget for CallAgentBehaviour {
+    type Start = (RoutedTarget, InvocationStart);
+
+    fn method_name(&self) -> &str {
+        &self.method_name
+    }
+
+    async fn prepare_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        session: &str,
+    ) -> Result<(AgentId, Self::Start), RequestHandlerError> {
+        // Only a start reads the method's arguments. A resume keeps the URL of its start, which a
+        // later deployment of the route can bind in another way.
+        validate_query_parameters(request, self, &[])?;
+        let target = handler
+            .session_target(request, route, self, &super::route_scope(route), session)
+            .await?;
+        let start = handler
+            .invocation_start(request, route, self, &target, session)
+            .await?;
+        Ok((target.agent_id, (target, start)))
+    }
+
+    async fn decide_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        agent_id: &AgentId,
+        (_, start): &mut Self::Start,
+    ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
+        handler
+            .decide_start(request, route, self, agent_id, start)
+            .await
+    }
+
+    async fn accept_start(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &mut RichRequest,
+        route: &ResolvedRouteEntry,
+        session: &str,
+        (target, start): Self::Start,
+    ) -> Result<Uuid, RequestHandlerError> {
+        let created = handler
+            .create_started(request, route, &target, session, None, start)
+            .await?;
+        Ok(created
+            .invocation_key
+            .ok_or_else(|| anyhow::anyhow!("created stream session has no invocation identity"))?
+            .into())
+    }
+
+    async fn find_agent(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        scope: &str,
+        session: &str,
+    ) -> Result<AgentId, RequestHandlerError> {
+        Ok(handler
+            .session_target(request, route, self, scope, session)
+            .await?
+            .agent_id)
+    }
+
+    async fn decide_read(
+        &self,
+        handler: &DurableStreamsHandler,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        agent_id: &AgentId,
+        resolved: &ReadStreamSlotSuccess,
+    ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
+        handler
+            .decide_read(request, route, self, agent_id, resolved, false)
+            .await
+    }
+}
+
 impl DurableStreamsHandler {
-    /// Serves a `GET` of an `sse` route.
+    /// Serves a `GET` of an `sse` route that invokes `target`.
     pub async fn handle_sse(
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
-        behaviour: &CallAgentBehaviour,
+        target: &impl SseTarget,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
         let mut event_ids = request.headers().get_all(LAST_EVENT_ID).iter();
         match (event_ids.next(), event_ids.next()) {
-            (None, _) => self.start_events(request, route, behaviour).await,
+            (None, _) => self.start_events(request, route, target).await,
             (Some(event_id), None) => {
                 let cursor = event_id
                     .to_str()
                     .ok()
                     .and_then(|event_id| self.cursor_keys.verify_route_cursor(event_id).ok())
-                    .filter(|cursor| cursor.route == route_template(&route.route.path));
+                    .filter(|cursor| *cursor.route() == route_digest(&route.route.path));
                 match cursor {
-                    Some(cursor) => self.resume_events(request, route, behaviour, cursor).await,
+                    Some(cursor) => self.resume_events(request, route, target, cursor).await,
                     None => Ok(response(StatusCode::NOT_FOUND)),
                 }
             }
@@ -78,74 +231,58 @@ impl DurableStreamsHandler {
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
-        behaviour: &CallAgentBehaviour,
+        target: &impl SseTarget,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        // Only a start reads the method's arguments. A resume keeps the URL of its start, which a
-        // later deployment of the route can bind in another way.
-        validate_query_parameters(request, behaviour, &[])?;
         let session = new_durable_stream_session_id();
-        let target = self
-            .session_target(
-                request,
-                route,
-                behaviour,
-                &super::route_scope(route),
-                &session,
-            )
-            .await?;
-        let mut start = self
-            .invocation_start(request, route, behaviour, &target, &session)
-            .await?;
-        if let Some(denied) = self
-            .decide_start(request, route, behaviour, &target.agent_id, &mut start)
+        let (agent_id, mut start) = target.prepare_start(self, request, route, &session).await?;
+        if let Some(denied) = target
+            .decide_start(self, request, route, &agent_id, &mut start)
             .await?
         {
             return Ok(denied);
         }
-        let mut cursor = RouteCursor {
-            route: route_template(&route.route.path),
-            deployment_revision: route.route.deployment_revision.get(),
-            route_id: route.route.route_id as u64,
-            session,
-            invocation_id: Uuid::nil(),
-            offset: Vec::new(),
-            ended: false,
-        };
         // A reader over the limit is refused before it starts an invocation.
-        let permit = match self.event_reader_permit(route, &target.agent_id, &cursor) {
+        let permit = match self.event_reader_permit(route, &agent_id, &session) {
             Ok(permit) => permit,
             Err(rejected) => return Ok(rejected),
         };
-        let created = self
-            .create_started(request, route, &target, &cursor.session, None, start)
+        let invocation_id = target
+            .accept_start(self, request, route, &session, start)
             .await?;
-        cursor.invocation_id = created
-            .invocation_key
-            .ok_or_else(|| anyhow::anyhow!("created stream session has no invocation identity"))?
-            .into();
-        let start_event = sse_start_event(&self.event_id(&cursor)?);
-        let read = event_read(route, behaviour, &target.agent_id, &cursor)?;
-        Ok(self.events(target.agent_id, read, cursor, permit, start_event))
+        let cursor = RouteCursor::new(
+            route_digest(&route.route.path),
+            route.route.deployment_revision.get(),
+            route.route.route_id as u64,
+            session,
+            invocation_id,
+        );
+        let start_event = sse_start_event(
+            &self
+                .cursor_keys
+                .sign_route_cursor(&cursor)
+                .map_err(anyhow::Error::from)?,
+        );
+        let read = event_read(route, target.method_name(), &agent_id, &cursor);
+        Ok(self.events(agent_id, read, cursor, permit, start_event))
     }
 
     async fn resume_events(
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
-        behaviour: &CallAgentBehaviour,
+        target: &impl SseTarget,
         cursor: RouteCursor,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
-        let agent_id = self
-            .session_target(
+        let agent_id = target
+            .find_agent(
+                self,
                 request,
                 route,
-                behaviour,
                 &cursor_scope(route, &cursor),
-                &cursor.session,
+                cursor.session(),
             )
-            .await?
-            .agent_id;
-        let read = event_read(route, behaviour, &agent_id, &cursor)?;
+            .await?;
+        let read = event_read(route, target.method_name(), &agent_id, &cursor);
         let resolved = self
             .read_slot_request(
                 &agent_id,
@@ -168,21 +305,21 @@ impl DurableStreamsHandler {
         };
         // The end event carries the invocation's outcome and result, so the whole resume needs
         // the invocation, not only its stream.
-        if let Some(denied) = self
-            .decide_read(request, route, behaviour, &agent_id, &resolved, false)
+        if let Some(denied) = target
+            .decide_read(self, request, route, &agent_id, &resolved)
             .await?
         {
             return Ok(denied);
         }
         request.accepted_invocation = Some(AcceptedInvocation {
-            id: OwnedInvocationId::new(agent_id, InvocationId(cursor.invocation_id)),
+            id: OwnedInvocationId::new(agent_id, InvocationId(cursor.invocation_id())),
             environment_id: route.route.environment_id,
         });
-        if cursor.ended {
+        if cursor.ended() {
             // The answer that makes an `EventSource` stop reconnecting.
             return Ok(response(StatusCode::NO_CONTENT));
         }
-        let permit = match self.event_reader_permit(route, &agent_id, &cursor) {
+        let permit = match self.event_reader_permit(route, &agent_id, cursor.session()) {
             Ok(permit) => permit,
             Err(rejected) => return Ok(rejected),
         };
@@ -193,14 +330,14 @@ impl DurableStreamsHandler {
         &self,
         route: &ResolvedRouteEntry,
         agent_id: &AgentId,
-        cursor: &RouteCursor,
+        session: &str,
     ) -> Result<LiveReaderPermit, RouteExecutionResult> {
         let key = route_stream_load_key(
             route.route.environment_id,
             route.route.deployment_revision,
             route.route.route_id,
             agent_id,
-            &cursor.session,
+            session,
             "",
         );
         self.limiter
@@ -209,7 +346,7 @@ impl DurableStreamsHandler {
     }
 
     /// The response that sends `prelude` and then the events of the slot that `read` names, from
-    /// its offset. It knows only the slot, so it serves any target whose output is a slot.
+    /// its offset.
     fn events(
         &self,
         agent_id: AgentId,
@@ -231,13 +368,8 @@ impl DurableStreamsHandler {
             ),
             move |batch| {
                 sse_events(batch, |offset, ended| {
-                    let cursor = RouteCursor {
-                        offset: offset.to_vec(),
-                        ended,
-                        ..cursor.clone()
-                    };
                     Ok(keys
-                        .sign_route_cursor(&cursor)
+                        .sign_route_cursor(&cursor.at(offset, ended))
                         .map_err(anyhow::Error::from)?)
                 })
             },
@@ -256,26 +388,23 @@ impl DurableStreamsHandler {
         };
         result
     }
-
-    fn event_id(&self, cursor: &RouteCursor) -> Result<String, RequestHandlerError> {
-        Ok(self
-            .cursor_keys
-            .sign_route_cursor(cursor)
-            .map_err(anyhow::Error::from)?)
-    }
 }
 
-/// The path of the route without the names of its variables, which a later deployment can change
-/// while the URL of a started stream still selects the route. Literals are percent-encoded, so that
-/// a literal with braces differs from a variable.
-fn route_template(path: &[PathSegment]) -> String {
-    path.iter()
-        .map(|segment| match segment {
-            PathSegment::Literal { value } => format!("/{}", urlencoding::encode(value)),
-            PathSegment::Variable { .. } => "/{}".to_string(),
-            PathSegment::CatchAll { .. } => "/{*}".to_string(),
-        })
-        .collect()
+/// The digest of the route's path without the names of its variables, which a later deployment can
+/// change while the URL of a started stream still selects the route. Literals are percent-encoded,
+/// so that a literal with braces differs from a variable.
+fn route_digest(path: &[PathSegment]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for segment in path {
+        match segment {
+            PathSegment::Literal { value } => {
+                digest.update(format!("/{}", urlencoding::encode(value)))
+            }
+            PathSegment::Variable { .. } => digest.update("/{}"),
+            PathSegment::CatchAll { .. } => digest.update("/{*}"),
+        }
+    }
+    digest.finalize().into()
 }
 
 /// The scope that the invocation's session was created in, which a later deployment of the route
@@ -283,60 +412,36 @@ fn route_template(path: &[PathSegment]) -> String {
 fn cursor_scope(route: &ResolvedRouteEntry, cursor: &RouteCursor) -> String {
     durable_stream_route_scope(
         &route.route.environment_id.to_string(),
-        &cursor.deployment_revision.to_string(),
-        &cursor.route_id.to_string(),
+        &cursor.deployment_revision().to_string(),
+        &cursor.route_id().to_string(),
     )
 }
 
-/// The read of the route's output from the position of `cursor`.
+/// The read of the invocation's output from the position of `cursor`.
 fn event_read(
     route: &ResolvedRouteEntry,
-    behaviour: &CallAgentBehaviour,
+    method_name: &str,
     agent_id: &AgentId,
     cursor: &RouteCursor,
-) -> Result<ReadStreamSlotRequest, RequestHandlerError> {
-    Ok(ReadStreamSlotRequest {
+) -> ReadStreamSlotRequest {
+    ReadStreamSlotRequest {
         agent_id: Some((*agent_id).into()),
         environment_id: Some(route.route.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         route_scope: cursor_scope(route, cursor),
-        session: cursor.session.clone(),
-        slot: output_slot(behaviour)?.to_owned(),
-        from_offset: cursor.offset.clone(),
+        session: cursor.session().to_owned(),
+        // The invocation's only slot. The executor finds it in the component revision that the
+        // invocation runs, because a later deployment can give the slot another name.
+        slot: String::new(),
+        from_offset: cursor.offset().to_vec(),
         max_items: MAX_ITEMS,
         max_bytes: MAX_BYTES,
         wait_millis: 0,
-        expected_method: behaviour.method_name.clone(),
+        expected_method: method_name.to_owned(),
         admission: StreamSlotReadAdmission::Continuation as i32,
-        invocation_key: Some(cursor.invocation_id.into()),
+        invocation_key: Some(cursor.invocation_id().into()),
         await_outcome: true,
-    })
-}
-
-/// The slot of the method's one output stream, which the deployment checked: the result, or one
-/// field of the result record.
-fn output_slot(behaviour: &CallAgentBehaviour) -> Result<&str, RequestHandlerError> {
-    let output = &behaviour.expected_agent_response;
-    let resolve = |ty| {
-        output
-            .graph
-            .resolve_ref(ty)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-    };
-    if let OutputSchema::Single(ty) = &output.output_schema {
-        match resolve(ty)? {
-            SchemaType::Stream { .. } => return Ok("$result"),
-            SchemaType::Record { fields, .. } => {
-                for field in fields {
-                    if matches!(resolve(&field.body)?, SchemaType::Stream { .. }) {
-                        return Ok(&field.name);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
-    Err(anyhow::anyhow!("sse route has no output stream").into())
 }
 
 #[cfg(test)]
@@ -345,7 +450,7 @@ mod tests {
     use test_r::test;
 
     #[test]
-    fn a_route_template_distinguishes_segment_kinds_but_not_variable_names() {
+    fn a_route_digest_distinguishes_segment_kinds_but_not_variable_names() {
         let literal = |value: &str| PathSegment::Literal {
             value: value.into(),
         };
@@ -355,10 +460,10 @@ mod tests {
         let catch_all = |name: &str| PathSegment::CatchAll {
             display_name: name.into(),
         };
-        let template = |segment| route_template(&[literal("events"), segment]);
+        let digest = |segment| route_digest(&[literal("events"), segment]);
 
-        assert_eq!(template(variable("count")), template(variable("limit")));
-        assert_eq!(template(catch_all("path")), template(catch_all("rest")));
+        assert_eq!(digest(variable("count")), digest(variable("limit")));
+        assert_eq!(digest(catch_all("path")), digest(catch_all("rest")));
 
         let different = [
             variable("id"),
@@ -370,9 +475,9 @@ mod tests {
             literal("%7B%7D"),
             literal("%7B%2A%7D"),
         ]
-        .map(template);
+        .map(digest);
         for (index, one) in different.iter().enumerate() {
-            assert!(!different[..index].contains(one), "{one}");
+            assert!(!different[..index].contains(one), "{index}");
         }
     }
 }
