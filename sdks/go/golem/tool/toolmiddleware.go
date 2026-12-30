@@ -25,7 +25,7 @@ import (
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Tool middleware.
@@ -64,6 +64,9 @@ type MiddlewareSpec struct {
 	Summary     string
 	Description string
 	Aliases     []string
+	// SkipOnCacheHit lets a reused tool result skip this middleware. Set it
+	// only when the middleware has no effects of its own.
+	SkipOnCacheHit bool
 }
 
 // middlewareEntry is one registered middleware.
@@ -212,6 +215,7 @@ func decodeParameters[P any](inv *middlewareInvocation) (P, error) {
 
 // MiddlewareContext is the per-invocation context of a typed middleware.
 type MiddlewareContext[P any] struct {
+	invocationContext
 	inv    *middlewareInvocation
 	params P
 }
@@ -221,7 +225,7 @@ func newMiddlewareContext[P any](inv *middlewareInvocation) (*MiddlewareContext[
 	if err != nil {
 		return nil, &CallError{Kind: CallInvalidResult, Message: fmt.Sprintf("middleware %s: parameters: %v", inv.entry.name, err)}
 	}
-	return &MiddlewareContext[P]{inv: inv, params: params}, nil
+	return &MiddlewareContext[P]{invocationContext: inv.caller, inv: inv, params: params}, nil
 }
 
 func (c *MiddlewareContext[P]) middlewareInvocation() *middlewareInvocation { return c.inv }
@@ -363,7 +367,7 @@ func (m *UniversalMiddleware[P]) Handle(h func(*UniversalMiddlewareContext[P]) (
 		if err != nil {
 			return golem.None[golem.TypedValue](), &CallError{Kind: CallInvalidResult, Message: fmt.Sprintf("middleware %s: parameters: %v", inv.entry.name, err)}
 		}
-		return h(&UniversalMiddlewareContext[P]{inv: inv, params: params})
+		return h(&UniversalMiddlewareContext[P]{invocationContext: inv.caller, inv: inv, params: params})
 	}
 	return golem.Registered{}
 }
@@ -371,6 +375,7 @@ func (m *UniversalMiddleware[P]) Handle(h func(*UniversalMiddlewareContext[P]) (
 // UniversalMiddlewareContext is the per-invocation context of a universal
 // middleware.
 type UniversalMiddlewareContext[P any] struct {
+	invocationContext
 	inv    *middlewareInvocation
 	params P
 }
@@ -381,11 +386,11 @@ func (c *UniversalMiddlewareContext[P]) Parameters() P { return c.params }
 // Caller says who invoked the tool. The host is asked on the first call.
 func (c *UniversalMiddlewareContext[P]) Caller() golem.Caller { return callerOf(c.inv.caller) }
 
-func callerOf(read func() golem.Caller) golem.Caller {
-	if read == nil {
+func callerOf(scope invocationContext) golem.Caller {
+	if scope == nil {
 		return golem.AnonymousCaller()
 	}
-	return read()
+	return scope.Caller()
 }
 
 // Name returns the middleware's own name.
@@ -459,7 +464,7 @@ type middlewareInvocation struct {
 	stdin       *byteReader
 	stdout      *Output
 	stderr      *Output
-	caller      func() golem.Caller
+	caller      invocationContext
 	under       underlyingLayer
 }
 
@@ -580,6 +585,7 @@ func (d *definitions) buildToolMiddleware(e *middlewareEntry) (toolCommon.ToolMi
 		Aliases:         slices.Clone(e.spec.Aliases),
 		Doc:             toolDoc{summary: e.spec.Summary, description: e.spec.Description}.toWit(),
 		Scope:           scope,
+		SkipOnCacheHit:  e.spec.SkipOnCacheHit,
 		ParameterSchema: paramsGraph,
 	}, ok
 }

@@ -1,8 +1,8 @@
-# Calling Agents from External TypeScript Applications
+# Calling Actors from External TypeScript Applications
 
 ## Overview
 
-Golem can generate typed TypeScript client libraries (bridge SDKs) for calling agents from any external Node.js or TypeScript application — a web server, a CLI tool, a serverless function, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the agent's methods.
+Golem can generate typed TypeScript client libraries (bridge SDKs) for calling actors from any external Node.js or TypeScript application — a web server, a CLI tool, a serverless function, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the actor's methods.
 
 ## Step 1: Enable Bridge Generation
 
@@ -12,15 +12,15 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   ts:
     external:
-      agents: "*"                    # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                    # Generate for all actors
+      # Or list specific actors:
       # agents:
       #   - MyAgent
       #   - my-app:billing
       outputDir: ./bridge-sdk/ts     # Optional custom output directory
 ```
 
-The `agents` field accepts `"*"` (all agents), or a list of agent type names or component names (`namespace:name`).
+The `agents` field accepts `"*"` (all actors), or a list of actor type names or component names (`namespace:name`).
 
 ## Step 2: Generate the Bridge SDK
 
@@ -30,7 +30,7 @@ The recommended approach is to declare the bridge in `golem.yaml` (as shown abov
 golem build --yes
 ```
 
-This produces an npm package per agent type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/ts/` by default). Re-running `golem build` after agent changes keeps the generated client in sync automatically.
+This produces an npm package per actor type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/ts/` by default). Re-running `golem build` after actor changes keeps the generated client in sync automatically.
 
 Avoid invoking `golem generate-bridge` manually — it exists as a low-level escape hatch, but the manifest-driven flow above is the supported way to keep bridges configured, reproducible, and up to date.
 
@@ -66,7 +66,7 @@ globalConfig({
   environment: 'local',
 });
 
-// Address the keyed agent of these constructor parameters; the server creates it on the
+// Address the keyed actor of these constructor parameters; the server creates it on the
 // first invocation when it is missing
 const agent = MyAgent.upsert('my-instance');
 
@@ -105,26 +105,26 @@ configure({ server: { type: 'local' }, application: 'my-app', environment: 'loca
 Past the window the call rejects with `StreamingUnreachableError` (from
 `@golemcloud/golem-ts-bridge`), with `endpoint`, `reconnectWindowMs` and `lastCause`.
 
-## Creating Agents and Addressing Them by ID
+## Creating Actors and Addressing Them by ID
 
-A durable agent type also has `create` and `getById`. `create` creates a new agent with a new
-agent ID (a UUID) and no key, even when other agents have the same constructor parameters:
+A durable actor type also has `create` and `getById`. `create` creates a new actor with a new
+actor ID (a UUID) and no key, even when other actors have the same constructor parameters:
 
 ```typescript
 const agent = await MyAgent.create('shared-name');
-const agentId = await agent.agentId(); // save it to reach this agent again
+const agentId = await agent.agentId(); // save it to reach this actor again
 
 const same = await MyAgent.getById(agentId);
 ```
 
-`getById` never creates an agent: an unknown ID, or the ID of an agent of another type, rejects
+`getById` never creates an actor: an unknown ID, or the ID of an actor of another type, rejects
 with a `GolemServiceError` of status 404.
 
-## Agent Configuration and Environment
+## Actor Configuration and Environment
 
 Pass local configuration values and environment variables in the options of `create`. With
-`keyed: true` it creates the keyed agent of the constructor parameters instead, and rejects with
-a `GolemConflictError` when that agent exists. This subclass of `GolemServiceError` has status 409
+`keyed: true` it creates the keyed actor of the constructor parameters instead, and rejects with
+a `GolemConflictError` when that actor exists. This subclass of `GolemServiceError` has status 409
 and can be inspected in a catch block:
 
 ```typescript
@@ -153,9 +153,9 @@ The generated npm package depends on `@golemcloud/golem-ts-bridge` (the shared b
 
 ## Key Points
 
-- Bridge generation runs during `golem build` — agents must be built first so their type information is available
-- The generated code is fully typed — method parameters and return types match the agent definition
+- Bridge generation runs during `golem build` — actors must be built first so their type information is available
+- The generated code is fully typed — method parameters and return types match the actor definition
 - All custom types (records, variants, enums, flags) are generated as corresponding TypeScript types
 - The client uses `fetch` for HTTP communication
-- Each agent type gets its own npm package with `package.json`, `tsconfig.json`, and a `.ts` source file
+- Each actor type gets its own npm package with `package.json`, `tsconfig.json`, and a `.ts` source file
 - Run `npm install && npm run build` in the generated package before using it

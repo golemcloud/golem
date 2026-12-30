@@ -110,11 +110,17 @@ try {
     `import { Effect, Schema } from "effect"
 import { WitCodec } from "@golemcloud/effect-golem"
 import { defineAgent } from "@golemcloud/effect-golem/Agent"
+import { defineActor } from "@golemcloud/effect-golem/Actor"
+import * as FunctionApi from "@golemcloud/effect-golem/Function"
+import * as Tool from "@golemcloud/effect-golem/Tool"
 import { method } from "@golemcloud/effect-golem/Method"
 import { UnsupportedSchemaError } from "@golemcloud/effect-golem/WitCodec"
 
 if (WitCodec.UnsupportedSchemaError !== UnsupportedSchemaError)
   throw new Error("WitCodec root and subpath imports have different identities")
+if (defineActor !== defineAgent || FunctionApi.FunctionClient !== Tool.ToolClient ||
+    FunctionApi.FunctionTransport !== Tool.ToolTransport)
+  throw new Error("Actor/function component facades changed runtime identities")
 
 defineAgent({
   name: "PackedCounter",
@@ -269,12 +275,14 @@ defineAgent({
     await publicComponentBundle.close()
   }
 
-  for (const { wasmFile } of templateMatrix) {
+  for (const { wasmFile, nameTableFile } of templateMatrix) {
     const artifact = join(installed, "wasm", wasmFile)
     if (!statSync(artifact).isFile() || statSync(artifact).size < 8)
       throw new Error(`Invalid ${wasmFile}`)
     const magic = readFileSync(artifact).subarray(0, 4).toString("hex")
     if (magic !== "0061736d") throw new Error(`${wasmFile} is not a WebAssembly binary`)
+    if (!JSON.parse(readFileSync(join(installed, "wasm", nameTableFile), "utf8")).modules)
+      throw new Error(`Invalid ${nameTableFile}`)
   }
 
   const privateModules = nullExports.map((pattern) => {
@@ -350,6 +358,11 @@ export async function load(url, context, nextLoad) {
       "--eval",
       `import assert from "node:assert/strict";
 const root = await import(${JSON.stringify(manifest.name)});
+assert.equal(root.Actor.defineActor, root.Agent.defineAgent);
+assert.equal(root.Function.FunctionClient, root.Tool.ToolClient);
+assert.equal(root.Function.FunctionTransport, root.Tool.ToolTransport);
+assert.equal(root.Ids.ActorId, root.Ids.AgentId);
+assert.equal(root.Schema.ActorStream, root.Schema.AgentStream);
 for (const name of ${JSON.stringify(uniquePublicModules)}) {
   const module = await import(name);
   const namespace = name.slice(${manifest.name.length + 1});

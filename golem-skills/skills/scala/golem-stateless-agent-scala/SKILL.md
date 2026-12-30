@@ -1,22 +1,22 @@
 ---
 name: golem-stateless-agent-scala
-description: "Creating ephemeral (stateless) agents in a Scala Golem project. Use when the user wants a stateless agent, a fresh instance per invocation, no shared state between calls, or a request-handler style agent."
+description: "Creating ephemeral (stateless) actors (agents) in a Scala Golem project. Use when the user wants a stateless actor, a fresh instance per invocation, no shared state between calls, or a request-handler style actor."
 ---
 
-# Creating Ephemeral (Stateless) Agents (Scala)
+# Creating Ephemeral (Stateless) Actors (Scala)
 
 ## Overview
 
-An **ephemeral agent** is a Golem agent that gets a **fresh instance for every invocation**. Unlike the default durable agents, ephemeral agents:
+An **ephemeral actor** is a Golem actor that gets a **fresh instance for every invocation**. Unlike the default durable actors, ephemeral actors:
 
 - **No shared state**: Each invocation starts from a fresh constructor call — field values set in one call are gone by the next
 - **No method recovery**: An oplog is recorded lazily for inspection. If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
-- **No persistence**: The agent's memory is discarded after each invocation completes
+- **No persistence**: The actor's memory is discarded after each invocation completes
 - **Logical identity**: Constructor parameters address a logical target; each invocation receives a final per-call ephemeral identity.
 
-This makes ephemeral agents ideal for **pure request handlers**, **stateless transformers**, **adapters**, and **serverless-style functions** where each call is independent.
+This makes ephemeral actors ideal for **pure request handlers**, **stateless transformers**, **adapters**, and **serverless-style functions** where each call is independent.
 
-## How to Create an Ephemeral Agent
+## How to Create an Ephemeral Actor
 
 Pass `mode = DurabilityMode.Ephemeral` to the `@agentDefinition` annotation:
 
@@ -41,7 +41,7 @@ final class RequestHandlerImpl extends RequestHandler {
 
 ## What "Fresh Instance Per Invocation" Means
 
-Consider a durable agent vs an ephemeral one:
+Consider a durable actor vs an ephemeral one:
 
 ```scala
 // DURABLE (default) — state accumulates across calls
@@ -79,14 +79,14 @@ final class EphemeralCounterImpl(name: String) extends EphemeralCounter {
 // Call increment() three times → returns 1, 1, 1
 ```
 
-Each invocation of an ephemeral agent:
+Each invocation of an ephemeral actor:
 1. Creates a fresh instance via the constructor
 2. Executes the method
 3. Discards the instance entirely
 
 ## Combining with HTTP Endpoints
 
-Ephemeral agents are a natural fit for HTTP request handlers:
+Ephemeral actors are a natural fit for HTTP request handlers:
 
 ```scala
 import golem.runtime.annotations._
@@ -115,7 +115,7 @@ final class ConverterAgentImpl(private val name: String) extends ConverterAgent 
 }
 ```
 
-## When to Use Ephemeral Agents
+## When to Use Ephemeral Actors
 
 Both POST endpoints expect a structured JSON body such as `{"input":"Hello"}`, not a bare string.
 
@@ -127,16 +127,16 @@ Both POST endpoints expect a structured JSON body such as `{"input":"Hello"}`, n
 | Webhook receiver that forwards events | No need to remember previous webhooks |
 | Stateless computation (math, encoding) | No side effects worth persisting |
 
-## When NOT to Use Ephemeral Agents
+## When NOT to Use Ephemeral Actors
 
 - **Counters, accumulators, shopping carts** — need state across calls → use durable (default)
 - **Workflow orchestrators, sagas** — need oplog for recovery → use durable (default)
-- **Agents calling external APIs** where at-least-once semantics matter → use durable (default)
-- **Any agent where one call's result depends on a previous call** → use durable (default)
+- **Actors calling external APIs** where at-least-once semantics matter → use durable (default)
+- **Any actor where one call's result depends on a previous call** → use durable (default)
 
 ## Key Points
 
-- Ephemeral mode is set at the **agent type level** — all instances of the type are ephemeral
-- Constructor parameters still define identity — you can have multiple ephemeral agents with different parameters
-- Ephemeral agents can call other agents and make HTTP requests, but do not support every durable API. Promise waits and sleeps are bounded by the configured maximum sleep; ephemeral methods cannot actively suspend for durable recovery.
+- Ephemeral mode is set at the **actor type level** — all instances of the type are ephemeral
+- Constructor parameters still define identity — you can have multiple ephemeral actors with different parameters
+- Ephemeral actors can call other actors and make HTTP requests, but do not support every durable API. Promise waits and sleeps are bounded by the configured maximum sleep; ephemeral methods cannot actively suspend for durable recovery.
 - The oplog is recorded lazily for inspection. If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.

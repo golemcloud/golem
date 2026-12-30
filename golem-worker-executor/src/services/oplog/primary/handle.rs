@@ -73,6 +73,7 @@ impl PrimaryOplog {
             fingerprint,
             last_added_non_hint_entry: None,
             pending_uploads: Vec::new(),
+            tracked_calls: Default::default(),
             durable_stream_sessions: crate::services::oplog::raw_session::RawSessionCache::default(
             ),
         };
@@ -85,13 +86,20 @@ impl PrimaryOplog {
             while let Some(job) = job_rx.recv().await {
                 match job {
                     OplogJob::Close => break,
-                    OplogJob::Add { entry, done } => {
+                    OplogJob::Add {
+                        entry,
+                        assigned,
+                        done,
+                    } => {
                         record_oplog_call("add");
                         if let Err(error) = state.refuse_if_fenced() {
                             let _ = done.send(Err(error));
                             continue;
                         }
                         let idx = state.push(entry);
+                        if let Some(assigned) = assigned {
+                            let _ = assigned.send(idx);
+                        }
                         // A threshold commit failing must fail the `add` that triggered it: the
                         // caller would otherwise be told its entry landed when the batch it was
                         // folded into was refused.
@@ -303,6 +311,15 @@ impl PrimaryOplog {
                     OplogJob::CurrentIndex { done } => {
                         let _ = done.send(state.last_oplog_idx);
                     }
+                    OplogJob::TrackCalls { request, done } => {
+                        let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
+                    }
+                    OplogJob::StreamTail { done } => {
+                        let _ = done.send(crate::services::oplog::StreamTail::capture(
+                            state.last_committed_idx,
+                            state.buffer.iter(),
+                        ));
+                    }
                     OplogJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
                             .durable_stream_sessions
@@ -365,12 +382,15 @@ impl PrimaryOplog {
             }
             upload_result
         });
+        let actor = async move { actor.await.map_err(|error| error.to_string()) }
+            .boxed()
+            .shared();
+        let settled = actor.clone();
 
         Self {
             jobs,
-            closed: async move { actor.await.map_err(|error| error.to_string())? }
-                .boxed()
-                .shared(),
+            closed: async move { actor.await? }.boxed().shared(),
+            settled: async move { settled.await.map(|_| ()) }.boxed().shared(),
             tasks: crate::services::oplog::WorkerTasks::default(),
             retired: AtomicBool::new(false),
             key,
@@ -466,9 +486,21 @@ impl Oplog for PrimaryOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(OplogJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(OplogJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!("Oplog actor for {} terminated unexpectedly", self.key);
         }
         let key = self.key.clone();
@@ -477,6 +509,24 @@ impl Oplog for PrimaryOplog {
                 panic!("Oplog actor for {key} dropped an add request without replying")
             })
         })
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        if entries.len() > super::super::MAX_ATOMIC_OPLOG_BATCH_SIZE {
+            return Err(OplogError::Payload(
+                "atomic oplog batch is too large".into(),
+            ));
+        }
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(super::super::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
     }
 
     async fn add_durable_stream_batch(
@@ -644,6 +694,26 @@ impl Oplog for PrimaryOplog {
         self.run_job(|done| OplogJob::Commit { level, done }).await
     }
 
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        if self
+            .jobs
+            .send(OplogJob::Commit {
+                level: CommitLevel::Always,
+                done,
+            })
+            .is_ok()
+            && reply.await.is_ok()
+        {
+            // A refused commit also settles the actor's earlier writes. The authoritative
+            // read, not its report or its refused buffer, decides whether they persisted.
+            Ok(())
+        } else {
+            // A normal actor exit settles writes even if a payload upload failed.
+            self.settled.clone().await
+        }
+    }
+
     fn set_auto_commit_listener(&self, listener: Weak<crate::services::oplog::AutoCommitCallback>) {
         self.auto_commit_listener.set(listener);
     }
@@ -652,8 +722,17 @@ impl Oplog for PrimaryOplog {
         self.run_job(|done| OplogJob::CurrentIndex { done }).await
     }
 
+    async fn track_calls(&self, request: super::super::CallTracking) -> (OplogIndex, bool) {
+        self.run_job(|done| OplogJob::TrackCalls { request, done })
+            .await
+    }
+
     async fn try_current_oplog_index(&self) -> Result<OplogIndex, String> {
         Ok(self.current_oplog_index().await)
+    }
+
+    async fn stream_tail(&self) -> crate::services::oplog::StreamTail {
+        self.run_job(|done| OplogJob::StreamTail { done }).await
     }
 
     async fn raw_durable_stream_session_status(
@@ -730,6 +809,7 @@ impl Oplog for PrimaryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -745,6 +825,7 @@ impl Oplog for PrimaryOplog {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -757,6 +838,7 @@ impl Oplog for PrimaryOplog {
 
     async fn try_read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
@@ -767,7 +849,11 @@ impl Oplog for PrimaryOplog {
             .map_err(|error| error.to_string())
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        _permit: &crate::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
         reader
             .read(oplog_index)

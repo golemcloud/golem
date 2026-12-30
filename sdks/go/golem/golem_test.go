@@ -177,7 +177,7 @@ func TestDiscoverAgentTypes(t *testing.T) {
 func TestHandlerPanicReturnsAnAttributedMethodError(t *testing.T) {
 	initAgent(t)
 	res := guestExports.Invoke("boom", params())
-	if !res.IsErr() || res.Err().Tag() != common.AgentErrorCustomError {
+	if !res.IsErr() || res.Err().Tag() != types.AgentErrorCustomError {
 		t.Fatalf("handler panic must return a custom error, got %v", res)
 	}
 	payload := res.Err().CustomError().Value
@@ -192,12 +192,12 @@ func TestHandlerPanicReturnsAnAttributedMethodError(t *testing.T) {
 func TestUnknownMethodAndBadInputAreDistinguished(t *testing.T) {
 	initAgent(t)
 	res := guestExports.Invoke("nope", params())
-	if !res.IsErr() || res.Err().Tag() != common.AgentErrorInvalidMethod {
+	if !res.IsErr() || res.Err().Tag() != types.AgentErrorInvalidMethod {
 		t.Fatal("unknown method should map to invalid-method")
 	}
 	// add expects an s64; hand it a string instead
 	bad := guestExports.Invoke("add", params(types.MakeSchemaValueNodeStringValue("nope")))
-	if !bad.IsErr() || bad.Err().Tag() != common.AgentErrorInvalidInput {
+	if !bad.IsErr() || bad.Err().Tag() != types.AgentErrorInvalidInput {
 		t.Fatalf("malformed input should map to invalid-input, got tag %d", bad.Err().Tag())
 	}
 }
@@ -282,7 +282,7 @@ func TestWorkerRunsOneOfSeveralAgentTypes(t *testing.T) {
 	// unknown agent type
 	active = nil
 	if bad := guestExports.Initialize("NoSuchAgent", params()); !bad.IsErr() ||
-		bad.Err().Tag() != common.AgentErrorInvalidType {
+		bad.Err().Tag() != types.AgentErrorInvalidType {
 		t.Fatal("unknown agent type should map to invalid-type")
 	}
 }

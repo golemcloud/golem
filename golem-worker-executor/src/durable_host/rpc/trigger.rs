@@ -70,7 +70,7 @@ pub async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
             let response = complete_denied(accessor, handle, &span_id, denial).await?;
             accepted(accessor, response, &span_id)
         }
-        RpcCallOpening::Open { handle, call } => {
+        RpcCallOpening::Open { handle, call, .. } => {
             let response = resolve(accessor, handle, &call, &this).await?;
             accepted(accessor, response, call.span_id())
         }
@@ -137,7 +137,7 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
         finish_span_in_memory(ctx, span_id)?;
         Ok(match response.result {
             Ok(id) => Ok(ctx.table().push(InvocationEntry { id })?),
-            Err(error) => Err(InternalRpcError::from(error).into()),
+            Err(error) => Err(InternalRpcError::from(error).into_wit(ctx)),
         })
     })
 }

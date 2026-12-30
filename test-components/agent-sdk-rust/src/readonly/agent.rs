@@ -36,7 +36,7 @@ use golem_rust::{
 // `bad_remote_read` (HTTP — special-cased). The RPC trap is exercised from
 // the `ReadonlyCaller::bad_rpc` method in caller.rs.
 
-#[agent_definition(mount = "/readonly-agents/{id}")]
+#[agent_definition(serial = true, mount = "/readonly-agents/{id}")]
 pub trait ReadonlyAgent {
     fn new(id: String) -> Self;
 
@@ -93,7 +93,7 @@ pub trait ReadonlyAgent {
     /// Must trap with `AgentError::ReadOnlyViolation`.
     #[read_only]
     #[endpoint(get = "/fail")]
-    fn bad_write(&self) -> u64;
+    async fn bad_write(&self) -> u64;
 
     /// `#[read_only]` doing an outgoing HTTP call.
     /// Must trap with `AgentError::ReadOnlyViolation` because
@@ -152,9 +152,9 @@ impl ReadonlyAgent for ReadonlyAgentImpl {
         x.wrapping_add(y).wrapping_mul(3)
     }
 
-    fn bad_write(&self) -> u64 {
+    async fn bad_write(&self) -> u64 {
         // `create_promise` is a `DurableFunctionType::WriteLocal` host call.
-        let _ = create_promise();
+        let _ = create_promise().await;
         // Unreachable — the host call traps before returning.
         self.count
     }

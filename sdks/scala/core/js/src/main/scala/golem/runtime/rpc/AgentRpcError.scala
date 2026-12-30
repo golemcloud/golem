@@ -10,7 +10,7 @@
 
 package golem.runtime.rpc
 
-import golem.host.SchemaWireInterop
+import golem.host.{SchemaWireInterop, ToolWireInterop}
 import golem.host.js.schema.JsTypedSchemaValue
 import golem.runtime.rpc.host.WasmRpcApi
 import golem.schema.TypedSchemaValue
@@ -22,6 +22,9 @@ import scala.scalajs.js
 sealed trait AgentRpcError extends Product with Serializable { def message: String }
 
 object AgentRpcError {
+  type InvalidActorId = InvalidAgentId
+  val InvalidActorId: InvalidAgentId.type = InvalidAgentId
+
   final case class Protocol(detail: String) extends AgentRpcError { val message = s"protocol-error: $detail" }
   final case class Denied(detail: String)   extends AgentRpcError { val message = s"denied: $detail"         }
 
@@ -40,27 +43,30 @@ object AgentRpcError {
    */
   final case class Conflict(detail: String) extends AgentRpcError { val message = s"conflict: $detail" }
 
-  /** The awaited invocation was cancelled before it started. */
-  final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
-
   /**
-   * A cancellation found the invocation already running. Cancelling a running
-   * invocation is not supported.
+   * The awaited invocation was cancelled: withdrawn before it started, or ended
+   * early because a cancel request reached it.
    */
-  final case class CannotCancelRunning(detail: String) extends AgentRpcError {
-    val message = s"cannot-cancel-running: $detail"
-  }
+  final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
 
   /**
    * The call would wait for an invocation of its target that the call itself
    * descends from, so it would never run.
    */
-  final case class ReentrantCall(detail: String)                 extends AgentRpcError { val message = s"reentrant-call: $detail"   }
-  final case class InvalidInput(detail: String)                  extends AgentRpcError { val message = s"invalid-input: $detail"    }
-  final case class InvalidMethod(detail: String)                 extends AgentRpcError { val message = s"invalid-method: $detail"   }
-  final case class InvalidType(detail: String)                   extends AgentRpcError { val message = s"invalid-type: $detail"     }
-  final case class InvalidAgentId(detail: String)                extends AgentRpcError { val message = s"invalid-agent-id: $detail" }
-  final case class Custom(payload: TypedSchemaValue)             extends AgentRpcError { val message = "custom-error"               }
+  final case class ReentrantCall(detail: String) extends AgentRpcError {
+    val message = s"reentrant-call: $detail"
+  }
+  final case class InvalidInput(detail: String)                                    extends AgentRpcError { val message = s"invalid-input: $detail"    }
+  final case class InvalidMethod(detail: String)                                   extends AgentRpcError { val message = s"invalid-method: $detail"   }
+  final case class InvalidType(detail: String)                                     extends AgentRpcError { val message = s"invalid-type: $detail"     }
+  final case class InvalidAgentId(detail: String)                                  extends AgentRpcError { val message = s"invalid-agent-id: $detail" }
+  final case class Custom(payload: TypedSchemaValue)                               extends AgentRpcError { val message = "custom-error"               }
+  final case class RemoteTool(error: golem.tool.ToolInvokeError[TypedSchemaValue]) extends AgentRpcError {
+    val message = "remote-tool-error"
+  }
+  final case class ResourceExhausted(detail: String) extends AgentRpcError {
+    val message = s"resource-exhausted: $detail"
+  }
   final case class Unknown(kind: String, detail: Option[String]) extends AgentRpcError {
     val message: String = detail.fold(kind)(value => s"$kind: $value")
   }
@@ -74,6 +80,7 @@ object AgentRpcError {
           case "invalid-method"   => InvalidMethod(String.valueOf(value))
           case "invalid-type"     => InvalidType(String.valueOf(value))
           case "invalid-agent-id" => InvalidAgentId(String.valueOf(value))
+          case "cancelled"        => Cancelled("the invocation was cancelled")
           case "custom-error"     =>
             Custom(
               SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value.asInstanceOf[JsTypedSchemaValue]))
@@ -83,13 +90,15 @@ object AgentRpcError {
       case None =>
         val detail = error.message.getOrElse(error.kind)
         error.kind match {
+          case "remote-tool-error" =>
+            RemoteTool(golem.tool.ToolInvokeError.fromWire(ToolWireInterop.toolErrorFromJs(error.toolError.get)))
           case "protocol-error"        => Protocol(detail)
           case "denied"                => Denied(detail)
           case "not-found"             => NotFound(detail)
           case "remote-internal-error" => RemoteInternal(detail)
           case "conflict"              => Conflict(detail)
           case "cancelled"             => Cancelled(detail)
-          case "cannot-cancel-running" => CannotCancelRunning(detail)
+          case "resource-exhausted"    => ResourceExhausted(detail)
           case "reentrant-call"        => ReentrantCall(detail)
           case other                   => Unknown(other, error.message)
         }

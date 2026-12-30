@@ -32,15 +32,17 @@ fn payload_strategy() -> impl Strategy<Value = QuotaTokenValuePayload> {
         any::<u64>(),
         any::<i64>(),
         datetime_strategy(),
+        proptest::option::of(any::<u128>()),
     )
         .prop_map(
-            |(hi, lo, resource_name, expected_use, last_credit, last_credit_at)| {
+            |(hi, lo, resource_name, expected_use, last_credit, last_credit_at, transfer_id)| {
                 QuotaTokenValuePayload {
                     environment_id: EnvironmentId::new(uuid::Uuid::from_u64_pair(hi, lo)),
                     resource_name,
                     expected_use,
                     last_credit,
                     last_credit_at,
+                    transfer_id: transfer_id.map(uuid::Uuid::from_u128),
                 }
             },
         )
@@ -135,7 +137,8 @@ fn expected_use_accepts_number_or_string() {
         "resourceName": "r",
         "expectedUse": 42,
         "lastCredit": -1,
-        "lastCreditAt": "2025-01-01T00:00:00Z"
+        "lastCreditAt": "2025-01-01T00:00:00Z",
+        "transferId": null
     });
     let v_num = from_json(&base).expect("number form");
     assert_eq!(v_num.expected_use, 42);
@@ -163,6 +166,7 @@ fn output_uses_string_for_numeric_fields() {
         expected_use: u64::MAX,
         last_credit: i64::MIN,
         last_credit_at: Timestamp::UNIX_EPOCH,
+        transfer_id: None,
     };
     let v = to_json(&p).expect("to_json");
     let obj = v.as_object().expect("object");

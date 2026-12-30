@@ -12,7 +12,7 @@ pub struct SnapshotLoadProbeConfig {
     pub marker: String,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotLoadProbe {
     fn new(mode: String, #[agent_config] config: Config<SnapshotLoadProbeConfig>) -> Self;
 
@@ -122,7 +122,7 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
             match mode.as_str() {
                 "read" => {}
                 "write" => {
-                    let _ = create_promise();
+                    let _ = create_promise().await;
                 }
                 "http" => {
                     let _ = wasi_fetch::Client::new()
@@ -132,7 +132,8 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
                 }
                 "rpc" => {
                     let client =
-                        ReadonlyAgentClient::upsert("snapshot-load-probe-rpc-target".to_string());
+                        ReadonlyAgentClient::upsert("snapshot-load-probe-rpc-target".to_string())
+                            .await;
                     let _ = client.get_count().await;
                 }
                 other => return Err(format!("unsupported snapshot load mode: {other}")),

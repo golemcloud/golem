@@ -56,6 +56,7 @@ use residency::{
 use runtime::cleanup_typed_agent_filesystem;
 
 pub mod agent_config;
+pub mod cancel_requests;
 pub mod cut_point;
 mod durable_stream_producer;
 mod external_reads;
@@ -80,10 +81,12 @@ pub mod invocation;
 mod invocation_loop;
 pub mod invocations;
 mod lifecycle;
+pub use lifecycle::RevertRead;
 #[cfg(test)]
 mod lifecycle_tests;
 mod monthly_limits;
 mod outcome;
+pub use outcome::OutcomeRead;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;
@@ -97,12 +100,15 @@ pub mod status_flusher;
 pub(crate) mod suspension;
 pub mod target;
 pub(crate) mod tasks;
+pub(crate) mod tool_result_cache;
 
 pub use invocation_loop::RecoveredInvocation;
+pub(crate) use invocation_loop::ResidentWork;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
+pub use state_actor::PendingRpcCancellation;
 
 use self::agent_config::{
     effective_agent_config, ensure_required_agent_secrets_are_configured,
@@ -434,12 +440,10 @@ impl WorkerCreationMode {
 /// cache key and entry.
 #[derive(Clone)]
 struct ReadOnlyContext {
-    method_name: String,
-    input: golem_common::schema::SchemaValue,
-    caller: Caller,
     cfg: golem_common::base_model::agent::ReadOnlyConfig,
     component_revision: ComponentRevision,
-    cacheable: bool,
+    /// `None` when the invocation neither uses nor fills the result cache.
+    cache_key: Option<read_only_cache::ResultCacheKey>,
 }
 
 /// Fully resolved durable streaming invocation admitted by the executor service.
@@ -719,6 +723,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// Lifecycle request shared across resident worker generations. A terminal request is retained
     /// until the worker stops so permit reacquisition cannot lose it between `RunningWorker`s.
     interrupt_signal: Arc<Interrupts>,
+    /// The committed cancel requests of the worker's invocations, shared by every Store of every
+    /// resident generation.
+    cancel_requests: Arc<cancel_requests::CancelRequests>,
     interrupt_establishment_tail: StdMutex<Arc<InterruptEstablishment>>,
     release_scope: StdMutex<crate::metrics::resource_release::ReleaseScope>,
     monthly_window: StdMutex<Option<Arc<monthly_limits::MonthlyWindowTarget>>>,
@@ -757,13 +764,15 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
         WorkerExecutorError,
     >,
 
+    tool_results: tool_result_cache::ToolResultCache,
+
     /// Participates in the read-only cache key. Bumped before any mutating
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
-    /// The resident call-tree state that admission reads besides the status: agent work, held
-    /// invocations and awaits on pending invocations.
-    call_tree: Arc<invocation_loop::AgentCallTree>,
+    /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
+    /// with the call tree of each awaiter.
+    awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -1021,9 +1030,39 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
     }
 
-    /// The resident call-tree state of the agent.
-    pub(crate) fn call_tree(&self) -> &Arc<invocation_loop::AgentCallTree> {
-        &self.call_tree
+    /// What the running Store does now that the folded status does not show, for admission.
+    pub fn resident_work(&self) -> &ResidentWork {
+        self.owner_execution.resident_work()
+    }
+
+    /// Marks an `await()` on the handle of the pending invocation `invocation`, from a call tree
+    /// that lists `ancestors_here` on this agent, until the returned guard drops. The invocation
+    /// loop refuses the await through the guard when the invocation waits for an invocation of
+    /// that call tree.
+    fn await_invocation(
+        &self,
+        invocation: InvocationId,
+        ancestors_here: golem_common::base_model::LocalAncestors,
+    ) -> invocation_loop::Awaiting {
+        self.awaited_invocations.begin(invocation, ancestors_here)
+    }
+
+    /// Whether an `await()` on the handle of a pending invocation is marked.
+    pub(in crate::worker) fn awaits_pending_invocations(&self) -> bool {
+        !self.awaited_invocations.is_empty()
+    }
+
+    /// Refuses each `await()` on the handle of the pending invocation `invocation` whose call
+    /// tree `reenters` reports as occupying the agent.
+    pub(in crate::worker) fn refuse_reentrant_awaits(
+        &self,
+        invocation: &InvocationId,
+        reenters: impl Fn(
+            &golem_common::base_model::LocalAncestors,
+        ) -> bool,
+    ) {
+        self.awaited_invocations
+            .refuse_reentrant(invocation, reenters);
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {
@@ -1063,6 +1102,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub fn agent_mode(&self) -> AgentMode {
         self.execution_status.read().unwrap().agent_mode()
+    }
+
+    /// The committed cancel requests of the worker's invocations.
+    pub fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
+        &self.cancel_requests
     }
 
     /// Whether a stream-permitted invocation needs a stream session. An ephemeral agent executes the
@@ -1407,6 +1451,7 @@ enum InvocationResult {
     Cancelled,
     Lazy {
         oplog_idx: OplogIndex,
+        stderr: VecDeque<(OplogIndex, OplogIndex)>,
         /// The give-up entry of a background failure after the result at `oplog_idx`.
         background_failure: Option<OplogIndex>,
     },
@@ -1602,12 +1647,12 @@ use interrupt::register_interrupt_request;
 use lifecycle::retirement::owned_shard_epoch;
 pub(crate) use lifecycle::retirement::retired_by_assignment;
 use lifecycle::stop::{invocation_keys_failed_on_giving_up, invocation_keys_to_fail};
-use read_only_cache::{build_read_only_cache_entry, is_no_cache, populate_read_only_cache};
+use read_only_cache::{build_read_only_cache_entry, populate_read_only_cache};
 use runtime::shared_linear_memory_error;
 pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
-    stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,
+    stream_attempt_matches, stream_slot_session_matches,
 };
 pub(crate) use streaming::sessions::{
     same_origin_queued_request, same_origin_stream_invocation, stream_session_record_key,

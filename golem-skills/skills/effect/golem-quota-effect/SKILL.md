@@ -1,12 +1,12 @@
 ---
 name: golem-quota-effect
-description: "Adding resource quotas to an Effect-based Golem agent. Use when the user asks about rate limiting, resource quotas, Quota tokens, Quota.acquireQuotaToken, Quota.withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents."
+description: "Adding resource quotas to an Effect-based Golem actor (agent). Use when the user asks about rate limiting, resource quotas, Quota tokens, Quota.acquireQuotaToken, Quota.withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors."
 ---
 
-# Adding Resource Quotas to an Effect Golem Agent
+# Adding Resource Quotas to an Effect Golem Actor
 
 Golem provides distributed resource quotas through the `Quota` namespace from
-`@golemcloud/effect-golem`. The manifest defines each resource's policy; agent code acquires a
+`@golemcloud/effect-golem`. The manifest defines each resource's policy; actor code acquires a
 token for that resource and performs Effect-based reservations against it.
 
 ## 1. Define Resources in the Application Manifest
@@ -54,8 +54,8 @@ resourceDefaults:
 
 - **`reject`** makes `Quota.reserve` or `Quota.withReservation` fail with a typed
   `Quota.FailedReservationError`, whose `estimatedWaitNanos` is `bigint | undefined`.
-- **`throttle`** suspends the agent in the host until capacity is available.
-- **`terminate`** terminates the offending agent in the host.
+- **`throttle`** suspends the actor in the host until capacity is available.
+- **`terminate`** terminates the offending actor in the host.
 
 The resource name passed from code must exactly match the manifest key. Do not recreate limit or
 enforcement policy in the Effect implementation.
@@ -69,9 +69,9 @@ import { Effect, Schema } from "effect";
 import { defineAgent, method, Quota } from "@golemcloud/effect-golem";
 ```
 
-`Quota.acquireQuotaToken` is an Effect. Acquire it once in the agent's `init` Effect
+`Quota.acquireQuotaToken` is an Effect. Acquire it once in the actor's `init` Effect
 and pass it to `methods` as state. This is the Effect equivalent of keeping
-the token in the constructed agent's state; do not acquire a new token for every invocation or at
+the token in the constructed actor's state; do not acquire a new token for every invocation or at
 module top level.
 
 ```typescript
@@ -168,9 +168,9 @@ const result = yield* Effect.scoped(
 
 Committing less than the reserved amount returns unused capacity. Committing more records debt
 against the token. If the scope closes before an explicit commit, the SDK performs a best-effort
-`commit(0n)`; a successful explicit commit makes that finalizer a no-op.
+async `commit(0n)` and waits for it. Starting an explicit commit consumes the reservation, even if that commit later fails or is interrupted; the finalizer must not commit it again. Cancellation before host terminal acceptance publishes no refund or debt. After acceptance, the host completes accounting even when the caller discards the result.
 
-## 5. Split Tokens Across Agent RPC
+## 5. Split Tokens Across Actor RPC
 
 Use `Quota.QuotaTokenSchema` (or `Quota.quotaTokenSchema({ resourceName: "api-calls" })`) as
 the Effect Schema for quota-token method parameters and results. `Quota.QuotaToken` is the opaque
@@ -192,7 +192,7 @@ const summarize = method({
 });
 ```
 
-Split from the parent, send the child token through an existing typed agent client, and merge the
+Split from the parent, send the child token through an existing typed actor client, and merge the
 returned token:
 
 After the RPC transfers `childToken`, the sender must not reserve with it, send it again, or
@@ -217,7 +217,7 @@ merge consumes the returned child token, so do not use it afterward.
 
 ## 6. Update a Deployed Resource
 
-Resource updates affect running agents without changing their Effect code:
+Resource updates affect running actors without changing their Effect code:
 
 ```shell
 golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"minute","max":2000}' --environment prod
@@ -227,12 +227,12 @@ golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"mi
 
 - Import `Quota` from `@golemcloud/effect-golem`; there are no flat public quota functions and the
   host quota client is internal.
-- Acquire each shared token once in the agent implementation Effect and reuse it.
+- Acquire each shared token once in the actor implementation Effect and reuse it.
 - Use `bigint` amounts such as `1n`, `200n`, and `4_000n`.
 - Use `Quota.withReservation` for automatic lifetime management and `Effect.scoped` for manual
   `Quota.reserve` / `Quota.commit` lifetimes.
 - Recover a rejected reservation with `Effect.catchTag("FailedReservationError", ...)`; do not use
   a broad catch that also hides body failures or `QuotaHostError`.
 - Resource names in code must exactly match their `golem.yaml` `resourceDefaults` keys.
-- Use `Quota.QuotaTokenSchema` or `Quota.quotaTokenSchema(...)` in agent RPC schemas, not the
+- Use `Quota.QuotaTokenSchema` or `Quota.quotaTokenSchema(...)` in actor RPC schemas, not the
   opaque `Quota.QuotaToken` class. Tokens cannot be serialized as ordinary JSON or snapshot state.

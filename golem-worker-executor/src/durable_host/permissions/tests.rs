@@ -112,12 +112,10 @@ fn scope_and_persistent_cards_share_the_metadata_and_inspection_shape() {
 
 #[test]
 fn persistent_operations_reject_scope_cards() {
-    let scope = scope_card(CardId(Uuid::from_u128(10)), Vec::new());
-
     for operation in ["derive", "revoke-card", "install-card"] {
         assert!(matches!(
-            ResolvedPermissionCard::Scope(scope.clone()).into_persistent(operation),
-            Err(permissions_types::PermissionError::NotPermitted(message))
+            scope_card_operation_error(operation),
+            permissions_types::PermissionError::NotPermitted(message)
                 if message == format!("{operation} does not accept scope cards")
         ));
     }
@@ -333,6 +331,70 @@ fn install_card_authority_is_scoped_to_the_concrete_target() {
         ensure_install_permission_in_surface(&surface, &account, CardId::new(), &other_target,),
         Err(permissions_types::PermissionError::NotPermitted(_))
     ));
+}
+
+/// A wallet card of alice's `CartAgent` with one `card` grant of the verb `verb`.
+fn cart_agent_wallet_card(verb: &str) -> Card {
+    let grant = parse_pattern_grant(&permissions_types::PatternGrant {
+        class: "card".to_string(),
+        owner: "alice@example.com".to_string(),
+        recipient: "alice@example.com/shop/prod/cart-svc/CartAgent".to_string(),
+        verb: verb.to_string(),
+        resource_id: "*".to_string(),
+    })
+    .unwrap();
+    Card {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: vec![grant],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    }
+}
+
+#[test]
+fn a_revoke_checks_its_permission_and_possession_against_the_cards_held_at_its_boundary() {
+    let caller = RecipientPattern::parse("alice@example.com/shop/prod/cart-svc/CartAgent").unwrap();
+    // The verb card grants `card : revoke`; the target card grants only `card : derive`, so
+    // possession of the target alone does not authorize the revoke.
+    let verb_card = cart_agent_wallet_card("revoke");
+    let target_card = cart_agent_wallet_card("derive");
+    let (verb, target) = (verb_card.card_id, target_card.card_id);
+    let authority = revoke::RevokeAuthority {
+        surface: EffectiveSurface::from_cards(&[verb_card, target_card], &caller).unwrap(),
+        created_by_email: AccountEmail::from("alice@example.com"),
+        wallet_card_ids: vec![verb, target],
+        scope_card_ids: Vec::new(),
+    };
+    let target_and_ancestors = [target];
+
+    let pinned = authority
+        .at_boundary(|_| true, &target_and_ancestors)
+        .expect("the owner still holds both cards");
+    assert_eq!(
+        pinned,
+        vec![verb, target],
+        "the revoke pins the card that grants the verb and the possessed target"
+    );
+
+    let verb_left = authority.at_boundary(|card_id| *card_id != verb, &target_and_ancestors);
+    assert!(
+        matches!(&verb_left, Err(permissions_types::PermissionError::NotPermitted(message))
+            if message.contains("card:revoke")),
+        "the card that granted `card : revoke` left the wallet: {verb_left:?}"
+    );
+
+    let target_left = authority.at_boundary(|card_id| *card_id != target, &target_and_ancestors);
+    assert!(
+        matches!(&target_left, Err(permissions_types::PermissionError::NotPermitted(message))
+            if message.contains("possession")),
+        "the possessed target left the wallet: {target_left:?}"
+    );
 }
 
 #[test]

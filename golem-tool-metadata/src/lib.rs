@@ -14,8 +14,11 @@ pub use extended_tool_type::*;
 pub use golem_schema::schema::tool::{
     BoolFlagShape, DuplicateKeyPolicy, ErrorKind, FlagShape, Quantifier, Repetition,
 };
+pub use tool_literal::ToolLiteral as FunctionLiteral;
 pub use tool_literal::*;
 pub use tool_refinement::*;
+#[cfg(feature = "guest")]
+pub use wire_descriptor::WireToolSchema as WireFunctionSchema;
 
 #[cfg(test)]
 test_r::enable!();

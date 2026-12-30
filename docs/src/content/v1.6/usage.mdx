@@ -18,17 +18,29 @@ golem deploy -L
 golem component list -L
 ```
 
+On a fresh environment, the plan may show only a [tool grant](/v1.6/app-manifest#default-tools). If the app needs no shell, set `tools.defaults: []` under the selected environment and plan again. Otherwise review the grant separately before continuing. A successful plan that stopped at a grant tells you nothing about changes to routes or components.
+
 A coding agent can run the same steps. Give its account access to [one environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment) and keep the authority to expand permissions under separate control. A token authenticates the builder. The [manifest](/v1.6/app-manifest) sets initial runtime permissions. The app checks who can see each customer’s data.
 
 ## Update without losing data
 
-Start with one actor. Record its state and current revision with a read method and `golem actor get`. Deploy the new code. For example, the [spending tracker](/v1.6/spending-tracker#add-a-monthly-budget) stores transactions in a household actor. After you deploy the budget change, run these commands from that project to update the existing demo household.
+A deployment sets the component revisions for new actors. Existing actors keep their code by default. To try a change on one existing actor, choose a test environment and an actor whose state you can check.
 
-```shell copy
-golem actor update -L 'Household("demo")' auto --await
-golem actor get -L 'Household("demo")'
+1. Before deploying, record the component revision with `golem actor get` and a known value with one of your app’s read methods.
+2. Review the deployment plan and deploy the change without a bulk update. Check that the test actor still has its original revision.
+3. Request an automatic update for that actor. Replace `<ENV>` with the environment name from `golem.yaml` and `<ACTOR_ID>` with the [quoted actor ID](/v1.6/invoke/cli#specifying-what-to-invoke).
+
+```shell
+golem -E <ENV> actor update <ACTOR_ID> auto --await
+golem -E <ENV> actor get <ACTOR_ID>
 ```
 
-Check the revision and read the total again. If an automatic update fails, inspect [the log](/v1.6/debug) for the first mismatched operation or result. The previous revision continues serving that actor. See [update modes](/v1.6/develop/updating) before updating more instances.
+Confirm that the revision changed, then repeat the read and check the new behavior. If replay fails, the actor resumes on the previous revision. [Investigate the first mismatch](/v1.6/develop/updating#failure-codes) before trying again. Test a range of histories before updating more actors.
 
-**Reset and redeploy-actors discard actor state.** Use [component updates](/v1.6/cli/components) when you need to keep it.
+**`--reset` and `--redeploy-actors` discard actor state.** Use an [actor update](/v1.6/develop/updating) to preserve it. For a complete example, [add a budget to a spending tracker without losing transactions](/v1.6/spending-tracker#add-a-monthly-budget).
+
+## Hand over a deployment
+
+Record the environment, deployment revision and a test actor ID. Record the actor’s component revision separately. A deployment can include several components with different revision numbers. For a failing request, include the time, expected result and invocation key if available. A maintainer can use them to [reproduce the failure and verify a fix](/v1.6/debug#fix-a-failed-request).
+
+To restore local deployment revision 3, for example, inspect `golem deploy -L --revision 3 --plan` and then run `golem deploy -L --revision 3`. Verify a new actor uses the restored code. Check the original actor too. It keeps its code and data by default. See [rollback](/v1.6/how-to-guides/common/golem-rollback) before changing a shared environment.

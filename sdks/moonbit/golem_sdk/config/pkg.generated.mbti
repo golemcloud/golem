@@ -1,29 +1,34 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/config"
 
 import {
   "golemcloud/golem_sdk/agents",
   "golemcloud/golem_sdk/interface/golem/agent/common",
   "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/interface/golem/secrets/verify-mac",
   "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/debug",
 }
 
 // Values
-pub fn[T : WireConfigField] append_wire_entries_with(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String]) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
+pub fn[T : WireConfigField] append_wire_entries_with(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String]) -> Array[@common.AgentConfigDeclaration] raise @types.AgentError
 
-pub fn[T : ConfigField] collect_entries_of(@schema.TypeTag[T], Array[String]) -> Array[@agents.AgentConfigDef] raise @common.AgentError
+pub fn[T : ConfigField] collect_entries_of(@schema.TypeTag[T], Array[String]) -> Array[@agents.AgentConfigDef] raise @types.AgentError
 
-pub fn[T : ConfigField] load_config(@schema.TypeTag[T]) -> Config[T] raise @common.AgentError
+pub fn[T : ConfigField] load_config(@schema.TypeTag[T]) -> Config[T] raise @types.AgentError
 
-pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(Array[String]) -> T raise @common.AgentError
+pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(Array[String]) -> T raise @types.AgentError
 
-pub fn[T : ConfigField] load_field(@schema.TypeTag[T], Array[String]) -> T raise @common.AgentError
+pub fn[T : ConfigField] load_field(@schema.TypeTag[T], Array[String]) -> T raise @types.AgentError
 
-pub fn[T : ConfigField] load_snapshot_config(@agents.SnapshotRestoreContext, @schema.TypeTag[T]) -> Config[T] raise @common.AgentError
+pub fn[T : ConfigField] load_snapshot_config(@agents.SnapshotRestoreContext, @schema.TypeTag[T]) -> Config[T] raise @types.AgentError
 
-pub fn[T : @schema.IntoSchema] local_entry(@schema.TypeTag[T], Array[String], default_value? : String) -> Array[@agents.AgentConfigDef] raise @common.AgentError
+pub fn[T : @schema.IntoSchema] local_entry(@schema.TypeTag[T], Array[String], default_value? : String) -> Array[@agents.AgentConfigDef] raise @types.AgentError
 
-pub fn[T : @schema.WireSchema] wire_local_entry(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String], default_value? : String) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
+pub async fn verify_mac(@schema_model.GuestSecretHandle, @verify-mac.MacAlgorithm, Bytes, MacSignature) -> Bool
+
+pub fn[T : @schema.WireSchema] wire_local_entry(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String], default_value? : String) -> Array[@common.AgentConfigDeclaration] raise @types.AgentError
 
 // Errors
 
@@ -32,20 +37,29 @@ pub(all) struct Config[T] {
   value : T
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) enum MacSignature {
+  Hex(String)
+  Base64(String)
+  Raw(Bytes)
+}
+
 pub(all) struct Secret[T] {
   key : Array[String]
 }
-pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(Self[T]) -> T raise @common.AgentError
-pub fn[T : @schema.WireSchema, R] Secret::with_handle(Self[T], (@types.Secret) -> R raise) -> R raise
+pub async fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(Self[T]) -> T
+pub async fn[T : @schema.WireSchema] Secret::verify_mac(Self[T], @verify-mac.MacAlgorithm, Bytes, MacSignature) -> Bool
+pub async fn[T : @schema.WireSchema, R] Secret::with_handle(Self[T], async (@types.Secret) -> R) -> R
 pub impl[T : @schema.IntoSchema] ConfigField for Secret[T]
 pub impl[T : @schema.WireSchema] WireConfigField for Secret[T]
 
 // Type aliases
+pub using @verify-mac {type MacAlgorithm}
 
 // Traits
 pub(open) trait ConfigField {
-  fn collect_entries(Array[String]) -> Array[@agents.AgentConfigDef] raise @common.AgentError
-  fn load(Array[String]) -> Self raise @common.AgentError
+  fn collect_entries(Array[String]) -> Array[@agents.AgentConfigDef] raise @types.AgentError
+  fn load(Array[String]) -> Self raise @types.AgentError
 }
 pub impl ConfigField for Bool
 pub impl ConfigField for Byte
@@ -63,7 +77,7 @@ pub impl[T : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire] ConfigF
 pub impl[T : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire, E : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire] ConfigField for Result[T, E]
 
 pub(open) trait WireConfigField {
-  fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
+  fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[@common.AgentConfigDeclaration] raise @types.AgentError
 }
 pub impl WireConfigField for Bool
 pub impl WireConfigField for Byte

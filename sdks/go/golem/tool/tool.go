@@ -24,7 +24,7 @@ import (
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
 	underlying "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_underlying"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 	"io"
 )
 
@@ -251,18 +251,18 @@ func returnsStream(result witTypes.Result[toolCommon.InvocationResult, types.Too
 // arguments and standard input arrive in the argument struct; the context says
 // which command is running and who called it.
 type Context struct {
-	tool   string
-	path   []string
-	caller func() golem.Caller
+	invocationContext
+	tool string
+	path []string
 }
 
 // Caller says who caused the running invocation. The host is asked on the first
 // call, and the answer is kept for the rest of the invocation.
 func (c *Context) Caller() golem.Caller {
-	if c.caller == nil {
+	if c.invocationContext == nil {
 		return golem.AnonymousCaller()
 	}
-	return c.caller()
+	return c.invocationContext.Caller()
 }
 
 // Tool returns the name of the tool being invoked.

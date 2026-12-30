@@ -141,6 +141,24 @@ impl RoutingTablePersistence for EtcdRoutingTablePersistence {
         Ok((decode_shard_state(kv_pair.value())?, revision))
     }
 
+    async fn validate_authoritative_revision(
+        &self,
+        revision: ExternalRevision,
+    ) -> Result<(), ShardManagerError> {
+        let txn = Txn::new()
+            .when([
+                self.fence.compare(),
+                Compare::mod_revision(STATE_KEY, CompareOp::Equal, revision),
+            ])
+            .and_then([TxnOp::get(STATE_KEY, None)]);
+        let response = self.client.current().kv_client().txn(txn).await?;
+        if response.succeeded() {
+            Ok(())
+        } else {
+            Err(ShardManagerError::ConcurrentModification)
+        }
+    }
+
     async fn write(
         &self,
         shard_state: &ShardLeaseState,

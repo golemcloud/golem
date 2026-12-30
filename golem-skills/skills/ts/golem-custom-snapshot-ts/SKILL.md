@@ -1,20 +1,20 @@
 ---
 name: golem-custom-snapshot-ts
-description: "Enabling snapshot-based recovery and implementing custom snapshot save/load functions for TypeScript agents. Use when adding manual update support, custom state serialization, or — equally importantly — when a long-running agent's oplog is growing large and recovery/replay is becoming slow (heartbeats, polling loops, recurring tasks, frequent state changes). Snapshotting compacts the oplog and lets recovery start from the latest snapshot instead of replaying full history."
+description: "Enabling snapshot-based recovery and implementing custom snapshot save/load functions for TypeScript actors (agents). Use when adding manual update support, custom state serialization, or — equally importantly — when a long-running actor's oplog is growing large and recovery/replay is becoming slow (heartbeats, polling loops, recurring tasks, frequent state changes). Snapshotting compacts the oplog and lets recovery start from the latest snapshot instead of replaying full history."
 ---
 
 # Custom Snapshots in TypeScript
 
-Golem agents can opt into snapshotting to support manual (snapshot-based) updates and snapshot-based recovery. In the TypeScript SDK this is configured declaratively with the `snapshotting` option on `defineAgent(...)`, and — when you need full control over the bytes — with a `snapshot: { save, load }` block on `.implement(...)`.
+Golem actors can opt into snapshotting to support manual (snapshot-based) updates and snapshot-based recovery. In the TypeScript SDK this is configured declaratively with the `snapshotting` option on `defineAgent(...)`, and — when you need full control over the bytes — with a `snapshot: { save, load }` block on `.implement(...)`.
 
 ## When to Use Snapshotting
 
 Snapshotting solves two distinct problems:
 
-1. **Manual / snapshot-based component updates** — required when updating agents between incompatible component versions.
-2. **Fast recovery and reduced replay work** — for long-running agents whose oplog grows over time (heartbeats, polling loops, recurring tasks, agents with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting, recovery starts from the latest snapshot and replays only the entries after it.
+1. **Manual / snapshot-based component updates** — required when updating actors between incompatible component versions.
+2. **Fast recovery and reduced replay work** — for long-running actors whose oplog grows over time (heartbeats, polling loops, recurring tasks, actors with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting, recovery starts from the latest snapshot and replays only the entries after it.
 
-> **You cannot opt out of oplog writes for a durable agent.** Snapshots reduce recovery replay work; they do not reduce oplog writes or stored oplog volume. Do *not* try to skip persistence.
+> **You cannot opt out of oplog writes for a durable actor.** Snapshots reduce recovery replay work; they do not reduce oplog writes or stored oplog volume. Do *not* try to skip persistence.
 
 ## Enabling Snapshotting
 
@@ -47,7 +47,7 @@ The policy controls **when** a snapshot is taken. It can be given directly (`sna
 | `{ everyNInvocations: number }` | `{ everyNInvocations: 1 }` | Snapshot every N successful invocations (use `1` for every invocation) |
 | `{ periodicSeconds: number }` | `{ periodicSeconds: 30 }` | Snapshot at most once per N-second interval |
 
-Snapshots are for durable agents only. An ephemeral agent takes no snapshots, and the SDK refuses an ephemeral agent definition whose `snapshotting` value is not disabled, with an error that names the agent.
+Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
 ## Typed State Snapshotting (recommended)
 
@@ -89,19 +89,19 @@ This schema can load an earlier snapshot containing only `count`. The restored `
 
 For a rename or type change, accept the earlier representation and convert it to the complete target state. Use custom `save` and `load` functions when the schema cannot do this. A version marker can help `load` select the conversion, but it does not convert the state by itself. Test loading a snapshot saved by the source revision, not just a save/load round-trip in the target revision.
 
-If schema validation fails during a manual update, the update fails and the agent stays on its source revision. Run `golem agent get <AGENT_ID>` and inspect the update history. It shows `Failed update to ...` with details containing `Manual update failed to load snapshot: ...` and the loader error. A typed schema mismatch includes `snapshot state does not match its declared schema`. Fix the schema or loader in a new revision, deploy it, and request the update again.
+If schema validation fails during a manual update, the update fails and the actor stays on its source revision. Run `golem actor get <AGENT_ID>` and inspect the update history. It shows `Failed update to ...` with details containing `Manual update failed to load snapshot: ...` and the loader error. A typed schema mismatch includes `snapshot state does not match its declared schema`. Fix the schema or loader in a new revision, deploy it, and request the update again.
 
 The same decoding rule applies when an automatic update uses a snapshot from the source revision. A decoding failure during a snapshot-assisted automatic update has `UPDATE_SNAPSHOT_INCOMPATIBLE`.
 
 ### SQLite Databases
 
-Typed state snapshotting handles each top-level `DatabaseSync` field of the agent (from `node:sqlite`). Do not declare these fields in the `state` schema.
+Typed state snapshotting handles each top-level `DatabaseSync` field of the actor (from `node:sqlite`). Do not declare these fields in the `state` schema.
 
 - **In-memory database** (`new DatabaseSync(':memory:')`) or **temporary database** (`new DatabaseSync('')`): the snapshot holds the contents of the database. The snapshot then uses the `multipart/mixed` format.
 - **File-backed database** (`new DatabaseSync('/app.db')`): the snapshot holds only the location of the file. The executor's filesystem snapshot restores the file before the load. The load then opens the database again at that location.
 - A database with an open transaction makes the save fail. This also applies to a file-backed database. Commit or roll back before the invocation ends.
 - A closed `DatabaseSync` in a field makes the save fail. Remove the field, or set it to an open database, before the invocation ends.
-- A save that fails has these effects. For an automatic snapshot, Golem writes no snapshot record and restarts the agent, which replays its oplog. Each failed save costs a restart and a replay. For a manual update, the update fails, and the agent stays on its current revision.
+- A save that fails has these effects. For an automatic snapshot, Golem writes no snapshot record and restarts the actor, which replays its oplog. Each failed save costs a restart and a replay. For a manual update, the update fails, and the actor stays on its current revision.
 
 The load reads each file-backed database to fill SQLite's page cache:
 
@@ -123,7 +123,7 @@ export const NotesAgentImpl = NotesAgent.implement({
 });
 ```
 
-> **Filesystem snapshots restore the file.** A typed snapshot with a file-backed database relies on the executor's filesystem snapshots to restore the database file. The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. On an executor without them, the database file makes the agent's files differ from its initial files. The executor then takes no automatic snapshot of the agent, so the agent recovers by a replay without data loss, and a snapshot-based manual update of the agent fails. The load fails when the database file is missing at its recorded location.
+> **Filesystem snapshots restore the file.** A typed snapshot with a file-backed database relies on the executor's filesystem snapshots to restore the database file. The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. On an executor without them, the database file makes the actor's files differ from its initial files. The executor then takes no automatic snapshot of the actor, so the actor recovers by a replay without data loss, and a snapshot-based manual update of the actor fails. The load fails when the database file is missing at its recorded location.
 
 Limits:
 
@@ -131,12 +131,12 @@ Limits:
 - The load opens a database again with the default options of `node:sqlite`, for example `readOnly: false` and `timeout: 0`. To use other options, open the database in a custom `load`. When `load` returns a `DatabaseSync` in a field, the SDK keeps that database. It does not open another database for that field.
 - A `DatabaseSync` inside a nested object makes the save fail. A `StatementSync`, `Session` or `SQLTagStore` field also makes the save fail. Keep them out of the state, or use custom `save` and `load` functions.
 - The field name of an in-memory database must not contain a double quote, a carriage return, a line feed or a lone UTF-16 surrogate. Such a name makes the save fail. The field name of a file-backed database has no such limit.
-- A start from an automatic snapshot can fall back to the previous usable automatic snapshot or a full replay. This can occur when the restored connection and the live connection hold different pages in their page caches. A database that is larger than the page cache can cause this. A database whose pages the agent did not all read can also cause it.
-- A reopened connection does not keep connection state. This state includes functions from `db.function()` and `db.aggregate()`, an authorizer, and per-connection PRAGMAs. An agent that needs this state sets it again in a custom `load`.
+- A start from an automatic snapshot can fall back to the previous usable automatic snapshot or a full replay. This can occur when the restored connection and the live connection hold different pages in their page caches. A database that is larger than the page cache can cause this. A database whose pages the actor did not all read can also cause it.
+- A reopened connection does not keep connection state. This state includes functions from `db.function()` and `db.aggregate()`, an authorizer, and per-connection PRAGMAs. An actor that needs this state sets it again in a custom `load`.
 
 ## Custom Snapshotting
 
-For state the default JSON path can't represent (a compact binary format, cross-version migration logic), supply a `snapshot: { save, load }` block on `.implement(...)`. `save()` runs on the live agent state and returns raw snapshot bytes. `load(bytes, context)` is a separate restoration factory: it has no `this`, does not call `init`, and must return a complete fresh state object.
+For state the default JSON path can't represent (a compact binary format, cross-version migration logic), supply a `snapshot: { save, load }` block on `.implement(...)`. `save()` runs on the live actor state and returns raw snapshot bytes. `load(bytes, context)` is a separate restoration factory: it has no `this`, does not call `init`, and must return a complete fresh state object.
 
 ```typescript
 import { z } from 'zod';
@@ -187,14 +187,14 @@ export const CounterWithSnapshotImpl = CounterWithSnapshot.implement({
 ### Signatures
 
 ```typescript
-// save: serialize the agent's state into raw snapshot bytes.
+// save: serialize the actor's state into raw snapshot bytes.
 save(): Uint8Array | Promise<Uint8Array>
 
 // load: construct complete state from snapshot bytes and restore context.
 load(bytes: Uint8Array, context: SnapshotRestoreContext): State | Promise<State>
 ```
 
-A custom `snapshot` block can override the default serialization. The restore context provides the constructor input (`id`), the agent ID (`agentId`) and a fresh config view. A snapshot holds no caller: if the agent must remember its creator, keep `ctx.caller.original.ref` (a `PrincipalRef`) in its state in `init`. The restore context also has a `caller`, but during a restore it is the agent itself.
+A custom `snapshot` block can override the default serialization. The restore context provides the constructor input (`id`), the actor ID (`agentId`) and a fresh config view. A snapshot holds no caller: if the actor must remember its creator, keep `ctx.caller.original.ref` (a `PrincipalRef`) in its state in `init`. The restore context also has a `caller`, but during a restore it is the actor itself.
 
 The SDK warms SQLite connections it opens during restore. It does not warm connections returned by a custom `load` unless you set `warmDatabases: true` in the same `snapshot` block as the byte-based `load` hook. Warm-up reads the SQLite catalog and, for file-backed databases, reads all pages when they fit in the page cache. The connection's authorizer must allow these operations. Explicit multipart loaders manage their connections themselves.
 
@@ -202,17 +202,17 @@ Consider opting in when the oplog tail expects a warm cache: a cold connection c
 
 ## Saving Is Read-Only
 
-For now, Golem runs `save` in read-only mode too, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the agent's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the agent stays on its source revision. The hooks also reject the creation of tool stdin and output attachments. This is a restriction for now, not the final contract of the hooks: later versions can allow more calls in them.
+For now, Golem runs `save` in read-only mode too, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the actor's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or actor RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the actor stays on its source revision. The hooks also reject the creation of function stdin and output attachments. This is a restriction for now, not the final contract of the hooks: later versions can allow more calls in them.
 
 ## Restoration Is Read-Only
 
-Snapshot loading is a specially supported SDK lifecycle operation, not an agent method. Golem runs `load` in read-only mode and does not write anything it does to the oplog. Decoding, local computation, fresh randomness, config reads, and other permitted reads can be used to build the returned state. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect.
+Snapshot loading is a specially supported SDK lifecycle operation, not an actor method. Golem runs `load` in read-only mode and does not write anything it does to the oplog. Decoding, local computation, fresh randomness, config reads, and other permitted reads can be used to build the returned state. Mutating host operations and outgoing HTTP or actor RPC calls are rejected before they take effect.
 
-The SDK installs the returned state only after `load` succeeds. If it throws or rejects, partial state is discarded. A manual update remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the agent stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the agent fails.
+The SDK installs the returned state only after `load` succeeds. If it throws or rejects, partial state is discarded. A manual update remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the actor stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the actor fails.
 
-## A Restored Agent Must Behave Like the Live Agent
+## A Restored Actor Must Behave Like the Live Actor
 
-After `load`, Golem replays the invocations recorded after the snapshot and compares every result with the oplog. The restored state must give exactly the results that the live state gave, for every later method result and host call. When a result differs, the replay diverges with `Unexpected oplog entry at <index>: expected …, got …`, and the error names the oplog index of the snapshot that the failing replay started from, if any, and the oplog indexes of the snapshots that recovery rejected before it. After an automatic snapshot, Golem rejects the snapshot and tries an older restore point. But once the agent has run live from a faulty restore, for example after a restart right after a snapshot, no older restore point reproduces the results it recorded, and the agent fails with a `Recovery` error, possibly long after the snapshot was taken.
+After `load`, Golem replays the invocations recorded after the snapshot and compares every result with the oplog. The restored state must give exactly the results that the live state gave, for every later method result and host call. When a result differs, the replay diverges with `Unexpected oplog entry at <index>: expected …, got …`, and the error names the oplog index of the snapshot that the failing replay started from, if any, and the oplog indexes of the snapshots that recovery rejected before it. After an automatic snapshot, Golem rejects the snapshot and tries an older restore point. But once the actor has run live from a faulty restore, for example after a restart right after a snapshot, no older restore point reproduces the results it recorded, and the actor fails with a `Recovery` error, possibly long after the snapshot was taken.
 
 So `load` must rebuild every value that a later result depends on in the same way as the live code keeps it. Common mistakes:
 
@@ -231,22 +231,22 @@ expect(add(restored, 'ccc')).toBe(add(live, 'ccc'));
 
 Comparing `save(load(save(x)))` with `save(x)` is not enough: it does not find a value that `save` leaves out.
 
-## Agent Files
+## Actor Files
 
-A snapshot holds only the agent's in-memory state: the typed `state` with the contents of in-memory databases, or the bytes that a custom `save` returns. It does not hold the files that the agent wrote.
+A snapshot holds only the actor's in-memory state: the typed `state` with the contents of in-memory databases, or the bytes that a custom `save` returns. It does not hold the files that the actor wrote.
 
-- On an executor with filesystem snapshots, Golem captures the agent's files at the same point as the snapshot and restores them before `load` runs, so `load` can read them. The snapshot and the files form one restore point.
+- On an executor with filesystem snapshots, Golem captures the actor's files at the same point as the snapshot and restores them before `load` runs, so `load` can read them. The snapshot and the files form one restore point.
 - Do not write files in `save` or `load`, and do not copy file contents into the snapshot to keep them. Golem does not run `save` again in a replay, and both run in read-only mode.
-- On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
+- On an executor without filesystem snapshots, Golem takes a snapshot only while the actor's files are its initial files. After the actor changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Actor files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#actor-files-and-snapshots).
 
 ## Best Practices
 
 1. **Prefer the typed `state` schema** unless you need a compact binary format or cross-version migration logic.
 2. **Keep snapshots small** — large snapshots impact recovery and update time.
 3. **Version your snapshot format** — include a version byte or marker so `load` can handle snapshots from older versions.
-4. **Test round-trips by behavior** — verify that the state that `load` returns, without calling `init`, gives the same method results as the live state. See [A Restored Agent Must Behave Like the Live Agent](#a-restored-agent-must-behave-like-the-live-agent).
+4. **Test round-trips by behavior** — verify that the state that `load` returns, without calling `init`, gives the same method results as the live state. See [A Restored Actor Must Behave Like the Live Actor](#a-restored-actor-must-behave-like-the-live-actor).
 5. **Handle migration** — when the state schema changes between versions, `load` in the new version should be able to parse snapshots from the old version.
 6. **Define both or neither** — always provide `save` and `load` together to keep serialization consistent.
 

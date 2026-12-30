@@ -1,17 +1,17 @@
 ---
 name: golem-add-cors-effect
-description: "Configuring CORS allowed-origin patterns for Effect-based Golem HTTP endpoints. Use when enabling cross-origin requests or adding mount-level or endpoint-level CORS in an @golemcloud/effect-golem agent."
+description: "Configuring CORS allowed-origin patterns for Effect-based Golem HTTP endpoints. Use when enabling cross-origin requests or adding mount-level or endpoint-level CORS in an @golemcloud/effect-golem actor (agent)."
 ---
 
 # Configuring CORS for Effect HTTP Endpoints
 
-Effect Golem agents publish CORS as HTTP route metadata through the `Http` namespace from
+Effect Golem actors publish CORS as HTTP route metadata through the `Http` namespace from
 `@golemcloud/effect-golem`. The Golem host applies the policy and handles browser preflight; do not
 add application-side middleware or manually construct CORS responses.
 
 ## Mount-Level CORS
 
-Set the mount's `cors` option to allow origins for every endpoint on the agent:
+Set the mount's `cors` option to allow origins for every endpoint on the actor:
 
 ```typescript
 import { Http } from "@golemcloud/effect-golem";

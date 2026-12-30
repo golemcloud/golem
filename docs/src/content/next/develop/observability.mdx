@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # Observability
 
-Golem 1.5 includes built-in observability through the **OpenTelemetry** protocol. The built-in `golem-otlp-exporter` plugin exports agent traces, logs, and metrics to any OTLP-compatible collector.
+Golem 1.5 includes built-in observability through the **OpenTelemetry** protocol. The built-in `golem-otlp-exporter` plugin exports actor traces, logs, and metrics to any OTLP-compatible collector.
 
 ### Setting up the OTLP plugin
 
@@ -31,7 +31,7 @@ The following plugin configuration keys are available:
 | `headers` | Custom HTTP headers |
 | `service-name-mode` | Either `agent-id` or `agent-type` |
 
-With `agent-id`, `service.name` is the agent ID, a UUID. With `agent-type`, `service.name` is the agent type only, while `golem.agent.id` still identifies the agent. This keeps service grouping stable and avoids unbounded service names.
+With `agent-id`, `service.name` is the actor ID, a UUID. With `agent-type`, `service.name` is the actor type only, while `golem.agent.id` still identifies the actor. This keeps service grouping stable and avoids unbounded service names.
 
 ### Custom spans
 
@@ -119,7 +119,7 @@ Span openings, attribute changes, and completed or cancelled terminals are recor
 
 ### TypeScript `diagnostics_channel` integration
 
-For TypeScript agents, invocation context is wired to `node:diagnostics_channel`, enabling integration with Node.js tracing utilities:
+For TypeScript actors, invocation context is wired to `node:diagnostics_channel`, enabling integration with Node.js tracing utilities:
 
 ```typescript
 import { tracingChannel } from 'node:diagnostics_channel';
@@ -131,7 +131,7 @@ const result = dc.traceSync(
 );
 ```
 
-For Effect TypeScript agents, prefer Effect's tracing APIs; the SDK wires them to Golem invocation context automatically. For host context details or W3C propagation headers, use `Tracing.currentContext` or `Tracing.traceContextHeaders`:
+For Effect TypeScript actors, prefer Effect's tracing APIs; the SDK wires them to Golem invocation context automatically. For host context details or W3C propagation headers, use `Tracing.currentContext` or `Tracing.traceContextHeaders`:
 
 ```typescript
 import { Effect } from "effect"
@@ -152,11 +152,11 @@ P3 standard output is buffered. Its context is captured when the host emits the 
 
 ### Metrics
 
-The following metrics are exported per agent:
+The following metrics are exported per actor:
 
 | Metric Name | Type | Description |
 | --- | --- | --- |
-| `golem.invocation.count` | Counter | Number of agent invocations |
+| `golem.invocation.count` | Counter | Number of actor invocations |
 | `golem.invocation.duration_ns` | Counter | Invocation duration in nanoseconds |
 | `golem.invocation.fuel_consumed` | Counter | Fuel consumed per invocation |
 | `golem.invocation.pending_count` | Counter | Pending invocation records |
@@ -170,9 +170,9 @@ The following metrics are exported per agent:
 | `golem.update.failure_count` | Counter | Failed updates |
 | `golem.durable_stream.event_count` | Counter | Stream lifecycle records and logical items, distinguished by the `event` attribute |
 
-Each metric resource includes `service.name`, `golem.agent.id`, `golem.agent.type` (when the agent has a type), and `golem.component.version`. Collector backends may normalize dotted metric names to underscores.
+Each metric resource includes `service.name`, `golem.agent.id`, `golem.agent.type` (when the actor has a type), and `golem.component.version`. Collector backends may normalize dotted metric names to underscores.
 
-Metric data-point dimensions are intentionally bounded. Active resource and memory values are gauges; individual resource IDs, stream IDs, and payload values are not data-point attributes. The agent identity remains a resource attribute.
+Metric data-point dimensions are intentionally bounded. Active resource and memory values are gauges; individual resource IDs, stream IDs, and payload values are not data-point attributes. The actor identity remains a resource attribute.
 
 ### Delivery and history semantics
 
@@ -186,13 +186,13 @@ Fork and revert update pending state to match retained history, but OpenTelemetr
 
 The OTLP exporter is a built-in **oplog processor plugin**. Custom oplog processor plugins can be written in Rust by implementing the `process-oplog-entries` interface. Golem guarantees **exactly-once delivery** of oplog entries to plugins. This guarantee ends at the plugin boundary; OTLP collector delivery is described above.
 
-Plugins can be installed per-component and activated or deactivated per-agent via the CLI:
+Plugins can be installed per-component and activated or deactivated per-actor via the CLI:
 
 ```
-golem agent activate-processor --processor-name audit 'MyAgent("my-agent")'
-golem agent deactivate-processor --processor-name audit 'MyAgent("my-agent")'
+golem actor activate-processor --processor-name audit 'MyAgent("my-agent")'
+golem actor deactivate-processor --processor-name audit 'MyAgent("my-agent")'
 ```
 
-Activation starts delivery at the activation point. The processor does not receive the entries that the agent recorded while the processor was deactivated, unless a batch was still outstanding at the deactivation and the processor is activated again before it confirms that batch.
+Activation starts delivery at the activation point. The processor does not receive the entries that the actor recorded while the processor was deactivated, unless a batch was still outstanding at the deactivation and the processor is activated again before it confirms that batch.
 
 For more details on plugin management, see the [How-To Guides](/next/how-to-guides).

@@ -22,8 +22,6 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 
-pub(crate) const PERMISSION_DENIED: &str = "key-value permission denied";
-
 pub(crate) fn environment_owner<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
 ) -> EnvironmentOwnerPattern {
@@ -33,8 +31,4 @@ pub(crate) fn environment_owner<Ctx: WorkerCtx>(
         application: component.application_name.clone(),
         environment: component.environment_name.clone(),
     }
-}
-
-pub(crate) fn denial(error: impl std::fmt::Display) -> String {
-    format!("{PERMISSION_DENIED}: {error}")
 }

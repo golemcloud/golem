@@ -455,6 +455,7 @@ message QuotaTokenValue {
   uint64 expected_use = 3;
   int64 last_credit = 4;
   DatetimeValue last_credit_at = 5;
+  golem.common.UUID transfer_id = 6;
 }
 
 message PermissionCardValue {

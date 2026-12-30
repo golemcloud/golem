@@ -9,18 +9,22 @@ extern "wasm" fn connect_policy(index : Int32) -> Int32 = "golem:test" "websocke
 
 ///|
 test "connect without a policy sends none, so the host default applies" {
-  connect("wss://peer").drop()
-  assert_eq(connect_policy(-1), -1)
-  connect("wss://peer", reconstruction_policy=ReconnectAutomatically).drop()
-  assert_eq(connect_policy(-1), 0)
-  connect("wss://peer", reconstruction_policy=ReportConnectionLoss).drop()
-  assert_eq(connect_policy(-1), 1)
+  @test_support.run_async(() => {
+    connect("wss://peer").drop()
+    assert_eq(connect_policy(-1), -1)
+    connect("wss://peer", reconstruction_policy=ReconnectAutomatically).drop()
+    assert_eq(connect_policy(-1), 0)
+    connect("wss://peer", reconstruction_policy=ReportConnectionLoss).drop()
+    assert_eq(connect_policy(-1), 1)
+  })
 }
 
 ///|
-fn failure(operation : () -> Unit raise WebsocketError) -> WebsocketError? {
+async fn failure(operation : async () -> Unit) -> WebsocketError? {
   try operation() catch {
-    error => Some(error)
+    WebsocketError::SessionLost => Some(SessionLost)
+    WebsocketError::Closed(info) => Some(Closed(info))
+    error => raise error
   } noraise {
     _ => None
   }
@@ -28,14 +32,19 @@ fn failure(operation : () -> Unit raise WebsocketError) -> WebsocketError? {
 
 ///|
 test "session loss is its own typed error, apart from a peer close" {
-  let connection = connect("wss://peer")
-  defer connection.drop()
-  defer set_host_error(-1)
-  set_host_error(6)
-  assert_eq(failure(() => connection.send(Text("hello"))), Some(SessionLost))
-  assert_eq(failure(() => connection.close()), Some(SessionLost))
-  set_host_error(4)
-  assert_eq(failure(() => connection.send(Binary(b"\x01"))), Some(Closed(None)))
-  set_host_error(-1)
-  assert_eq(failure(() => connection.send(Text("hello"))), None)
+  @test_support.run_async(() => {
+    let connection = connect("wss://peer")
+    defer connection.drop()
+    defer set_host_error(-1)
+    set_host_error(6)
+    assert_eq(failure(() => connection.send(Text("hello"))), Some(SessionLost))
+    assert_eq(failure(() => connection.close()), Some(SessionLost))
+    set_host_error(4)
+    assert_eq(
+      failure(() => connection.send(Binary(b"\x01"))),
+      Some(Closed(None)),
+    )
+    set_host_error(-1)
+    assert_eq(failure(() => connection.send(Text("hello"))), None)
+  })
 }

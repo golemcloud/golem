@@ -124,6 +124,7 @@ golem_rust::ctor::__support::ctor_parse!(
                 aliases: Vec::new(),
                 doc: Default::default(),
                 scope: ToolMiddlewareScope::Universal,
+                skip_on_cache_hit: false,
                 parameter_schema: golem_rust::schema::try_into_schema_graph::<LabelParameters>()
                     .unwrap(),
             },

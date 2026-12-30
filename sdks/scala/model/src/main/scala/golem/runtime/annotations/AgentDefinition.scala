@@ -40,7 +40,8 @@ final class agentDefinition(
   val agentIdPath: String = "",
   val agentIdQuery: String = "",
   val createRoute: String = "",
-  val a2a: A2a = null
+  val a2a: A2a = null,
+  val phantomActor: Boolean = false
 ) extends StaticAnnotation
 
 /**

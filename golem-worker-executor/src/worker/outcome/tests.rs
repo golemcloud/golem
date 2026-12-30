@@ -1,5 +1,6 @@
 use super::*;
 use crate::durable_host::durable_stream::tests::TestOplog;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{Oplog, OplogReadError};
 use crate::worker::interrupt::Interrupts;
 use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason, UnloadRequest};
@@ -67,6 +68,7 @@ async fn lazy_result(
     (
         services,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: index,
             background_failure: None,
         },
@@ -103,7 +105,7 @@ async fn lazy_invocation_result_returns_unknown_payload_version() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -136,7 +138,7 @@ async fn lazy_invocation_result_returns_missing_payload_version() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -169,7 +171,7 @@ async fn lazy_invocation_result_preserves_temporary_payload_failure() {
     ));
     assert!(matches!(
         result,
-        InvocationResult::Lazy { oplog_idx, background_failure: None } if oplog_idx == index
+        InvocationResult::Lazy { oplog_idx, background_failure: None, .. } if oplog_idx == index
     ));
 }
 
@@ -231,6 +233,7 @@ async fn a_result_index_at_an_entry_of_another_kind_is_unreadable_at_that_index(
             let id = &id;
             async move {
                 let mut result = InvocationResult::Lazy {
+                    stderr: Default::default(),
                     oplog_idx,
                     background_failure,
                 };
@@ -263,7 +266,7 @@ async fn a_result_index_at_an_entry_of_another_kind_is_unreadable_at_that_index(
                     )
                     && matches!(
                         result,
-                        InvocationResult::Lazy { oplog_idx: idx, background_failure: failure }
+                        InvocationResult::Lazy { oplog_idx: idx, background_failure: failure, .. }
                             if idx == oplog_idx && failure == background_failure
                     )
             })
@@ -291,6 +294,7 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
         .unwrap();
 
     let mut exit = InvocationResult::Lazy {
+        stderr: Default::default(),
         oplog_idx: exited,
         background_failure: None,
     };
@@ -311,6 +315,7 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
     );
 
     let mut background = InvocationResult::Lazy {
+        stderr: Default::default(),
         oplog_idx: finished,
         background_failure: Some(exited),
     };
@@ -378,6 +383,7 @@ fn initialization_position(
     operation: golem_common::model::InvocationOperation,
 ) -> golem_common::model::InvocationResultPosition {
     golem_common::model::InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end,
@@ -414,6 +420,7 @@ fn only_a_completed_initialization_below_the_start_is_answered_from_the_status()
     [
         InvocationEnd::Failed,
         InvocationEnd::Retrying,
+        InvocationEnd::Withdrawn,
         InvocationEnd::Cancelled,
     ]
     .into_iter()
@@ -492,55 +499,101 @@ fn initialization_started(key: InvocationId) -> OplogEntry {
     }
 }
 
-/// The walk for the initialization of a fork reads from the retained start. It finds an
-/// initialization at or after the start, also after another invocation, and gives no key, with
-/// no read error, for an initialization below the start.
 #[test]
-async fn the_initialization_walk_reads_from_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{
-        RetainedOplog, dated_entry, invocation_started,
-    };
-
+fn the_initialization_key_survives_a_status_checkpoint() {
     let key = InvocationId(uuid::Uuid::from_u128(0x1455));
-    let after = RetainedOplog::new().await;
-    after
-        .add([
-            dated_entry(1),
-            dated_entry(2),
-            invocation_started(),
-            initialization_started(key),
-            dated_entry(5),
-        ])
-        .await;
-    after.advance(3).await;
-    let status = AgentStatusRecord {
-        oplog_idx: OplogIndex::from_u64(5),
-        ..AgentStatusRecord::default()
-    };
-    assert_eq!(
-        find_initialization_key(after.open().await.as_ref(), &status)
-            .await
-            .unwrap(),
-        Some(key)
-    );
+    let index = OplogIndex::from_u64(2);
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        Default::default(),
+        [(index, initialization_started(key))].into(),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let bytes = golem_common::serialization::serialize(&status).unwrap();
+    let restored: AgentStatusRecord = golem_common::serialization::decode(&bytes).unwrap();
+    assert_eq!(restored.history.initialization, Some((index, key)));
+}
 
-    let below = RetainedOplog::new().await;
-    below
-        .add([
-            dated_entry(1),
-            initialization_started(key),
-            dated_entry(3),
-            dated_entry(4),
-            dated_entry(5),
-        ])
-        .await;
-    below.advance(3).await;
-    assert_eq!(
-        find_initialization_key(below.open().await.as_ref(), &status)
-            .await
-            .unwrap(),
-        None
-    );
+/// A method or constructor that ended because of a cancel request reads as cancelled; any other
+/// recorded failure, including the one for a `cancelled` without a request, reads as failed.
+#[test]
+fn a_cancelled_result_reaches_its_waiters_as_cancelled() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let method = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Method {
+            error,
+            stderr: String::new(),
+        }),
+    };
+    let constructor = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Trap {
+            trap_type: TrapType::Error {
+                error,
+                retry_from: OplogIndex::INITIAL,
+                semantic_trap_retry_override: None,
+                provenance: crate::model::FailureProvenance::TargetReturned,
+            },
+            stderr: String::new(),
+        }),
+    };
+    for result in [
+        method(AgentError::Cancelled),
+        constructor(AgentError::Cancelled),
+    ] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
+        ));
+    }
+    let other = AgentError::InternalError("cancelled without a request".to_string());
+    for result in [method(other.clone()), constructor(other.clone())] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed { error, .. }))
+                if error == other
+        ));
+    }
+}
+
+/// A cancelled constructor fails the agent, which stops the methods queued behind it: they fail,
+/// and only the constructor reads cancelled. Other failures stop them with the same trap.
+#[test]
+fn a_cancelled_failure_fails_the_invocations_it_stops() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let trap = |error| TrapType::Error {
+        error,
+        retry_from: OplogIndex::INITIAL,
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::TargetReturned,
+    };
+    let lookup = |trap_type| {
+        lookup_result_from_cached_result(
+            &status,
+            &key,
+            InvocationResult::Cached {
+                result: Err(FailedInvocationResult::Trap {
+                    trap_type,
+                    stderr: String::new(),
+                }),
+            },
+        )
+    };
+    assert!(matches!(
+        lookup(stopped_invocation_trap(&key, &trap(AgentError::Cancelled))),
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(_),
+            ..
+        }))
+    ));
+    let other = AgentError::PermanentError("boom".to_string());
+    assert!(matches!(
+        stopped_invocation_trap(&key, &trap(other.clone())),
+        TrapType::Error { error, .. } if error == other
+    ));
 }
 
 #[test]
@@ -1425,7 +1478,7 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
         "{first:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -1489,7 +1542,7 @@ async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_re
     assert!(matches!(accepted, Ok(None)), "{accepted:?}");
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1615,7 +1668,7 @@ async fn a_resume_dropped_while_it_waits_for_the_instance_lock_still_takes_effec
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1664,7 +1717,7 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -1913,19 +1966,23 @@ async fn a_resume_published_after_a_suspension_during_instantiation_starts_the_a
         "the agent started again suspends again for the exhausted month"
     );
 
-    let suspension = resident.oplog.read(tail.next()).await.unwrap();
+    let suspension = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(suspension, OplogEntry::Suspend { .. }),
         "{suspension:?}"
     );
-    let recorded = resident.oplog.read(tail.next().next()).await.unwrap();
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
     );
     let again = resident
         .oplog
-        .read(tail.next().next().next())
+        .read(TEST_READ, tail.next().next().next())
         .await
         .unwrap();
     assert!(matches!(again, OplogEntry::Suspend { .. }), "{again:?}");
@@ -1995,7 +2052,7 @@ async fn a_resume_whose_stored_record_is_not_reported_still_takes_effect() {
         Ok(WorkerCommand::WorkAvailable)
     ));
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2032,7 +2089,7 @@ async fn a_resume_dropped_while_it_commits_its_record_still_takes_effect() {
     );
     assert!(worker.resumed_since(suspended_at).await);
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
@@ -2064,7 +2121,7 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
     .await
     .expect("the dropped simulated crash must register its restart");
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    let recorded = resident.oplog.read(TEST_READ, tail.next()).await.unwrap();
     assert!(
         matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
         "{recorded:?}"
@@ -2072,16 +2129,15 @@ async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
     resident.stop().await;
 }
 
-/// A recovery failure that is not a read and that names its retry point adds its error entry,
-/// also when the error history does not read: the history is read only for a retry point. A
-/// recovery failure without a retry point needs the history, so it adds no entry while the
-/// history does not read.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
+async fn a_recovery_failure_reuses_the_folded_retry_point_when_history_is_unavailable() {
     use crate::storage::indexed::IndexedStorageError;
 
-    let resident = ResidentWorker::start().await;
+    // Keep the append in the commit report. An auto-commit can require a separate
+    // read to fold the new entry, independent of how the retry point was found.
+    let resident = ResidentWorker::start_buffered().await;
+    let original = resident.oplog.current_oplog_index().await;
     let worker = &resident.worker;
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required(
@@ -2098,20 +2154,17 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
         .set_read_error(Some(IndexedStorageError::Transient(
             "error history unavailable".into(),
         )));
-    let reads = resident.indexed.reads();
 
+    // The cache flusher can still try to index the new entry. Check what was
+    // recorded under the outage, independently of those catch-up reads.
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required(
             "the component download did not answer again",
         ))
         .await;
-    assert!(
-        resident.indexed.reads() > reads,
-        "the history read must reach storage"
-    );
-    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
 
-    let retry_point = OplogIndex::from_u64(1);
+    let retry_point = original.previous();
     worker
         .record_recovery_failure(&WorkerExecutorError::recovery_required_from(
             "the component download failed at a known point",
@@ -2119,8 +2172,18 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
         ))
         .await;
     resident.indexed.set_read_error(None);
-    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(resident.oplog.read(TEST_READ, tail.next()).await.unwrap(), OplogEntry::Error {retry_from, ..} if retry_from == original)
+    );
+    assert_eq!(
+        resident.oplog.current_oplog_index().await,
+        tail.next().next()
+    );
+    let recorded = resident
+        .oplog
+        .read(TEST_READ, tail.next().next())
+        .await
+        .unwrap();
     assert!(
         matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == retry_point),
         "{recorded:?}"
@@ -2128,51 +2191,9 @@ async fn a_recovery_failure_reads_the_history_only_without_a_retry_point() {
     resident.stop().await;
 }
 
-/// A recovery failure without a retry point is recorded at the current index when the error
-/// history fails for good: the agent fails, and no read waits for a history that never reads.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_recovery_failure_over_a_history_that_fails_for_good_is_recorded_at_the_current_index() {
-    use crate::storage::indexed::IndexedStorageError;
-
-    let resident = ResidentWorker::start().await;
-    let worker = &resident.worker;
-    worker
-        .record_recovery_failure(&WorkerExecutorError::recovery_required(
-            "the component download did not answer",
-        ))
-        .await;
-    let tail = resident.oplog.current_oplog_index().await;
-    resident
-        .indexed
-        .set_read_error(Some(IndexedStorageError::Other(
-            "error history entry has version 254".into(),
-        )));
-    let reads = resident.indexed.reads();
-
-    worker
-        .record_recovery_failure(&WorkerExecutorError::recovery_required(
-            "the component download did not answer again",
-        ))
-        .await;
-    let history_read = resident.indexed.reads() > reads;
-    resident.indexed.set_read_error(None);
-
-    assert!(history_read, "the history read must reach storage");
-    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    let recorded = resident.oplog.read(tail.next()).await.unwrap();
-    assert!(
-        matches!(&recorded, OplogEntry::Error { retry_from, .. } if *retry_from == tail),
-        "{recorded:?}"
-    );
-    resident.stop().await;
-}
-
-/// A failed agent whose error history does not read refuses new work with the read error, not
-/// with a made-up prior failure.
-#[test]
-#[test_r::timeout("60s")]
-async fn a_failed_agent_with_an_unreadable_history_refuses_with_the_read_error() {
+async fn a_failed_agent_refuses_work_with_the_folded_failure() {
     use crate::storage::indexed::IndexedStorageError;
 
     let resident = ResidentWorker::start().await;
@@ -2200,19 +2221,14 @@ async fn a_failed_agent_with_an_unreadable_history_refuses_with_the_read_error()
     resident.indexed.set_read_error(None);
 
     assert!(
-        matches!(&refused, Err(WorkerExecutorError::RecoveryRequired { details, .. })
-            if details.contains("error history unavailable")),
+        matches!(&refused, Err(WorkerExecutorError::FailedToResumeAgent { reason, .. }) if reason.to_string().contains("the constructor parameters do not decode")),
         "{refused:?}"
     );
     resident.stop().await;
 }
-
-/// A terminal standalone owner whose own invocation is still pending reports a read of its error
-/// history that failed for a time as the read error of the lookup, not as the completed result of
-/// that invocation.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_completed_result() {
+async fn a_terminal_standalone_owner_completes_with_the_folded_error() {
     use crate::model::LookupResult;
     use crate::services::oplog::OplogOps;
     use crate::storage::indexed::IndexedStorageError;
@@ -2274,18 +2290,13 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
         .set_read_error(Some(IndexedStorageError::Transient(
             "error history unavailable".into(),
         )));
-    let unanswered = worker.try_lookup_invocation_result(&key).await;
-    resident.indexed.set_read_error(None);
+    let reads = resident.indexed.reads();
     let answered = worker.try_lookup_invocation_result(&key).await;
-
-    assert!(
-        matches!(&unanswered, Err(WorkerExecutorError::RecoveryRequired { details, .. })
-            if details.contains("error history unavailable")),
-        "a read that failed for a time is not a completed result: {unanswered:?}"
-    );
+    assert_eq!(resident.indexed.reads(), reads);
+    resident.indexed.set_read_error(None);
     assert!(
         matches!(&answered, Ok(LookupResult::Complete(Err(_)))),
-        "the readable error history completes the owner's invocation: {answered:?}"
+        "{answered:?}"
     );
     resident.stop().await;
 }
@@ -2372,7 +2383,7 @@ async fn evicted_withdrawal(
             .invocation_results
             .position(&key)
             .map(|position| (position.terminal, position.end)),
-        Some((withdrawal, InvocationEnd::Cancelled)),
+        Some((withdrawal, InvocationEnd::Withdrawn)),
         "the fold records the withdrawal of the evicted key"
     );
     (resident, older, withdrawal)
@@ -2710,6 +2721,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
         scope_card: None,
+        authority: None,
     };
     let acceptance = crate::grpc::capture_session_acceptance(
         &golem_api_grpc::proto::golem::worker::InvocationStart::default(),
@@ -2724,7 +2736,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         async move {
             let (committed, notified) = tokio::sync::oneshot::channel();
             let accepted = worker
-                .accept_queued_method(invocation, acceptance, attempt, committed)
+                .accept_queued_method(invocation, acceptance, attempt, committed, None)
                 .await;
             (accepted, notified.await.is_ok())
         }
@@ -2842,6 +2854,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
                     golem_common::model::invocation_context::InvocationContextStack::fresh(),
                 caller: golem_common::model::caller::Caller::anonymous(),
                 scope_card: None,
+                authority: None,
             };
             let (committed, notified) = tokio::sync::oneshot::channel();
             let mut durable = crate::grpc::build_durable_streaming_request(
@@ -2977,6 +2990,7 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
+            authority: None,
         };
         let durable = crate::grpc::build_durable_streaming_request(
             &request,
@@ -3238,4 +3252,138 @@ async fn pending_retry_lookups_do_not_read_error_history() {
         ));
         resident.stop().await;
     }
+}
+
+impl ResidentWorker {
+    /// Records the start of the invocation `key`, a suspension after it and, when `cancelled`, a
+    /// cancel request that the suspended agent has not delivered.
+    async fn record_suspended_invocation(&self, key: InvocationId, cancelled: bool) {
+        let mut started = crate::services::oplog::retention::test_oplog::invocation_started();
+        let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut started else {
+            unreachable!()
+        };
+        *invocation_id = key;
+        self.oplog.add(started).await.unwrap();
+        self.oplog.add(OplogEntry::suspend()).await.unwrap();
+        if cancelled {
+            self.oplog
+                .add(OplogEntry::invocation_cancel_requested(key, None))
+                .await
+                .unwrap();
+        }
+        self.worker
+            .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+    }
+
+    /// The binding of an awaited call that another agent sent to this worker.
+    fn awaited_rpc_binding(&self) -> Box<golem_common::model::oplog::AwaitedRpcBinding> {
+        use golem_common::model::oplog::{AwaitedRpcBinding, AwaitedRpcSource};
+        use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey};
+        let OplogEntry::AgentInvocationStarted { payload, .. } =
+            crate::services::oplog::retention::test_oplog::invocation_started()
+        else {
+            unreachable!()
+        };
+        let OplogPayload::Inline(payload) = payload else {
+            unreachable!()
+        };
+        let target = self.worker.owned_agent_id.clone();
+        Box::new(AwaitedRpcBinding {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(target.environment_id, &AgentId::from_parts(72, 3)),
+                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+                start_index: OplogIndex::from_u64(5),
+            },
+            target,
+            target_fingerprint: self.worker.initial_worker_metadata.fingerprint,
+            request_key: InvocationRequestKey::Internal(IdempotencyKey::fresh()),
+            method_name: "read".into(),
+            payload: *payload,
+            source_request_digest: [31; 32],
+            logical_streaming_origin: None,
+        })
+    }
+}
+
+/// Calls `request` while the instance is locked, retires the generation as a revert does and then
+/// releases the lock. Nothing starts a retired generation, so the request must fail and record
+/// nothing: its caller repeats it on the next generation.
+async fn assert_a_retired_generation_refuses<T: std::fmt::Debug>(
+    request: impl AsyncFnOnce(&ResidentWorker, InvocationId) -> Result<T, WorkerExecutorError>,
+) {
+    let resident = ResidentWorker::start().await;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1061));
+    resident.record_suspended_invocation(key, false).await;
+    let tail = resident.oplog.current_oplog_index().await;
+    let lifecycle = resident.worker.instance.lock().await;
+    let (answer, ()) = tokio::join!(request(&resident, key), async {
+        resident.worker.owner_retirement_requested.cancel();
+        drop(lifecycle);
+    });
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn a_cancel_that_waited_for_a_retiring_generation_records_no_request() {
+    assert_a_retired_generation_refuses(async |resident, key| {
+        resident.worker.cancel_invocation(key, None).await
+    })
+    .await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn an_awaited_rpc_cancel_that_waited_for_a_retiring_generation_records_no_answer() {
+    assert_a_retired_generation_refuses(async |resident, _| {
+        let binding = resident.awaited_rpc_binding();
+        resident
+            .worker
+            .cancel_awaited_rpc(crate::services::rpc::awaited_rpc::VerifiedDroppedRpc { binding })
+            .await
+    })
+    .await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn an_awaited_rpc_reservation_that_waited_for_a_retiring_generation_is_not_made() {
+    assert_a_retired_generation_refuses(async |resident, _| {
+        let binding = resident.awaited_rpc_binding();
+        resident.worker.reserve_awaited_rpc(binding).await
+    })
+    .await;
+}
+
+/// The cancel request was committed, and the revert retired the generation before the start that
+/// the request asked for. The revert then rejects its cut, so nothing else starts the agent.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_rejected_revert_starts_an_agent_that_holds_an_undelivered_cancel_request() {
+    let resident = ResidentWorker::start().await;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1061));
+    resident.record_suspended_invocation(key, true).await;
+    let deps = &resident.worker.deps;
+    let id = &resident.worker.owned_agent_id;
+    let reverted = deps.active_agents().get_existing(deps, id).await.unwrap();
+    let after_the_tail = OplogIndex::from_u64(1_000);
+    let result = reverted
+        .revert_to_last_oplog_index(after_the_tail, None, crate::test_callers::sample_caller())
+        .await;
+    assert!(
+        matches!(result, Err(WorkerExecutorError::InvalidRequest { .. })),
+        "{result:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while deps.active_agents().try_get(id).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the revert must start the generation that replaces the one it retired");
+    resident.stop().await;
 }

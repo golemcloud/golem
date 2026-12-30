@@ -23,7 +23,7 @@ fn cpu_intensive(length : Double) -> UInt32 {
 }
 
 ///|
-fn oplog_heavy(length : UInt32, commit : Bool) -> UInt32 {
+async fn oplog_heavy(length : UInt32, commit : Bool) -> UInt32 {
   let mut result = 0U
   for _ in 0..<length.to_int() {
     let bytes = @random.get_random_bytes(4)
@@ -76,7 +76,7 @@ pub fn MoonBitBenchmarkAgent::cpu_intensive(
 }
 
 ///|
-pub fn MoonBitBenchmarkAgent::oplog_heavy(
+pub async fn MoonBitBenchmarkAgent::oplog_heavy(
   _self : Self,
   length : UInt32,
   commit : Bool,
@@ -107,7 +107,7 @@ fn MoonBitEphemeralBenchmarkAgent::new(
 }
 
 ///|
-pub fn MoonBitEphemeralBenchmarkAgent::oplog_heavy(
+pub async fn MoonBitEphemeralBenchmarkAgent::oplog_heavy(
   _self : Self,
   length : UInt32,
   commit : Bool,

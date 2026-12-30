@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use crate::golem_agentic::exports::golem::tool::guest::ToolError;
-use crate::golem_agentic::golem::agent::common::AgentError;
 use crate::schema::IntoTypedSchemaValue;
-use crate::schema::wit::wire;
+use crate::schema::wit::wire::{self, AgentError};
 
 pub fn custom_error(msg: impl ToString) -> AgentError {
     AgentError::CustomError(wire::TypedSchemaValue {

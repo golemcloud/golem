@@ -88,9 +88,38 @@ pub struct ComponentServiceOutage {
     metadata_gate: Mutex<Option<ComponentFetchGate>>,
     component_gate: Mutex<Option<ComponentFetchGate>>,
     metadata_fetches: Mutex<Vec<ComponentRevision>>,
+    cached_metadata_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    cached_metadata_fetches: AtomicUsize,
+    resolutions: AtomicUsize,
 }
 
 impl ComponentServiceOutage {
+    /// Holds the next enumeration of cached component metadata.
+    pub fn gate_cached_metadata(&self) -> FetchGate {
+        let (entered, receipt) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        assert!(
+            self.cached_metadata_gate
+                .lock()
+                .unwrap()
+                .replace((entered, released))
+                .is_none()
+        );
+        FetchGate {
+            entered: receipt,
+            release,
+        }
+    }
+
+    pub fn cached_metadata_fetches(&self) -> usize {
+        self.cached_metadata_fetches.load(Ordering::SeqCst)
+    }
+
+    /// The number of component references the service has resolved.
+    pub fn resolutions(&self) -> usize {
+        self.resolutions.load(Ordering::SeqCst)
+    }
+
     /// Holds the next fetch of the component of `revision` until the gate is released.
     pub fn gate_component(&self, revision: ComponentRevision) -> FetchGate {
         let (entered, receipt) = oneshot::channel();
@@ -361,6 +390,7 @@ impl ComponentService for FlakyComponentService {
         resolving_application: ApplicationId,
         resolving_account: AccountId,
     ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        self.outage.resolutions.fetch_add(1, Ordering::SeqCst);
         self.inner
             .resolve_component(
                 component_reference,
@@ -372,6 +402,14 @@ impl ComponentService for FlakyComponentService {
     }
 
     async fn all_cached_metadata(&self) -> Vec<Component> {
+        self.outage
+            .cached_metadata_fetches
+            .fetch_add(1, Ordering::SeqCst);
+        let gate = self.outage.cached_metadata_gate.lock().unwrap().take();
+        if let Some((entered, released)) = gate {
+            let _ = entered.send(());
+            let _ = released.await;
+        }
         self.inner.all_cached_metadata().await
     }
 

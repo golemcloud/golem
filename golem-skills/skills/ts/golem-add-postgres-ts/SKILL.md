@@ -1,9 +1,9 @@
 ---
 name: golem-add-postgres-ts
-description: "Using golem:rdbms/postgres from a TypeScript Golem agent. Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from TypeScript agent code."
+description: "Using golem:rdbms/postgres from a TypeScript Golem actor (agent). Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from TypeScript actor code."
 ---
 
-# Using PostgreSQL from a TypeScript Agent
+# Using PostgreSQL from a TypeScript Actor
 
 The TypeScript SDK ships a typed PostgreSQL helper built on the
 `golem:rdbms/postgres@1.5.0` host interface. Connection `query`, `queryValues`, `execute`,

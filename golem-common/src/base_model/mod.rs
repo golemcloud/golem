@@ -37,6 +37,7 @@ pub mod deployment;
 pub mod diff;
 pub mod domain_registration;
 pub mod durable_stream;
+pub mod entity;
 pub mod environment;
 pub mod environment_plugin_grant;
 pub mod environment_tool_grant;

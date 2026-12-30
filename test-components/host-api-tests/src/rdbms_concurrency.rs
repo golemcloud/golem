@@ -20,7 +20,7 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RdbmsConcurrency {
     fn new(name: String) -> Self;
 

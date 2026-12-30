@@ -6,7 +6,7 @@ description: "Exposes and consumes Durable Streams in TypeScript. Use for stream
 # Durable Streams in TypeScript
 
 Durable Streams is the resumable HTTP protocol for an invocation's typed stream slots. It differs
-from generic agent-to-agent streaming: `s.stream(...)` and `AgentStream<T>` define RPC values;
+from generic actor-to-actor streaming: `s.stream(...)` and `AgentStream<T>` define RPC values;
 Durable Streams adds stable session/slot URLs for external append, read, resume, cancellation, and
 fork operations.
 
@@ -46,7 +46,7 @@ inputs or outputs. `$result` selects a direct stream result or scalar result; an
 result creates one slot per field. A public `name` replaces the canonical URL name. JSON slots
 may explicitly set `contentType: 'application/json'` only. Direct `s.stream(s.u8())` byte slots
 may override it with a concrete non-text, non-JSON MIME type (including no `+json` suffix),
-without parameters or wildcards. Add the agent to an `httpApi`
+without parameters or wildcards. Add the actor to an `httpApi`
 deployment in `golem.yaml`.
 
 The protocol paths are `<base>`, `<base>/invocations/<session>`, and
@@ -65,7 +65,7 @@ arguments are not entirely path/query-bound. A `<session>` ID is a canonical low
   returned offset and long-poll cursor. A 204 long-poll or empty/up-to-date response is not EOF;
   up-to-date plus `Stream-Closed: true` is EOF.
 - Missing, gone, cancelled, decode, and transport outcomes are errors, not clean closure. DELETE
-  tombstones a slot; session DELETE cancels open streams without interrupting arbitrary agent code.
+  tombstones a slot; session DELETE cancels open streams without interrupting arbitrary actor code.
 - Admission, append, body, and fork limits return 429/413. Honor `Retry-After`. An uncertain
   pending append must not be split or changed; size new appends before submitting them.
 - Create a fork by PUT with `Stream-Forked-From` and optional offset/sub-offset, initial content,
@@ -85,7 +85,7 @@ import { z } from 'zod';
 
 async function copy(source: string, target: string): Promise<string[]> {
   const values: string[] = [];
-  const reader = readDurableJsonStream(z.string(), { url: source });
+  const reader = await readDurableJsonStream(z.string(), { url: source });
   try {
     for await (const value of reader) {
       values.push(value);
@@ -93,7 +93,7 @@ async function copy(source: string, target: string): Promise<string[]> {
   } finally {
     await reader.return();
   }
-  const writer = createDurableJsonWriter(z.string(), { url: target });
+  const writer = await createDurableJsonWriter(z.string(), { url: target });
   await writer.append(values, { close: true });
   return values;
 }
@@ -101,8 +101,8 @@ async function copy(source: string, target: string): Promise<string[]> {
 
 Use `readDurableByteStream` and `createDurableByteWriter` for bytes; readers yield individual byte
 numbers and append chunk boundaries disappear. Reader options include opaque `offset`/`cursor`,
-`live: 'long-poll' | 'sse'`, deadlines, idle delay, and bounded retries. The returned value is an
-ordinary affine `AgentStream`; consume once and call `return()` when abandoning it.
+`live: 'long-poll' | 'sse'`, deadlines, idle delay, and bounded retries. The returned Promise
+resolves to an ordinary affine `AgentStream`; consume once and call `return()` when abandoning it.
 
 Writers serialize operations and retain one uncertain producer tuple, exact encoded body, and
 close flag. `retryPending()` must resolve it before different data is assigned. Acknowledgement

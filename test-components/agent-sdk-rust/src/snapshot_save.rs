@@ -5,7 +5,7 @@ use golem_rust::{agent_definition, agent_implementation, create_promise};
 /// "http" sends a GET request to the URL `peer`, and "rpc" increments the `ReadonlyAgent` whose
 /// key is `peer`. The executor runs the save hook read-only, so it must refuse each of them.
 /// Before the side effect, the save hook writes `stderr_lines` lines of stderr.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotSaveProbe {
     fn new(mode: String, peer: String, stderr_lines: u32) -> Self;
 
@@ -47,13 +47,14 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
         }
         match self.mode.as_str() {
             "write" => {
-                let _ = create_promise();
+                let _ = create_promise().await;
             }
             "http" => {
                 let _ = wasi_fetch::Client::new().get(&self.peer).send().await;
             }
             "rpc" => {
                 let _ = ReadonlyAgentClient::upsert(self.peer.clone())
+                    .await
                     .increment()
                     .await;
             }
@@ -87,7 +88,7 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
 /// An agent whose save hook writes `stderr_lines` lines of stderr and panics once its value
 /// reaches 2, and whose load hook panics for any value from 1. The restart after the failed save
 /// therefore rejects the snapshot of value 1 before it replays the second increment.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait FailedSaveRecoveryProbe {
     fn new(stderr_lines: u32) -> Self;
 

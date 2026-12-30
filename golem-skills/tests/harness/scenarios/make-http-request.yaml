@@ -97,7 +97,7 @@ steps:
         `Content-Type: application/json` and JSON body `{"message": <message>}`. Do not invoke
         `RequestRecorder` through an agent client. Keep the handler Effect-based: import
         `FetchHttpClient`, `HttpClient`, `HttpClientRequest`, and `HttpClientResponse` from
-        `effect/unstable/http`; construct the POST with `HttpClientRequest.post`, encode the body
+        `effect/http`; construct the POST with `HttpClientRequest.post`, encode the body
         with `HttpClientRequest.bodyJson({ message })`, execute it with `HttpClient.execute`, require
         a successful status with `HttpClientResponse.filterStatusOk`, consume its body, and provide
         `FetchHttpClient.layer`. Do not use direct `globalThis.fetch` or Node networking libraries.

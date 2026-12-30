@@ -319,8 +319,10 @@ object RpcCodegen {
       sb.append("   * self-calls reentrant or bypass method permissions. A different client type returns\n")
       sb.append("   * an error. Replay preserves the recorded incarnation.\n")
       sb.append("   */\n")
-      sb.append(s"  def bindSelf(): _root_.scala.Either[_root_.scala.Predef.String, $remoteName] =\n")
-      sb.append(s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(bindRemote)\n\n")
+      sb.append(s"  def bindSelf(): $FutureType[_root_.scala.Either[_root_.scala.Predef.String, $remoteName]] =\n")
+      sb.append(
+        s"    _root_.golem.runtime.rpc.AgentClientRuntime.bindSelfWire(agentType).map(_.map(bindRemote))($JsQueue)\n\n"
+      )
     }
 
     // Mode-aware constructors
@@ -362,8 +364,11 @@ object RpcCodegen {
 
     val paramDecls      = rParams.map(p => s"${p.name}: ${p.typeExpr}").mkString(", ")
     val awaitResultType = if (ephemeral) s"_root_.golem.runtime.rpc.InvocationResult[$outputType]" else outputType
-    sb.append(s"    def apply($paramDecls): _root_.scala.concurrent.Future[$awaitResultType] =\n")
-    sb.append(s"      ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr)\n\n")
+    val signalName      = Iterator.iterate("signal")(_ + "_").find(name => !rParams.exists(_.name == name)).get
+    val signalDecl      = s"$signalName: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never"
+    val awaitedParams   = (rParams.map(p => s"${p.name}: ${p.typeExpr}") :+ signalDecl).mkString(", ")
+    sb.append(s"    def apply($awaitedParams): _root_.scala.concurrent.Future[$awaitResultType] =\n")
+    sb.append(s"      ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr, $signalName)\n\n")
 
     val handleType = s"_root_.golem.runtime.rpc.Invocation[$outputType]"
     sb.append(s"    def trigger($paramDecls): _root_.scala.concurrent.Future[$handleType] =\n")
@@ -384,8 +389,8 @@ object RpcCodegen {
     sb.append(
       s"    ) extends _root_.golem.runtime.rpc.AbstractWireRemoteMethod[$traitRef, $packedInputType, $outputType](scoped, $methodNameLit) {\n"
     )
-    sb.append(s"      def apply($paramDecls): _root_.scala.concurrent.Future[$awaitResultType] =\n")
-    sb.append(s"        ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr)\n")
+    sb.append(s"      def apply($awaitedParams): _root_.scala.concurrent.Future[$awaitResultType] =\n")
+    sb.append(s"        ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr, $signalName)\n")
     sb.append("    }\n")
     sb.append(s"  }\n\n")
   }
@@ -394,7 +399,7 @@ object RpcCodegen {
   private val FutureType    = "_root_.scala.concurrent.Future"
   private val AgentIdType   = "_root_.golem.AgentId"
   private val RuntimeRef    = "_root_.golem.runtime.rpc.AgentClientRuntime"
-  private val JsQueue       = "_root_.scala.scalajs.concurrent.JSExecutionContext.Implicits.queue"
+  private val JsQueue       = "_root_.golem.concurrent.Implicits.global"
 
   /**
    * Build the packed constructor input expression from unpacked param names.
@@ -439,11 +444,11 @@ object RpcCodegen {
       sb.append(" The agent is created\n   * when it is missing.\n")
     sb.append("   * Throws `AgentRpcException` when the host rejects the client.\n")
     sb.append("   */\n")
-    sb.append(s"  def upsert($paramDecls): $remoteName =\n")
-    sb.append(s"    $RuntimeRef.upsertWire[$traitRef, Id](agentType, $packExpr) match {\n")
+    sb.append(s"  def upsert($paramDecls): $FutureType[$remoteName] =\n")
+    sb.append(s"    $RuntimeRef.upsertWire[$traitRef, Id](agentType, $packExpr).map {\n")
     sb.append(s"      case _root_.scala.Right(resolved) => bindRemote(resolved)\n")
     sb.append(s"      case _root_.scala.Left(err) => throw _root_.golem.runtime.rpc.AgentRpcException(err)\n")
-    sb.append(s"    }\n\n")
+    sb.append(s"    }($JsQueue)\n\n")
 
     if (agent.metadata.mode == "ephemeral") return
 
@@ -487,11 +492,11 @@ object RpcCodegen {
     sb.append("   * ID, or the ID of an agent of another type, throws `AgentRpcException` with\n")
     sb.append("   * `AgentRpcError.NotFound`.\n")
     sb.append("   */\n")
-    sb.append(s"  def getById(agentId: $AgentIdType): $remoteName =\n")
-    sb.append(s"    $RuntimeRef.getByIdWire[$traitRef](agentType, agentId) match {\n")
+    sb.append(s"  def getById(agentId: $AgentIdType): $FutureType[$remoteName] =\n")
+    sb.append(s"    $RuntimeRef.getByIdWire[$traitRef](agentType, agentId).map {\n")
     sb.append(s"      case _root_.scala.Right(resolved) => bindRemote(resolved)\n")
     sb.append(s"      case _root_.scala.Left(err) => throw _root_.golem.runtime.rpc.AgentRpcException(err)\n")
-    sb.append(s"    }\n\n")
+    sb.append(s"    }($JsQueue)\n\n")
   }
 
   private def constructorTypeExpr(ctor: ConstructorSurface): String =

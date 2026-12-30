@@ -1,10 +1,11 @@
 ///|
 /// A counter whose state is restored from a snapshot taken after every invocation.
+#derive(ToJson, @json.FromJson)
 #derive.agent(snapshotting="every_n(1)")
 struct SnapshotCounter {
   name : String
   mut value : UInt64
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 fn SnapshotCounter::new(name : String) -> SnapshotCounter {

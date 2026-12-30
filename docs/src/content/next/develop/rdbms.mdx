@@ -23,7 +23,7 @@ The currently supported databases are:
 ## SQL permissions and analysis
 
 Golem analyzes each SQL statement before it sends the statement to the database. It checks every
-directly identified table target against the agent's [permission cards](/next/develop/cards#relational-database-grants).
+directly identified table target against the actor's [permission cards](/next/develop/cards#relational-database-grants).
 Ordinary grants use `database.schema.table` resources, with `*` allowed in each component:
 
 ```text
@@ -74,7 +74,7 @@ authority rather than deterministic relation qualification. Row locks require a 
 tables, `FOR NO KEY UPDATE`, and `FOR KEY SHARE` are not supported.
 Unquoted PostgreSQL relation-modifier `ONLY` forms in `SELECT`, `UPDATE`, and `DELETE` require
 explicit `unanalyzed` authority. Supported `LOCK TABLE ONLY` remains available with ordinary grants.
-Parsing or target-analysis failures are denied before execution unless the agent
+Parsing or target-analysis failures are denied before execution unless the actor
 has an explicit grant for unanalyzed SQL on the connection's database:
 
 ```text
@@ -82,7 +82,7 @@ rdbms(?env) @ ?agent : unanalyzed : database(mydb)
 ```
 
 This capability requires the explicit `unanalyzed` verb and a `database(...)` resource.
-It is not included in the default agent card, wildcard table grants such as `mydb.*.*`, or wildcard
+It is not included in the default actor card, wildcard table grants such as `mydb.*.*`, or wildcard
 verbs. Prefer a concrete database name. `unanalyzed : database(*)` deliberately covers every
 connection database; it is not a table wildcard. Grant this capability only to trusted code that
 needs unsupported SQL.
@@ -151,12 +151,12 @@ by custom parameter or column types; those types and their implicit operations r
 The database namespace is also trusted administrator-controlled configuration. Administrators
 must control the schemas in the session's `search_path` and prevent untrusted objects from
 shadowing built-in types or routines. This applies to connection options and session changes,
-not only to the SQL submitted by the agent. Golem does not enforce a safe `search_path`.
+not only to the SQL submitted by the actor. Golem does not enforce a safe `search_path`.
 
 SQLx can issue internal metadata queries that do not pass through Golem's SQL analyzer. For
 example, its type discovery uses `oid::regtype::text`; a shadow `text` domain can run a constraint
 function during that query. Catalog qualification of the guest statement does not protect these
-driver queries. Permission cards do not isolate an agent from a hostile database namespace,
+driver queries. Permission cards do not isolate an actor from a hostile database namespace,
 even when its submitted statement belongs to the supported subset or has no table targets.
 
 ### Transactions and migrations
@@ -166,7 +166,7 @@ transaction only reads or touches one table. Statements inside the transaction a
 and authorized individually. An `unanalyzed` grant does not replace the transaction-start grants.
 
 Normal migrations that create or alter tables, create indexes, lock tables, or update migration
-tracking rows should use ordinary grants. Give the migration agent access to its tracking table
+tracking rows should use ordinary grants. Give the migration actor access to its tracking table
 and every application table it reads or changes. Add `unanalyzed` only if a required statement
 cannot be analyzed, such as `CREATE EXTENSION`, after reviewing its effects and database role.
 
@@ -416,7 +416,7 @@ PostgreSQL `regclass` results, including Migrator's table-existence check, use t
     import { IgniteClient } from "@golemcloud/effect-golem/ignite2"
     ```
 
-    Each adapter implements the canonical `SqlClient` API from `effect/unstable/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
+    Each adapter implements the canonical `SqlClient` API from `effect/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
     </Tabs.Tab>
 
     <Tabs.Tab>
@@ -886,7 +886,7 @@ PostgreSQL `regclass` results, including Migrator's table-existence check, use t
 
 To execute an SQL statement with `golem-rdbms`, first create a `db-connection` resource and call `execute` on it:
 
-The Effect examples below run inside a Golem Effect agent, whose runtime supplies the database host services. Creating an Effect does not execute it. Database failures use the `SqlError` error channel; handle them or map them to the agent method's declared error type.
+The Effect examples below run inside a Golem Effect actor, whose runtime supplies the database host services. Creating an Effect does not execute it. Database failures use the `SqlError` error channel; handle them or map them to the actor method's declared error type.
 
 #### MySQL
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
@@ -1381,10 +1381,10 @@ Loss does not prove a prior write failed.
 
 ### Concurrent database calls
 
-The database functions are async in every SDK except Go, whose functions block. An agent can
+The database functions are async in every SDK except Go, whose functions block. An actor can
 run several of them at once, for example on two connections with `Promise.all`, and other host
 calls continue while a query waits for the database. Concurrent invocations of a
-non-serial agent also run their database calls side by side.
+non-serial actor also run their database calls side by side.
 
 Pool calls on one connection handle may overlap. Overlapping operations have no issue-order
 guarantee. Await each operation before starting the next when order matters.
@@ -1392,7 +1392,7 @@ guarantee. Await each operation before starting the next when order matters.
 - Database adapters serialize transaction connection and cursor access. This does not impose
   an issue order on overlapping operations.
 - Once Golem dispatches database work, it retains ownership until it records the result, even
-  if the agent discards the promise or future. Cancellation before dispatch follows the durable
+  if the actor discards the promise or future. Cancellation before dispatch follows the durable
   async call policy. Cancellation does not guarantee withdrawal of SQL blocked in the driver
   after dispatch, or that another operation records the cancellation before its own effect.
 - Commit, rollback and transaction drop select one closer. A later terminal call receives a
@@ -1402,7 +1402,7 @@ guarantee. Await each operation before starting the next when order matters.
   before the result of a statement whose database work already finished; replay associates
   each result with its own call, not with an issue-order queue.
 - On PostgreSQL and MySQL, a result stream opened on a transaction holds that transaction until
-  the stream ends or the agent drops it. A later statement on the same transaction waits for it.
+  the stream ends or the actor drops it. A later statement on the same transaction waits for it.
   Read or drop the stream before you issue the next statement of the transaction from the same
   task; a task that awaits such a statement while it keeps the stream open waits forever.
 - On Apache Ignite, a statement on a transaction can run between two `get-next` calls of a
@@ -1414,22 +1414,22 @@ guarantee. Await each operation before starting the next when order matters.
 On Apache Ignite, `CREATE TABLE`, `DROP TABLE` and `CREATE INDEX` start a partition map exchange
 on the cluster. The exchange waits until every transaction that has written finishes, and
 Ignite holds back new statements until the exchange completes. This applies to statements from
-every client of the cluster, including other agents.
+every client of the cluster, including other actors.
 
-An agent can therefore block itself. Suppose its transaction has written, and it then waits for a
+An actor can therefore block itself. Suppose its transaction has written, and it then waits for a
 statement on another connection before it commits. If any client changes a table in between, that
 statement waits for the transaction, and the transaction waits for that statement. Both wait
-until the request timeout of the Ignite client, 30 seconds, fails the statement. An agent that
+until the request timeout of the Ignite client, 30 seconds, fails the statement. An actor that
 changes a table while its own transaction has written blocks itself the same way. Sequential code
 can do this too; it does not need concurrent database calls.
 
 A statement that timed out can still take effect after the timeout. Golem treats a timeout as a
-transient failure and retries the statement under the agent's retry policy, so a write can apply
+transient failure and retries the statement under the actor's retry policy, so a write can apply
 more than once.
 
 - Commit or roll back a transaction that has written before you wait for a statement on another
   connection.
-- Change tables when no transactions are open, for example in a migration step before the agents
+- Change tables when no transactions are open, for example in a migration step before the actors
   start.
 - When a duplicate write matters, make the write idempotent, for example with `MERGE INTO` on a
   primary key.

@@ -1,5 +1,6 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{AgentStream, Secret, spawn_local};
+use golem_rust::golem_agentic::golem::tool::streams::{ByteStreamCloseCause, StreamWriteError};
 use golem_rust::schema::tool::{ErrorCase, ErrorKind};
 use golem_rust::schema::try_into_schema_graph;
 use golem_rust::secrets::GuestSecretHandle;
@@ -33,6 +34,8 @@ pub struct StreamSummary {
 pub enum StreamingError {
     #[tool_error(kind = "runtime-error", exit_code = 7)]
     Declared { bytes_read: u64 },
+    #[tool_error(kind = "runtime-error", exit_code = 130)]
+    Cancelled,
 }
 
 #[tool_definition(version = "1.0.0")]
@@ -80,15 +83,15 @@ impl SecretPolicyAudit {
     }
 }
 
-fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
+async fn reveal_string(value: &GuestSecretHandle) -> Result<String, String> {
     let graph =
         golem_rust::schema::try_into_schema_graph::<String>().map_err(|error| error.to_string())?;
     let expected = encode_schema_graph(&graph).map_err(|error| error.to_string())?;
-    let value = value
-        .with_handle(|handle| {
-            golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
-        })
-        .ok_or_else(|| "secret handle was transferred".to_string())?
+    let borrowed = value
+        .borrow_handle()
+        .ok_or_else(|| "secret handle was transferred".to_string())?;
+    let value = golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+        .await
         .map_err(|error| format!("{error:?}"))?;
     let value = decode_schema_value(value).map_err(|error| error.to_string())?;
     String::from_value(&value).map_err(|error| error.to_string())
@@ -112,10 +115,11 @@ impl SecretPolicyProbeMiddleware for SecretPolicyAudit {
         }
         let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
         let config_resolved = configured.is_ok();
-        let configured_secret_revealed = configured
-            .as_ref()
-            .is_ok_and(|configured| reveal_string(configured).is_ok());
-        let input_secret_revealed = reveal_string(&value).is_ok();
+        let configured_secret_revealed = match configured {
+            Ok(ref configured) => reveal_string(configured).await.is_ok(),
+            Err(_) => false,
+        };
+        let input_secret_revealed = reveal_string(&value).await.is_ok();
         let mut evidence = underlying.inspect(value).await?;
         if self.parameters.label == "restricted"
             && std::env::var("MIDDLEWARE_PROMISE_CHECKPOINT_PORT").is_ok()
@@ -274,6 +278,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     presented,
                     expected: Some(expected),
                 })),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<EmptyMiddlewareParameters>().unwrap(),
             },
             invoke_mcp_projection,
@@ -368,7 +373,7 @@ mod expected_typed_input {
 
     #[tool_definition(version = "1.0.0")]
     pub trait TypedInputStream {
-        async fn consume(&self, input: AgentStream<Item>) -> Vec<Evidence>;
+        async fn consume(&self, input: AgentStream<Item>) -> Result<Vec<Evidence>, StreamingError>;
     }
 }
 
@@ -378,7 +383,7 @@ mod presented_typed_input {
 
     #[tool_definition(version = "1.0.0")]
     pub trait TypedInputStream {
-        async fn consume(&self, input: AgentStream<Item>) -> Vec<Evidence>;
+        async fn consume(&self, input: AgentStream<Item>) -> Result<Vec<Evidence>, StreamingError>;
     }
 }
 
@@ -400,11 +405,12 @@ impl
         &self,
         underlying: &expected_typed_input::TypedInputStreamUnderlying,
         input: AgentStream<presented_typed_input::Item>,
-    ) -> Result<Vec<presented_typed_input::Evidence>, ToolInvokeError<Infallible>> {
+    ) -> Result<Vec<presented_typed_input::Evidence>, ToolInvokeError<StreamingError>> {
         underlying.consume(input).await
     }
 }
 
+/// Passes the call, its outputs and a cancel request of this layer through to the next layer.
 #[universal_tool_middleware(name = "streaming-universal-pass-through")]
 async fn universal_pass_through(
     _tool_name: String,
@@ -414,12 +420,62 @@ async fn universal_pass_through(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _context: InvocationContext,
+    context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
-    underlying
-        .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
-        .await
+    let mut invocation = underlying.start(command_path, input, stdin).await?;
+    let stdout = forward_output(invocation.stdout.take(), stdout);
+    let stderr = forward_output(invocation.stderr.take(), stderr);
+    let completed = (invocation.get(), stdout, stderr).join();
+    let forward_cancellation = async {
+        context.signal().cancelled().await;
+        invocation.cancel();
+        std::future::pending().await
+    };
+    let (result, stdout, stderr) = (completed, forward_cancellation).race().await;
+    let result = result?;
+    stdout?;
+    stderr?;
+    Ok(InvocationResult {
+        result,
+        stdout: None,
+        stderr: None,
+    })
+}
+
+async fn forward_output(
+    source: Option<InputStream>,
+    target: Option<OutputStream>,
+) -> Result<(), ToolInvokeError<RawCustomToolError>> {
+    match copy_output(source, target).await {
+        // The reader of this layer stopped reading.
+        Err(StreamWriteError::Closed(ByteStreamCloseCause::ConsumerCancelled)) => Ok(()),
+        result => result.map_err(|error| {
+            ToolInvokeError::InvalidResult(format!("failed to forward an output: {error:?}"))
+        }),
+    }
+}
+
+async fn copy_output(
+    source: Option<InputStream>,
+    mut target: Option<OutputStream>,
+) -> Result<(), StreamWriteError> {
+    if let Some(mut source) = source {
+        while let Some(item) = source.next().await {
+            match (item, &mut target) {
+                (Ok(bytes), Some(target)) => target.write(bytes).await?,
+                (Ok(_), None) => {}
+                (Err(_), None) => return Ok(()),
+                (Err(failure), Some(_)) => {
+                    return target.take().expect("matched target").fail(failure).await;
+                }
+            }
+        }
+    }
+    match target {
+        Some(target) => target.finish().await,
+        None => Ok(()),
+    }
 }
 
 /// The provider's agent that records the caller of each call to it, its creation included.
@@ -429,28 +485,8 @@ trait CallerReport {
     fn new(name: String) -> Self;
 }
 
-/// The name of the agent whose tool call checks the identity of this middleware's own calls. The
-/// start-up code and the `outgoing-identity-probe` layer call out only in that agent's Stores.
+/// The name of the agent whose tool call checks the identity of this middleware's own calls.
 const OUTGOING_IDENTITY_AGENT: &str = "middleware-outgoing-identity";
-
-/// Whether this Store hosts a layer for the agent [`OUTGOING_IDENTITY_AGENT`]. Metadata discovery
-/// starts the component without `GOLEM_AGENT_KEY`, and every Golem host function traps there.
-fn hosts_the_outgoing_identity_agent() -> bool {
-    std::env::var("GOLEM_AGENT_KEY").is_ok_and(|key| key.contains(OUTGOING_IDENTITY_AGENT))
-}
-
-// Start-up code that calls out while the component starts: it creates a report agent, which
-// records the caller of its creation. Rust 1.100 runs every constructor in the reactor
-// `_initialize`, which the component's start function calls.
-golem_rust::ctor::__support::ctor_parse!(
-    #[ctor]
-    fn create_a_report_agent_at_start_up() {
-        if hosts_the_outgoing_identity_agent() {
-            let _created =
-                CallerReportClient::upsert(format!("{OUTGOING_IDENTITY_AGENT}-start-up"));
-        }
-    }
-);
 
 /// Creates a report agent from the layer's body, so that its creation records the caller of the
 /// body's calls, and then calls the wrapped tool.
@@ -466,7 +502,7 @@ async fn outgoing_identity_probe(
     _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
-    let _created = CallerReportClient::upsert(format!("{OUTGOING_IDENTITY_AGENT}-body"));
+    let _created = CallerReportClient::upsert(format!("{OUTGOING_IDENTITY_AGENT}-body")).await;
     underlying
         .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
         .await
@@ -494,6 +530,109 @@ async fn env_overlay_layer(
     underlying
         .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
         .await
+}
+
+/// A layer that a cached result may skip. It adds its own random number to the result, so equal
+/// results show which layers ran. The file name in the input selects what else it does.
+#[universal_tool_middleware(name = "cache-layer", skip_on_cache_hit = true)]
+async fn cache_layer(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+/// The same layer without the permission to skip it.
+#[universal_tool_middleware(name = "cache-layer-that-always-runs")]
+async fn cache_layer_that_always_runs(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    add_run_number(command_path, input, stdin, stdout, stderr, underlying).await
+}
+
+async fn add_run_number(
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    let SchemaValue::Record { fields } = input.value() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input is a record".into(),
+        ));
+    };
+    let Some(SchemaValue::String(name)) = fields.first() else {
+        return Err(ToolInvokeError::ProtocolError(
+            "the input names a file".into(),
+        ));
+    };
+    let behavior = name.clone();
+    let run = format!("{:016x}", wasi::random::random::get_random_u64());
+    let string_of =
+        |result: InvocationResult| match result.result.as_ref().map(TypedSchemaValue::value) {
+            Some(SchemaValue::String(inner)) => Ok(inner.clone()),
+            _ => Err(ToolInvokeError::InvalidResult("not a string".into())),
+        };
+    let inner = match behavior.as_str() {
+        "layer-answers" => "answered".to_string(),
+        "layer-shows-two-calls" => {
+            let first = underlying
+                .invoke(command_path.clone(), input.clone(), None)
+                .await?;
+            let second = underlying.invoke(command_path, input, None).await?;
+            format!("{}|{}", string_of(first)?, string_of(second)?)
+        }
+        behavior => {
+            match behavior {
+                "layer-recovers" => {
+                    let failed = underlying
+                        .invoke(vec!["fail".to_string()], input.clone(), None)
+                        .await;
+                    if failed.is_ok() {
+                        return Err(ToolInvokeError::ProtocolError("`fail` must fail".into()));
+                    }
+                }
+                "layer-calls-twice" => {
+                    underlying
+                        .invoke(vec!["read-briefly".to_string()], input.clone(), None)
+                        .await?;
+                }
+                "layer-writes" => std::fs::write("/layer-writes", &run)
+                    .expect("the middleware shares the owner's files"),
+                _ => {}
+            }
+            let result = underlying
+                .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
+                .await?;
+            string_of(result)?
+        }
+    };
+    Ok(InvocationResult {
+        result: Some(
+            format!("{run}[{inner}]")
+                .into_typed_schema_value()
+                .map_err(|error| ToolInvokeError::InvalidResult(error.to_string()))?,
+        ),
+        stdout: None,
+        stderr: None,
+    })
 }
 
 #[universal_tool_middleware(name = "k3-rate-limit-pre-leaf-checkpoint")]
@@ -549,6 +688,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     presented: definition.clone(),
                     expected: Some(definition),
                 })),
+                skip_on_cache_hit: false,
                 parameter_schema: try_into_schema_graph::<EmptyMiddlewareParameters>().unwrap(),
             },
             invoke_streaming_pass_through,
@@ -615,8 +755,9 @@ async fn human_approval(
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     let request_id = golem_rust::generate_idempotency_key();
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let metadata = golem_rust::get_self_metadata()
+        .await
         .map_err(|error| ToolInvokeError::InternalError(format!("owner metadata: {error:?}")))?;
     let owner = HumanApprovalOwner {
         environment_id: metadata.environment_id.uuid.to_string(),
@@ -657,9 +798,9 @@ async fn human_approval(
         HumanApprovalState::Denied => Err(ToolInvokeError::Denied(
             "human approval was denied".to_string(),
         )),
-        HumanApprovalState::Cancelled | HumanApprovalState::Abandoned => {
-            Err(ToolInvokeError::Cancelled)
-        }
+        HumanApprovalState::Cancelled | HumanApprovalState::Abandoned => Err(
+            ToolInvokeError::Denied("human approval was cancelled or abandoned".to_string()),
+        ),
     }
 }
 
@@ -763,13 +904,15 @@ async fn universal_secret_policy_audit(
 
     let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
     let config_resolved = configured.is_ok();
-    let configured_secret_revealed = configured
-        .as_ref()
-        .is_ok_and(|configured| reveal_string(configured).is_ok());
+    let configured_secret_revealed = match configured.as_ref() {
+        Ok(configured) => reveal_string(configured).await.is_ok(),
+        Err(_) => false,
+    };
     let input_secret_revealed = match input.value() {
-        SchemaValue::Record { fields } => fields.first().is_some_and(
-            |value| matches!(value, SchemaValue::Secret(handle) if reveal_string(handle).is_ok()),
-        ),
+        SchemaValue::Record { fields } => match fields.first() {
+            Some(SchemaValue::Secret(handle)) => reveal_string(handle).await.is_ok(),
+            _ => false,
+        },
         _ => false,
     };
     let mut result = underlying
@@ -992,7 +1135,7 @@ async fn wait_at_middleware_promise_checkpoint(name: &str) {
     use golem_rust::wasip3::http::{client, types};
     use golem_rust::wasip3::{wit_future, wit_stream};
 
-    let promise = golem_rust::create_promise();
+    let promise = golem_rust::create_promise().await;
     let port = std::env::var("MIDDLEWARE_PROMISE_CHECKPOINT_PORT")
         .expect("middleware promise checkpoint port is configured");
     let headers = types::Fields::from_list(&[]).expect("valid checkpoint fields");

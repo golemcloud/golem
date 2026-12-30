@@ -535,6 +535,7 @@ type OptionalStreamContext = Parameters<
 >[1];
 const contextWithoutOptionalStdin: OptionalStreamContext = {
   caller: undefined as never,
+  signal: new AbortController().signal,
 };
 void contextWithoutOptionalStdin;
 
@@ -946,6 +947,7 @@ type OptionalMiddlewareContext = Parameters<
 >[1];
 const optionalMiddlewareContextWithoutStdin: OptionalMiddlewareContext = {
   caller: undefined as never,
+  signal: undefined as never,
   underlying: undefined as never,
   parameters: {},
 };
@@ -1060,16 +1062,13 @@ const mappedAdapterError = ToolInvokeError.tool(err('backend-failed', { code: 1 
 );
 const mappedAdapterCause:
   | { readonly tag: 'tool'; readonly error: ToolErr<'denied'> }
-  | { readonly tag: 'protocol-error'; readonly val: string }
-  | { readonly tag: 'denied'; readonly val: string }
-  | { readonly tag: 'internal-error'; readonly val: string }
-  | { readonly tag: 'cancelled' }
-  | { readonly tag: 'resource-exhausted'; readonly val: string }
+  | Exclude<import('golem:core/types@2.0.0').RpcError, { readonly tag: 'remote-tool-error' }>
   | { readonly tag: 'invalid-tool-name'; readonly val: string }
   | { readonly tag: 'invalid-command-path'; readonly val: string[] }
   | { readonly tag: 'invalid-input'; readonly val: string }
   | { readonly tag: 'constraint-violation'; readonly val: string }
   | { readonly tag: 'invalid-result'; readonly val: string }
+  | { readonly tag: 'cancelled' }
   | {
       readonly tag: 'unknown-error';
       readonly name: string;
@@ -1147,11 +1146,32 @@ universalToolMiddleware({
   invoke: async () => 'invalid',
 });
 
+toolDefinition('cached').annotations({
+  readOnly: { cache: { ttlNanos: 30_000_000_000n } },
+  openWorld: false,
+});
+middlewareEntry
+  .functionDefinition('cached-function')
+  .annotations({ readOnly: { cache: { ttlNanos: 1n } } });
+// @ts-expect-error a tool command caches only for a time-to-live
+toolDefinition('until-write').annotations({ readOnly: { cache: 'until-write' } });
+// @ts-expect-error a tool command caches only for a time-to-live
+toolDefinition('no-cache').annotations({ readOnly: { cache: 'no-cache' } });
+// @ts-expect-error the time-to-live is a bigint number of nanoseconds
+toolDefinition('number-ttl').annotations({ readOnly: { cache: { ttlNanos: 30 } } });
+universalToolMiddleware({ name: 'skips-on-hit', skipOnCacheHit: true, invoke: () => ({}) });
+middlewareEntry.universalFunctionMiddleware({
+  name: 'function-skips-on-hit',
+  skipOnCacheHit: true,
+  invoke: () => ({}),
+});
+
 const middlewareSubpathDefinition = middlewareEntry
   .toolDefinition('middleware-subpath')
   .body((body) => body.returns(z.string()));
 middlewareSubpathDefinition.middleware({
   name: 'middleware-subpath-registration',
+  skipOnCacheHit: true,
   implementation: {
     'middleware-subpath': async (_args, { underlying }) => underlying['middleware-subpath']({}),
   },

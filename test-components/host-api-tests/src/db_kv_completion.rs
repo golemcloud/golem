@@ -2,12 +2,12 @@ use golem_rust::bindings::golem::rdbms::postgres::DbConnection;
 use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, OutgoingValue, set};
 use golem_rust::{agent_definition, agent_implementation};
 
-fn set_twice(bucket: String) {
+async fn set_twice(bucket: String) {
     let bucket = Bucket::open_bucket(&bucket).unwrap();
     let value = OutgoingValue::new_outgoing_value();
     value.outgoing_value_write_body_sync(&[19]).unwrap();
-    set(&bucket, "first", &value).unwrap();
-    set(&bucket, "second", &value).unwrap();
+    set(&bucket, "first".to_string(), &value).await.unwrap();
+    set(&bucket, "second".to_string(), &value).await.unwrap();
 }
 
 async fn execute_twice(address: String) {
@@ -50,10 +50,10 @@ async fn commit(address: String) {
     transaction.commit().await.unwrap();
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait DbKvCompletion {
     fn new(name: String) -> Self;
-    fn set_twice(&self, bucket: String);
+    async fn set_twice(&self, bucket: String);
     async fn execute_twice(&self, address: String);
     async fn commit(&self, address: String);
 }
@@ -65,8 +65,8 @@ impl DbKvCompletion for DbKvCompletionImpl {
     fn new(_name: String) -> Self {
         Self
     }
-    fn set_twice(&self, bucket: String) {
-        set_twice(bucket);
+    async fn set_twice(&self, bucket: String) {
+        set_twice(bucket).await;
     }
     async fn execute_twice(&self, address: String) {
         execute_twice(address).await;
@@ -76,10 +76,10 @@ impl DbKvCompletion for DbKvCompletionImpl {
     }
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralDbKvCompletion {
     fn new(name: String) -> Self;
-    fn set_twice(&self, bucket: String);
+    async fn set_twice(&self, bucket: String);
     async fn execute_twice(&self, address: String);
 }
 
@@ -90,8 +90,8 @@ impl EphemeralDbKvCompletion for EphemeralDbKvCompletionImpl {
     fn new(_name: String) -> Self {
         Self
     }
-    fn set_twice(&self, bucket: String) {
-        set_twice(bucket);
+    async fn set_twice(&self, bucket: String) {
+        set_twice(bucket).await;
     }
     async fn execute_twice(&self, address: String) {
         execute_twice(address).await;
@@ -100,7 +100,7 @@ impl EphemeralDbKvCompletion for EphemeralDbKvCompletionImpl {
 
 /// Takes snapshots with the executor's default policy, so a transaction committed after `touch`
 /// lies after a snapshot.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotDbCommit {
     fn new(name: String) -> Self;
     fn touch(&mut self) -> u32;

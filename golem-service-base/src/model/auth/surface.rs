@@ -29,6 +29,8 @@ pub enum Surface {
     Internal,
     /// Host functions that a guest calls.
     Host,
+    /// The A2A endpoint of an agent type.
+    A2a,
 }
 
 impl Surface {
@@ -41,6 +43,7 @@ impl Surface {
             Surface::Attach => "attach",
             Surface::Internal => "internal",
             Surface::Host => "host",
+            Surface::A2a => "a2a",
         }
     }
 }

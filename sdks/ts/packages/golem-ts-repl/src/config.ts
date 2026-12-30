@@ -58,6 +58,7 @@ export type CliCommandMetadata = {
   longAbout?: string | null;
   hidden: boolean;
   visibleAliases: string[];
+  hiddenAliases: string[];
   args: CliArgMetadata[];
   subcommands: CliCommandMetadata[];
 };

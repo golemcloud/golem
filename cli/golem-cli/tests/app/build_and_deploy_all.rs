@@ -34,6 +34,60 @@ async fn build_and_deploy_all_templates_for_rust() {
 }
 
 #[test]
+#[test_r::timeout("15 minutes")]
+async fn rust_template_rejects_a_refcell_borrow_across_await() {
+    let mut ctx = TestContext::new();
+    fs::create_dir_all(ctx.cwd_path_join("rust-refcell-lint")).unwrap();
+    ctx.cd("rust-refcell-lint");
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, ".", flag::TEMPLATE, "rust"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let root = ctx.cwd_path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let source = root.join("src/lib.rs");
+        let check = |body: &str| {
+            fs::write(
+                &source,
+                format!("pub async fn change(value: &std::cell::RefCell<u32>) {{ {body} }}"),
+            )
+            .unwrap();
+            std::process::Command::new("cargo")
+                .args(["clippy", "--target", "wasm32-wasip2"])
+                .env(
+                    "CARGO_TARGET_DIR",
+                    crate::workspace_path().join("sdks/rust/target"),
+                )
+                .current_dir(&root)
+                .output()
+                .expect("cargo clippy")
+        };
+        let bad = check(
+            "let mut borrow = value.borrow_mut(); \
+             std::future::pending::<()>().await; *borrow += 1;",
+        );
+        let diagnostic = String::from_utf8_lossy(&bad.stderr);
+        assert!(!bad.status.success(), "{diagnostic}");
+        assert!(
+            diagnostic.contains("await_holding_refcell_ref"),
+            "{diagnostic}"
+        );
+
+        let good = check(
+            "{ let mut borrow = value.borrow_mut(); *borrow += 1; } \
+             std::future::pending::<()>().await;",
+        );
+        assert!(
+            good.status.success(),
+            "{}",
+            String::from_utf8_lossy(&good.stderr)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 async fn build_and_deploy_all_templates_for_moonbit() {
     build_and_deploy_all_templates_for_lang(GuestLanguage::MoonBit).await;
 }

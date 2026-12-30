@@ -23,6 +23,8 @@ pub(all) enum AgentRpcError {
   Denied(String)
   NotFound(String)
   RemoteInternal(String)
+  RemoteTool(@types.ToolError)
+  ResourceExhausted(String)
   InvalidInput(String)
   InvalidMethod(String)
   InvalidType(String)
@@ -30,10 +32,9 @@ pub(all) enum AgentRpcError {
   Custom(@model.TypedSchemaValue)
   /// A keyed create found an agent that already has the key.
   Conflict(String)
-  /// The awaited invocation was withdrawn before it started.
+  /// The awaited invocation was cancelled: withdrawn before it started, or
+  /// ended early because a cancel request reached it.
   Cancelled(String)
-  /// A cancellation found the invocation already running.
-  CannotCancelRunning(String)
   /// The call would wait for an invocation of its target that the call itself
   /// descends from, so it would never run.
   ReentrantCall(String)
@@ -64,35 +65,37 @@ pub(all) struct InvocationOutput[T] {
 }
 
 ///|
-fn agent_error_message(error : @common.AgentError) -> String {
+fn agent_error_message(error : @types.AgentError) -> String {
   match error {
     InvalidInput(message) => "invalid input: " + message
     InvalidMethod(message) => "invalid method: " + message
     InvalidType(message) => "invalid type: " + message
     InvalidAgentId(message) => "invalid agent id: " + message
     CustomError(_) => "custom remote agent error"
+    Cancelled => "cancelled"
   }
 }
 
 ///|
-fn rpc_error(error : @agentHost.RpcError) -> ReflectError {
+fn rpc_error(error : @types.RpcError) -> ReflectError {
   Remote(
     match error {
       ProtocolError(message) => AgentRpcError::Protocol(message)
       Denied(message) => AgentRpcError::Denied(message)
       NotFound(message) => AgentRpcError::NotFound(message)
       RemoteInternalError(message) => AgentRpcError::RemoteInternal(message)
+      RemoteToolError(error) => AgentRpcError::RemoteTool(error)
+      ResourceExhausted(message) => AgentRpcError::ResourceExhausted(message)
       Conflict(message) => AgentRpcError::Conflict(message)
       Cancelled(message) => AgentRpcError::Cancelled(message)
-      CannotCancelRunning(message) =>
-        AgentRpcError::CannotCancelRunning(message)
       ReentrantCall(message) => AgentRpcError::ReentrantCall(message)
       RemoteAgentError(error) =>
-        match error {
+        match @model.sanitize_agent_error(error) {
           InvalidInput(message) => AgentRpcError::InvalidInput(message)
           InvalidMethod(message) => AgentRpcError::InvalidMethod(message)
           InvalidType(message) => AgentRpcError::InvalidType(message)
           InvalidAgentId(message) => AgentRpcError::InvalidAgentId(message)
+          Cancelled => AgentRpcError::Cancelled("the invocation was cancelled")
           CustomError(payload) => {
             let decoded = @model_host.typed_schema_value_from_wit(payload) catch {
               error =>

@@ -1,22 +1,22 @@
-# Invoking an Effect Golem Agent with `golem agent invoke`
+# Invoking an Effect Golem Actor with `golem actor invoke`
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary. Effect
-agents use the ordinary Golem CLI; the guest-side typed `Agent.client` API is for calls from
-another agent, not shell invocation.
+actors use the ordinary Golem CLI; the guest-side typed `Agent.client` API is for calls from
+another actor, not shell invocation.
 
 ## Usage
 
 ```shell
-golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
-This invokes a method on a deployed agent and **waits for the result**. Addressed by its key, the
-agent is automatically created on first invocation if it does not exist yet. Standard output, error, and log streams from
-the agent are streamed live to the terminal by default.
+This invokes a method on a deployed actor and **waits for the result**. Addressed by its key, the
+actor is automatically created on first invocation if it does not exist yet. Standard output, error, and log streams from
+the actor are streamed live to the terminal by default.
 
-For an Effect agent definition:
+For an Effect actor definition:
 
-- The agent type name is exactly the `name` passed to `defineAgent`.
+- The actor type name is exactly the `name` passed to `defineAgent`.
 - Constructor arguments follow the declaration order in `id`.
 - The function name is exactly the key declared in `methods`, including its TypeScript casing.
 - Method arguments follow the declaration order in that method's `input`.
@@ -25,7 +25,7 @@ Do not translate names to kebab-case or snake_case. For example, a `defineAgent`
 with a `methods` key named `incrementBy` is invoked as:
 
 ```shell
-golem agent invoke 'Counter("c1")' incrementBy 5
+golem actor invoke 'Counter("c1")' incrementBy 5
 ```
 
 ## Encoding Parameters
@@ -79,54 +79,54 @@ current transport without cancelling the invocation. The CLI does not retry auto
 `--save-session <PATH>` on the initial invocation, then `--resume-session <PATH>` after a detach or
 `--takeover-session <PATH>` to fence an attached transport explicitly.
 
-## Agent Addresses
+## Actor Addresses
 
-`AgentTypeName(params)` is the agent's key: it addresses the keyed agent of the agent type and its
-agent id fields:
+`AgentTypeName(params)` is the actor's key: it addresses the keyed actor of the actor type and its
+actor id fields:
 
 ```
 AgentTypeName(param1, param2, ...)
 ```
 
-`AgentTypeName[<agent-id>]` and a bare `<agent-id>` address an agent by its agent ID, a UUID that
-Golem issues. An agent created without a key (for example by `golem agent create` without
+`AgentTypeName[<agent-id>]` and a bare `<agent-id>` address an actor by its actor ID, a UUID that
+Golem issues. An actor created without a key (for example by `golem actor create` without
 `--keyed`) is reached only by its ID. Every form can optionally be prefixed with environment or
 application paths:
 
 | Format | Description |
 |--------|-------------|
-| `AgentTypeName(params)` | Keyed agent |
-| `AgentTypeName[<agent-id>]` or `<agent-id>` | Agent by its ID |
+| `AgentTypeName(params)` | Keyed actor |
+| `AgentTypeName[<agent-id>]` or `<agent-id>` | Actor by its ID |
 | `env/AgentTypeName(params)` | Environment-specific |
 | `app/env/AgentTypeName(params)` | Application and environment-specific |
 | `account/app/env/AgentTypeName(params)` | Account, application, and environment-specific |
 
-For agents with no agent id fields, use empty parentheses: `AgentTypeName()`.
+For actors with no actor id fields, use empty parentheses: `AgentTypeName()`.
 
 ## Examples
 
 ### Invoke a method with no parameters
 
 ```shell
-golem agent invoke 'MyAgent()' getStatus
+golem actor invoke 'MyAgent()' getStatus
 ```
 
 ### Invoke a method with parameters
 
 ```shell
-golem agent invoke 'MyAgent("user-123")' processOrder '"order-456"' 42
+golem actor invoke 'MyAgent("user-123")' processOrder '"order-456"' 42
 ```
 
-### Invoke an Effect agent with agent id fields
+### Invoke an Effect actor with actor id fields
 
 ```shell
-golem agent invoke 'ChatRoom("general")' sendMessage '"Hello, world!"'
+golem actor invoke 'ChatRoom("general")' sendMessage '"Hello, world!"'
 ```
 
 ### Invoke in a specific environment
 
 ```shell
-golem agent invoke 'staging/MyAgent("user-123")' getStatus
+golem actor invoke 'staging/MyAgent("user-123")' getStatus
 ```
 
 ## Available Options
@@ -135,9 +135,9 @@ golem agent invoke 'staging/MyAgent("user-123")' getStatus
 |--------|-------------|
 | `-t, --trigger` | Only trigger the invocation without waiting for the result (fire-and-forget) |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 | `--schedule-at <DATETIME>` | Schedule the invocation at a specific time (requires `--trigger`; ISO 8601 format) |
-| `--expected-fingerprint <UUID>` | Fail, and run nothing, unless the agent is the incarnation with this fingerprint |
+| `--expected-fingerprint <UUID>` | Fail, and run nothing, unless the actor is the incarnation with this fingerprint |
 
 ## Idempotency
 
@@ -146,17 +146,17 @@ same idempotency key guarantees that the invocation is executed at most once, ev
 is retried.
 
 ```shell
-golem agent invoke -i my-unique-key 'MyAgent()' doWork
+golem actor invoke -i my-unique-key 'MyAgent()' doWork
 ```
 
 ## Auto-Deploy
 
-If the agent's component has not been deployed yet and the CLI is run from an application
-directory, `golem agent invoke` will automatically build and deploy the component before invoking.
+If the actor's component has not been deployed yet and the CLI is run from an application
+directory, `golem actor invoke` will automatically build and deploy the component before invoking.
 
 ## Value Syntax
 
-Effect agent keys (constructor values), method arguments, and text results use **TypeScript syntax**:
+Effect actor keys (constructor values), method arguments, and text results use **TypeScript syntax**:
 
 - Field names use `camelCase`
 - Options: raw value or `undefined`
@@ -173,5 +173,5 @@ This example assumes `input: { profile: Schema.Struct({ displayName: Schema.Stri
 Pass the profile value, not a `{ profile: ... }` wrapper:
 
 ```shell
-golem agent invoke 'MyAgent("user-123")' updateProfile '{ displayName: "Alice", age: 30 }'
+golem actor invoke 'MyAgent("user-123")' updateProfile '{ displayName: "Alice", age: 30 }'
 ```

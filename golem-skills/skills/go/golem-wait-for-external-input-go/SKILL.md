@@ -1,37 +1,37 @@
 ---
 name: golem-wait-for-external-input-go
-description: "Waiting for external input using Golem promises in a Go Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an agent until an external signal, or suspending execution until data arrives from outside in a Go Golem project."
+description: "Waiting for external input using Golem promises in a Go Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an actor (agent) until an external signal, or suspending execution until data arrives from outside in a Go Golem project."
 ---
 
 # Waiting for External Input with Golem Promises (Go)
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, hands the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the agent. A durable agent awaiting a pending promise can suspend after the suspension policy delay, freeing guest execution resources while persisted state and other resources remain. The wait survives restarts via oplog replay.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, hands the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the actor. A durable actor awaiting a pending promise can suspend after the suspension policy delay, freeing guest execution resources while persisted state and other resources remain. The wait survives restarts via oplog replay.
 
 In Go a promise is a typed handle `golem.Promise[T]`: the completion payload is decoded as `T` via JSON (or passed through unchanged when `T` is `[]byte`).
 
 ## Steps
 
 1. **Create a promise** inside a handler with `golem.NewPromise[T]()`.
-2. **Persist its ID** (`p.ID()`) in the agent's state, and/or hand it to the outside world so someone can complete it later.
+2. **Persist its ID** (`p.ID()`) in the actor's state, and/or hand it to the outside world so someone can complete it later.
 3. **Await it** with `golem.PromiseByID[T](id).MustAwait()` (or `p.MustAwait()` in the same invocation) — a durable invocation can suspend after the suspension policy delay.
-4. **Complete it** from another agent with `golem.CompletePromise(id, value)`, or from off-platform via the worker REST endpoint / a minted `WebhookURL()`.
+4. **Complete it** from another actor with `golem.CompletePromise(id, value)`, or from off-platform via the worker REST endpoint / a minted `WebhookURL()`.
 
 ## API (from `promise.go`)
 
 | Function / Method | Signature | Description |
 |-------------------|-----------|-------------|
-| `golem.NewPromise[T]` | `func NewPromise[T any]() *Promise[T]` | Create a fresh promise owned by the current agent |
+| `golem.NewPromise[T]` | `func NewPromise[T any]() *Promise[T]` | Create a fresh promise owned by the current actor |
 | `golem.PromiseByID[T]` | `func PromiseByID[T any](id PromiseID) *Promise[T]` | Rebuild a handle from a stored `PromiseID` |
 | `(*Promise[T]).ID` | `func (p *Promise[T]) ID() PromiseID` | The durable identity to persist or hand out |
 | `(*Promise[T]).Await` | `func (p *Promise[T]) Await() (T, error)` | Durably block until completed; returns the payload as `T`, or an error if it does not decode as `T` |
 | `(*Promise[T]).MustAwait` | `func (p *Promise[T]) MustAwait() T` | `Await` that panics if the payload does not decode |
 | `(*Promise[T]).AwaitContext` | `func (p *Promise[T]) AwaitContext(ctx context.Context) (T, error)` | `Await` that gives up with `ctx.Err()` when the context ends first |
 | `(*Promise[T]).WebhookURL` | `func (p *Promise[T]) WebhookURL() string` | Mint an external URL whose POST body completes the promise |
-| `golem.CompletePromise[T]` | `func CompletePromise[T any](id PromiseID, value T) bool` | Complete a promise from another agent; returns `false` if already completed |
+| `golem.CompletePromise[T]` | `func CompletePromise[T any](id PromiseID, value T) bool` | Complete a promise from another actor; returns `false` if already completed |
 
-The error from `Await` reports only a payload that does not decode as `T`: the bytes come from whoever completed the promise, so a mismatch is theirs. `MustAwait` panics instead, and the panic traps the component, as in Rust. Only the agent that created the promise may `Await` it — awaiting from another agent traps in the host.
+The error from `Await` reports only a payload that does not decode as `T`: the bytes come from whoever completed the promise, so a mismatch is theirs. `MustAwait` panics instead, and the panic traps the component, as in Rust. Only the actor that created the promise may `Await` it — awaiting from another actor traps in the host.
 
 `p.AwaitContext(ctx)` gives up when the context ends — a deadline from `context.WithTimeout` or a cancellation — and returns `ctx.Err()`; a payload that does not decode is returned as an error too. Giving up only stops that wait: the promise can still be completed, and a later `Await` returns its value.
 
@@ -41,20 +41,20 @@ The error from `Await` reports only a payload that does not decode as `T`: the b
 
 ```go
 type PromiseID struct {
-    AgentID     golem.AgentID // the agent that created the promise: its agent ID, a UUID (the ":agent_id" path segment)
-    Fingerprint golem.UUID    // the agent incarnation that created the promise ("fingerprint", as the UUID string)
+    AgentID     golem.AgentID // the actor that created the promise: its actor ID, a UUID (the ":agent_id" path segment)
+    Fingerprint golem.UUID    // the actor incarnation that created the promise ("fingerprint", as the UUID string)
     OplogIndex  uint64        // disambiguates promises from the same incarnation ("oplogIdx")
 }
 ```
 
-A deleted and re-created agent keeps its `AgentID` but gets a new `Fingerprint`, so a promise ID of the deleted incarnation no longer completes anything. `id.String()` renders `<agent-id>/<fingerprint>/<oplog-idx>`, the form Golem displays a promise ID in.
+A deleted and re-created actor keeps its `AgentID` but gets a new `Fingerprint`, so a promise ID of the deleted incarnation no longer completes anything. `id.String()` renders `<agent-id>/<fingerprint>/<oplog-idx>`, the form Golem displays a promise ID in.
 
 ## Full example: human-in-the-loop approval
 
 ### Definition (`agents/approval/approval.go`)
 
 ```go
-// Package approval is the DEFINITION of the human-in-the-loop approval agent.
+// Package approval is the DEFINITION of the human-in-the-loop approval actor.
 package approval
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -83,7 +83,7 @@ var (
 ### Implementation (`agents/approval/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the approval agent. Await durably
+// Package impl is the IMPLEMENTATION of the approval actor. Await durably
 // SUSPENDS the invocation until the promise is completed.
 package impl
 
@@ -119,17 +119,17 @@ func init() {
 }
 ```
 
-## Completing from another agent
+## Completing from another actor
 
 ```go
-// From any agent — agent-to-agent completion:
+// From any actor — actor-to-actor completion:
 ok := golem.CompletePromise(pendingID, approval.Verdict{Approved: true, Reason: "looks good"})
 _ = ok // false means it was already completed (idempotency signal)
 ```
 
 ## Completing from outside Golem (REST)
 
-Hand the `PromiseID` fields (agent ID, fingerprint and oplog index) to the external system; it POSTs to the worker-service complete endpoint of the agent's environment:
+Hand the `PromiseID` fields (actor ID, fingerprint and oplog index) to the external system; it POSTs to the worker-service complete endpoint of the actor's environment:
 
 ```shell
 curl -X POST \
@@ -144,7 +144,7 @@ The `data` bytes become the payload `Await` decodes as `T` (JSON when `T` is a s
 
 ## Webhook-style callback
 
-When the agent type is HTTP-API-deployed (its `Spec.HTTP` is set and it is declared in the manifest's `httpApi` deployment), mint a URL whose POST body completes the promise:
+When the actor type is HTTP-API-deployed (its `Spec.HTTP` is set and it is declared in the manifest's `httpApi` deployment), mint a URL whose POST body completes the promise:
 
 ```go
 p := golem.NewPromise[Event]()
@@ -154,13 +154,13 @@ ctx.State.pending = p.ID()
 event := golem.PromiseByID[Event](ctx.State.pending).MustAwait()
 ```
 
-`WebhookURL` is fail-loud: it traps if the agent is not HTTP-API-deployed.
+`WebhookURL` is fail-loud: it traps if the actor is not HTTP-API-deployed.
 
 ## Key Constraints
 
 - The promise payload is typed as `T` via JSON. Use `golem.Promise[[]byte]` as an escape hatch to carry raw, non-JSON bytes through unchanged.
-- Only the **creating** agent may `Await` a promise; awaiting from a different agent traps.
-- Persist `p.ID()` in the agent's state if the promise is created in one invocation and awaited in another — a single agent processes invocations sequentially, so `Request` returns before `Await` runs.
+- Only the **creating** actor may `Await` a promise; awaiting from a different actor traps.
+- Persist `p.ID()` in the actor's state if the promise is created in one invocation and awaited in another — a single actor processes invocations sequentially, so `Request` returns before `Await` runs.
 - `Await` returns an error only for a payload that does not decode as `T`; the wait itself is durable and is not retried by the caller.
 - `CompletePromise` returns `false` if the promise was already completed; treat it as the idempotency signal, not a failure.
 
@@ -168,7 +168,7 @@ event := golem.PromiseByID[Event](ctx.State.pending).MustAwait()
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-call-another-agent-go` | An agent completes another agent's promise via RPC |
+| `golem-call-another-agent-go` | An actor completes another actor's promise via RPC |
 | `golem-parallel-workers-go` | Fan out work and collect results via promises |
-| `golem-add-http-endpoint-go` | Expose the agent over HTTP so `WebhookURL` works |
-| `golem-add-agent-go` | Define the agent that creates the promise |
+| `golem-add-http-endpoint-go` | Expose the actor over HTTP so `WebhookURL` works |
+| `golem-add-agent-go` | Define the actor that creates the promise |

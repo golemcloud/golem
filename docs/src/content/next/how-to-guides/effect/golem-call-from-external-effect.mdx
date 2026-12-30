@@ -1,21 +1,21 @@
-# Calling Effect Agents from External Applications
+# Calling Effect Actors from External Applications
 
 Use Golem's generated **external TypeScript bridge** for a standalone Effect/Node.js application.
-An Effect component publishes TypeScript-shaped agent metadata, so its generated bridge classes,
-agent id values, method names, values, and CLI references use TypeScript syntax.
+An Effect component publishes TypeScript-shaped actor metadata, so its generated bridge classes,
+actor id values, method names, values, and CLI references use TypeScript syntax.
 
-The `client` attached to an `@golemcloud/effect-golem` agent spec is not an external network
+The `client` attached to an `@golemcloud/effect-golem` actor spec is not an external network
 client. It uses the Golem `golem:agent/host` RPC binding and works only inside a deployed Golem
 component. Do not import that client, `HostLive`, or any other Effect Golem host service into a
 standalone Node.js process.
 
 ## Steps
 
-1. Ensure the Effect agent has the required TypeScript name and method contract, then build it.
+1. Ensure the Effect actor has the required TypeScript name and method contract, then build it.
 2. Configure a `ts` external bridge in `golem.yaml` for the Promise-based client used below. An
    `effect` bridge target also exists, but has a different Effect-native API.
-3. Run `golem build` to regenerate the bridge from the built agent metadata.
-4. Deploy the built application so the external client can reach the current agent definition.
+3. Run `golem build` to regenerate the bridge from the built actor metadata.
+4. Deploy the built application so the external client can reach the current actor definition.
 5. Install and build the generated npm package.
 6. Add the generated package and the same Effect v4 version used by the component to a standalone
    Node.js project.
@@ -35,8 +35,8 @@ bridge:
       outputDir: ./bridge-sdk/ts
 ```
 
-`agents` accepts `"*"` or a list containing agent type names and component names
-(`namespace:name`). Preserve any existing bridge languages and selected agents.
+`agents` accepts `"*"` or a list containing actor type names and component names
+(`namespace:name`). Preserve any existing bridge languages and selected actors.
 
 For this Promise-based client:
 
@@ -52,11 +52,11 @@ Generate the bridge as part of the normal build:
 golem build
 ```
 
-The build first compiles the Effect component, reads its final agent metadata, and then generates
+The build first compiles the Effect component, reads its final actor metadata, and then generates
 the selected bridge packages. Re-run it whenever the constructor, methods, or schemas change.
 Prefer this manifest-driven flow over the low-level `golem generate-bridge` command.
 
-Deploy the same build before running an external client, especially after renaming an agent or
+Deploy the same build before running an external client, especially after renaming an actor or
 changing its contract:
 
 ```shell
@@ -120,7 +120,7 @@ Use an ESM TypeScript configuration such as:
 
 Run `npm install` in the external application after the generated package has been built.
 
-## Invoke an Agent from Effect
+## Invoke an Actor from Effect
 
 Generated external bridge operations return native Promises. `Effect.tryPromise` is the boundary
 adapter: its thunk defers the network operation until the Effect runs and turns synchronous throws
@@ -139,7 +139,7 @@ configure({
 const program = Effect.gen(function* () {
   // Generated bridge constructors and methods use positional TypeScript arguments.
   // `upsert` returns the client without contacting the server; the first invocation creates
-  // the keyed agent when it is missing.
+  // the keyed actor when it is missing.
   const counter = CounterAgent.upsert("ext-test");
 
   // Keep stateful calls sequential by yielding each Promise boundary separately.
@@ -160,7 +160,7 @@ to call Golem's REST API.
 
 ### TypeScript Calling Conventions
 
-Effect agent definitions use named records inside the component:
+Effect actor definitions use named records inside the component:
 
 ```typescript
 Counter.client.upsert({ name: "ext-test" });
@@ -221,18 +221,18 @@ configure({
 
 Use `configure`, not `globalConfig`. Keep tokens out of source control and logs.
 
-## Keyed Agents, Agents Without a Key, and Agent IDs
+## Keyed Actors, Actors Without a Key, and Actor IDs
 
-For a durable agent, `upsert` addresses the keyed agent of its agent id values; the server creates
+For a durable actor, `upsert` addresses the keyed actor of its actor id values; the server creates
 it on the first invocation when it is missing. `upsert` is synchronous:
 
 ```typescript
 const agent = MyAgent.upsert("my-instance");
 ```
 
-Durable agents also have `create` and `getById`. Without `keyed`, `create` creates a new agent
-without a key and with a new agent ID, even when other agents have the same agent id values.
-`agentId()` returns the ID, and `getById` reconnects to an existing agent:
+Durable actors also have `create` and `getById`. Without `keyed`, `create` creates a new actor
+without a key and with a new actor ID, even when other actors have the same actor id values.
+`agentId()` returns the ID, and `getById` reconnects to an existing actor:
 
 ```typescript
 const createProgram = Effect.gen(function* () {
@@ -243,13 +243,13 @@ const createProgram = Effect.gen(function* () {
 });
 ```
 
-`getById` never creates an agent: an unknown ID, or the ID of an agent of another type, rejects
+`getById` never creates an actor: an unknown ID, or the ID of an actor of another type, rejects
 with a `GolemServiceError` of status 404. `create` takes the options
-`{ keyed?, config?, env? }` after the agent id values: `keyed: true` creates the keyed agent and
+`{ keyed?, config?, env? }` after the actor id values: `keyed: true` creates the keyed actor and
 rejects with `GolemConflictError` (a `GolemServiceError` subclass with status 409) when it exists,
 `config` sets local configuration values, and `env` adds
-environment variables. `upsert` takes no configuration. Ephemeral agents have only `upsert`. Read
-the generated declarations because configuration options reflect the agent's exact schema.
+environment variables. `upsert` takes no configuration. Ephemeral actors have only `upsert`. Read
+the generated declarations because configuration options reflect the actor's exact schema.
 
 The `bridge.ts.external` Promise client used above rejects with that error from
 `@golemcloud/golem-ts-bridge`. The shorthand `Effect.tryPromise(() => ...)` wraps the rejection in
@@ -280,8 +280,8 @@ For the Promise client, generated remote methods are callable Promises for invok
 The Golem CLI also uses TypeScript names and values for Effect components:
 
 ```shell
-golem agent invoke --no-stream 'CounterAgent("ext-test")' increment
-golem agent invoke --no-stream 'CounterAgent("ext-test")' add 2
+golem actor invoke --no-stream 'CounterAgent("ext-test")' increment
+golem actor invoke --no-stream 'CounterAgent("ext-test")' add 2
 ```
 
 Use exact `defineAgent` and method names, including camelCase. CLI invocation is useful for manual
@@ -295,7 +295,7 @@ checks, but the external application should use the generated bridge for typed c
 - Wrap generated Promise calls in deferred `Effect.tryPromise` thunks.
 - Yield stateful calls sequentially when order matters.
 - Never use the guest-side `Agent.client`, `HostLive`, or `golem:agent/host` from Node.js.
-- Do not expose an HTTP endpoint merely to use the typed external bridge; it calls the agent
+- Do not expose an HTTP endpoint merely to use the typed external bridge; it calls the actor
   invocation API directly.
 - Do not edit generated files under `golem-temp/`; regenerate them with `golem build`.
 

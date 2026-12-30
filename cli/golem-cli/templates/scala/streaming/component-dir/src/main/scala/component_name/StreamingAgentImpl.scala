@@ -60,21 +60,24 @@ final class StreamingAgentImpl(
     values: Vector[String],
     close: Boolean
   ): Future[Option[String]] =
-    val writer = DurableStreams.jsonWriter[String](
-      url,
-      DurableStreamProducer(producerId),
-      auth = Some(config.value.externalAuth)
-    )
-    writer.append(values, close).transformWith { result =>
-      writer.dispose().flatMap(_ => Future.fromTry(result.map(_.nextOffset)))
-    }
+    DurableStreams
+      .jsonWriter[String](
+        url,
+        DurableStreamProducer(producerId),
+        auth = Some(config.value.externalAuth)
+      )
+      .flatMap { writer =>
+        writer.append(values, close).transformWith { result =>
+          writer.dispose().flatMap(_ => Future.fromTry(result.map(_.nextOffset)))
+        }
+      }
 
-  override def readExternal(url: String): Future[Vector[String]] = {
-    val input = DurableStreams.json[String](url, auth = Some(config.value.externalAuth))
-    def loop(values: Vector[String]): Future[Vector[String]] = input.pull().flatMap {
-      case Some(value) => loop(values :+ value)
-      case None        => Future.successful(values)
+  override def readExternal(url: String): Future[Vector[String]] =
+    DurableStreams.json[String](url, auth = Some(config.value.externalAuth)).flatMap { input =>
+      def loop(values: Vector[String]): Future[Vector[String]] = input.pull().flatMap {
+        case Some(value) => loop(values :+ value)
+        case None        => Future.successful(values)
+      }
+      loop(Vector.empty)
     }
-    loop(Vector.empty)
-  }
 }

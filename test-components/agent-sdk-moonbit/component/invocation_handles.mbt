@@ -28,7 +28,7 @@ pub fn HandleTarget::value(self : Self) -> Int64 {
 
 ///|
 /// Creates the gate promise and returns its oplog index.
-pub fn HandleTarget::create_gate(self : Self) -> UInt64 {
+pub async fn HandleTarget::create_gate(self : Self) -> UInt64 {
   ignore(self.name)
   let gate = @api.create_promise()
   self.gate = Some(gate)
@@ -98,8 +98,7 @@ fn status_name(status : @rpc.InvocationStatus) -> String {
 /// error and not a message.
 fn rpc_error_name(error : Error) -> String {
   match error {
-    @agentHost.RpcError::Cancelled(_) => "cancelled"
-    @agentHost.RpcError::CannotCancelRunning(_) => "cannot-cancel-running"
+    @types.RpcError::Cancelled(_) => "cancelled"
     error => "unexpected:\{error}"
   }
 }
@@ -154,8 +153,9 @@ pub async fn HandleCaller::invocation_handles(
 }
 
 ///|
-/// Triggers `HandleTarget::wait_gate`, waits until it has started, and tries to
-/// cancel it. The invocation keeps running until its gate is completed.
+/// Triggers `HandleTarget::wait_gate`, waits until it has started, and requests
+/// its cancellation. The invocation ignores the request and keeps running until
+/// its gate is completed.
 pub async fn HandleCaller::cancel_running(
   self : Self,
   target : String,
@@ -174,7 +174,7 @@ pub async fn HandleCaller::cancel_running(
     let cancel_running = try waiting.cancel() catch {
       error => rpc_error_name(error)
     } noraise {
-      true => "unexpected:withdrawn"
+      true => "requested"
       false => "unexpected:not-pending"
     }
     { running_status: status_name(status), cancel_running, }

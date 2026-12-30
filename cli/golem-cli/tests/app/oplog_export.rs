@@ -41,7 +41,7 @@ const PROBE_SOURCE: &str = indoc! { r#"
         pub mark: String,
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait ExportProbe {
         fn new(name: String, #[agent_config] config: Config<ProbeConfig>) -> Self;
         fn echo(&self, text: String) -> String;
@@ -97,7 +97,10 @@ const PROBE_SOURCE: &str = indoc! { r#"
         }
 
         async fn call_helper(&self, text: String) -> u64 {
-            ExportHelperClient::upsert("helper".to_string()).measure(text).await
+            ExportHelperClient::upsert("helper".to_string())
+                .await
+                .measure(text)
+                .await
         }
 
         fn read_env(&self) -> u64 {
@@ -119,7 +122,7 @@ const PROBE_SOURCE: &str = indoc! { r#"
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait ExportHelper {
         fn new(name: String) -> Self;
         fn measure(&self, text: String) -> u64;
@@ -1363,7 +1366,7 @@ async fn oplog_export_serves_obfuscated_pages() {
 const GRAPH_SOURCE: &str = indoc! { r#"
     use golem_rust::{agent_definition, agent_implementation};
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphRoot {
         fn new(name: String) -> Self;
         async fn call_relay(&self, text: String) -> u64;
@@ -1379,13 +1382,17 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
 
         async fn call_relay(&self, text: String) -> u64 {
-            GraphRelayClient::upsert("relay".to_string()).relay(text).await
+            GraphRelayClient::upsert("relay".to_string())
+                .await
+                .relay(text)
+                .await
         }
 
         async fn call_leaves(&self, text: String) -> u64 {
             let mut total = 0;
             for name in ["one", "two", "three"] {
                 total += GraphLeafClient::upsert(name.to_string())
+                    .await
                     .measure(text.clone())
                     .await;
             }
@@ -1393,7 +1400,7 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphRelay {
         fn new(name: String) -> Self;
         async fn relay(&self, text: String) -> u64;
@@ -1408,11 +1415,14 @@ const GRAPH_SOURCE: &str = indoc! { r#"
         }
 
         async fn relay(&self, text: String) -> u64 {
-            GraphLeafClient::upsert("leaf".to_string()).measure(text).await
+            GraphLeafClient::upsert("leaf".to_string())
+                .await
+                .measure(text)
+                .await
         }
     }
 
-    #[agent_definition]
+    #[agent_definition(serial = true)]
     pub trait GraphLeaf {
         fn new(name: String) -> Self;
         fn measure(&self, text: String) -> u64;

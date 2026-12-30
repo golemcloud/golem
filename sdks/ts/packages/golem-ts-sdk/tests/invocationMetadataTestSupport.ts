@@ -16,7 +16,7 @@ import type {
   InvocationMetadata as HostInvocationMetadata,
   InvocationStatus,
 } from 'golem:agent/host@2.0.0';
-import type { SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { InvocationOutput, SchemaValueTree } from 'golem:core/types@2.0.0';
 import { vi } from 'vitest';
 import { AgentId } from '../src/agentId';
 import { InvocationId } from '../src/invocationId';
@@ -66,7 +66,7 @@ export function fakeHostInvocation(agentId: string = TEST_INVOKED_AGENT_ID) {
   return {
     id: vi.fn(() => hostInvocationId(agentId)),
     status: vi.fn(async (): Promise<InvocationStatus> => 'pending'),
-    await_: vi.fn(async (): Promise<SchemaValueTree | undefined> => undefined),
+    await_: vi.fn(async (): Promise<InvocationOutput> => ({ tag: 'agent', val: undefined })),
     cancel: vi.fn(async () => true),
   };
 }

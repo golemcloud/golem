@@ -153,7 +153,7 @@ tracking rows should use ordinary grants. Give the migration actor access to its
 and every application table it reads or changes. Add `unanalyzed` only if a required statement
 cannot be analyzed, such as `CREATE EXTENSION`, after reviewing its effects and database role.
 
-The Effect adapter works with `Migrator` from `effect/unstable/sql` through the canonical `SqlClient`
+The Effect adapter works with `Migrator` from `effect/sql` through the canonical `SqlClient`
 service. This path does not automatically grant broad permissions or bypass SQL analysis. See
 the [Effect PostgreSQL guide](/v1.6/how-to-guides/effect/golem-add-postgres-effect) for adapter setup.
 PostgreSQL `regclass` results, including Migrator's table-existence check, use the API's OID representation.
@@ -399,7 +399,7 @@ PostgreSQL `regclass` results, including Migrator's table-existence check, use t
     import { IgniteClient } from "@golemcloud/effect-golem/ignite2"
     ```
 
-    Each adapter implements the canonical `SqlClient` API from `effect/unstable/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
+    Each adapter implements the canonical `SqlClient` API from `effect/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
     </Tabs.Tab>
 
     <Tabs.Tab>

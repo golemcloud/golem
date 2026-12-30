@@ -23,7 +23,15 @@ Successful return seals initiation admission and joins accepted initiations. Ter
 
 Return preparation abandons still-open tool writers through their normal durable terminal path and preserves explicit terminals. The raw-return latch survives subsequent host materialization errors: the runner destroys the Store structurally and retains its original context for host-only cleanup instead of retaining a runnable Store. During completed reconstruction on the non-stream cutoff path, an incomplete guest import parks before repair authorization or live admission; this includes writer imports. Host-internal accepted attachment reconstruction and required cleanup still validate their recorded terminals. Only monotonic-clock `wait-for` permits its incomplete internal deadline-read subtree to remain inert during completed reconstruction. Streaming commands, agents and incomplete entity reconstruction retain ordinary repair. A crash before the entity terminal re-executes the body under the existing replay contract and reaches a new host-observed return; no durable return marker is added. Never weaken strict matching or retain all Store futures to repair an ownership gap.
 
-Completed body reconstruction does not accept a new cancellation outcome. A repeated caller cancellation still closes stdin that has no durable attachment identity: that closure is an unrecorded input the guest may need before it reaches a recorded finish call. Durable stdin and output attachments retain their recorded terminals, and the body cancellation token and selected operation outcome remain unchanged.
+Completed body reconstruction does not accept a new cancellation outcome. A repeated structural cancellation still closes stdin that has no durable attachment identity: that closure is an unrecorded input the guest may need before it reaches a recorded finish call. A repeated drop of the nested import closes nothing, because the live drop only requested cancellation; the body receives the recorded request at its delivery marker. Of the ways the nested import can end, only a guest drop requests cancellation: a host failure while the import waits for the result records no request, so recovery runs the body again without one. Durable stdin and output attachments retain their recorded terminals, and the selected operation outcome remains unchanged.
+
+### Cooperative command cancellation
+
+Caller `cancel()` records `GolemToolCancel` and requests cancellation of the command; it does not abort the body or select its terminal. The cancellation scope is `InvocationCancelScope { invocation_id, entity_parent_start_index }`. The entity Start distinguishes commands whose invocation ID is inherited from the same enclosing invocation. `invocation-id()` keeps returning that inherited ID. External invocation cancellation also requests its active command scopes. The worker state actor commits and validates each still-open entity request before publishing it to the registry; a request racing a committed body terminal cannot change the result.
+
+Commands observe the request through the same durable invocation-context imports as agents. Returning `tool-error.cancelled` is valid only with a committed request for that exact scope; an unrequested cancellation becomes a remote internal error naming the missing request. A command may instead finish successfully. Structural teardown still disposes the body, independently of cooperative cancellation.
+
+Native commands receive an observation-only `NativeToolCancellation`. Its reads use durable calls, including replay delivery and discard boundaries. `NativeCancellationScope` owns the original context and every pending observation operation. Closing the body synchronously drops those operations and the retained context, even if a native handler retains an observation future without polling or dropping it again. Escaped handles cannot open new calls after body closure.
 
 ### Authorization of every admission
 
@@ -48,8 +56,8 @@ There is no inverse projection from inner to outer permissions.
 - Authorization can await the synchronized authority boundary. The capability is checked again
   where the child operation is registered, so a use that loses the race with handler return is
   rejected with `Denied`, never admitted after revocation.
-- Every guest admission entry point (`underlying-tool.invoke`, and the `tool-rpc` methods
-  `invoke`, `async-invoke-and-await` and `invoke-and-await`) holds a `TailActivity`
+- Every nested guest admission entry point (`underlying-tool.invoke` and
+  `tool-rpc.invoke-and-await`) holds a `TailActivity`
   (`tool_admission_activity`) until the rejection is recorded or the execution is spawned.
   This is defensive ordering for raw-ABI or custom-scheduler guests, not a demonstrated
   normal-EXIT path through the supported SDKs: their runtimes retain pending imports or cancel
@@ -73,8 +81,10 @@ entity `Start`.
 - `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
   caller and, for a middleware layer, the wrapped tool from the pinned plan.
   `instantiate_entity_with_scope` installs both before the component starts, so start-up code
-  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
-  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  (the core module's `_initialize`, which runs Rust constructors) can read the installed caller.
+  Every import that calls another agent is async and start-up code runs in the synchronous
+  `_initialize`, so start-up code cannot call out; the middleware body calls out as the wrapped
+  tool. Removing the scope removes both. The code of an open entity invocation
   that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
   fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
@@ -193,7 +203,7 @@ over live state. Live revocation and expiry checks remain part of authority sync
 
 Card events are hints positioned after the entry that precedes them, so replay can apply an event
 before a guest read that observed the wallet without it. Guest wallet reads are therefore recorded
-(`permissions/mod.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
+(`permissions/wallet.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
 holds every listed `StoredCard` and the lent `ScopeCard` when it was listed, and `self-version`
 records its `PermissionWalletVersion` token. Replay of a completed read returns the recorded view
 and reads neither the wallet nor the card registry. A read whose `Start` has no committed `End`
@@ -222,15 +232,16 @@ occurrence anywhere. Positive grants require definite coverage of opaque values;
 block possible matches. Anchored value globs distinguish `*` (no slash) from `**` (any character),
 both including empty strings. Size/work exhaustion returns an error, never an authorization.
 
-`permissions/mod.rs::normalize_tool_grants` normalizes all four vectors before runtime card,
-wallet, or scope derivation. Each derivation memoizes one `get_tool_model` observation per concrete
-tool name across those vectors; discovery is durable, so reconstruction uses the same effective
-definition. Stored parents are already canonical and are not reinterpreted. Without a definition,
-long names mean primary names and shorts are rejected; wildcard owners do not enumerate the catalog.
+`permissions/grants.rs::normalize_tool_grants_access` normalizes all four vectors before runtime
+card, wallet, or scope derivation. Each derivation memoizes one `get_tool_model_access` observation
+per concrete tool name across those vectors; discovery is durable, so reconstruction uses the same
+effective definition. Stored parents are already canonical and are not reinterpreted. Without a
+definition, long names mean primary names and shorts are rejected; wildcard owners do not enumerate
+the catalog.
 
 ### Durable discovery
 
-`get_all_tools_model` and `get_tool_model` record
+`get_all_tools_access` and `get_tool_model_access` record
 `SerializableToolDiscoverySnapshot { deployment_revision: Option<u64>, dynamic_tools:
 Vec<SerializableMcpImportDiscovery> }`. On a live call,
 `get_live_tool_deployment_state` selects the latest deployment containing the running owner's
@@ -271,9 +282,7 @@ committed before projection, stdout publication, or best-effort 401 authorizatio
 Consequently completed replay is offline: it decodes and projects the recorded response without
 MCP, registry credential lookup, or transport use.
 
-Cancelled responses reconstruct stdout with `ByteStreamFailure::Cancelled`, not clean EOF.
-The live cancellation observer is absent during completed replay, so the native bridge must
-select that attachment terminal from its durable response before finishing the writer.
+One pinned durable cancellation observer races the remote call, the presence observation and each bounded stdout write. A ready operation wins a tie; projection and required cleanup remain outside arbitration. A cancelled or discarded recorded remote call parks during replay rather than repeating the upstream operation, so the recorded observer selects cancellation at its original delivery boundary. Accepted stdout bytes remain in the stream journal. Cancelled responses reconstruct stdout with `ByteStreamFailure::Cancelled`, not clean EOF, and the bridge selects that terminal from its result before finishing the writer.
 
 Because MCP `-32602` is ambiguous, projection performs a separate durable `ReadRemote` presence
 observation after the committed call. It forces refresh of the exact admitted deployment/import
@@ -487,6 +496,14 @@ reconstruction and count upstream effects as well as attempts.
 
 ### Pinned middleware traversal
 
+Ordinary tool clients use native async `tool-rpc.invoke-and-await` for nested work. The pending import owns cancellation: abandoning it cancels the nested operation, without a public future resource or batch-result API. Drive the wait, every output reader and any open stdin writer concurrently. Closing an output reader cancels that attachment's consumer role, not the operation. Completed replay retains the recorded terminal; cancellation does not undo completed effects.
+
+`tool/execution.rs::observe_tool_invoke_plans` separately records guest receipt of nested and middleware results. Its cancellation owner is armed before replay request validation and remains armed through result projection. Replay resolution transfers the unique claim synchronously to an attributed Store task, so guest cancellation cannot destroy the consuming resolver. The task resolves history before selecting cleanup: a recorded terminal is preserved, and an incomplete observer can record cancellation only at the natural replay tail. This cleanup cancels only observation; the nested import or explicit middleware cancellation owns the tool operation. Whole-Store teardown and tool-trap disposal leave incomplete observers for reconstruction. Explicit validation, resolution and storage failures remain traps.
+
+`tool-rpc.trigger` and `tool-rpc.schedule` instead admit independent top-level work and return the shared `invocation` resource from `golem:agent/host@2.0.0` after durable acceptance. They are not detached nested children. Dropping the handle or abandoning its result wait only detaches observation. Its explicit `cancel` withdraws pending work and records a cooperative cancel request for running work. Trigger may accept finite stdin, but neither operation accepts stdout/stderr attachments, and schedule accepts no stdin. Structured stream values require native nested invoke-and-await.
+
+Agent, tool and middleware host operations use `golem:core/types.rpc-error`. The `invocation-output` variant carries only successful agent or tool values; `invocation.await` returns terminal failures in its outer result. Declared tool failures retain their typed name and payload in `remote-tool-error`. The await boundary authorizes secret holds in either a successful value or a declared error before recording the result. Delivery encodes resource handles in the receiving context, also during replay. The internal tool execution/oplog error remains tool-only; its boundary conversion preserves every case, with unit cancellation projected as `cancelled("tool invocation was cancelled")`.
+
 The root entity request records the complete resolved universal → monomorphic → leaf plan once.
 Each descendant request stores only the root `Start` and plan position; replay loads and validates
 the root payload rather than re-reading a changed deployment. Every occurrence records the
@@ -521,6 +538,57 @@ must settle before the full parent operation completes; dropping an observer or 
 a handler is not operation cancellation (`tool/operation/mod.rs`). The entity `End` records body
 completion, not full descendant settlement. A forward-only parent may record its `End` first to
 release nested filesystem work; its resources and admitted children remain retained.
+
+### Reuse of tool results
+
+`durable_host/tool/caching.rs` reuses the result of a tool call on the same executor; the entries
+live in `worker/tool_result_cache.rs`. A command takes part if it is `read-only` and declares a
+`cache-ttl-nanos`; `idempotent` alone is not enough. A call with stdin, stdout or stderr, a typed stream, a
+host-managed value (secret, quota token, card) in its input or result, or a scope card runs its body
+every time. Only a successful result is stored.
+
+- **The key** is `ResultCacheKey::tool` (`worker/read_only_cache/mod.rs`): environment, agent whose
+  files the tool uses (none for a standalone tool), tool, digest of the called layer and every layer
+  inside it, command path, input, env overlay, request authority and caller.
+- **The freshness** (`ToolResultFreshness`) is the state that a body can read without the host
+  seeing it in the call: the filesystem generation with its count of changes, the generation of the
+  owner's wallet, and the count of finished mutating invocations. An invocation that drops the
+  read-only method cache drops the tool results too, except a hosted call of a read-only command
+  (`InvocationExecutionState::reads_with_tool`), which would drop its own result. The settlement of
+  a mutating method drops them again, because its background work can call tools after the result
+  was recorded. A task that a mutating method leaves waiting can run again during a later
+  invocation. The close of the method marks it (`Invocations::mark_late_writer`), and the first
+  invocation that begins after the task ended drops the results once more. A result that a method
+  got is thus not reused after the method and the tasks that it left end. An external effect of a
+  method that still runs does not drop a result. `settled_tree` returns nothing while a call that
+  can change the tree runs, and the wallet returns nothing while the card event connection is lost.
+  The body then runs and its result is not stored. Every reconstruction makes a new filesystem
+  generation, so no entry is reused after it. A secret that a body reads is not part of the
+  freshness; the documentation tells authors to omit the TTL when a rotation must take effect at
+  once.
+- **Memory.** The first stored result creates the cache. Each stored result, and a sweep every
+  `cache_eviction_interval`, remove the entries that expired or have another freshness. The sweep does
+  not synchronize the wallet: it removes all entries when card events are queued or a card expired. It
+  also removes those not used for `max_entry_age`.
+- **Lookup** is in `execute_accepted_tool_call_inner`, after authorization and after `Start`, just
+  before the body would start. Thus a refused caller never reaches it, and a cancel that already won
+  the operation keeps its cancelled terminal. A hit records an `End` with `body_execution: Skipped`
+  and the reused result. Replay returns that terminal and never reads the cache.
+- **Store** is after the `End` of the body is recorded and before the caller sees the result, and only
+  if the freshness is the same as at the lookup. Concurrent misses both run.
+
+Each middleware layer is its own tool call and looks up its own result. A layer has a key only if it
+and all layers inside it declare `skip-on-cache-hit`; the recorded plan keeps the flag. The result of
+a layer is stored only if the layer called the next one, and every such call had a reusable result
+(`NextLayerCalls`). It expires with the first of them. The tool decides whether results are reusable;
+a TTL on the command that an adapter presents can only shorten the life of the result. Skipping a
+layer also skips the authorization of its call to the next one, which is safe because each change of
+the wallet, an expired card included, changes the freshness.
+
+The authority of a hosted call is recorded in its `ExternalTool` payload, because the call can start
+after a restart; it is not part of the comparison of requests with the same idempotency key.
+Middleware passes the authority of its own call on in memory only. A body that resumes after a
+restart has none, so its next-layer calls do not use the cache.
 
 ### Owned operation state and settlement
 
@@ -646,7 +714,7 @@ Replay chooses one of three `InvocationExecutionMode`s (`golem-common/src/model/
   test oracle is "no repeated external effect", not "no second guest call". One exception:
   `execute_accepted_tool_call_inner` first checks `recorded_terminal_owned`; a terminal whose
   `body_execution` is `Skipped` (admission was rejected before the body ran, e.g. an attachment
-  upgrade hitting `ResourceExhausted`) is returned by `execute_recorded_skipped_tool_call` with no
+  upgrade hitting `ResourceExhausted`, or the call reused an earlier result) is returned by `execute_recorded_skipped_tool_call` with no
   guest call at all (`tests/tool_streaming.rs::incomplete_tool_replay_persists_attachment_upgrade_rejection`).
 - `ReplayingIncomplete` — a `Start` without terminal switches the body to live and completes it
   under the *original* `Start` index; `enter_incomplete_live_repair_before_body_owned` avoids
@@ -875,3 +943,5 @@ capable_terminal_lane_return_and_delayed_publication_survive_crash}` and
 (`CrashCheckpointServer` from `golem-worker-executor-test-utils`), so they stay within the no-external-process rule.
 Middleware tests in `tests/tool_streaming.rs` additionally cover pinned multilayer traversal,
 overlapping calls, detached observers, typed input/output projections and restart between items.
+`tests/tool_streaming/result_cache.rs` covers the reuse of tool results; its fixtures put a random
+number into every result, so equal results prove that a body did not run again.

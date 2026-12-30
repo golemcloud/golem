@@ -14,6 +14,11 @@ type CompleteIn struct {
 	Value    string
 }
 
+type QuotaOverlapIn struct {
+	OplogIdx int64
+	Resource string
+}
+
 var Agent = golem.DefineAgent[Id](golem.Spec{
 	Name: "PromiseAgent", Description: "Exercises the Go SDK promise wrapper", Mode: golem.Durable,
 })
@@ -26,5 +31,6 @@ var (
 	Await = Agent.Method[OplogIdxIn, string]("await", golem.Description("Await the promise with the given oplog index"))
 	// Complete completes a promise from inside the agent (the agent-to-agent path),
 	// reporting whether this call was the one that completed it.
-	Complete = Agent.Method[CompleteIn, bool]("complete", golem.Description("Complete the promise with the given oplog index"))
+	Complete     = Agent.Method[CompleteIn, bool]("complete", golem.Description("Complete the promise with the given oplog index"))
+	QuotaOverlap = Agent.Method[QuotaOverlapIn, bool]("quota-overlap", golem.Description("A waiting quota reserve yields to a sibling goroutine that refunds capacity"))
 )

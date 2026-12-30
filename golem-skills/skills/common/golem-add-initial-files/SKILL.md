@@ -1,11 +1,11 @@
 ---
 name: golem-add-initial-files
-description: "Adding initial files to Golem agent filesystems via the `files:` section in `golem.yaml`. Use when provisioning local or remote files into an agent's virtual filesystem, setting read-only / read-write permissions, or configuring file mounts at the component, agent, template, or preset level."
+description: "Adding initial files to Golem actor (agent) filesystems via the `files:` section in `golem.yaml`. Use when provisioning local or remote files into an actor's virtual filesystem, setting read-only / read-write permissions, or configuring file mounts at the component, actor, template, or preset level."
 ---
 
-# Adding Initial Files to Golem Agent Filesystems
+# Adding Initial Files to Golem Actor Filesystems
 
-Initial files (IFS — Initial File System) provision files into an agent's virtual filesystem when it starts. Files are defined in the application manifest (`golem.yaml`) and uploaded to the Golem registry during `golem deploy`. They follow the same **cascade property system** as environment variables.
+Initial files (IFS — Initial File System) provision files into an actor's virtual filesystem when it starts. Files are defined in the application manifest (`golem.yaml`) and uploaded to the Golem registry during `golem deploy`. They follow the same **cascade property system** as environment variables.
 
 ## File Entry Structure
 
@@ -14,7 +14,7 @@ Each file entry has three fields:
 ```yaml
 files:
   - sourcePath: ./data/config.json       # local path (relative to golem.yaml) or URL
-    targetPath: /etc/app/config.json      # absolute path inside the agent filesystem
+    targetPath: /etc/app/config.json      # absolute path inside the actor filesystem
     permissions: read-only                # optional: read-only (default) or read-write
 ```
 
@@ -23,7 +23,7 @@ files:
   - An **absolute local path**
   - An **HTTP/HTTPS URL** to download the file from a remote server
   - A **local directory** — all files in the directory are recursively included, preserving the directory structure under `targetPath`
-- **`targetPath`** — the absolute path where the file appears inside the agent's WASI filesystem. Must start with `/`.
+- **`targetPath`** — the absolute path where the file appears inside the actor's WASI filesystem. Must start with `/`.
 - **`permissions`** — optional. Either `read-only` (default) or `read-write`.
 
 ## Cascade Hierarchy (Most General → Most Specific)
@@ -36,7 +36,7 @@ componentTemplates (including their selected presets)
 
 Each level can define `files` (a list of file entries) and `filesMergeMode` (how to combine with the parent level). More specific levels are applied on top of less specific ones.
 
-Presets apply within their owning layer. Golem resolves the base component, including its template and component presets, before applying agent overrides and agent presets.
+Presets apply within their owning layer. Golem resolves the base component, including its template and component presets, before applying actor overrides and actor presets.
 
 ## 1. Component Template Level
 
@@ -67,9 +67,9 @@ components:
 
 By default, these files are **appended** to any files inherited from the template.
 
-## 3. Agent Type Level
+## 3. Actor Type Level
 
-Define initial files for a specific agent type within a component:
+Define initial files for a specific actor type within a component:
 
 ```yaml
 agents:
@@ -80,9 +80,9 @@ agents:
         permissions: read-write
 ```
 
-## 4. Preset Level (Component and Agent)
+## 4. Preset Level (Component and Actor)
 
-Both components and agents support **presets** that can add or override initial files. Presets are selected at build/deploy time.
+Both components and actors support **presets** that can add or override initial files. Presets are selected at build/deploy time.
 
 ### Component preset:
 
@@ -100,7 +100,7 @@ components:
             targetPath: /etc/app/debug.json
 ```
 
-### Agent preset:
+### Actor preset:
 
 ```yaml
 agents:
@@ -160,8 +160,8 @@ With the `debug` preset, the final resolved files for `MyAgent` would include:
 | `/etc/ssl/certs/ca-certificates.pem` | `./shared/ca-certificates.pem` | componentTemplates.shared |
 | `/data/schema.sql` | `./data/schema.sql` | components.my-ns:my-component |
 | `/data/seed.sql` | `./data/debug-seed.sql` | components.my-ns:my-component.presets.debug |
-| `/etc/agent/config/*` | `./agent-config/` (directory) | agents.MyAgent |
-| `/etc/agent/config/overrides.toml` | `./agent-config/debug-overrides.toml` | agents.MyAgent.presets.debug |
+| `/etc/agent/config/*` | `./agent-config/` (directory) | actors.MyAgent |
+| `/etc/agent/config/overrides.toml` | `./agent-config/debug-overrides.toml` | actors.MyAgent.presets.debug |
 
 ## Merge Modes
 
@@ -219,7 +219,7 @@ files:
     targetPath: /var/www/static/
 ```
 
-For example, if `./static-assets/` contains `index.html` and `css/style.css`, the agent filesystem will have `/var/www/static/index.html` and `/var/www/static/css/style.css`.
+For example, if `./static-assets/` contains `index.html` and `css/style.css`, the actor filesystem will have `/var/www/static/index.html` and `/var/www/static/css/style.css`.
 
 ### Remote files (HTTP/HTTPS)
 
@@ -241,11 +241,11 @@ Each file can be marked as `read-only` (default) or `read-write`:
 files:
   - sourcePath: ./config.json
     targetPath: /etc/app/config.json
-    permissions: read-only          # agent can only read this file
+    permissions: read-only          # actor can only read this file
 
   - sourcePath: ./scratch/workspace
     targetPath: /tmp/workspace
-    permissions: read-write         # agent can read and write this file
+    permissions: read-write         # actor can read and write this file
 ```
 
 When a directory source is used, the permission setting applies to all files within that directory.
@@ -253,22 +253,22 @@ When a directory source is used, the permission setting applies to all files wit
 ## Important Notes
 
 - **Target paths must be unique** — if two file entries resolve to the same target path, deployment fails with a validation error.
-- Files are content-addressed. The executor populates agent filesystems by copying, cloning, or reflinking files as supported by the filesystem, not by sharing hardlinks.
+- Files are content-addressed. The executor populates actor filesystems by copying, cloning, or reflinking files as supported by the filesystem, not by sharing hardlinks.
 - The worker executor downloads initial files when needed. Its weak-reference cache can reuse a file while a live cache entry retains it; it does not guarantee reuse across subsequent starts.
 - The initial-file cache has no dedicated configurable disk-space cap.
-- Initial files are **not** passed per agent instance at creation time via `golem agent create`. They are defined at the agent type level in the manifest and applied to all instances of that type.
+- Initial files are **not** passed per actor instance at creation time via `golem actor create`. They are defined at the actor type level in the manifest and applied to all instances of that type.
 
 ## Initial Files, Updates and Snapshots
 
-- When an agent updates to a new component revision, Golem applies the initial files of the target revision at the update point. If the target revision changes the declaration of an initial file at a path where the agent wrote, changed or deleted a file, the update fails, and the agent stays on its current revision.
-- On an executor without filesystem snapshots, Golem takes snapshots of an agent only while its files are exactly its initial files. A `read-write` initial file counts as a change, also when the agent does not write to it. Such an agent then takes no automatic snapshots and recovers by a replay, and a snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`. Use `read-only` initial files where the agent does not need to write.
+- When an actor updates to a new component revision, Golem applies the initial files of the target revision at the update point. If the target revision changes the declaration of an initial file at a path where the actor wrote, changed or deleted a file, the update fails, and the actor stays on its current revision.
+- On an executor without filesystem snapshots, Golem takes snapshots of an actor only while its files are exactly its initial files. A `read-write` initial file counts as a change, also when the actor does not write to it. Such an actor then takes no automatic snapshots and recovers by a replay, and a snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`. Use `read-only` initial files where the actor does not need to write.
 
 ## Summary of All Methods
 
 | Method | Scope | Where |
 |---|---|---|
 | `componentTemplates.*.files` | All components using the template | `golem.yaml` |
-| `components.*.files` | Single component, all its agents | `golem.yaml` |
-| `agents.*.files` | Single agent type | `golem.yaml` |
-| `*.presets.*.files` | Component or agent preset | `golem.yaml` |
+| `components.*.files` | Single component, all its actors | `golem.yaml` |
+| `agents.*.files` | Single actor type | `golem.yaml` |
+| `*.presets.*.files` | Component or actor preset | `golem.yaml` |
 | `filesMergeMode` | Controls merge at any level | `golem.yaml` |

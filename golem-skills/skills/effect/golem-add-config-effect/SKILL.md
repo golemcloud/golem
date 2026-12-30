@@ -1,12 +1,12 @@
 ---
 name: golem-add-config-effect
-description: "Adding typed configuration to an Effect-based Golem agent. Use when an @golemcloud/effect-golem agent needs settings or parameters supplied through golem.yaml, the CLI, or RPC overrides."
+description: "Adding typed configuration to an Effect-based Golem actor (agent). Use when an @golemcloud/effect-golem actor needs settings or parameters supplied through golem.yaml, the CLI, or RPC overrides."
 ---
 
-# Adding Typed Configuration to an Effect Golem Agent
+# Adding Typed Configuration to an Effect Golem Actor
 
-Effect agents model configuration as an Effect service created by `defineConfig`. Each field is
-declared with Effect Schema, and the service is attached to the agent definition with the
+Effect actors model configuration as an Effect service created by `defineConfig`. Each field is
+declared with Effect Schema, and the service is attached to the actor definition with the
 `config` property. The runtime supplies the service to the constructor Effect and every method
 handler.
 
@@ -15,11 +15,11 @@ handler.
 1. Define nested configuration records with `Schema.Struct`.
 2. Create a config service class with `defineConfig(name, fields)`.
 3. Attach the class to `defineAgent` as `config: MyAgentConfig`.
-4. Keep durable identity in `id`; config is not a agent id field.
+4. Keep durable identity in `id`; config is not a actor id field.
 5. Yield the config service and its field Effects inside method handlers.
-6. Set values in `golem.yaml`, at agent creation, or through typed RPC overrides.
+6. Set values in `golem.yaml`, at actor creation, or through typed RPC overrides.
 
-## Agent with Typed Config
+## Actor with Typed Config
 
 ```typescript
 import { Effect, Schema } from "effect";
@@ -97,7 +97,7 @@ example above retains `name` as state and yields `MyAgentConfig` from the handle
 invent a config argument; yield the config service from an Effect.
 
 Prefer yielding the service inside a handler when methods should observe configuration changes.
-Non-secret leaves, including `Config.static` values, cache their first read within the service. The dispatcher supplies a fresh service on the next invocation. A retained service retains its cached values. Reads of `Config.static` values still require the matching agent owner context, including after a cache hit. Secret reads are not cached.
+Non-secret leaves, including `Config.static` values, cache their first read within the service. The dispatcher supplies a fresh service on the next invocation. A retained service retains its cached values. Reads of `Config.static` values still require the matching actor owner context, including after a cache hit. Secret reads are not cached.
 
 ## One Whole Static Value and a Code Default
 
@@ -120,7 +120,7 @@ Use schema-valid data without capabilities, transformations or nonliteral constr
 
 ## Providing Config Values
 
-Set defaults under the agent in `golem.yaml`:
+Set defaults under the actor in `golem.yaml`:
 
 ```yaml
 agents:
@@ -133,18 +133,18 @@ agents:
         port: 8080
 ```
 
-Override values when creating an individual agent. Dot-separated keys address nested fields:
+Override values when creating an individual actor. Dot-separated keys address nested fields:
 
 ```shell
-golem agent create --keyed 'MyAgent("agent-1")' \
+golem actor create --keyed 'MyAgent("agent-1")' \
   --config 'appName="CLI Application"' \
   --config maxRetries=5 \
   --config 'server.host="example.com"' \
   --config server.port=8443
 ```
 
-For an RPC-created remote agent, use the typed `config` option of `create`. Overrides are
-recursively partial, apply when `create` creates the remote agent, and cannot override secret
+For an RPC-created remote actor, use the typed `config` option of `create`. Overrides are
+recursively partial, apply when `create` creates the remote actor, and cannot override secret
 fields. `upsert` takes no overrides:
 
 ```typescript
@@ -174,8 +174,8 @@ const program = Effect.gen(function* () {
   `Option.Option<T>` rather than trapping when the key is absent.
 - Config field names, Enum/Variant case names and Union discriminator fields project to lowerCamelCase in exported schemas, examples, defaults and creation values. Native service properties and ordinary method schemas retain their names. Canonical collisions fail; catalog paths remain exact.
 - Config source precedence is `componentTemplates` → `components` → `agents`, with presets
-  resolved within each template, component, and agent layer. Agent-creation or RPC overrides take
+  resolved within each template, component, and actor layer. Actor-creation or RPC overrides take
   precedence over manifest defaults.
-- Let the agent's `config` supply the service. Use the config service's `.layer` only within the current agent owner context.
+- Let the actor's `config` supply the service. Use the config service's `.layer` only within the current actor owner context.
 - Do not use `Config<T>` from `@golemcloud/golem-ts-sdk` or implement handlers as plain `async` functions.
-- Run `golem build` after changing the schemas or agent definition.
+- Run `golem build` after changing the schemas or actor definition.

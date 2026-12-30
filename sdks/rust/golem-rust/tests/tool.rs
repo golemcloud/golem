@@ -3860,11 +3860,32 @@ mod golem_rust {
         pub use golem_rust_actual::agentic::*;
 
         pub mod ambient_tool_rpc {
+            use golem_rust_actual::bindings::golem::tool::host::InvocationResult;
+            use golem_rust_actual::golem_agentic::golem::tool::host;
+            use golem_rust_actual::schema::wit::wire::{RpcError, TypedSchemaValue};
+
             pub struct AmbientToolRpc;
 
             impl AmbientToolRpc {
                 pub fn new(_name: &str) -> Self {
                     Self
+                }
+            }
+
+            impl golem_rust_actual::agentic::StartedToolRpcClient for AmbientToolRpc {
+                fn tool_rpc(&self) -> &host::ToolRpc {
+                    panic!("this fixture must not trigger or schedule tool work")
+                }
+
+                fn start_invoke_and_await_tool(
+                    &self,
+                    _command_path: &[String],
+                    _input: TypedSchemaValue,
+                    _stdin: Option<host::ToolStdin>,
+                    _stdout: Option<host::ToolOutput>,
+                    _stderr: Option<host::ToolOutput>,
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InvocationResult, RpcError>>>> {
+                    panic!("this fixture must use its direct awaited RPC mock")
                 }
             }
         }
@@ -3990,11 +4011,32 @@ mod golem_rust {
         pub use golem_rust_actual::agentic::*;
 
         pub mod ambient_tool_rpc {
+            use golem_rust_actual::bindings::golem::tool::host::InvocationResult;
+            use golem_rust_actual::golem_agentic::golem::tool::host;
+            use golem_rust_actual::schema::wit::wire::{RpcError, TypedSchemaValue};
+
             pub struct AmbientToolRpc;
 
             impl AmbientToolRpc {
                 pub fn new(_name: &str) -> Self {
                     Self
+                }
+            }
+
+            impl golem_rust_actual::agentic::StartedToolRpcClient for AmbientToolRpc {
+                fn tool_rpc(&self) -> &host::ToolRpc {
+                    panic!("this fixture must not trigger or schedule tool work")
+                }
+
+                fn start_invoke_and_await_tool(
+                    &self,
+                    _command_path: &[String],
+                    _input: TypedSchemaValue,
+                    _stdin: Option<host::ToolStdin>,
+                    _stdout: Option<host::ToolOutput>,
+                    _stderr: Option<host::ToolOutput>,
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InvocationResult, RpcError>>>> {
+                    panic!("this fixture must use its direct awaited RPC mock")
                 }
             }
         }

@@ -2,6 +2,10 @@ package golem.runtime.annotations
 
 import scala.annotation.StaticAnnotation
 
+type functionDefinition = toolDefinition
+type functionMiddleware = toolMiddleware
+type universalFunctionMiddleware = universalToolMiddleware
+
 final class toolDefinition(
   val name: String = "",
   val version: String = ""

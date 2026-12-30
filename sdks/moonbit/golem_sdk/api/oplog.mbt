@@ -1,8 +1,8 @@
 ///|
-/// Blocks execution until the oplog has been written to at least the
-/// specified number of replicas, or the maximum number of replicas if the
-/// requested number is higher.
-pub fn oplog_commit(replicas : Byte) -> Unit {
+/// Waits until the oplog has been written to at least the specified number
+/// of replicas, or the maximum number of replicas if the requested number is
+/// higher. Other tasks of the agent keep running meanwhile.
+pub async fn oplog_commit(replicas : Byte) -> Unit {
   @raw.oplog_commit(replicas)
 }
 

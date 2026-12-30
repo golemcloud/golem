@@ -23,12 +23,13 @@ import zio.blocks.schema.Schema
 
 import scala.annotation.unused
 import scala.concurrent.Future
+import golem.concurrent.Implicits.global
 @agentImplementation()
 final class JsonPromiseDemoImpl(@unused private val name: String) extends JsonPromiseDemo {
 
   private var savedPromiseId: Option[HostApi.PromiseId] = None
 
-  override def jsonRoundtrip(): Future[String] = Future.successful {
+  override def jsonRoundtrip(): Future[String] = {
     val sb    = new StringBuilder
     val codec = implicitly[Schema[PromisePayload]].derive(JsonCodecDeriver)
     sb.append("=== JSON Promise Roundtrip Demo ===\n")
@@ -45,44 +46,48 @@ final class JsonPromiseDemoImpl(@unused private val name: String) extends JsonPr
         sb.append(s"decode error: $err\n")
     }
 
-    val promiseId = HostApi.createPromise()
-    sb.append(s"createPromise ok\n")
-
-    val completed = HostApi.completePromiseJson(promiseId, payload)
-    sb.append(s"completePromiseJson ok=$completed\n")
-
-    val rawPromise = HostApi.createPromise()
-    val rawData    = "raw-bytes-test".getBytes("UTF-8")
-    val rawOk      = HostApi.completePromise(rawPromise, rawData)
-    sb.append(s"completePromise (raw bytes) ok=$rawOk\n")
-
-    savedPromiseId = Some(HostApi.createPromise())
-    sb.append(s"created saved promise for blockingDemo\n")
-
-    sb.result()
+    for {
+      promiseId  <- HostApi.createPromise()
+      _           = sb.append(s"createPromise ok\n")
+      completed  <- HostApi.completePromiseJson(promiseId, payload)
+      _           = sb.append(s"completePromiseJson ok=$completed\n")
+      rawPromise <- HostApi.createPromise()
+      rawData     = "raw-bytes-test".getBytes("UTF-8")
+      rawOk      <- HostApi.completePromise(rawPromise, rawData)
+      _           = sb.append(s"completePromise (raw bytes) ok=$rawOk\n")
+      saved      <- HostApi.createPromise()
+    } yield {
+      savedPromiseId = Some(saved)
+      sb.append(s"created saved promise for blockingDemo\n")
+      sb.result()
+    }
   }
 
-  override def blockingDemo(): Future[String] = Future.successful {
+  override def blockingDemo(): Future[String] = {
     val sb = new StringBuilder
     sb.append("=== Promise Complete + Idempotency Demo ===\n")
 
-    savedPromiseId match {
+    val completed = savedPromiseId match {
       case Some(promiseId) =>
         val data = "blocking-test-data".getBytes("UTF-8")
-        val ok   = HostApi.completePromise(promiseId, data)
-        sb.append(s"completePromise (cross-invocation) ok=$ok\n")
-
-        val ok2 = HostApi.completePromise(promiseId, "duplicate".getBytes("UTF-8"))
-        sb.append(s"completePromise (duplicate) ok=$ok2 (expected false)\n")
-        savedPromiseId = None
+        for {
+          ok  <- HostApi.completePromise(promiseId, data)
+          _    = sb.append(s"completePromise (cross-invocation) ok=$ok\n")
+          ok2 <- HostApi.completePromise(promiseId, "duplicate".getBytes("UTF-8"))
+        } yield {
+          sb.append(s"completePromise (duplicate) ok=$ok2 (expected false)\n")
+          savedPromiseId = None
+        }
 
       case None =>
         sb.append("No saved promise. Call jsonRoundtrip() first.\n")
+        Future.successful(())
     }
 
-    val key = HostApi.generateIdempotencyKey()
-    sb.append(s"generateIdempotencyKey=$key\n")
-
-    sb.result()
+    completed.map { _ =>
+      val key = HostApi.generateIdempotencyKey()
+      sb.append(s"generateIdempotencyKey=$key\n")
+      sb.result()
+    }
   }
 }

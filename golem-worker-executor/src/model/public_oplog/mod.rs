@@ -20,6 +20,8 @@ mod invocation;
 mod reading;
 mod snapshots;
 
+pub struct InspectionRead(());
+
 pub use attribution::OwnerStartAccess;
 use attribution::PublicOplogAttributionResolver;
 pub(crate) use attribution::{UnrestrictedOwnerStarts, enrichment_owners};
@@ -66,7 +68,8 @@ use golem_common::model::oplog::public_oplog_entry::{
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
     DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
     FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
-    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    InvocationCancelDeliveredParams, InvocationCancelRequestedParams, LogParams,
+    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, PromiseCompletedParams, PromiseCreatedParams,
     RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams,

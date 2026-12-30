@@ -22,9 +22,10 @@
 //! under test, as the real worker service does when it routes a call to the executor that owns
 //! the agent.
 //!
-//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `RevertWorker` and the invocation session
+//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `InvocationHandle`, `RevertWorker`,
+//! `CompletePromise` and the invocation session
 //! `InvokeAgentSession`. With [`WorkerServiceOptions::component_owner`], it also emulates
-//! `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
+//! `LaunchNewWorker`, `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
 //! that the executor sends through the worker service when the target agent lives on another
 //! executor. The real worker service finds the owner of the component; the emulated service gets
 //! it as an option.
@@ -54,11 +55,12 @@ use golem_api_grpc::proto::golem::worker::v1::{
     LaunchNewWorkerResponse, LaunchNewWorkerSuccessResponse, ProcessOplogEntriesRequest,
     ProcessOplogEntriesResponse, ResumeWorkerRequest, ResumeWorkerResponse, RevertWorkerRequest,
     RevertWorkerResponse, UpdateWorkerRequest, UpdateWorkerResponse, WorkerExecutionError,
-    agent_error, deliver_card_transfer_response, fork_worker_response, launch_new_worker_response,
-    resume_worker_response, revert_worker_response,
+    agent_error, complete_promise_response, deliver_card_transfer_response, fork_worker_response,
+    launch_new_worker_response, resume_worker_response, revert_worker_response,
 };
 use golem_api_grpc::proto::golem::worker::{
-    InvocationRequest, InvocationResponse, invocation_request, invocation_response,
+    AwaitedRpcRelayRequest, AwaitedRpcRelayResponse, InvocationRequest, InvocationResponse,
+    awaited_rpc_relay_response, invocation_request, invocation_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
@@ -72,12 +74,13 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::GATE_TIMEOUT;
 use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::services::environment_state::EnvironmentStateService;
 use golem_worker_executor::services::golem_config::WorkerServiceGrpcConfig;
 use golem_worker_executor::services::rpc::RemoteInvocationRpc;
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor::services::worker_proxy::RemoteWorkerProxy;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -112,6 +115,8 @@ pub struct RemoteRpcEvidence {
     pub joined_observer_acceptances: AtomicUsize,
     /// The `ResumeAttach` requests.
     pub resume_attach_requests: AtomicUsize,
+    /// The awaited RPC relays that the executor answered with `Cancelled`.
+    pub cancellation_replies: AtomicUsize,
 }
 
 /// What an [`EmulatedWorkerService`] does with the calls it gets.
@@ -155,10 +160,11 @@ impl WorkerServiceOptions {
         }
     }
 
-    /// Emulates `PrepareWorker`, `ForkWorker` and `InvokeAgentSession` with `account_id` as the
-    /// owner of every component: the service sets it in each request it forwards, and in the
-    /// `Start` of each session. Without an owner, `PrepareWorker` and `ForkWorker` answer
-    /// `Status::unimplemented`, and a session is forwarded unchanged.
+    /// Emulates `LaunchNewWorker`, `PrepareWorker`, `ForkWorker` and `InvokeAgentSession` with
+    /// `account_id` as the owner of every component: the service sets it in each request it
+    /// forwards, and in the `Start` of each session. Without an owner, `LaunchNewWorker`,
+    /// `PrepareWorker` and `ForkWorker` answer `Status::unimplemented`, and a session is
+    /// forwarded unchanged.
     pub fn component_owner(self, account_id: AccountId) -> Self {
         Self {
             component_owner: Some(account_id),
@@ -187,6 +193,8 @@ impl WorkerServiceOptions {
 /// The executor under test that the service forwards to.
 #[derive(Clone)]
 struct Attached {
+    /// Tells this attachment from the attachment of a later start of the executor.
+    generation: u64,
     client: ExecutorClient,
     /// The component service of the executor, where `PrepareWorker` finds the environment of a
     /// component. The production bootstrap of the test utils gives none.
@@ -197,10 +205,12 @@ struct State {
     options: WorkerServiceOptions,
     executor: watch::Sender<Option<Attached>>,
     card_transfers: Mutex<Vec<RecordedCardTransfer>>,
+    promise_completions: Mutex<Vec<CompletePromiseRequest>>,
     lost_card_transfer_responses: Mutex<HashSet<uuid::Uuid>>,
     held_resume: Mutex<Option<Arc<Notify>>>,
     lose_resume_response: AtomicBool,
     evidence: Arc<RemoteRpcEvidence>,
+    attachments: AtomicU64,
 }
 
 /// An in-process worker service that forwards the calls of the executor under test back to it.
@@ -222,8 +232,10 @@ impl EmulatedWorkerService {
             options,
             executor: watch::Sender::new(None),
             card_transfers: Mutex::default(),
+            promise_completions: Mutex::default(),
             lost_card_transfer_responses: Mutex::default(),
             evidence: Arc::default(),
+            attachments: AtomicU64::new(0),
         });
         let service = WorkerServiceServer::new(Handler(state.clone()))
             .accept_compressed(CompressionEncoding::Gzip)
@@ -267,6 +279,11 @@ impl EmulatedWorkerService {
         self.state.card_transfers.lock().unwrap().clone()
     }
 
+    /// The promise completion requests, including their authority, recorded before forwarding.
+    pub fn promise_completions(&self) -> Vec<CompletePromiseRequest> {
+        self.state.promise_completions.lock().unwrap().clone()
+    }
+
     /// What the invocation sessions through the service carried.
     pub fn session_evidence(&self) -> Arc<RemoteRpcEvidence> {
         self.state.evidence.clone()
@@ -274,26 +291,54 @@ impl EmulatedWorkerService {
 
     /// A remote RPC over a production `RemoteWorkerProxy` that calls this service, as an
     /// executor calls the worker service for a target on another executor.
-    pub fn remote_rpc(&self, shard_service: Arc<dyn ShardService>) -> RemoteInvocationRpc {
+    pub fn remote_rpc(
+        &self,
+        shard_service: Arc<dyn ShardService>,
+        environment_state_service: Arc<dyn EnvironmentStateService>,
+    ) -> RemoteInvocationRpc {
         let config = WorkerServiceGrpcConfig {
             host: "127.0.0.1".to_string(),
             port: self.port,
             ..WorkerServiceGrpcConfig::default()
         };
-        RemoteInvocationRpc::new(Arc::new(RemoteWorkerProxy::new(&config)), shard_service)
+        RemoteInvocationRpc::new(
+            Arc::new(RemoteWorkerProxy::new(&config)),
+            shard_service,
+            environment_state_service,
+        )
     }
 
-    /// Sends the calls to `client` from now on. Each start of a test executor that uses the
-    /// service calls it.
+    /// Sends the calls to `client` from now on, until `shutdown` is cancelled. Each start of a
+    /// test executor that uses the service calls it. The attachment holds the executor's
+    /// component service, so it must end with the executor: otherwise the service, which the
+    /// executor's overrides keep, keeps the service graph of the stopped executor.
     pub(crate) fn attach(
         &self,
         client: ExecutorClient,
         component_service: Option<Arc<dyn ComponentService>>,
+        shutdown: tokio_util::sync::CancellationToken,
     ) {
+        let generation = self.state.attachments.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.executor.send_replace(Some(Attached {
+            generation,
             client,
             component_service,
         }));
+        let state = Arc::downgrade(&self.state);
+        tokio::spawn(async move {
+            shutdown.cancelled().await;
+            if let Some(state) = state.upgrade() {
+                state.executor.send_if_modified(|attached| {
+                    let current = attached
+                        .as_ref()
+                        .is_some_and(|attached| attached.generation == generation);
+                    if current {
+                        *attached = None;
+                    }
+                    current
+                });
+            }
+        });
     }
 }
 
@@ -419,10 +464,11 @@ impl Handler {
         Ok(())
     }
 
-    async fn prepare(
+    async fn launch(
         &self,
         owner: AccountId,
         request: LaunchNewWorkerRequest,
+        prepare: bool,
     ) -> Result<LaunchNewWorkerSuccessResponse, AgentError> {
         let executor = self.executor().await?;
         let component_id: ComponentId = request
@@ -440,29 +486,31 @@ impl Handler {
             .get_metadata(component_id, None)
             .await
             .map_err(internal_error)?;
-        let response = executor
-            .client
-            .clone()
-            .prepare_worker(executor::CreateWorkerRequest {
-                ancestors: request.ancestors,
-                constructor: request.constructor,
-                unkeyed_id: request.unkeyed_id,
-                invocation: request.invocation,
-                component_id: request.component_id,
-                env: request.env,
-                config: request.config,
-                component_owner_account_id: Some(owner.into()),
-                environment_id: Some(component.environment_id.into()),
-                ignore_already_existing: request.ignore_already_existing,
-                auth_ctx: request.auth_ctx,
-                caller: request.caller,
-                invocation_context: request.context,
-                idempotency_key: request.idempotency_key,
-                freshness_disposition: request.freshness_disposition,
-            })
-            .await
-            .map_err(transport_error)?
-            .into_inner();
+        let request = executor::CreateWorkerRequest {
+            ancestors: request.ancestors,
+            constructor: request.constructor,
+            unkeyed_id: request.unkeyed_id,
+            invocation: request.invocation,
+            component_id: request.component_id,
+            env: request.env,
+            config: request.config,
+            component_owner_account_id: Some(owner.into()),
+            environment_id: Some(component.environment_id.into()),
+            ignore_already_existing: request.ignore_already_existing,
+            auth_ctx: request.auth_ctx,
+            caller: request.caller,
+            invocation_context: request.context,
+            idempotency_key: request.idempotency_key,
+            freshness_disposition: request.freshness_disposition,
+        };
+        let mut client = executor.client.clone();
+        let response = if prepare {
+            client.prepare_worker(request).await
+        } else {
+            client.create_worker(request).await
+        }
+        .map_err(transport_error)?
+        .into_inner();
         match response.result {
             Some(executor::create_worker_response::Result::Success(success)) => {
                 Ok(LaunchNewWorkerSuccessResponse {
@@ -474,7 +522,11 @@ impl Handler {
             Some(executor::create_worker_response::Result::Failure(error)) => {
                 Err(executor_failure(error))
             }
-            None => Err(no_result("prepare_worker")),
+            None => Err(no_result(if prepare {
+                "prepare_worker"
+            } else {
+                "create_worker"
+            })),
         }
     }
 
@@ -609,9 +661,18 @@ fn unimplemented<T>(rpc: &str) -> Result<Response<T>, Status> {
 impl WorkerService for Handler {
     async fn launch_new_worker(
         &self,
-        _request: Request<LaunchNewWorkerRequest>,
+        request: Request<LaunchNewWorkerRequest>,
     ) -> Result<Response<LaunchNewWorkerResponse>, Status> {
-        unimplemented("LaunchNewWorker")
+        let Some(owner) = self.0.options.component_owner else {
+            return unimplemented("LaunchNewWorker");
+        };
+        let result = match self.launch(owner, request.into_inner(), false).await {
+            Ok(success) => launch_new_worker_response::Result::Success(success),
+            Err(error) => launch_new_worker_response::Result::Error(error),
+        };
+        Ok(Response::new(LaunchNewWorkerResponse {
+            result: Some(result),
+        }))
     }
 
     async fn prepare_worker(
@@ -621,7 +682,7 @@ impl WorkerService for Handler {
         let Some(owner) = self.0.options.component_owner else {
             return unimplemented("PrepareWorker");
         };
-        let result = match self.prepare(owner, request.into_inner()).await {
+        let result = match self.launch(owner, request.into_inner(), true).await {
             Ok(success) => launch_new_worker_response::Result::Success(success),
             Err(error) => launch_new_worker_response::Result::Error(error),
         };
@@ -681,9 +742,52 @@ impl WorkerService for Handler {
 
     async fn complete_promise(
         &self,
-        _request: Request<CompletePromiseRequest>,
+        request: Request<CompletePromiseRequest>,
     ) -> Result<Response<CompletePromiseResponse>, Status> {
-        unimplemented("CompletePromise")
+        let request = request.into_inner();
+        self.0
+            .promise_completions
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        let result = async {
+            let parameters = request
+                .complete_parameters
+                .ok_or_else(|| bad_request("complete_parameters not found"))?;
+            let response = self
+                .executor()
+                .await?
+                .client
+                .complete_promise(executor::CompletePromiseRequest {
+                    promise_id: Some(golem_api_grpc::proto::golem::worker::PromiseId {
+                        agent_id: request.agent_id,
+                        oplog_idx: parameters.oplog_idx,
+                        fingerprint: parameters.fingerprint,
+                    }),
+                    data: parameters.data,
+                    environment_id: request.environment_id,
+                    auth_ctx: request.auth_ctx,
+                })
+                .await
+                .map_err(transport_error)?
+                .into_inner();
+            match response.result {
+                Some(executor::complete_promise_response::Result::Success(success)) => {
+                    Ok(success.completed)
+                }
+                Some(executor::complete_promise_response::Result::Failure(error)) => {
+                    Err(executor_failure(error))
+                }
+                None => Err(no_result("complete_promise")),
+            }
+        }
+        .await;
+        Ok(Response::new(CompletePromiseResponse {
+            result: Some(match result {
+                Ok(completed) => complete_promise_response::Result::Success(completed),
+                Err(error) => complete_promise_response::Result::Error(error),
+            }),
+        }))
     }
 
     async fn invoke_agent(
@@ -754,6 +858,30 @@ impl WorkerService for Handler {
         Ok(Response::new(responses.boxed()))
     }
 
+    /// Forwards an awaited RPC relay to the executor, and counts its `Cancelled` answers in
+    /// [`RemoteRpcEvidence`].
+    async fn relay_awaited_rpc(
+        &self,
+        request: Request<AwaitedRpcRelayRequest>,
+    ) -> Result<Response<AwaitedRpcRelayResponse>, Status> {
+        let mut client = match self.executor().await {
+            Ok(executor) => executor.client,
+            Err(_) => {
+                return Err(Status::internal(
+                    "emulated worker service: no executor started",
+                ));
+            }
+        };
+        let response = client.relay_awaited_rpc(request.into_inner()).await?;
+        if let Some(awaited_rpc_relay_response::Result::Cancelled(_)) = &response.get_ref().result {
+            self.0
+                .evidence
+                .cancellation_replies
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(response)
+    }
+
     async fn cancel_invocation(
         &self,
         _request: Request<CancelInvocationRequest>,
@@ -763,9 +891,14 @@ impl WorkerService for Handler {
 
     async fn invocation_handle(
         &self,
-        _request: Request<executor::InvocationHandleRequest>,
+        request: Request<executor::InvocationHandleRequest>,
     ) -> Result<Response<executor::InvocationHandleResponse>, Status> {
-        unimplemented("InvocationHandle")
+        let mut client = self
+            .executor()
+            .await
+            .map_err(|_| Status::internal("emulated worker service: no executor started"))?
+            .client;
+        client.invocation_handle(request.into_inner()).await
     }
 
     async fn control_durable_stream_attachment(

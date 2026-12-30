@@ -1,12 +1,12 @@
 # Undoing Actor State
 
-Both `golem` and `golem-cli` can be used — all commands below work with either binary.
+Use `actor revert` to return one actor to an earlier state. To change its code, [update the actor](/v1.6/develop/updating). To change which release new actors use, [roll back the deployment](/v1.6/how-to-guides/common/golem-rollback).
 
-Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
+**Reverting permanently discards later history.** It cannot undo effects outside Golem. Check for completed payments, messages or writes before repeating work. Pause new requests, confirm the environment and [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke), then inspect the [operation log](/v1.6/how-to-guides/common/golem-debug-agent-history) to choose a recovery point.
 
 ## `actor revert` — Undo Operations
 
-Reverts an actor by undoing its last recorded operations. Useful for recovering from errors or unwanted state changes.
+Choose exactly one of the following options. Both `golem` and `golem-cli` prompt for confirmation. Review the target before confirming.
 
 ```shell
 golem actor revert <ACTOR_ID> [OPTIONS]
@@ -23,12 +23,16 @@ golem actor revert <ACTOR_ID> [OPTIONS]
 
 Revert the last invocation:
 ```shell
-golem actor revert <ACTOR_ID> --number-of-invocations 1 --yes
+golem actor revert <ACTOR_ID> --number-of-invocations 1
 ```
 
-Revert to a specific oplog index (use `actor oplog` to find the index):
+Alternatively, replace `<INDEX>` with the last entry you want to keep.
 ```shell
-golem actor revert <ACTOR_ID> --last-oplog-index 42 --yes
+golem actor revert <ACTOR_ID> --last-oplog-index <INDEX>
 ```
 
-Reverting is destructive and asks for interactive confirmation; pass `--yes` (`-Y`) when running non-interactively.
+For unattended use, `--yes` skips confirmation. Verify the target and recovery point before authorizing automation.
+
+## Verify the result
+
+Run `golem actor get <ACTOR_ID>` and `golem actor oplog <ACTOR_ID>`. Check that the actor is usable and that the retained history matches the intended recovery point. Read a known value from the actor and reconcile external effects before resuming requests.

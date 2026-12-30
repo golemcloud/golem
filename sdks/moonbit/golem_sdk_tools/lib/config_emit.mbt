@@ -14,7 +14,7 @@ pub fn generate_config_field_impls(
     // Generate collect_entries impl. Returns the pre-encoding declaration form
     // `@agents.AgentConfigDef` (the agent-type assembler merges each value_type
     // graph into the shared pool); `collect_entries_of` raises
-    // `@common.AgentError`, propagated by the (raising) trait method.
+    // `@types.AgentError`, propagated by the (raising) trait method.
     buf.write_string("///|\n")
     buf.write_string(
       "impl @config.ConfigField for \{name} with collect_entries(path) {\n",
@@ -212,7 +212,7 @@ pub fn generate_config_override_walkers(
     let fn_name = "collect_" + pascal_to_snake(ct.name) + "_overrides"
     buf.write_string("///|\n")
     buf.write_string(
-      "pub fn \{fn_name}(config : \{override_name}, path : Array[String]) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError {\n",
+      "pub fn \{fn_name}(config : \{override_name}, path : Array[String]) -> Array[@common.TypedAgentConfigValue] raise @types.AgentError {\n",
     )
     buf.write_string(
       "  let result : Array[@common.TypedAgentConfigValue] = []\n",

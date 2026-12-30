@@ -1,9 +1,9 @@
 ---
 name: golem-add-postgres-moonbit
-description: "Using golem:rdbms/postgres from a MoonBit Golem agent. Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from MoonBit agent code."
+description: "Using golem:rdbms/postgres from a MoonBit Golem actor (agent). Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from MoonBit actor code."
 ---
 
-# Using PostgreSQL from a MoonBit Agent
+# Using PostgreSQL from a MoonBit Actor
 
 The MoonBit SDK already includes the generated package for `golem:rdbms/postgres@1.5.0`.
 
@@ -25,7 +25,7 @@ let conn = @pg.DbConnection::open("postgres://user:password@localhost:5432/app")
 ```
 
 The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
-`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+`pub async fn` actor method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
 which an `async` function may do.
 
 ## Query Data

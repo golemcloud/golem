@@ -6,7 +6,7 @@ description: "Exposes and consumes Durable Streams in MoonBit. Use for stream-be
 # Durable Streams in MoonBit
 
 Durable Streams is the resumable HTTP protocol around typed invocation stream slots. It differs
-from generic agent RPC streaming: `@schema.AgentStream[T]` is the method value; Durable Streams
+from generic actor RPC streaming: `@schema.AgentStream[T]` is the method value; Durable Streams
 adds stable URLs for sessions and slots that external clients can append, resume, cancel, and fork.
 
 ## Expose a Stream-Bearing Method
@@ -37,7 +37,7 @@ pub fn Pipe::uppercase(
 Slots are top-level stream parameters/outputs. `$result` selects a direct stream or scalar result;
 an all-stream record output gets one slot per field. Public names replace canonical URL names.
 Only direct `@schema.AgentStream[Byte]` slots may set `content_type`; other slots use JSON. Add the
-agent to an `httpApi` deployment. Never edit generated `.mbt` files.
+actor to an `httpApi` deployment. Never edit generated `.mbt` files.
 
 Paths are `<base>`, `<base>/invocations/<session>`, and
 `<base>/invocations/<session>/streams/<slot>`; fork paths insert `/forks/<fork>`. PUT
@@ -54,7 +54,7 @@ A `<session>` ID is a canonical lowercase UUID; a creating PUT with any other ID
 - Read `offset=-1`, or resolve `now` once and continue from the returned offset. A 204 long-poll or
   empty/up-to-date response is not EOF. Up-to-date plus `Stream-Closed: true` is EOF; missing,
   gone, cancelled, decoding, and transport outcomes are errors.
-- Slot DELETE tombstones it; session DELETE cancels open slots without interrupting arbitrary agent
+- Slot DELETE tombstones it; session DELETE cancels open slots without interrupting arbitrary actor
   work. Limits return 429/413; honor `Retry-After` and do not retry oversized payloads unchanged.
 - Fork creation is a slot PUT with `Stream-Forked-From` and optional offset/sub-offset, initial
   body, and closure. The source must have the same route/base, session ID, and public slot name as

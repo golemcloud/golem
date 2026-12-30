@@ -78,7 +78,7 @@ import (
 
 	apiRetry "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry"
 	apiRetryScope "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry_scope"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // ── Policy: immutable retry-strategy tree ────────────────────────────────────

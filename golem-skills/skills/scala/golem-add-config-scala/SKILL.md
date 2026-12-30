@@ -1,18 +1,18 @@
 ---
 name: golem-add-config-scala
-description: "Adding typed configuration to Scala Golem agents. Use when the user asks to add config, configuration, settings, or environment-specific parameters to an agent."
+description: "Adding typed configuration to Scala Golem actors (agents). Use when the user asks to add config, configuration, settings, or environment-specific parameters to an actor."
 ---
 
-# Adding Typed Configuration to a Scala Agent
+# Adding Typed Configuration to a Scala Actor
 
 ## Overview
 
-Scala agents receive typed configuration via `Config[T]` from `golem.config`. The agent trait declares its config type by mixing in the `AgentConfig[T]` trait. Fresh construction retains an eagerly loaded record; snapshot restoration uses a callback that rebuilds the whole record on access. Read the whole record with `.value`, or use direct field syntax such as `config.appName`. If a field collides with a `Config` member, use `config.value.<field>`; a field named `value` is available as `config.value.value`.
+Scala actors receive typed configuration via `Config[T]` from `golem.config`. The actor trait declares its config type by mixing in the `AgentConfig[T]` trait. Fresh construction retains an eagerly loaded record; snapshot restoration uses a callback that rebuilds the whole record on access. Read the whole record with `.value`, or use direct field syntax such as `config.appName`. If a field collides with a `Config` member, use `config.value.<field>`; a field named `value` is available as `config.value.value`.
 
 ## Steps
 
 1. **Define config case classes** with `Schema.derived` in companion objects
-2. **Mix in `AgentConfig[T]`** on the agent trait
+2. **Mix in `AgentConfig[T]`** on the actor trait
 3. **Accept `Config[T]`** in the implementation constructor
 4. **Access config** via `config.value`
 
@@ -70,7 +70,7 @@ A static `Checked` field uses a canonical JSON string default, such as `"valid:e
 
 Keep config roots, expanded groups, their mapping declarations and representation records in the sources scanned by sbt/Mill. Discovery does not resolve imported/local or dependency-only mappings; cyclic mappings are also unsupported. Do not substitute a reflective fallback or change config loading to work around a discovery diagnostic.
 
-## Agent Definition
+## Actor Definition
 
 Mix in `AgentConfig[T]` alongside `BaseAgent`:
 
@@ -87,7 +87,7 @@ trait MyAgent extends BaseAgent with AgentConfig[MyAppConfig] {
 }
 ```
 
-## Agent Implementation
+## Actor Implementation
 
 Accept `Config[T]` as a constructor parameter and access the resolved record:
 
@@ -106,7 +106,7 @@ final class MyAgentImpl(input: String, config: Config[MyAppConfig]) extends MyAg
 
 ## Providing Config Values
 
-**golem.yaml** — set defaults for agents:
+**golem.yaml** — set defaults for actors:
 
 ```yaml
 agents:
@@ -118,15 +118,15 @@ agents:
         port: 5432
 ```
 
-**CLI** — override at agent creation:
+**CLI** — override at actor creation:
 
 ```shell
-golem agent create --keyed 'MyAgent("agent-1")' \
+golem actor create --keyed 'MyAgent("agent-1")' \
   --config 'appName="My App"' \
   --config 'db={"host":"localhost","port":5432}'
 ```
 
-**RPC** — override when creating the agent with the generated `create`; `keyed = true` creates the keyed agent of the constructor parameters and fails with `AgentRpcError.Conflict` when it already exists (`upsert` takes no overrides):
+**RPC** — override when creating the actor with the generated `create`; `keyed = true` creates the keyed actor of the constructor parameters and fails with `AgentRpcError.Conflict` when it already exists (`upsert` takes no overrides):
 
 ```scala
 val client: Future[MyAgentRemote] = MyAgentClient.create(
@@ -140,11 +140,11 @@ val client: Future[MyAgentRemote] = MyAgentClient.create(
 ## Key Constraints
 
 - Config case classes need a companion object with `implicit val schema: Schema[T] = Schema.derived`
-- The agent trait mixes in `AgentConfig[T]` to declare its config type
+- The actor trait mixes in `AgentConfig[T]` to declare its config type
 - The implementation class receives `Config[T]` as a constructor parameter
 - Direct field syntax uses the same whole-record accessor and loading lifetime as `.value`; Secrets read their payloads separately through `get()`
 - Config declaration names, record fields and Enum/Variant cases use lowerCamelCase in canonical JSON/YAML; native accessors and ordinary method schemas retain their names
 - Creation overrides replace one complete static value, such as `db`; separate `db.host` and `db.port` declarations apply only when `db` is a config group
 - Config cascade order: `componentTemplates` → `components` → `agents`, with presets resolved
-  within each template, component, and agent layer, not as one final global layer
+  within each template, component, and actor layer, not as one final global layer
 - If the config includes `Secret[T]` fields, also use `golem-add-secret-scala` for secret-specific declaration and CLI guidance

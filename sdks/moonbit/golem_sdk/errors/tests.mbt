@@ -16,7 +16,7 @@ fn test_resource_drops() -> @model.SchemaValueResourceDrops {
 
 ///|
 fn[T : @schema.FromSchema] decode_custom_error_for_test(
-  error : @common.AgentError,
+  error : @types.AgentError,
 ) -> T? raise {
   decode_custom_error_with_resource_drops(error, test_resource_drops())
 }
@@ -24,9 +24,9 @@ fn[T : @schema.FromSchema] decode_custom_error_for_test(
 ///|
 fn[T : @schema.IntoSchema] custom_error_of_for_test(
   value : T,
-) -> @common.AgentError raise {
+) -> @types.AgentError raise {
   let typed = @schema.try_into_typed_schema_value(value)
-  @common.AgentError::CustomError(@model.typed_schema_value_to_wit(typed))
+  @types.AgentError::CustomError(@model.typed_schema_value_to_wit(typed))
 }
 
 ///|
@@ -63,7 +63,7 @@ test "custom_error_of round-trips a typed (non-string) value" {
 }
 
 ///|
-test "failed custom error conversion drops its decoded stream" {
+test "custom agent error rejects a matching capability type and drops its stream" {
   let handle = @model.GuestSchemaValueStreamHandle::from_wrapped(
     @types.SchemaValueStream::SchemaValueStream(90),
   )
@@ -72,7 +72,7 @@ test "failed custom error conversion drops its decoded stream" {
   )
   let error = custom_error_of_for_test(stream)
   let dropped = [0]
-  let result : Result[Int32?, _] = try
+  let result : Result[@schema.AgentStream[Int32]?, _] = try
     decode_custom_error_with_resource_drops(error, {
       drop_secret: fn(_) {  },
       drop_quota_token: fn(_) {  },
@@ -84,7 +84,9 @@ test "failed custom error conversion drops its decoded stream" {
     e => Err(e)
   }
   guard result is Err(_) else {
-    fail("decoding a stream custom error as Int must fail")
+    fail(
+      "agent error payloads must reject streams even when their type matches",
+    )
   }
   assert_eq(dropped[0], 1)
 }

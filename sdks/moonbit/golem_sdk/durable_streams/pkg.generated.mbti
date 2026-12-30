@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/durable_streams"
 
 import {
@@ -10,17 +10,17 @@ import {
 }
 
 // Values
-pub fn byte_reader(String, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[Byte] raise
+pub async fn byte_reader(String, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[Byte]
 
-pub fn byte_writer(String, content_type? : String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[Byte] raise
+pub async fn byte_writer(String, content_type? : String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[Byte]
 
-pub fn[T : @json.FromJson] json_reader(String, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[T] raise
+pub async fn[T : @json.FromJson] json_reader(String, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[T]
 
-pub fn[T] json_reader_with_codec(String, (String) -> T raise, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[T] raise
+pub async fn[T] json_reader_with_codec(String, (String) -> T raise, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[T]
 
-pub fn[T : @json.ToJson] json_writer(String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T] raise
+pub async fn[T : @json.ToJson] json_writer(String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T]
 
-pub fn[T] json_writer_with_codec(String, (T) -> String raise, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T] raise
+pub async fn[T] json_writer_with_codec(String, (T) -> String raise, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T]
 
 // Errors
 #derive(@debug.Debug)
@@ -30,17 +30,13 @@ pub suberror DurableStreamError {
 }
 
 // Types and methods
-pub struct Reader[T] {
-  // private fields
-}
+type Reader[T]
 pub fn[T] Reader::checkpoint(Self[T]) -> @durable-streams.DurableStreamCheckpoint
 pub fn[T] Reader::close(Self[T]) -> Unit
 pub fn[T : @schema.IntoWire + @schema.FromWire] Reader::into_stream(Self[T]) -> @schema.AgentStream[T] raise
 pub async fn[T] Reader::read(Self[T]) -> T?
 
-pub struct Writer[T] {
-  // private fields
-}
+type Writer[T]
 pub async fn[T] Writer::append(Self[T], Array[T], close? : Bool) -> @durable-streams.DurableStreamAppendReceipt
 pub async fn Writer::append_bytes(Self[Byte], Bytes, close? : Bool) -> @durable-streams.DurableStreamAppendReceipt
 pub async fn[T] Writer::close(Self[T]) -> @durable-streams.DurableStreamAppendReceipt

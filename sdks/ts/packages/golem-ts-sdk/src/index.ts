@@ -29,7 +29,7 @@ import type { SnapshotPart } from './snapshot';
 import { decodeSnapshotDatabases, SnapshotDatabases } from './internal/databaseSnapshot';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { ToolRegistry } from './internal/registry/toolRegistry';
-import { currentInvocationContext } from './caller';
+import { currentInvocationContext, type InvocationContext } from './caller';
 import { validateLegacySnapshotPrincipal } from './internal/legacySnapshotPrincipal';
 import {
   encodeDeclaredToolErrorPayload,
@@ -38,7 +38,7 @@ import {
   isDeclaredToolError,
 } from './internal/tool/invocationResult';
 import { closeAsyncIterable } from './internal/tool/asyncIterable';
-import { awaitAbortable, throwIfAborted } from './internal/pollableUtils';
+import { awaitAbortable, isInvocationCancellation, throwIfAborted } from './internal/pollableUtils';
 import { ToolStreamError, toolStreamFailureFromError } from './internal/tool/startedToolInvocation';
 import './schema/zod';
 import './schema/valibot';
@@ -118,9 +118,11 @@ export type {
   IdRecord,
   InitContext,
   SnapshotRestoreContext,
+  SnapshotRestoreContextView,
   MethodsRecord,
 } from './defineAgent';
-export { Secret } from './secret';
+export { Secret, verifyMac } from './secret';
+export type { MacAlgorithm, SignatureEncoding, VerifyMacOptions } from './secret';
 export { AgentStream } from './schema/agentStream';
 export { StreamError } from './internal/schema-model/errors';
 export type { StreamFailure } from './internal/schema-model/errors';
@@ -158,6 +160,7 @@ export { client, toolClientDefinition, ToolCallError } from './toolClient';
 export type { ToolClientDefinition } from './toolClient';
 export type {
   CamelCase,
+  CommandAnnotationsOptions,
   ConstraintRef,
   DocInput,
   ErrorOptions,
@@ -204,6 +207,7 @@ export type {
   ToolUnderlyingErrors,
   UniversalToolMiddlewareContext,
   UniversalToolMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView,
   UniversalToolMiddlewareInvoke,
   UniversalToolMiddlewareOptions,
   UniversalToolUnderlying,
@@ -226,6 +230,7 @@ export type {
   RemoteClientOptions,
   RemoteClient,
   RemoteClientFactory,
+  RemoteClientMethodName,
   RemoteCreateOptions,
 } from './client';
 export {
@@ -259,6 +264,101 @@ export type {
 } from './reflection';
 export type { CollectedToolInvocation, StartedToolInvocation } from './bridge/tool';
 export { ToolStreamError } from './internal/tool/startedToolInvocation';
+
+export { defineAgent as defineActor } from './defineAgent';
+export type {
+  AgentDefinition as ActorDefinition,
+  AgentSpec as ActorSpec,
+  AgentImpl as ActorImpl,
+  AgentImplementation as ActorImplementation,
+  AgentContext as ActorContext,
+  MethodOnlyAgentClientDefinition as MethodOnlyActorClientDefinition,
+  FullAgentClientDefinition as FullActorClientDefinition,
+} from './defineAgent';
+export { defineAgentClient as defineActorClient } from './client';
+export type {
+  FullAgentClientFactory as FullActorClientFactory,
+  MethodOnlyAgentClientSpec as MethodOnlyActorClientSpec,
+  FullAgentClientSpec as FullActorClientSpec,
+  AgentConfigEntry as ActorConfigEntry,
+  RemoteAgentError as RemoteActorError,
+  RemoteAgentIdAccessor as RemoteActorIdAccessor,
+} from './client';
+export { AgentId as ActorId } from './agentId';
+export { AgentPrincipal as ActorPrincipal, ToolPrincipal as FunctionPrincipal } from './caller';
+export { AgentClassName as ActorClassName } from './agentClassName';
+export { AgentTypeRegistry as ActorTypeRegistry } from './internal/registry/agentTypeRegistry';
+export { AgentStream as ActorStream } from './schema/agentStream';
+export {
+  toolDefinition as functionDefinition,
+  universalToolMiddleware as universalFunctionMiddleware,
+  ToolInvokeError as FunctionInvokeError,
+} from './tool';
+export {
+  toolClientDefinition as functionClientDefinition,
+  ToolCallError as FunctionCallError,
+} from './toolClient';
+export type {
+  ToolCallErrorCause as FunctionCallErrorCause,
+  ToolClientOptions as FunctionClientOptions,
+  ToolClientDefinition as FunctionClientDefinition,
+} from './toolClient';
+export type {
+  ImplementedTool as ImplementedFunction,
+  ImplementedToolMiddleware as ImplementedFunctionMiddleware,
+  ToolBodyModel as FunctionBodyModel,
+  ToolCommandModel as FunctionCommandModel,
+  ToolCommandModelOf as FunctionCommandModelOf,
+  ToolConstraint as FunctionConstraint,
+  ToolDefinition as FunctionDefinition,
+  ToolSubtreeModel as FunctionSubtreeModel,
+  ToolClient as FunctionClient,
+  ToolClientErrors as FunctionClientErrors,
+  ToolClientInvocationResult as FunctionClientInvocationResult,
+  ToolClientMethod as FunctionClientMethod,
+  ToolClientTransport as FunctionClientTransport,
+  ToolErr as FunctionErr,
+  ToolHandler as FunctionHandler,
+  ToolHelpError as FunctionHelpError,
+  ToolHelpResult as FunctionHelpResult,
+  ToolImplementation as FunctionImplementation,
+  ToolInputStream as FunctionInputStream,
+  ToolInvocationContext as FunctionInvocationContext,
+  ToolInvokeErrorCause as FunctionInvokeErrorCause,
+  ToolOk as FunctionOk,
+  ToolResult as FunctionResult,
+  ToolMiddlewareHandler as FunctionMiddlewareHandler,
+  ToolMiddlewareImplementation as FunctionMiddlewareImplementation,
+  ToolMiddlewareInvocationContext as FunctionMiddlewareInvocationContext,
+  ToolMiddlewareOptions as FunctionMiddlewareOptions,
+  ToolUnderlying as FunctionUnderlying,
+  ToolUnderlyingErrors as FunctionUnderlyingErrors,
+  UniversalToolMiddlewareContext as UniversalFunctionMiddlewareContext,
+  UniversalToolMiddlewareInvocation as UniversalFunctionMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView as UniversalFunctionMiddlewareInvocationView,
+  UniversalToolMiddlewareInvoke as UniversalFunctionMiddlewareInvoke,
+  UniversalToolMiddlewareOptions as UniversalFunctionMiddlewareOptions,
+  UniversalToolUnderlying as UniversalFunctionUnderlying,
+  UniversalToolUnderlyingInvoke as UniversalFunctionUnderlyingInvoke,
+} from './tool';
+export type {
+  CollectedToolInvocation as CollectedFunctionInvocation,
+  StartedToolInvocation as StartedFunctionInvocation,
+} from './bridge/tool';
+export { ToolStreamError as FunctionStreamError } from './internal/tool/startedToolInvocation';
+export {
+  AgentMethod as ReflectedActorMethodDefinition,
+  AgentType as ReflectedActorType,
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentMethod as DynamicActorMethod,
+  ReflectedAgentClient as ReflectedActorClient,
+  ReflectedAgentClientFactory as ReflectedActorClientFactory,
+  ReflectedAgentMethod as ReflectedActorMethod,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+  getAllAgentTypes as getAllActorTypes,
+  getAgentType as getReflectedActorType,
+  getToolType as getReflectedFunctionType,
+} from './reflection';
 
 let initializedAgent: { agent: ResolvedAgent } | undefined;
 
@@ -367,6 +467,7 @@ async function invokeTool(
   let stderrAdapter: ToolOutputStreamAdapter | undefined;
   let inputCleanup: Promise<void> | undefined;
   let outputFinishes: (Promise<void> | undefined)[] = [];
+  let invocation: InvocationContext | undefined;
   const disposeInput = async (reason?: unknown): Promise<void> => {
     if (!inputCleanup) {
       inputCleanup = inputAdapter ? inputAdapter.dispose(reason) : closeAsyncIterable(stdin);
@@ -386,8 +487,10 @@ async function invokeTool(
     const body = resolved.command.body;
     if (!body) throw { tag: 'invalid-command-path', val: [...commandPath] } satisfies ToolError;
 
-    const invocationContext = currentInvocationContext();
+    invocation = currentInvocationContext();
+    const invocationContext = invocation;
     const context: Record<string, unknown> = {
+      signal: invocationContext.signal,
       get caller() {
         return invocationContext.caller;
       },
@@ -435,6 +538,9 @@ async function invokeTool(
       disposeInput(error),
     ]);
     await Promise.allSettled(outputFinishes);
+    if (invocation && isInvocationCancellation(error, invocation.signal)) {
+      throw { tag: 'cancelled' } satisfies ToolError;
+    }
     throw error;
   } finally {
     for (const writer of [stdout, stderr]) {

@@ -85,7 +85,7 @@ async fn deploy_app(ctx: &mut TestContext) {
                 pub mark: String,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait CounterAgent {
                 fn new(name: String, #[agent_config] config: Config<CounterConfig>) -> Self;
                 fn increment(&mut self) -> u32;
@@ -121,7 +121,7 @@ async fn deploy_app(ctx: &mut TestContext) {
                 }
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait OtherAgent {
                 fn new(id: String) -> Self;
                 fn ping(&self) -> String;
@@ -144,7 +144,7 @@ async fn deploy_app(ctx: &mut TestContext) {
 
                 async fn describe_counter(&self, id: String) -> String {
                     let id = golem_rust::AgentId::new(id.parse().unwrap());
-                    CounterAgentClient::get_by_id(&id).expect("existing counter")
+                    CounterAgentClient::get_by_id(&id).await.expect("existing counter")
                         .describe().await
                 }
             }
@@ -174,7 +174,7 @@ fn move_types_to_second_component(ctx: &TestContext, source: &str) {
         ctx.cwd_path_join("src/counter_agent.rs"),
         indoc! { r#"
             use golem_rust::{agent_definition, agent_implementation};
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RemainingAgent {
                 fn new() -> Self;
                 fn ping(&self) -> String;

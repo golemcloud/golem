@@ -19,7 +19,7 @@ use std::time::Duration;
 use rand::Rng;
 
 use super::{
-    FixedRng, NamedRetryPolicy, Predicate, PredicateValue, PredicateValueType,
+    FixedRng, NamedRetryPolicy, Predicate, PredicateMatch, PredicateValue, PredicateValueType,
     RetryEvaluationError, RetryPolicy, RetryPolicyState, RetryProperties, RetryVerdict, RngSource,
     ThreadRng,
 };
@@ -125,144 +125,119 @@ impl RngSource for FixedRng {
     }
 }
 impl Predicate {
-    /// Evaluates this predicate against the given retry properties, returning `true` if matched.
-    pub fn matches(&self, props: &RetryProperties) -> Result<bool, RetryEvaluationError> {
-        match self {
-            Predicate::PropEq { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(coerce_eq(actual, value, property)?)
-            }
-            Predicate::PropNeq { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(!coerce_eq(actual, value, property)?)
-            }
-            Predicate::PropGt { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(coerce_cmp(actual, value, property)? == Ordering::Greater)
-            }
-            Predicate::PropGte { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(matches!(
-                    coerce_cmp(actual, value, property)?,
-                    Ordering::Greater | Ordering::Equal
-                ))
-            }
-            Predicate::PropLt { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(coerce_cmp(actual, value, property)? == Ordering::Less)
-            }
-            Predicate::PropLte { property, value } => {
-                let actual = get_required_property(props, property)?;
-                Ok(matches!(
-                    coerce_cmp(actual, value, property)?,
-                    Ordering::Less | Ordering::Equal
-                ))
-            }
-            Predicate::PropExists(property) => Ok(props.contains(property)),
-            Predicate::PropIn { property, values } => {
-                let actual = get_required_property(props, property)?;
-                let mut first_error = None;
-
-                for candidate in values {
-                    match coerce_eq(actual, candidate, property) {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => {}
-                        Err(error) if first_error.is_none() => first_error = Some(error),
-                        Err(_) => {}
-                    }
-                }
-
-                if let Some(error) = first_error {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
-            }
-            Predicate::PropMatches { property, pattern } => {
-                let actual = get_required_property(props, property)?.as_text(property)?;
-                Ok(glob_match::glob_match(pattern, &actual))
-            }
-            Predicate::PropStartsWith { property, prefix } => {
-                let actual = get_required_property(props, property)?.as_text(property)?;
-                Ok(actual.starts_with(prefix))
-            }
-            Predicate::PropContains {
-                property,
-                substring,
-            } => {
-                let actual = get_required_property(props, property)?.as_text(property)?;
-                Ok(actual.contains(substring))
-            }
-            Predicate::And(left, right) => Ok(left.matches(props)? && right.matches(props)?),
-            Predicate::Or(left, right) => Ok(left.matches(props)? || right.matches(props)?),
-            Predicate::Not(inner) => Ok(!inner.matches(props)?),
-            Predicate::True => Ok(true),
-            Predicate::False => Ok(false),
-        }
-    }
-
-    /// Evaluates this predicate while treating missing properties as a non-match.
-    ///
-    /// Unlike wrapping [`Predicate::matches`] and mapping a top-level
-    /// [`RetryEvaluationError::PropertyNotFound`] to `false`, this is recursive so
-    /// compound predicates can still match on branches whose properties are present.
-    /// For example, `Or(missing_property, matching_property)` still matches, while
-    /// `And(missing_property, matching_property)` does not. A missing property under
-    /// `Not` remains a non-match, so `Not(status-code == 500)` does not accidentally
-    /// select a status-code policy in contexts that do not have `status-code`.
-    pub fn matches_treating_missing_properties_as_false(
+    /// Evaluates a predicate without confusing a missing property with a nonmatching value.
+    /// `And` and `Or` short-circuit when the left operand decides the result.
+    /// `Not` preserves a missing result rather than turning it into a match.
+    pub fn evaluate(
         &self,
         props: &RetryProperties,
-    ) -> Result<bool, RetryEvaluationError> {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum LenientMatch {
-            Matched,
-            NotMatched,
-            MissingProperty,
-        }
+    ) -> Result<PredicateMatch, RetryEvaluationError> {
+        use PredicateMatch::{Matched, MissingProperty, NotMatched};
 
-        fn evaluate(
-            predicate: &Predicate,
-            props: &RetryProperties,
-        ) -> Result<LenientMatch, RetryEvaluationError> {
-            match predicate {
-                Predicate::And(left, right) => {
-                    match (evaluate(left, props)?, evaluate(right, props)?) {
-                        (LenientMatch::Matched, LenientMatch::Matched) => Ok(LenientMatch::Matched),
-                        (LenientMatch::MissingProperty, _) | (_, LenientMatch::MissingProperty) => {
-                            Ok(LenientMatch::MissingProperty)
+        let result = (|| {
+            let matched = match self {
+                Predicate::PropEq { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    coerce_eq(actual, value, property)?
+                }
+                Predicate::PropNeq { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    !coerce_eq(actual, value, property)?
+                }
+                Predicate::PropGt { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    coerce_cmp(actual, value, property)? == Ordering::Greater
+                }
+                Predicate::PropGte { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    matches!(
+                        coerce_cmp(actual, value, property)?,
+                        Ordering::Greater | Ordering::Equal
+                    )
+                }
+                Predicate::PropLt { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    coerce_cmp(actual, value, property)? == Ordering::Less
+                }
+                Predicate::PropLte { property, value } => {
+                    let actual = get_required_property(props, property)?;
+                    matches!(
+                        coerce_cmp(actual, value, property)?,
+                        Ordering::Less | Ordering::Equal
+                    )
+                }
+                Predicate::PropExists(property) => props.contains(property),
+                Predicate::PropIn { property, values } => {
+                    let actual = get_required_property(props, property)?;
+                    let mut first_error = None;
+
+                    for candidate in values {
+                        match coerce_eq(actual, candidate, property) {
+                            Ok(true) => return Ok(Matched),
+                            Ok(false) => {}
+                            Err(error) if first_error.is_none() => first_error = Some(error),
+                            Err(_) => {}
                         }
-                        _ => Ok(LenientMatch::NotMatched),
                     }
+
+                    if let Some(error) = first_error {
+                        return Err(error);
+                    } else {
+                        false
+                    }
+                }
+                Predicate::PropMatches { property, pattern } => {
+                    let actual = get_required_property(props, property)?.as_text(property)?;
+                    glob_match::glob_match(pattern, &actual)
+                }
+                Predicate::PropStartsWith { property, prefix } => {
+                    let actual = get_required_property(props, property)?.as_text(property)?;
+                    actual.starts_with(prefix)
+                }
+                Predicate::PropContains {
+                    property,
+                    substring,
+                } => {
+                    let actual = get_required_property(props, property)?.as_text(property)?;
+                    actual.contains(substring)
+                }
+                Predicate::And(left, right) => {
+                    return Ok(match left.evaluate(props)? {
+                        NotMatched => NotMatched,
+                        Matched => right.evaluate(props)?,
+                        MissingProperty => match right.evaluate(props)? {
+                            NotMatched => NotMatched,
+                            Matched | MissingProperty => MissingProperty,
+                        },
+                    });
                 }
                 Predicate::Or(left, right) => {
-                    match (evaluate(left, props)?, evaluate(right, props)?) {
-                        (LenientMatch::Matched, _) | (_, LenientMatch::Matched) => {
-                            Ok(LenientMatch::Matched)
-                        }
-                        (LenientMatch::MissingProperty, _) | (_, LenientMatch::MissingProperty) => {
-                            Ok(LenientMatch::MissingProperty)
-                        }
-                        _ => Ok(LenientMatch::NotMatched),
-                    }
+                    return Ok(match left.evaluate(props)? {
+                        Matched => Matched,
+                        NotMatched => right.evaluate(props)?,
+                        MissingProperty => match right.evaluate(props)? {
+                            Matched => Matched,
+                            NotMatched | MissingProperty => MissingProperty,
+                        },
+                    });
                 }
-                Predicate::Not(inner) => match evaluate(inner, props)? {
-                    LenientMatch::Matched => Ok(LenientMatch::NotMatched),
-                    LenientMatch::NotMatched => Ok(LenientMatch::Matched),
-                    LenientMatch::MissingProperty => Ok(LenientMatch::MissingProperty),
-                },
-                other => match other.matches(props) {
-                    Ok(true) => Ok(LenientMatch::Matched),
-                    Ok(false) => Ok(LenientMatch::NotMatched),
-                    Err(RetryEvaluationError::PropertyNotFound { .. }) => {
-                        Ok(LenientMatch::MissingProperty)
-                    }
-                    Err(other) => Err(other),
-                },
-            }
-        }
+                Predicate::Not(inner) => {
+                    return Ok(match inner.evaluate(props)? {
+                        Matched => NotMatched,
+                        NotMatched => Matched,
+                        MissingProperty => MissingProperty,
+                    });
+                }
+                Predicate::True => true,
+                Predicate::False => false,
+            };
+            Ok(if matched { Matched } else { NotMatched })
+        })();
 
-        Ok(evaluate(self, props)? == LenientMatch::Matched)
+        match result {
+            Err(RetryEvaluationError::PropertyNotFound { .. }) => Ok(MissingProperty),
+            result => result,
+        }
     }
 
     /// Returns `true` if this predicate explicitly references the given property name
@@ -350,46 +325,33 @@ impl RetryPolicy {
         }
     }
 
-    /// Returns whether this policy body is applicable in the given retry context,
-    /// treating missing properties in [`RetryPolicy::FilteredOn`] predicates as a
-    /// non-match.
-    ///
-    /// This is intentionally separate from [`RetryPolicy::step`], which remains
-    /// strict and reports missing properties as evaluation errors. It is used by
-    /// retry-policy selection sites that need to skip policies that cannot apply
-    /// to the current context before committing to a single named policy.
-    pub fn applicable_treating_missing_properties_as_no_match(
-        &self,
-        properties: &RetryProperties,
-    ) -> Result<bool, RetryEvaluationError> {
+    /// A missing body property can make a policy inapplicable. A false filter is
+    /// applicable: it gives up when stepped rather than selecting another named policy.
+    fn is_applicable(&self, properties: &RetryProperties) -> Result<bool, RetryEvaluationError> {
         match self {
             RetryPolicy::Periodic(_)
             | RetryPolicy::Exponential { .. }
             | RetryPolicy::Fibonacci { .. }
             | RetryPolicy::Immediate
-            | RetryPolicy::Never => Ok(true),
-            RetryPolicy::CountBox { inner, .. } => {
-                inner.applicable_treating_missing_properties_as_no_match(properties)
-            }
-            RetryPolicy::TimeBox { inner, .. }
+            | RetryPolicy::Never
+            | RetryPolicy::CountBox { max_retries: 0, .. } => Ok(true),
+            RetryPolicy::TimeBox { limit, .. } if limit.is_zero() => Ok(true),
+            RetryPolicy::CountBox { inner, .. }
+            | RetryPolicy::TimeBox { inner, .. }
             | RetryPolicy::Clamp { inner, .. }
             | RetryPolicy::AddDelay { inner, .. }
-            | RetryPolicy::Jitter { inner, .. } => {
-                inner.applicable_treating_missing_properties_as_no_match(properties)
+            | RetryPolicy::Jitter { inner, .. } => inner.is_applicable(properties),
+            RetryPolicy::FilteredOn { predicate, inner } => match predicate.evaluate(properties)? {
+                PredicateMatch::Matched => inner.is_applicable(properties),
+                PredicateMatch::NotMatched => Ok(true),
+                PredicateMatch::MissingProperty => Ok(false),
+            },
+            RetryPolicy::AndThen(left, right) | RetryPolicy::Union(left, right) => {
+                Ok(left.is_applicable(properties)? || right.is_applicable(properties)?)
             }
-            RetryPolicy::FilteredOn { predicate, inner } => {
-                if predicate.matches_treating_missing_properties_as_false(properties)? {
-                    inner.applicable_treating_missing_properties_as_no_match(properties)
-                } else {
-                    Ok(false)
-                }
+            RetryPolicy::Intersect(left, right) => {
+                Ok(left.is_applicable(properties)? && right.is_applicable(properties)?)
             }
-            RetryPolicy::AndThen(left, right) | RetryPolicy::Union(left, right) => Ok(left
-                .applicable_treating_missing_properties_as_no_match(properties)?
-                || right.applicable_treating_missing_properties_as_no_match(properties)?),
-            RetryPolicy::Intersect(left, right) => Ok(left
-                .applicable_treating_missing_properties_as_no_match(properties)?
-                && right.applicable_treating_missing_properties_as_no_match(properties)?),
         }
     }
 
@@ -541,12 +503,12 @@ impl RetryPolicy {
             (
                 RetryPolicy::FilteredOn { predicate, inner },
                 RetryPolicyState::Wrapper(inner_state),
-            ) => match predicate.matches(properties) {
-                Ok(true) => {
+            ) => match predicate.evaluate(properties) {
+                Ok(PredicateMatch::Matched) => {
                     let (new_inner, verdict) = inner.step(inner_state, elapsed, properties, rng);
                     (RetryPolicyState::Wrapper(Box::new(new_inner)), verdict)
                 }
-                Ok(false) => (
+                Ok(PredicateMatch::NotMatched | PredicateMatch::MissingProperty) => (
                     RetryPolicyState::Wrapper(inner_state.clone()),
                     RetryVerdict::GiveUp,
                 ),
@@ -674,7 +636,9 @@ impl RetryPolicy {
 impl NamedRetryPolicy {
     /// Selects the highest-priority named policy whose predicate matches the given properties.
     ///
-    /// Returns `None` if no policy matches.
+    /// Skips policies that require missing properties. A present but nonmatching body
+    /// filter remains the selected policy's decision to give up, not a selection fallback.
+    /// Returns `None` if no policy matches. Coercion errors still fail resolution.
     pub fn resolve<'a>(
         policies: &'a [NamedRetryPolicy],
         properties: &RetryProperties,
@@ -683,67 +647,8 @@ impl NamedRetryPolicy {
         ordered.sort_by_key(|p| std::cmp::Reverse(p.priority));
 
         for policy in ordered {
-            if policy.predicate.matches(properties)? {
-                return Ok(Some(policy));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Like [`resolve`], but treats [`RetryEvaluationError::PropertyNotFound`] as a
-    /// non-match instead of a hard error.
-    ///
-    /// This is intended for retry decision sites whose context only exposes a subset of
-    /// retry properties (for example, the WASM trap path does not populate
-    /// `status-code`). A user policy keyed on a property that does not exist in the
-    /// current context should be silently skipped — it cannot apply here by definition
-    /// — rather than producing a confusing "property not found" error in logs.
-    ///
-    /// Other evaluation errors (such as type-coercion failures) are still propagated.
-    ///
-    /// [`resolve`]: NamedRetryPolicy::resolve
-    pub fn resolve_treating_missing_properties_as_no_match<'a>(
-        policies: &'a [NamedRetryPolicy],
-        properties: &RetryProperties,
-    ) -> Result<Option<&'a NamedRetryPolicy>, RetryEvaluationError> {
-        let mut ordered = policies.iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|p| std::cmp::Reverse(p.priority));
-
-        for policy in ordered {
-            match policy.predicate.matches(properties) {
-                Ok(true) => return Ok(Some(policy)),
-                Ok(false) => continue,
-                Err(RetryEvaluationError::PropertyNotFound { .. }) => continue,
-                Err(other) => return Err(other),
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Like [`resolve_treating_missing_properties_as_no_match`], but also
-    /// considers [`RetryPolicy::FilteredOn`] predicates in the policy body as
-    /// applicability filters.
-    ///
-    /// This is intended for retry decision sites where a single selected named
-    /// policy is evaluated afterwards, but user policies may encode contextual
-    /// conditions either in the named selector predicate or in `FilteredOn`
-    /// wrappers inside the policy body.
-    pub fn resolve_applicable_treating_missing_properties_as_no_match<'a>(
-        policies: &'a [NamedRetryPolicy],
-        properties: &RetryProperties,
-    ) -> Result<Option<&'a NamedRetryPolicy>, RetryEvaluationError> {
-        let mut ordered = policies.iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|p| std::cmp::Reverse(p.priority));
-
-        for policy in ordered {
-            if policy
-                .predicate
-                .matches_treating_missing_properties_as_false(properties)?
-                && policy
-                    .policy
-                    .applicable_treating_missing_properties_as_no_match(properties)?
+            if policy.predicate.evaluate(properties)? == PredicateMatch::Matched
+                && policy.policy.is_applicable(properties)?
             {
                 return Ok(Some(policy));
             }

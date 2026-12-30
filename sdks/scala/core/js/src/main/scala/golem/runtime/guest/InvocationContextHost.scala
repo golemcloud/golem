@@ -18,6 +18,7 @@ package golem.runtime.guest
 
 import golem.{Caller, InvocationContext}
 import golem.host.js.CallerConverter
+import golem.concurrent.CancellationController
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
@@ -34,7 +35,13 @@ private[runtime] object InvocationContextHost {
   @js.native
   @JSImport("golem:agent/invocation-context@2.0.0", JSImport.Namespace)
   private object InvocationContextModule extends js.Object {
-    def caller(): JsCaller = js.native
+    def caller(): JsCaller                = js.native
+    def cancelRequested(): WeakCancelRead = js.native
+  }
+
+  @js.native
+  private trait WeakCancelRead extends js.Object {
+    def weak(): js.Promise[Unit] = js.native
   }
 
   /** The caller of the running invocation, read from the host now. */
@@ -44,5 +51,9 @@ private[runtime] object InvocationContextHost {
   /**
    * The context of the running invocation: the host is asked on first use only.
    */
-  def current(): InvocationContext = InvocationContext.lazily(caller())
+  def current(): InvocationContext = {
+    val controller = new CancellationController
+    InvocationContextModule.cancelRequested().weak().`then`[Unit]((_: Unit) => controller.abort())
+    InvocationContext.lazily(caller(), controller.signal)
+  }
 }

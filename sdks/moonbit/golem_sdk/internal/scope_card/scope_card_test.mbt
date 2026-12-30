@@ -12,7 +12,7 @@ fn guest_malloc(size : Int32) -> Int32 {
 ///|
 /// Two scope cards of the fake host in `scripts/run-wasm-test.mjs`, which
 /// returns the handles 100 and 101 for them.
-fn scope_cards() -> Array[@permissions.ScopeCard] raise {
+async fn scope_cards() -> Array[@permissions.ScopeCard] {
   reset_permission_host()
   for _ in 0..<8 {
     push_permission_host_buffer(guest_malloc(256), 256)
@@ -32,26 +32,30 @@ fn scope_cards() -> Array[@permissions.ScopeCard] raise {
 
 ///|
 test "the per-call scope card overrides the client default" {
-  let cards = scope_cards()
-  debug_inspect(
-    @scope_card.resolve(Some(cards[1]), Some(cards[0])),
-    content="Some(PermissionCard(101))",
-  )
-  debug_inspect(
-    @scope_card.resolve(None, Some(cards[0])),
-    content="Some(PermissionCard(100))",
-  )
-  debug_inspect(@scope_card.resolve(None, None), content="None")
-  // Attaching borrows: the cards are still held.
-  debug_inspect(
-    @scope_card.resolve(Some(cards[1]), None),
-    content="Some(PermissionCard(101))",
-  )
+  @test_support.run_async(async fn() {
+    let cards = scope_cards()
+    debug_inspect(
+      @scope_card.resolve(Some(cards[1]), Some(cards[0])),
+      content="Some(PermissionCard(101))",
+    )
+    debug_inspect(
+      @scope_card.resolve(None, Some(cards[0])),
+      content="Some(PermissionCard(100))",
+    )
+    debug_inspect(@scope_card.resolve(None, None), content="None")
+    // Attaching borrows: the cards are still held.
+    debug_inspect(
+      @scope_card.resolve(Some(cards[1]), None),
+      content="Some(PermissionCard(101))",
+    )
+  })
 }
 
 ///|
 test "panic attaching a dropped scope card aborts" {
-  let cards = scope_cards()
-  cards[0].drop()
-  ignore(@scope_card.resolve(None, Some(cards[0])))
+  @test_support.run_async(async fn() {
+    let cards = scope_cards()
+    cards[0].drop()
+    ignore(@scope_card.resolve(None, Some(cards[0])))
+  })
 }

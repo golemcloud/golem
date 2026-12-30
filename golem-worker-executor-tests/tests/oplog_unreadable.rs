@@ -21,6 +21,7 @@
 //! whose derived status caches archiving removed, resolves by key and by ID with its state.
 
 use crate::Tracing;
+use crate::execution_observations::WorkerObservations;
 use crate::unreadable_call_paths::is_own_read_failure;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{assert_pending_for, poll_until, within};
@@ -30,14 +31,18 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
+use golem_common::model::durable_stream::{
+    StreamExportForkInitializedRecord, StreamInvocationId, StreamSessionExpiryPolicy,
+    StreamSessionRecord,
+};
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    OplogEntry, OplogErrorKind, OplogIndex, OplogPayload, PublicOplogEntry,
+    LogLevel, OplogEntry, OplogErrorKind, OplogIndex, OplogPayload, PublicOplogEntry,
 };
 use golem_common::model::worker::UpdateRecord;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ScanCursor,
-    ShardAssignment, ShardId,
+    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InterruptKind, InvocationId,
+    OwnedAgentId, ScanCursor, ShardAssignment, ShardId, Timestamp,
 };
 use golem_common::{agent_key, data_value};
 use golem_service_base::replayable_stream::ErasedReplayableStream;
@@ -46,10 +51,10 @@ use golem_service_base::storage::blob::{
 };
 use golem_test_framework::dsl::{AgentResult, TestDsl};
 use golem_worker_executor::model::LookupResult;
-use golem_worker_executor::services::HasEvents;
 use golem_worker_executor::services::events::Event;
 use golem_worker_executor::services::golem_config::OplogConfig;
-use golem_worker_executor::services::oplog::CompressedOplogChunk;
+use golem_worker_executor::services::oplog::{CommitLevel, CompressedOplogChunk};
+use golem_worker_executor::services::{HasEvents, HasOplog};
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
@@ -84,6 +89,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_rpc_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -1092,6 +1101,99 @@ async fn an_ephemeral_constructor_completes_while_its_archive_write_is_pending(
     Ok(())
 }
 
+#[test]
+#[timeout("2 minutes")]
+async fn an_ephemeral_quota_grant_is_refunded_when_its_start_never_reaches_storage(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::quota::{ReserveResult, ResourceName};
+    use golem_worker_executor::services::quota::QuotaService;
+
+    let context = TestContext::new(last_unique_id);
+    let (quota, mut demand, _) = crate::non_serial::one_unit_quota();
+    let fault = Arc::new(ArchiveFault {
+        refuse_quota_start: true,
+        ..Default::default()
+    });
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog = blob_archiving_config();
+                config.oplog.max_operations_before_commit_ephemeral = 100_000;
+            })),
+            quota_service: Some(quota.clone()),
+            wrap_blob_storage: Some(fault.clone().wrap_blob_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let agent = agent_key!("EphemeralStreamAgent");
+    let worker = crate::agent::ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &agent,
+        &key,
+        "reserve_quota",
+    );
+    let resource = ResourceName("ephemeral-refused-quota-start".into());
+    let mut probe = quota
+        .acquire(component.environment_id, resource.clone(), 1, 0, None)
+        .await;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::GolemQuotaTokenReserve,
+        true,
+    );
+    let args = data_value!(resource.0.clone());
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "reserve_quota", args.clone())
+        .await?;
+    within(SETTLE_TIMEOUT, "quota End refusal", entered).await??;
+    release.send(()).unwrap();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the failed ephemeral invocation",
+        executor.invoke_and_await_agent_with_key(&component, &agent, &key, "reserve_quota", args),
+    )
+    .await?;
+    assert!(result.is_err(), "storage refusal must fail the invocation");
+    within(
+        SETTLE_TIMEOUT,
+        "the refused Start flush",
+        fault.write_blocked.notified(),
+    )
+    .await?;
+    let granted = within(
+        SETTLE_TIMEOUT,
+        "refunded ephemeral capacity",
+        quota.try_reserve(&mut probe, 1),
+    )
+    .await?;
+    let ReserveResult::Ok(reservation) = granted else {
+        anyhow::bail!("the unpublished ephemeral grant leaked capacity");
+    };
+    quota.commit(&mut probe, reservation, 1).await;
+    assert!(
+        demand.try_recv().is_err(),
+        "no renewal may replace the refunded unit"
+    );
+    let identity: String = executor
+        .invoke_and_await_typed(&component, &agent, "instance", data_value!())
+        .await?;
+    assert!(!identity.is_empty(), "an unrelated invocation still runs");
+    Ok(())
+}
+
 const ARCHIVE_UP: u8 = 0;
 const ARCHIVE_UNAVAILABLE: u8 = 1;
 const ARCHIVE_CORRUPT: u8 = 2;
@@ -1109,8 +1211,10 @@ struct ArchiveFault {
     injected_mode: AtomicU8,
     history_end: AtomicU64,
     unavailable_read: tokio::sync::Notify,
+    corrupt_read: tokio::sync::Notify,
     write_release: Option<tokio_util::sync::CancellationToken>,
     write_blocked: tokio::sync::Notify,
+    refuse_quota_start: bool,
 }
 
 impl ArchiveFault {
@@ -1130,15 +1234,33 @@ impl ArchiveFault {
         self.mode.store(ARCHIVE_UP, Ordering::SeqCst);
     }
 
-    async fn observe_write(&self, namespace: &BlobStorageNamespace, data: &[u8]) {
+    async fn observe_write(
+        &self,
+        namespace: &BlobStorageNamespace,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
         // Reservations are empty and retired reservations contain one marker byte.
         if !matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) || data.len() <= 1 {
-            return;
+            return Ok(());
         }
         let entries = golem_common::serialization::deserialize::<CompressedOplogChunk>(data)
             .expect("the archive stores compressed oplog chunks")
             .decompress()
             .expect("an archived chunk decompresses");
+        if self.refuse_quota_start
+            && entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::GolemQuotaTokenReserve,
+                        ..
+                    }
+                )
+            })
+        {
+            self.write_blocked.notify_one();
+            anyhow::bail!("injected archive refusal before quota Start storage");
+        }
         if let Some(release) = &self.write_release
             && matches!(
                 namespace,
@@ -1154,6 +1276,7 @@ impl ArchiveFault {
             self.write_blocked.notify_one();
             release.cancelled().await;
         }
+        Ok(())
     }
 
     /// The answer to a read of the object at `path` in `namespace` that replaces the stored one.
@@ -1197,6 +1320,7 @@ impl ArchiveFault {
             }
             ARCHIVE_CORRUPT => {
                 self.injected_mode.store(mode, Ordering::SeqCst);
+                self.corrupt_read.notify_one();
                 let mut bytes = vec![golem_common::serialization::SERIALIZATION_VERSION_V3];
                 bytes.extend_from_slice(b"not a compressed oplog chunk");
                 Some(Ok(Some(bytes)))
@@ -1222,7 +1346,7 @@ impl BlobStorageDecorator for ArchiveFault {
         validator: &str,
         chunk: &[u8],
     ) -> anyhow::Result<bool> {
-        self.observe_write(namespace, chunk).await;
+        self.observe_write(namespace, chunk).await?;
         inner
             .replace_archive_chunk_reservation_at(namespace, path, validator, chunk)
             .await
@@ -1281,7 +1405,7 @@ impl BlobStorageDecorator for ArchiveFault {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<()> {
-        self.observe_write(&namespace, data).await;
+        self.observe_write(&namespace, data).await?;
         inner
             .put_raw_at(target_label, op_label, namespace, path, data)
             .await
@@ -1296,7 +1420,7 @@ impl BlobStorageDecorator for ArchiveFault {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<PutIfAbsent> {
-        self.observe_write(&namespace, data).await;
+        self.observe_write(&namespace, data).await?;
         inner
             .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
             .await
@@ -1436,10 +1560,10 @@ impl ArchiveFaultAgent {
         Ok((invocation.await?, before_failure))
     }
 
-    /// Checks the oplog after `index`: the preceding invocation ends its held host call, finishes
-    /// and settles, and then the one `Recovery` error records that the history of the agent does
-    /// not decode. The oplog has no other entry there: no start, cancellation or terminal of
-    /// another invocation, and no second error.
+    /// Checks the oplog after `index`: the preceding invocation receives the result of its held
+    /// host call, finishes and settles, and then the one `Recovery` error records that the history
+    /// of the agent does not decode. The oplog has no other entry there: no start, cancellation or
+    /// terminal of another invocation, and no second error.
     async fn assert_prior_invocation_completed_and_the_agent_failed(
         &self,
         index: OplogIndex,
@@ -1449,12 +1573,13 @@ impl ArchiveFaultAgent {
             .get_oplog(&self.agent_id, index.next())
             .await?;
         let agent = self.agent_id.agent_id.to_string();
-        // The held host call writes its `End` after the release, so the `End` comes first.
+        // The gate holds the receipt of the `End`, which is already in the history. The guest
+        // receives the result after the release, so the delivery comes first.
         assert!(
             matches!(
                 oplog.as_slice(),
-                [end, finished, settled, failure]
-                    if matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index <= index)
+                [delivered, finished, settled, failure]
+                    if matches!(&delivered.entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index <= index)
                         && matches!(finished.entry, PublicOplogEntry::AgentInvocationFinished(_))
                         && matches!(settled.entry, PublicOplogEntry::AgentInvocationSettled(_))
                         && matches!(
@@ -1465,10 +1590,177 @@ impl ArchiveFaultAgent {
                                     && failure.error.contains("failed to decode")
                         )
             ),
-            "only the preceding invocation may end its host call, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
+            "only the preceding invocation may receive its host result, finish and settle, and only the Recovery error of {agent} may follow: {oplog:#?}"
         );
         Ok(())
     }
+}
+
+#[test]
+#[timeout("3m")]
+async fn a_failed_settlement_proof_is_not_replaced_by_its_pending_suspend(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let agent = Arc::new(
+        ArchiveFaultAgent::start(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            "failed-settlement-proof",
+            None,
+        )
+        .await?,
+    );
+    agent
+        .executor
+        .wait_for_status(&agent.agent_id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    let worker = agent
+        .executor
+        .active_agent(&agent.agent_id)
+        .await
+        .unwrap()
+        .primary();
+    // Exceed the blob archive's 4096-entry cache so a cold session index must read storage.
+    for count in [4096, 1] {
+        worker
+            .oplog()
+            .add_atomic_batch(
+                (0..count)
+                    .map(|_| {
+                        OplogEntry::log(
+                            None,
+                            None,
+                            LogLevel::Debug,
+                            "test".to_string(),
+                            "archived session index history".to_string(),
+                            None,
+                        )
+                    })
+                    .collect(),
+            )
+            .await?;
+    }
+    worker
+        .commit_oplog_and_update_state(CommitLevel::Always)
+        .await?;
+    let mut returned = agent
+        .executor
+        .gate_after_next_append(&agent.agent_id.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationFinished { .. })
+        })
+        .await;
+    let invocation = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.invoke().await }
+    });
+    returned.entered().await;
+    // The open-call check is resident. Give the agent a different stream session so the
+    // proof must also catch up the session index to rule out inputs for this invocation.
+    let session_key = InvocationId(uuid::Uuid::new_v4());
+    let source_invocation = StreamInvocationId {
+        callee_environment_id: agent.agent_id.environment_id,
+        callee: agent.agent_id.agent_id,
+        callee_fingerprint: agent
+            .executor
+            .agent_fingerprint(&agent.agent_id.agent_id)
+            .await?,
+        idempotency_key: session_key,
+    };
+    worker
+        .oplog()
+        .add(OplogEntry::stream_session(
+            None,
+            OplogPayload::Inline(Box::new(StreamSessionRecord::ExportForkInitialized(
+                StreamExportForkInitializedRecord {
+                    format_version: 1,
+                    public_session_id: session_key.to_string(),
+                    route_scope: "test".to_string(),
+                    session_key,
+                    source_invocation,
+                    request_hash: vec![],
+                    expiry_policy: StreamSessionExpiryPolicy::None,
+                    expiry_deadline_millis: None,
+                },
+            ))),
+            None,
+        ))
+        .await?;
+    worker
+        .commit_oplog_and_update_state(CommitLevel::Always)
+        .await?;
+    let mut check = agent
+        .executor
+        .gate_next_call_check(&agent.agent_id.agent_id);
+    let mut receipt = worker
+        .set_interrupting(InterruptKind::Suspend(Timestamp::now_utc()))
+        .await?
+        .unwrap();
+    worker.join_accepted_stops_for_test().await?;
+    worker.get_last_known_status().await;
+    returned.release();
+    within(SETTLE_TIMEOUT, "the open-call check", check.entered()).await?;
+    wait_until_archived(deps, &agent.context, &agent.agent_id).await?;
+    let history_end = agent.executor.oplog_max_index(&agent.agent_id).await?;
+    // A status flush also populates the stream index. Let it finish before evicting the
+    // derived caches so only the proof can rebuild the index from the corrupt archive.
+    let id = &agent.agent_id.agent_id;
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the status flush through the stream session",
+        || async {
+            let cached = agent.executor.cached_status_index(id).await?;
+            Ok(if cached == Some(history_end) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cached status at {cached:?}, expected {history_end}"
+                ))
+            })
+        },
+    )
+    .await?;
+    agent.executor.evict_cached_status(id).await?;
+    agent.fault.fail_history(ARCHIVE_CORRUPT, history_end);
+    check.release();
+    within(
+        SETTLE_TIMEOUT,
+        "the session index archive read",
+        agent.fault.corrupt_read.notified(),
+    )
+    .await?;
+    within(SETTLE_TIMEOUT, "the suspend receipt", receipt.recv()).await??;
+    worker.wait_for_stopped_cleanup_for_test().await?;
+    invocation.await??;
+
+    agent.fault.restore();
+    let entries = agent
+        .executor
+        .get_oplog(&agent.agent_id, history_end.next())
+        .await?;
+    let agent_id = agent.agent_id.agent_id.to_string();
+    assert!(
+        entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Recovery
+                && params.error.contains(&format!("The oplog of {agent_id} failed"))
+                && params.error.contains("failed to decode")
+        )),
+        "the failed proof must take infrastructure recovery: {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::Suspend(_)
+                | PublicOplogEntry::Interrupted(_)
+                | PublicOplogEntry::AgentInvocationSettled(_)
+        )),
+        "a storage failure must not become the earlier stop or a settlement: {entries:?}"
+    );
+    Ok(())
 }
 
 /// A commit acknowledges its entries before it rebuilds the status, and the caller that took the

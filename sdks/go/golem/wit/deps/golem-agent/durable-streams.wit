@@ -1,6 +1,6 @@
 package golem:agent@2.0.0;
 
-/// External Durable Streams descriptors are recorded when resources are created.
+/// External Durable Streams descriptors are recorded when resources are opened.
 /// Callers own checkpoints, buffered items, producer progress and retries.
 interface durable-streams {
     use golem:core/types@2.0.0.{secret};
@@ -92,10 +92,11 @@ interface durable-streams {
       expected-sequence: option<u64>,
     }
 
-    /// Immutable read descriptor. Construction records no HTTP effect and captures
+    /// Immutable read descriptor. Opening records no HTTP effect and captures
     /// the secret's pinned identity, not its plaintext or the borrowed handle.
     resource durable-stream-reader {
-      constructor(options: durable-stream-reader-options, auth: option<borrow<secret>>);
+      /// Selects the pinned secret revision when the reader opens, not at its first read.
+      open: static async func(options: durable-stream-reader-options, auth: option<borrow<secret>>) -> durable-stream-reader;
 
       /// One protocol attempt. Replay returns the recorded batch without HTTP.
       read: async func(request: durable-stream-read-request) -> result<durable-stream-batch, durable-stream-error>;
@@ -104,7 +105,8 @@ interface durable-streams {
     /// Immutable writer descriptor. The caller owns sequence progress and pending
     /// append state; retaining this resource does not advance either automatically.
     resource durable-stream-writer {
-      constructor(options: durable-stream-writer-options, auth: option<borrow<secret>>);
+      /// Selects the pinned secret revision when the writer opens, not at its first append.
+      open: static async func(options: durable-stream-writer-options, auth: option<borrow<secret>>) -> durable-stream-writer;
 
       /// One protocol-idempotent attempt. Retry the identical sequence, body and close flag.
       append: async func(request: durable-stream-append-request) -> result<durable-stream-append-receipt, durable-stream-error>;

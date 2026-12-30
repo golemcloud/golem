@@ -30,7 +30,7 @@ use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::{AgentId, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -84,9 +84,21 @@ async fn idle_fork(
         .invoke_and_await_agent(component, &source, "healthcheck", data_value!())
         .await?;
     let fork = executor
-        .fork_worker_never_live(&source_id, tip(executor, &source_id).await?)
+        .fork_worker_never_live(&source_id, idle_tip(executor, &source_id).await?)
         .await?;
     Ok(fork)
+}
+
+/// The last oplog index of an agent whose invocations have recorded their settlement, so that a
+/// fork cut there is `Idle`.
+async fn idle_tip(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+) -> anyhow::Result<OplogIndex> {
+    executor
+        .wait_for_status(agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    tip(executor, agent_id).await
 }
 
 /// Waits until the oplog of `agent_id` holds an `AgentInvocationStarted` after `after`.
@@ -171,7 +183,7 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
     executor
         .invoke_and_await_agent(&component, &source, "healthcheck", data_value!())
         .await?;
-    let idle_cut = tip(&executor, &source_id).await?;
+    let idle_cut = idle_tip(&executor, &source_id).await?;
     let sleeping = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -298,19 +310,7 @@ async fn a_crash_around_the_outcome_commit_of_a_never_live_fork_leaves_one_outco
         tokio::time::timeout(Duration::from_secs(60), gate.entered()).await?;
         let committed = update_outcomes(&executor, &fork).await?;
         assert_eq!(committed.len(), usize::from(after_append), "{committed:?}");
-        gate.abort();
-        // The aborted append is the crash: the status actor that owns it fails, which the
-        // shutdown reports. Any other shutdown failure fails the test.
-        if let Err(error) = executor.shutdown_and_wait_for_invocation_loops().await {
-            assert!(
-                format!("{error:#}").contains("test checkpoint abandoned at executor shutdown"),
-                "{error:#}"
-            );
-        }
-        drop(gate);
-        drop(executor);
-
-        let executor = start_with_overrides(deps, &context, overrides()).await?;
+        let executor = executor.crash_at_gate(gate).await?;
         let outcomes =
             wait_for_update_outcomes(&executor, &fork, OplogIndex::NONE, 1, true).await?;
         assert_successes(&outcomes, 1);
@@ -461,7 +461,7 @@ async fn the_mark_is_part_of_the_identity_of_a_fork_request(
     executor
         .invoke_and_await_agent(&component, &source, "healthcheck", data_value!())
         .await?;
-    let cut = tip(&executor, &source_id).await?;
+    let cut = idle_tip(&executor, &source_id).await?;
     let type_id = source_id
         .agent_id
         .type_id()

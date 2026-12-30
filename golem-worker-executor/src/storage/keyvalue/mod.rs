@@ -26,7 +26,7 @@ use bytes::Bytes;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::SafeDisplay;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::{AgentFingerprint, OwnedAgentId};
+use golem_common::model::{AgentFingerprint, OwnedAgentId, ShardId};
 use golem_common::serialization::{DecodeError, decode, serialize};
 use golem_service_base::repo::{RepoError, is_transient_sqlx_error};
 use std::fmt::{Debug, Display, Formatter};
@@ -303,6 +303,17 @@ pub trait KeyValueStorage: Debug {
         deletions: &[&str],
         expiry: Duration,
     ) -> Result<bool, KeyValueStorageError>;
+
+    /// Consume a private stream index. Publish only if the shared marker still matches and
+    /// the stage still contains its marker. As with other SQL cache reads, the expiry deadline
+    /// makes a namespace eligible for the sweep; only physical removal makes it unavailable.
+    /// A lost race, a retry after success and a discard all leave the shared namespace untouched.
+    /// The caller always reloads the shared marker after a publication attempt.
+    async fn finish_stream_index(
+        &self,
+        stage: &StreamIndexStage,
+        publication: Option<StreamIndexPublication<'_>>,
+    ) -> Result<(), KeyValueStorageError>;
 
     async fn set_if_not_exists(
         &self,
@@ -1052,10 +1063,40 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct StreamIndexPublication<'a> {
+    pub marker: &'a str,
+    pub expected: Option<&'a [u8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
+pub struct StreamIndexStage {
+    pub owned_agent_id: OwnedAgentId,
+    pub fingerprint: AgentFingerprint,
+    pub generation: uuid::Uuid,
+}
+
+impl StreamIndexStage {
+    fn destination(&self) -> KeyValueStorageNamespace {
+        KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+            owned_agent_id: self.owned_agent_id.clone(),
+            fingerprint: self.fingerprint,
+        }
+    }
+
+    pub fn namespace(&self) -> KeyValueStorageNamespace {
+        KeyValueStorageNamespace::StreamIndexStage(self.clone())
+    }
+}
+
 /// Various namespaces for key-value storage
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub enum KeyValueStorageNamespace {
     RunningWorkers,
+    /// Persistent recovery membership and its monotonic owner epoch, stored in one shard hash.
+    ShardRecovery {
+        shard_id: ShardId,
+    },
     Worker {
         owned_agent_id: OwnedAgentId,
     },
@@ -1099,6 +1140,7 @@ pub enum KeyValueStorageNamespace {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    StreamIndexStage(StreamIndexStage),
     /// Per-agent retained start of the oplog, with one hash field per agent mode. It has no
     /// expiry: the start of an oplog is a fact about its stored entries, not a cache.
     AgentOplogRetention {
@@ -1121,6 +1163,7 @@ impl KeyValueStorageNamespace {
     fn sql_name(&self) -> String {
         match self {
             Self::RunningWorkers => "running-workers".to_string(),
+            Self::ShardRecovery { shard_id } => format!("shard-recovery:{shard_id}"),
             Self::Worker { .. } => "worker".to_string(),
             // agent_id embedded so each agent's split status fields are an isolated key space
             // (per-agent `keys`/`del_many` select only that agent's rows).
@@ -1169,6 +1212,13 @@ impl KeyValueStorageNamespace {
                     owned_agent_id.storage_key()
                 )
             }
+            Self::StreamIndexStage(stage) => {
+                format!(
+                    "{}:stage:{}",
+                    stage.destination().sql_name(),
+                    stage.generation
+                )
+            }
             Self::AgentOplogRetention { owned_agent_id } => {
                 format!("agent:oplog_retention:{}", owned_agent_id.storage_key())
             }
@@ -1194,6 +1244,7 @@ impl KeyValueStorageNamespace {
                 | Self::AgentWebhookAndPromiseIndex { .. }
                 | Self::AgentStatusCheckpoint { .. }
                 | Self::AgentDurableStreamSessionIndex { .. }
+                | Self::StreamIndexStage(_)
         )
     }
 }

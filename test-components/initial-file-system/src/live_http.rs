@@ -1,6 +1,7 @@
 use golem_rust::{agent_definition, agent_implementation};
 
 #[agent_definition(
+    serial = true,
     mount = "/files/{name}",
     auth = false,
     cors = ["https://allowed.test"],
@@ -17,7 +18,7 @@ pub trait LiveFiles {
 
 struct LiveFilesImpl;
 
-#[agent_definition(mount = "/private-files/{name}", auth = true,
+#[agent_definition(serial = true, mount = "/private-files/{name}", auth = true,
     filesystem_bindings = [("/*", "/public/$1")])]
 pub trait AuthenticatedLiveFiles {
     fn new(name: String) -> Self;
@@ -71,6 +72,7 @@ impl LiveFiles for LiveFilesImpl {
 macro_rules! id_files {
     ($agent:ident, $implementation:ident, $mount:tt, $create:tt, $($binding:tt)*) => {
         #[agent_definition(
+            serial = true,
             mount = $mount,
             agent_id($($binding)*),
             create_route = $create,

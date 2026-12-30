@@ -238,6 +238,7 @@ fn is_caller(ty: &Type) -> bool {
 }
 fn is_cancellation(ty: &Type) -> bool {
     terminal_type_is(ty, "NativeToolCancellation")
+        || terminal_type_is(ty, "NativeFunctionCancellation")
 }
 
 fn remove_cancellation_parameters(ir: &mut ToolDefinitionIr) -> syn::Result<()> {
@@ -269,16 +270,16 @@ fn remove_cancellation_parameters(ir: &mut ToolDefinitionIr) -> syn::Result<()> 
 }
 
 fn is_stdin(ty: &Type) -> bool {
-    terminal_type_is(ty, "NativeToolStdin")
+    terminal_type_is(ty, "NativeToolStdin") || terminal_type_is(ty, "NativeFunctionStdin")
 }
 fn is_optional_stdin(ty: &Type) -> bool {
-    optional_type_is(ty, "NativeToolStdin")
+    optional_type_is(ty, "NativeToolStdin") || optional_type_is(ty, "NativeFunctionStdin")
 }
 fn is_stdout(ty: &Type) -> bool {
-    terminal_type_is(ty, "NativeToolOutput")
+    terminal_type_is(ty, "NativeToolOutput") || terminal_type_is(ty, "NativeFunctionOutput")
 }
 fn is_optional_stdout(ty: &Type) -> bool {
-    optional_type_is(ty, "NativeToolOutput")
+    optional_type_is(ty, "NativeToolOutput") || optional_type_is(ty, "NativeFunctionOutput")
 }
 
 fn synthesize_native_invoke(
@@ -383,6 +384,16 @@ fn synthesize_native_invoke(
         }
         let (ok, err) = super::definition::split_result(&command.output);
         let encode = if err.is_some() {
+            let call = quote! {
+                {
+                    let __result = #call;
+                    use golem_native_tool::CancelledResult as _;
+                    if (&&golem_native_tool::CancelProbe(&__result)).reports_cancellation() {
+                        return Ok(Err(golem_native_tool::NativeToolRpcError::Cancelled));
+                    }
+                    __result
+                }
+            };
             if ok.is_some() {
                 quote! { match #call { Ok(value) => golem_native_tool::encode_result(&value).map(|value| golem_native_tool::NativeToolStructuredResult { result: Some(value) }), Err(error) => match golem_native_tool::agentic::ToolErrorSchema::to_error_payload_value(&error) { Ok((name, payload)) => Err(golem_native_tool::NativeToolRpcError::Custom { name, payload }), Err(error) => Err(golem_native_tool::NativeToolRpcError::InvalidResult(error)) } } }
             } else {
@@ -432,6 +443,7 @@ pub fn native_tool_implementation_impl(
     _attrs: TokenStream,
     item: TokenStream,
     native: &syn::Ident,
+    function_invoker: bool,
 ) -> TokenStream {
     let mut item_impl = syn::parse_macro_input!(item as ItemImpl);
     let Some((_, trait_path, _)) = &item_impl.trait_ else {
@@ -477,6 +489,20 @@ pub fn native_tool_implementation_impl(
         .collect::<String>();
     let wrapper = format_ident!("__GolemNativeToolInvoker{identity}");
     let canonical = syn::Ident::new("golem_native_tool", Span::call_site());
+    // Only the function spelling adds this inherent method, so an existing tool implementation
+    // keeps compiling next to a user method of the same name in another impl block.
+    let function_invoker = function_invoker.then(|| {
+        let name = fresh_internal_ident(
+            &item_impl.to_token_stream(),
+            "native_function_invoker",
+            Span::call_site(),
+        );
+        quote! {
+            pub fn #name(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
+                self.native_tool_invoker()
+            }
+        }
+    });
     let generics = &item_impl.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let generated = quote! {
@@ -495,6 +521,7 @@ pub fn native_tool_implementation_impl(
             pub fn native_tool_invoker(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
                 #wrapper::new(self)
             }
+            #function_invoker
         }
     };
     resolve_generated_sdk_paths(

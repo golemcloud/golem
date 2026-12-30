@@ -96,6 +96,51 @@ object Bridge {
       s"/v1/runtime/envs/$env/agent-types/${URLEncoder.encode(agentTypeName, StandardCharsets.UTF_8).replace("+", "%20")}/$suffix"
     }(configuration.executionContext)
 
+  def createActor(
+    configuration: Configuration,
+    actorTypeName: String,
+    parameters: SchemaValue,
+    keyed: Boolean,
+    config: List[ActorConfigEntry],
+    env: Map[String, String]
+  ): Future[ActorReference] = createAgent(configuration, actorTypeName, parameters, keyed, config, env)
+
+  def upsertActor(configuration: Configuration, actorTypeName: String, parameters: SchemaValue): Future[ActorReference] =
+    upsertAgent(configuration, actorTypeName, parameters)
+
+  def getActor(configuration: Configuration, actorTypeName: String, actorId: ActorId): Future[ActorReference] =
+    getAgent(configuration, actorTypeName, actorId)
+
+  def actorId(resolved: ResolvedActor): Future[ActorId] = agentId(resolved)
+
+  def invokeActor(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: SchemaValue,
+    mode: String,
+    scheduleAt: Option[String]
+  ): Future[ActorInvocationResult] = invokeAgent(resolved, methodName, methodParameters, mode, scheduleAt)
+
+  def invokeStreamingActor(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: () => SchemaValue,
+    constructorCodec: PublicValueCodec.Codec,
+    inputCodec: PublicValueCodec.Codec,
+    outputCodec: Option[PublicValueCodec.Codec]
+  ): Future[ActorInvocationResult] =
+    invokeStreamingAgent(resolved, methodName, methodParameters, constructorCodec, inputCodec, outputCodec)
+
+  def invokeStreamingActorCancelable(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: () => SchemaValue,
+    constructorCodec: PublicValueCodec.Codec,
+    inputCodec: PublicValueCodec.Codec,
+    outputCodec: Option[PublicValueCodec.Codec]
+  ): (Future[ActorInvocationResult], CancellationToken) =
+    invokeStreamingAgentCancelable(resolved, methodName, methodParameters, constructorCodec, inputCodec, outputCodec)
+
   /**
    * Creates an agent and completes after its initialization. A keyed create of
    * a current key fails with a [[BridgeConflictException]].

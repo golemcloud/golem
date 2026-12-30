@@ -25,7 +25,7 @@ import (
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	secrets "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Config/secret declaration and the pure read core are unit-tested here; the
@@ -379,6 +379,8 @@ func TestSecretErrorToGo(t *testing.T) {
 	}{
 		{"unavailable", secrets.MakeSecretErrorUnavailable("source down"), "unavailable"},
 		{"internal", secrets.MakeSecretErrorInternal("boom"), "internal error"},
+		{"hold", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorHoldDenied()), "hold-denied"},
+		{"owner", secrets.MakeSecretErrorEgressAuth(secrets.MakeEgressAuthErrorUnsupportedOwner()), "unsupported-owner"},
 	}
 	for _, c := range cases {
 		got := secretErrorToGo([]string{"api", "key"}, c.in).Error()
@@ -389,6 +391,10 @@ func TestSecretErrorToGo(t *testing.T) {
 			t.Errorf("%s: error should name the path: %q", c.name, got)
 		}
 	}
+	received := secretErrorToGo(nil, secrets.MakeSecretErrorUnavailable("source down")).Error()
+	if received != "golem/secret: unavailable: source down" {
+		t.Errorf("a received secret has no path to name: %q", received)
+	}
 }
 
 type SecretIn struct{ Key Secret[string] }
@@ -397,7 +403,26 @@ type SecretIn struct{ Key Secret[string] }
 // secret handle, never as plaintext, and one without a source is refused.
 func TestASecretTravelsAsAHandle(t *testing.T) {
 	h := &types.Secret{}
-	in := SecretIn{Key: Secret[string]{take: func() (*types.Secret, error) { return h, nil }}}
+	held := h
+	in := SecretIn{Key: Secret[string]{take: func() (*types.Secret, func(), error) {
+		if held == nil {
+			return nil, nil, ErrSecretMoved
+		}
+		moved := held
+		held = nil
+		return moved, func() { held = moved }, nil
+	}}}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the same received secret was sent twice")
+			}
+		}()
+		EncodeTypedValue(struct{ First, Second Secret[string] }{in.Key, in.Key})
+	}()
+	if held != h {
+		t.Fatal("a failed encode consumed the secret")
+	}
 	c := defs.Compile(reflect.TypeFor[SecretIn]())
 	tree := engine.EncodeWith(c, reflect.ValueOf(in))
 	var found bool

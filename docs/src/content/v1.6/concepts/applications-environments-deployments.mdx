@@ -1,0 +1,36 @@
+# Applications and deployments
+
+**Deploying changes what new actors run. Updating changes what an existing actor runs.** You can try a release on one actor while the rest keep serving requests on their current code.
+
+| Term | What it identifies |
+| --- | --- |
+| Application | The components, permissions and routes you ship together |
+| Component | A unit of WebAssembly code and its configuration |
+| Environment | A place to deploy the application, with its own actors, secrets and deployment history |
+| Deployment | A particular selection of component revisions and routes in that environment |
+
+## Follow a release
+
+Suppose a component has two actors, A and B. Both run revision 1. Deploy revision 2 without requesting any actor updates or resets. Create actor C, then update A. Finally, roll the deployment back.
+
+| Action | A | B | C | New actors start on |
+| --- | --- | --- | --- | --- |
+| Start on revision 1 | 1 | 1 | — | 1 |
+| Deploy revision 2 | 1 | 1 | — | 2 |
+| Create C | 1 | 1 | 2 | 2 |
+| Update A successfully | 2 | 1 | 2 | 2 |
+| Roll back the deployment | 2 | 1 | 2 | 1 |
+
+The numbers are **component revisions**. A deployment has its own revision number because it can include several components. Rolling back a deployment leaves actor data and external effects in place. If an actor already sent an email, rolling back cannot unsend it.
+
+## Check a change
+
+1. Read the [deployment plan](/v1.6/usage#check-the-plan). Check the target environment, changed routes and permissions, and any actions configured for existing actors.
+2. Deploy the change. Compare a new actor with an existing one using [actor inspection](/v1.6/cli/agents). Check the revision and a value you know.
+3. [Update one actor](/v1.6/develop/updating#update-one-actor). Verify the revision and value again before updating more actors.
+4. If new actors need the previous code, [roll back the deployment](/v1.6/how-to-guides/common/golem-rollback). Check the plan for actor actions first. Decide separately how to handle actors that already moved to the new code.
+
+
+## Next
+
+[AI harnesses](/v1.6/concepts/harnesses) shows how an actor can run a model loop and control access to tools.

@@ -20,7 +20,7 @@ import (
 	"reflect"
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // scalar fills in a codec for a type that occupies a single node on both sides.

@@ -22,7 +22,7 @@ impl SelectedWork {
                 return Self::Idle(status);
             }
             return match policy.next(&status.pending_invocations, occupancy, now) {
-                Admission::Start(pending) => Self::Durable(pending.clone()),
+                Admission::Start(pending) => Self::Durable(pending.clone(), status),
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
@@ -33,7 +33,7 @@ impl SelectedWork {
             return Self::ApplyPendingUpdate;
         }
         match policy.next(&status.pending_invocations, occupancy, now) {
-            Admission::Start(pending) => Self::Durable(pending.clone()),
+            Admission::Start(pending) => Self::Durable(pending.clone(), status),
             Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
         }
     }
@@ -62,6 +62,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut final_decision = None;
         let mut unloaded_interrupt = None;
         let mut cleanup_ephemeral_worker = false;
+        let mut settled_before_stop = false;
         let mut recovery_failure = None;
         let mut cleanup_failure = None;
         let mut filesystem_limit_update = None;
@@ -81,6 +82,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: Some(error),
                 filesystem_limit_update: None,
@@ -97,6 +99,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 unload_request: None,
                 unloaded_interrupt: None,
                 cleanup_ephemeral_worker: false,
+                settled_before_stop: false,
                 recovery_failure: None,
                 cleanup_failure: None,
                 filesystem_limit_update: None,
@@ -169,7 +172,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     break;
                 }
             }
-            let outcome = match cmd {
+            let mut outcome = match cmd {
                 WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged => {
                     loop {
                         // While a busy period lasts, an interrupt stops its invocations through
@@ -187,7 +190,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                         // resident request gets the refusal of that commit as its answer.
                         if !matches!(
                             &selected,
-                            Ok(SelectedWork::Durable(pending)) if starts_with_a_committed_start(pending)
+                            Ok(SelectedWork::Durable(pending, _)) if starts_with_a_committed_start(pending)
                         ) && let Err(error) = self.parent.commit_deferred_settlement().await
                         {
                             let error = WorkerExecutorError::from(error);
@@ -200,8 +203,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             Ok(SelectedWork::Resident(message)) => {
                                 self.internal_invocation(message).await
                             }
-                            Ok(SelectedWork::Durable(pending)) => {
-                                self.execute_selected_durable(pending).await
+                            Ok(SelectedWork::Durable(pending, status)) => {
+                                self.execute_selected_durable(pending, status).await
                             }
                             Ok(SelectedWork::ApplyPendingUpdate) => {
                                 CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
@@ -241,7 +244,19 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 }
                 WorkerCommand::UpdateFilesystemLimit { .. } => unreachable!(),
             };
+            // Never return to selection or drive the stopped Store for unfinished siblings.
+            if matches!(outcome, CommandOutcome::BreakAfterSettlement { .. })
+                && !self.busy.is_empty()
+            {
+                outcome = self.stop_busy_period_without_driving().await;
+            }
             match outcome {
+                CommandOutcome::BreakAfterSettlement { cleanup_ephemeral } => {
+                    unloaded_interrupt = take_pending_interrupt(&self.interrupts).await;
+                    settled_before_stop = cleanup_ephemeral;
+                    cleanup_ephemeral_worker = settled_before_stop;
+                    break;
+                }
                 CommandOutcome::BreakOuterLoop(error) => {
                     recovery_failure = error;
                     final_decision = Some(RetryDecision::None);
@@ -281,6 +296,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // The outer loop decides with the folded status, which must show the settlement.
         if let Err(error) = self.parent.commit_deferred_settlement().await {
             warn!(%agent_id, %error, "Failed to commit a deferred invocation settlement");
+            cleanup_failure = Some(WorkerExecutorError::from(error));
         }
 
         let result = InnerInvocationLoopResult {
@@ -289,6 +305,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             unload_request: None,
             unloaded_interrupt: None,
             cleanup_ephemeral_worker,
+            settled_before_stop,
             recovery_failure,
             cleanup_failure,
             filesystem_limit_update,
@@ -392,15 +409,46 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         Ok(selected)
     }
 
-    /// Ends the pending invocations, and refuses the awaits, that wait for their own call tree
-    /// ([`super::AgentCallTree::sweep`]) when the loop selects no work: every due pending
-    /// invocation then waits.
+    /// Every due pending invocation waits when the loop selects no work. One whose call tree
+    /// lists an invocation that occupies the agent, and whose caller waits for it, waits for work
+    /// that waits for it, so it is ended with `reentrant-call`. The append job refuses most of
+    /// them; this catches the ones that became due after their caller began to wait, and the ones
+    /// whose settled ancestor has live background work again ([`Self::drive_busy_period`]). One
+    /// whose caller does not wait, such as a trigger, waits for its turn and is not ended. An
+    /// `await()` on its handle is a cycle only through the awaiter's own call tree: such an awaiter
+    /// is refused alone, and the invocation stays for its other awaiters.
     async fn end_reentrant_waits(
         &self,
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
-        let reentrant = self.parent.call_tree().sweep(status, now);
+        // The loop ends no wait on every pass that starts nothing. Only an entry that lists an
+        // invocation of this agent can be occupied, and only a marked await can be refused, so
+        // an agent with neither reads no entry.
+        let lists_own_agent = status.pending_invocations.any_lists_own_agent();
+        let awaits_marked = self.parent.awaits_pending_invocations();
+        if !lists_own_agent && !awaits_marked {
+            return Ok(());
+        }
+        let resident = self.parent.resident_work();
+        let reenters = |ancestors_here: &golem_common::base_model::LocalAncestors| {
+            resident.occupied_by(ancestors_here, &status.running)
+        };
+        let mut reentrant = Vec::new();
+        for pending in status
+            .pending_invocations
+            .iter()
+            .filter(|pending| pending.is_due(now))
+        {
+            let Some(key) = pending.idempotency_key() else {
+                continue;
+            };
+            if pending.caller_waits && reenters(&pending.ancestors_here) {
+                reentrant.push(*key);
+            } else if awaits_marked {
+                self.parent.refuse_reentrant_awaits(key, reenters);
+            }
+        }
         if reentrant.is_empty() {
             return Ok(());
         }
@@ -530,6 +578,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn execute_selected_durable(
         &mut self,
         pending_invocation: PendingInvocationRef,
+        status: Arc<AgentStatusRecord>,
     ) -> CommandOutcome {
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
@@ -547,11 +596,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // process, so there is nothing in-process to relate it to.
         let origin = origin.unwrap_or_else(TraceOrigin::none);
 
-        // The status record only stores a lightweight reference to the pending invocation;
-        // hydrate the full invocation (including its payload) from the oplog before running.
+        // Use the selected projection even if cancellation wins during hydration.
         let timestamped_invocation = match self
             .parent
-            .hydrate_pending_invocation(&pending_invocation)
+            .hydrate_pending_invocation(&pending_invocation, &status)
             .await
         {
             Ok(invocation) => invocation,

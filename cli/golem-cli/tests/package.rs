@@ -48,7 +48,11 @@ async fn run_cli_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> st
 }
 
 async fn cli(dir: &Path, args: &[&str]) -> Value {
-    let result = run_cli(dir, args).await;
+    cli_with_env(dir, args, &[]).await
+}
+
+async fn cli_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
+    let result = run_cli_with_env(dir, args, env).await;
     assert!(
         result.status.success(),
         "{args:?}: {}\n{}",
@@ -1437,7 +1441,10 @@ async fn assert_sibling_producer_rebuild(
     let root = dir.path();
     let producer = root.join("producer");
     let consumer = root.join("consumer");
-    cli(
+    // Published MoonBit SDK releases can lack the prebuilt code generator that `moonx` needs.
+    let sdk = crate::workspace_path().join("sdks/moonbit/golem_sdk");
+    let env = [("GOLEM_MOONBIT_SDK_PATH", sdk.to_str().unwrap())];
+    cli_with_env(
         root,
         &[
             "new",
@@ -1448,6 +1455,7 @@ async fn assert_sibling_producer_rebuild(
             "editable:guest",
             "--yes",
         ],
+        &env,
     )
     .await;
     let manifest = producer.join("golem.yaml");
@@ -1466,7 +1474,10 @@ async fn assert_sibling_producer_rebuild(
         "moon.mod"
     });
     let build_file_before = fs::read(&build_file).unwrap();
-    assert_eq!(cli(&consumer, &["build", "--yes"]).await["built"], true);
+    assert_eq!(
+        cli_with_env(&consumer, &["build", "--yes"], &env).await["built"],
+        true
+    );
     let artifact = if language == "scala" {
         &consumer
     } else {
@@ -1483,7 +1494,10 @@ async fn assert_sibling_producer_rebuild(
     let text = fs::read_to_string(&source).unwrap();
     assert!(text.contains(before));
     fs::write(source, text.replacen(before, after, 1)).unwrap();
-    assert_eq!(cli(&consumer, &["build", "--yes"]).await["built"], true);
+    assert_eq!(
+        cli_with_env(&consumer, &["build", "--yes"], &env).await["built"],
+        true
+    );
     assert_ne!(fs::read(artifact).unwrap(), original);
     assert_eq!(fs::read(build_file).unwrap(), build_file_before);
     assert!(!consumer.join("golem.lock").exists());

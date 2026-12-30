@@ -1,0 +1,75 @@
+import { Callout } from "nextra/components"
+import { ThemedImage } from "@/components/themed-image"
+
+# AI harnesses
+
+A **harness** runs a model loop. It supplies context and available tools to a model, checks the requested actions and sends results back. A coding agent can build and deploy an app without the app ever running a model. Use a harness when the app itself needs to make model calls.
+
+Give each conversation a durable actor. Keep its messages and pending actions in actor state. Bind only the functions it needs. A model can request a command, but your harness chooses whether to run it and Golem enforces the [permissions](/next/concepts/permissions) you set.
+
+**Restrict access before the first model call.** Choosing which tools to show the model leaves the actor’s other permissions in place. Defaults can be broad. Give the actor an [explicit permission card](/next/concepts/permissions#default-and-explicit-permissions) and review its bindings.
+
+<Callout type="info">
+  Agent frameworks use the word "tool" for any function that the model may call. Your agent loop
+  can offer the model three kinds:
+
+  - **Golem functions**, [defined by the command API](/next/concepts/tools#writing-a-function): components that Golem runs in a sandbox, with
+    permissions and middleware applied.
+  - **Imported MCP tools**: tools of an external MCP server, which Golem calls on the actor's behalf.
+    The server runs them.
+  - **Functions in your own actor code**: ordinary actor code, durable like the rest of the actor,
+    as described in [Durable execution](/next/concepts/durable-execution).
+</Callout>
+
+## How an agent loop uses functions
+
+1. The agent loop lists the Golem functions bound to the actor, which the SDK exposes with their JSON schemas, and sends the schemas to the model together with the prompt.
+2. The model answers with a function call, such as `npm install csv-parse`.
+3. The loop calls the function through its generated client. Golem checks the actor's permissions, runs any middleware, and runs the function in a fresh sandbox on the actor's filesystem.
+4. The result goes back to the loop, which sends it to the model and continues.
+
+The SDK can discover schemas at runtime. This single-turn TypeScript example registers one schema directly with the Vercel AI SDK. [Define the echo function](/next/concepts/tools#writing-a-function), [bind it to the actor](/next/concepts/tools#giving-an-actor-a-function) and [generate a client](/next/how-to-guides/common/golem-generating-tool-clients). Here `echoClient` is that client. Supply a model client and a question.
+
+```typescript
+// Excerpt: the Vercel AI SDK inside a Golem actor method
+const result = await generateText({
+  model: openai("gpt-4.1"),
+  prompt: question,
+  tools: {
+    echo: tool({
+      description: "Repeat a value",
+      inputSchema: z.object({ value: z.string() }),
+      execute: async ({ value }) => echoClient.echo({ value }),
+    }),
+  },
+  stopWhen: stepCountIs(12),
+});
+```
+
+The model calls are HTTP requests and the function calls are Golem function calls, so both are recorded in the actor's oplog without any changes to the framework code. Files that functions write stay in the actor's filesystem. The actor can serve them, for example as a web page, as described in [Serving applications](/next/concepts/artifacts).
+
+<ThemedImage
+  lightSrc="/images/getting-started/agent-loop-tools-light.webp"
+  darkSrc="/images/getting-started/agent-loop-tools-dark.webp"
+  alt={`ReportAgent("acme", "q3") contains an agent loop. 1: the loop sends the prompt and tool schemas to a model provider outside Golem. 2: the model returns a tool call. 3: the loop runs the tool; Golem checks cards and runs middleware, then runs npm install csv-parse, tsc report.ts, and node report.js, each in a fresh sandbox, writing into /workspace, the agent's durable filesystem, which holds report.ts and report.html. 4: the result returns to the loop. 5: report.html is served to a browser as a live file. The oplog records model calls, tool calls, and results.`}
+  caption="The agent loop offers Golem functions to the model; Golem runs each call in a sandbox on the actor's filesystem."
+  width={1536}
+  height={1024}
+/>
+
+
+## Recover a conversation
+
+The example sends only the current question. To continue a conversation across turns, store a message list in the actor. Append the user’s message, pass the list as `messages` in place of `prompt`, then append `result.response.messages` so the next turn includes the replies and tool results. The model sees the messages you send. The operation log helps Golem recover interrupted work.
+
+After a server failure, the actor can reuse recorded model responses. An HTTP request still in flight can repeat. For actions with external effects, keep a stable operation key and check the provider’s result before retrying. See [execution guarantees](/next/concepts/durable-execution#execution-guarantees).
+
+## Test a denied action
+
+Use synthetic files and a test environment. Give a file reader access to a project directory and create a second file outside it. Ask the harness to read both through the same command. Expect the project file’s contents and a denial for the other path. Use [the operation log](/next/debug) to distinguish a permission denial from a missing file.
+
+Test this with the model disconnected first. A model that declines a request has not exercised the runtime check.
+
+## Next
+
+[Compare Golem](/next/comparison) with other runtimes and frameworks.

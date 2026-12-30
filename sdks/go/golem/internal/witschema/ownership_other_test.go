@@ -19,6 +19,7 @@ package witschema_test
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
@@ -26,6 +27,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func TestDecodeOwnedReleasesRejectedCapabilities(t *testing.T) {
@@ -104,5 +106,120 @@ func TestDecodeOwnedReleasesRejectedCapabilities(t *testing.T) {
 				t.Fatalf("released %v, want each capability exactly once: %v", counts, want)
 			}
 		})
+	}
+}
+
+func TestSharedErrorsAndWrongInvocationOutputsReleaseRejectedCapabilities(t *testing.T) {
+	for _, scenario := range []string{"agent-domain", "unknown-tool-error", "agent-output", "tool-output"} {
+		t.Run(scenario, func(t *testing.T) {
+			released := witschema.RecordReleasedNodes(t)
+			tree := types.SchemaValueTree{ValueNodes: []types.SchemaValueNode{
+				types.MakeSchemaValueNodeStringValue("plain root with unreachable capabilities"),
+				types.MakeSchemaValueNodeSecretValue(new(types.Secret)),
+				types.MakeSchemaValueNodeQuotaTokenHandle(new(types.QuotaToken)),
+				types.MakeSchemaValueNodePermissionCardHandle(new(types.PermissionCard)),
+				types.MakeSchemaValueNodeStreamValue(new(types.SchemaValueStream)),
+			}}
+			payload := types.TypedSchemaValue{Value: tree}
+			var err error
+			switch scenario {
+			case "agent-domain":
+				err = link.RemoteCallError("agent", "method", types.MakeRpcErrorRemoteAgentError(types.MakeAgentErrorCustomError(payload)))
+				if !strings.Contains(err.Error(), "agent error payload cannot contain capabilities") {
+					t.Fatalf("agent domain accepted a capability: %v", err)
+				}
+			case "unknown-tool-error":
+				previous := link.ToolCallError
+				link.ToolCallError = nil
+				t.Cleanup(func() { link.ToolCallError = previous })
+				err = link.RemoteCallError("tool", "command", types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "unknown", Payload: payload})))
+				var cause *golem.ToolError
+				if !errors.As(err, &cause) || cause.Kind != golem.ToolCustomError || cause.ErrorName != "unknown" {
+					t.Fatalf("lost custom tool error: %v", err)
+				}
+				if len(*released) != 0 {
+					t.Fatalf("released retained payload: %v", *released)
+				}
+				// An unconsumed payload still owns every capability, including
+				// unreachable nodes, until its owner releases it.
+				witschema.ReleaseTree(link.TypedValueWit(cause.Payload()).Value)
+			case "agent-output":
+				inv := golem.NewToolInvocation[golem.Unit](link.InvocationOps{
+					ID: types.InvocationId{Owner: types.MakeInvocationOwnerTool("tool")},
+					Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(tree)))
+					},
+				}, "command", func(witTypes.Option[types.TypedSchemaValue]) (golem.Unit, error) {
+					t.Fatal("wrong output reached the tool decoder")
+					return golem.Unit{}, nil
+				}, nil)
+				_, err = inv.AwaitResult()
+			case "tool-output":
+				inv := link.AnyInvocation(link.InvocationOps{
+					ID: types.InvocationId{Owner: types.MakeInvocationOwnerAgent(types.AgentId{})},
+					Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+						return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.Some(payload)))
+					},
+				}, "method", func(witTypes.Option[types.SchemaValueTree]) (any, error) {
+					t.Fatal("wrong output reached the agent decoder")
+					return nil, nil
+				}).(*golem.Invocation[any])
+				_, err = inv.AwaitResult()
+			}
+			if err == nil || len(*released) != 4 {
+				t.Fatalf("error %v, released %v: want each of four capabilities released", err, *released)
+			}
+			for index, node := range *released {
+				if node.Tag() != tree.ValueNodes[index+1].Tag() {
+					t.Fatalf("released wrong capability at %d: %d", index, node.Tag())
+				}
+			}
+		})
+	}
+}
+
+func TestBaseRemoteToolErrorPayloadOwnership(t *testing.T) {
+	previous := link.ToolCallError
+	link.ToolCallError = nil
+	t.Cleanup(func() { link.ToolCallError = previous })
+	released := witschema.RecordReleasedNodes(t)
+	tree := types.SchemaValueTree{ValueNodes: []types.SchemaValueNode{
+		types.MakeSchemaValueNodeRecordValue([]int32{1, 2}),
+		types.MakeSchemaValueNodePermissionCardHandle(new(types.PermissionCard)),
+		types.MakeSchemaValueNodeStringValue("retained"),
+	}}
+	err := link.RemoteCallError("agent", "method", types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{
+		Name: "delegated", Payload: types.TypedSchemaValue{Value: tree},
+	})))
+	var cause *golem.ToolError
+	if !errors.As(err, &cause) || cause.Kind != golem.ToolCustomError || cause.ErrorName != "delegated" {
+		t.Fatalf("lost structured cause: %v", err)
+	}
+	copyOfError := *cause
+	type rejected struct {
+		Card  golem.PermissionCard
+		Later bool
+	}
+	if _, decodeErr := golem.DecodeTypedValue[rejected](cause.Payload()); decodeErr == nil {
+		t.Fatal("malformed payload decoded")
+	}
+	type accepted struct {
+		Card  golem.PermissionCard
+		Later string
+	}
+	value, decodeErr := golem.DecodeTypedValue[accepted](copyOfError.Payload())
+	if decodeErr != nil || value.Later != "retained" {
+		t.Fatalf("failed decode did not restore ownership: %+v, %v", value, decodeErr)
+	}
+	if _, decodeErr := golem.DecodeTypedValue[accepted](cause.Payload()); !errors.Is(decodeErr, golem.ErrPermissionCardTaken) {
+		t.Fatalf("copied payload did not share ownership: %v", decodeErr)
+	}
+	witschema.ReleaseTree(link.TypedValueWit(cause.Payload()).Value)
+	if len(*released) != 0 {
+		t.Fatalf("released delivered card: %v", *released)
+	}
+	witschema.ReleaseTree(link.TypedValueWit(golem.EncodeTypedValue(value)).Value)
+	if len(*released) != 1 || (*released)[0].Tag() != types.SchemaValueNodePermissionCardHandle {
+		t.Fatalf("delivered card was not released exactly once by its new owner: %v", *released)
 	}
 }

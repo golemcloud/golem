@@ -1,5 +1,6 @@
 ///|
 /// Enumerate every middleware definition exported by this component.
+#alias(discover_function_middlewares)
 pub fn discover_tool_middlewares() -> Result[
   Array[@common.ToolMiddleware],
   @types.ToolError,
@@ -9,6 +10,7 @@ pub fn discover_tool_middlewares() -> Result[
 
 ///|
 /// Look up one middleware definition by canonical name.
+#alias(get_function_middleware)
 pub fn get_tool_middleware(
   name : String,
 ) -> Result[@common.ToolMiddleware, @types.ToolError] {
@@ -17,6 +19,7 @@ pub fn get_tool_middleware(
 
 ///|
 /// Invoke one middleware layer around its runtime-bound next inner layer.
+#alias(invoke_function_middleware)
 pub async fn invoke_tool_middleware(
   middleware_name : String,
   tool_name : String,

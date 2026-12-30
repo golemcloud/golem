@@ -17,6 +17,7 @@ use super::*;
 pub(super) fn accept_access_terminal_effect<Resp, R, A>(
     response: &Resp,
     oplog: &Arc<dyn Oplog>,
+    assigned: crate::services::oplog::OplogAssignment,
     end: OplogEntry,
     accept: A,
 ) -> Option<(R, crate::services::oplog::OplogAddReceipt)>
@@ -27,7 +28,10 @@ where
     accept(
         response,
         Box::new(|reservation| {
-            accepted = Some((reservation, oplog.enqueue_add(end)));
+            accepted = Some((
+                reservation,
+                oplog.enqueue_add_with_assignment(end, assigned),
+            ));
         }),
     );
     accepted
@@ -44,6 +48,33 @@ pub(in crate::durable_host) fn prepare_access_terminal_effect<R, C, F, E, EF>(
     commit: C,
     publish: F,
     failed: E,
+) -> Result<TerminalEffectHandoff<R>, WorkerExecutorError>
+where
+    R: Send + 'static,
+    C: Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
+    F: FnOnce(R, OplogIndex) + Send + 'static,
+    E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+    EF: Future<Output = ()> + Send + 'static,
+{
+    prepare_access_terminal_effect_with_recovery(tasks, recording, commit, publish, failed, None)
+}
+
+/// How a coordinator resolves a terminal whose persistence acknowledgement failed: `resolve`
+/// reads the stored history and returns the index of the persisted terminal, `None` when it did
+/// not persist, or an error when the history cannot answer. On that error the coordinator hands
+/// the effect to `forfeit`, which must neither publish nor refund it.
+pub(super) struct TerminalEffectRecovery<R> {
+    pub(super) resolve: futures::future::BoxFuture<'static, Result<Option<OplogIndex>, String>>,
+    pub(super) forfeit: Box<dyn FnOnce(R) + Send>,
+}
+
+pub(super) fn prepare_access_terminal_effect_with_recovery<R, C, F, E, EF>(
+    tasks: &crate::worker::tasks::WorkerTasks,
+    recording: tokio_util::task::task_tracker::TaskTrackerToken,
+    commit: C,
+    publish: F,
+    failed: E,
+    recovery: Option<TerminalEffectRecovery<R>>,
 ) -> Result<TerminalEffectHandoff<R>, WorkerExecutorError>
 where
     R: Send + 'static,
@@ -75,8 +106,28 @@ where
                     // Fence synchronously before releasing the reservation. Election may wait for
                     // cancellation cleanup to join this receipt, so resolve it before polling cleanup.
                     let cleanup = failed(error.clone());
-                    drop(reservation);
+                    let Some(recovery) = recovery else {
+                        drop(reservation);
+                        let _ = complete.send(Err(error));
+                        cleanup.await;
+                        return;
+                    };
+                    // The call already fails with the persistence error, so only this worker's
+                    // invocation stops; its reconstruction reads the history that storage kept.
                     let _ = complete.send(Err(error));
+                    match recovery.resolve.await {
+                        Ok(Some(index)) => publish(reservation, index),
+                        Ok(None) => drop(reservation),
+                        Err(error) => {
+                            // A persisted End may already have assigned the effect, so it must
+                            // neither be published nor refunded.
+                            tracing::error!(
+                                error,
+                                "cannot reconcile a durable local effect; forfeiting it"
+                            );
+                            (recovery.forfeit)(reservation);
+                        }
+                    }
                     cleanup.await;
                 }
             }

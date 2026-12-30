@@ -37,6 +37,7 @@ fn universal_middleware(
     aliases,
     doc: registry_doc(name),
     scope: Universal,
+    skip_on_cache_hit: false,
     parameter_schema: empty_parameter_schema(),
   }
 }
@@ -92,6 +93,7 @@ test "middleware registry sorts discovery and keeps aliases out of lookup" {
         presented: registry_tool("presented"),
         expected: Some(registry_tool("expected")),
       }),
+      skip_on_cache_hit: true,
       parameter_schema: empty_parameter_schema(),
     },
     empty_registry_invoker,
@@ -100,6 +102,8 @@ test "middleware registry sorts discovery and keeps aliases out of lookup" {
   assert_eq(discovered.length(), 2)
   assert_eq(discovered[0].name, "alpha-policy")
   assert_eq(discovered[1].name, "zeta-policy")
+  assert_true(discovered[0].skip_on_cache_hit)
+  assert_false(discovered[1].skip_on_cache_hit)
   match discovered[0].scope {
     @toolCommon.ToolMiddlewareScope::Monomorphic(scope) => {
       assert_eq(scope.presented.commands.nodes[0].name, "presented")
@@ -420,6 +424,43 @@ test "guest boundary cleans uninvoked input stdin and underlying on lookup failu
     assert_eq(raw_drops.val, 1)
     assert_eq(stdin_drops.val, 1)
     assert_resource_drop_counts(1, 0, 0)
+  })
+}
+
+///|
+#warnings("-unused_async")
+test "a middleware that raises Cancelled ends as cancelled and releases the wrapped tool" {
+  clear_tool_middlewares_for_tests()
+  let raw_drops = Ref(0)
+  register_tool_middleware(universal_middleware("cooperative-cancel", []), async fn(
+    _invocation,
+    _underlying,
+  ) {
+    raise @caller.Cancelled
+  })
+  run_component_async(async fn() {
+    @async-core.with_task_group(async fn(group) {
+      let underlying = new_scoped_underlying_tool(
+        (_, _, _) => Ok({ result: None, stdout: None, stderr: None, }),
+        fn() { raw_drops.val = raw_drops.val + 1 },
+        group,
+      )
+      let result = invoke_registered_tool_middleware(
+        "cooperative-cancel",
+        "runtime-tool",
+        registry_tool("runtime-metadata"),
+        empty_parameter_value(),
+        [],
+        @model.typed_schema_value_to_wit(
+          @schema.try_into_typed_schema_value(()),
+        ),
+        None,
+        @caller.InvocationContext::anonymous(),
+        underlying,
+      )
+      assert_true(result is Err(@types.ToolError::Cancelled))
+    })
+    assert_eq(raw_drops.val, 1)
   })
 }
 

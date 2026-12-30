@@ -17,6 +17,7 @@
 package reflection
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -28,7 +29,7 @@ import (
 
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func hostDiscoverAgentTypes() []AgentType {
@@ -76,8 +77,11 @@ func (w witRPC) agentID() (golem.AgentID, error) {
 
 // call invokes through the asynchronous import, for the same reason
 // [golem.MethodDef.Call] does: it is the form a suspended caller is resumed into.
-func (w witRPC) call(method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error) {
-	res := w.conn.RPC.InvokeAndAwait(method, input, scopeCard)
+func (w witRPC) call(ctx context.Context, method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error) {
+	res, err := w.conn.RPC.InvokeAndAwaitWithContext(ctx, method, input, scopeCard)
+	if err != nil {
+		return witTypes.None[types.SchemaValueTree](), golem.InvocationMetadata{}, err
+	}
 	if res.IsErr() {
 		return witTypes.None[types.SchemaValueTree](), golem.InvocationMetadata{}, link.RemoteCallError(w.target, method, res.Err())
 	}

@@ -16,3 +16,16 @@
  * @category modules
  */
 export * from "./internal/agent.js"
+
+/** Actor definition synonyms sharing the agent registry. @since 1.6.0 @category models */
+export {
+  type AgentImpl as ActorImpl,
+  type AgentMetadata as ActorMetadata,
+  type AgentSpec as ActorSpec,
+  type ImplementedAgent as ImplementedActor,
+  defineAgent as defineActor,
+  DuplicateAgentNameError as DuplicateActorNameError,
+  registerAgent as registerActor,
+  __resetAgents as __resetActors,
+  dispatchDiscoverAgentTypes as dispatchDiscoverActorTypes,
+} from "./internal/agent.js"

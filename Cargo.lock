@@ -4355,6 +4355,7 @@ dependencies = [
  "proptest",
  "prost-types",
  "serde_json",
+ "tempfile",
  "test-r",
  "tokio",
  "tracing",
@@ -4388,6 +4389,7 @@ dependencies = [
  "camino",
  "golem-common",
  "golem-component-host",
+ "serde_json",
  "tempfile",
  "test-r",
  "tokio",
@@ -4521,7 +4523,6 @@ dependencies = [
  "crc32fast",
  "desert_rust",
  "fd-lock",
- "figment",
  "futures",
  "golem-api-grpc",
  "golem-async-trait",
@@ -4634,6 +4635,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "stacker",
  "test-r",
  "thiserror 2.0.21",
  "url",
@@ -5014,6 +5016,7 @@ dependencies = [
  "heck",
  "hex",
  "hickory-resolver",
+ "hmac 0.12.1",
  "http",
  "http-body",
  "http-body-util",
@@ -5055,6 +5058,8 @@ dependencies = [
  "scc",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "sqlparser",
  "sqlx",
  "sqlx-core",
@@ -5205,6 +5210,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wasm-rquickjs",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
@@ -5223,6 +5229,7 @@ dependencies = [
  "bigdecimal",
  "blake3",
  "bytes",
+ "chrono",
  "conditional-trait-gen",
  "cookie",
  "criterion",
@@ -5232,6 +5239,7 @@ dependencies = [
  "figment",
  "fred",
  "futures",
+ "golem-a2a",
  "golem-api-grpc",
  "golem-async-trait",
  "golem-client",
@@ -12904,11 +12912,12 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "049d964ac8c3138995a2434be8eb69fc1d854491d421d48a4bebc9e514695d52"
+checksum = "ebef86ca41c5c636126bccb932e001bf83b3d55e234f0cf96ef6c13e4ecb77d4"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "camino",
  "heck",
@@ -12918,9 +12927,12 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand 0.10.4",
+ "serde",
+ "serde_json",
  "syn 2.0.119",
  "tokio",
  "toml_edit 0.22.27",
+ "tracing",
  "wasm-encoder 0.251.0",
  "wasmparser 0.251.0",
  "wasmtime",

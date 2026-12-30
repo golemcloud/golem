@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-moonbit
-description: "Defines a typed Golem tool provider in MoonBit. Use when creating tool commands, metadata, arguments, or errors."
+description: "Defines a typed Golem function (tool) provider in MoonBit. Use when creating function commands, metadata, arguments, or errors."
 ---
 
-# Define a Golem tool in MoonBit
+# Define a Golem function in MoonBit
 
 Annotate an empty struct with `#derive.tool` and implement commands as public static methods:
 
@@ -24,9 +24,43 @@ for explicit command metadata. Custom schema values need `#derive.golem_schema`.
 generates registration and typed clients; never edit `golem_tool_clients.mbt` or other generated
 files.
 
+## Reuse the results of a read-only command
+
+Declare a time-to-live (TTL) on a read-only command to let Golem reuse its result:
+
+```moonbit
+// The TTL is in nanoseconds.
+#derive.command(read_only=true, ttl="30000000000")
+pub fn Rates::exchange_rate(currency : String) -> String {
+  currency
+}
+```
+
+A later call on the same actor gets the stored result, and the command does not run again, when the
+input, the caller, the caller's permissions and the call's environment variables are the same. A
+change to the actor's files or permission cards drops the result, and so does a restart of the actor.
+The result is also dropped when a method of the actor finishes, or a direct call of a function on the
+actor, unless it is read-only. A result that a method got is thus not reused after that method finishes.
+Work that a method leaves waiting can continue during a later method. Golem drops the results again
+before the first method or direct function call that starts after that work ends. Until then, a call
+can get a result from before a change that this work made.
+
+- Golem trusts the declaration. Use a TTL only if a result of that age is correct, also when it comes
+  from the network or another actor. When a method changes an external service and then calls the
+  function again before it finishes, it can get the result from before the change.
+- The TTL of a command also covers the results of other functions that it calls. A shorter TTL of an
+  inner command does not shorten it, so declare a TTL that is correct for the oldest data in the result.
+- Golem reuses only successful results. It does not reuse calls with stdin, stdout or stderr, inputs or
+  results that contain streams, secrets, quota tokens or permission cards, or calls with a scope card.
+- Middleware that wraps the function still runs on each call, unless it declares that a reused result
+  may skip it.
+- A new value of a secret, or its deletion, does not drop a stored result. Do not declare a TTL on a
+  command that reads a secret if a rotation or deletion must take effect at once.
+- Without a TTL, each call runs. A TTL on a command that is not read-only is a declaration error.
+
 ## Prompt hints and environment defaults
 
-Put `#derive.prompt_hint("Use this command to report status.")` on a tool method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Tool subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.
+Put `#derive.prompt_hint("Use this command to report status.")` on a function method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Function subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.
 
 Use `#derive.arg("cwd", scope="option", env="PWD", default="/")` and `#derive.arg("verbose", kind="flag", env="VERBOSE")` on the method. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
@@ -47,6 +81,6 @@ This declares `GET /reports/status/{id}`. Add `#derive.endpoint(prefix="/admin")
 
 Use `mode="plain"` and `route_id="status"` on the endpoint, `#derive.endpoint_header("X-Token", "token")`, and `#derive.endpoint_response_header("X-Result", "ready")` for additional metadata. Query templates such as `?format={format}` bind declared inputs. Durable Streams slots use `#derive.durable_stream_slot(input="stdin", name="upload", content_type="text/plain")` or `output="stdout"`/`"stderr"`. Load limits require **quoted numeric attributes**, for example `#derive.durable_streams(max_concurrent_readers_per_stream="7", max_append_requests_per_second_per_stream="11")`.
 
-Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Tools reject agent auth/CORS/system variables and platform-managed response headers.
+Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Functions reject actor auth/CORS/system variables and platform-managed response headers.
 
 Omitted mode resolves to `durableStreams` for a non-idempotent command with any declared standard stream, otherwise `plain`. Only the command's own idempotent annotation controls the default; explicit mode wins. Default route IDs are dot-separated canonical command paths. HTTP declarations do not change invocation compatibility or implement serving.

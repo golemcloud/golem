@@ -57,7 +57,7 @@ pub use golem_test_framework::dsl::invocation_session::{
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
 pub use request_payload_outage::RequestPayloadOutage;
-pub use restart::Teardown;
+pub use restart::{Teardown, is_abandoned_checkpoint};
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use snapshot_recovery_events::{
     SNAPSHOT_RECOVERY_TIMEOUT, assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded,
@@ -74,6 +74,7 @@ use crate::component_service::ComponentServiceLocalFileSystem;
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
 
+use golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
@@ -137,7 +138,7 @@ use golem_test_framework::components::redis::spawned::SpawnedRedis;
 use golem_test_framework::components::redis_monitor::RedisMonitor;
 use golem_test_framework::components::redis_monitor::spawned::SpawnedRedisMonitor;
 pub use golem_test_framework::dsl::PrecompiledComponent;
-use golem_test_framework::dsl::default_test_agent_initial_permissions;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, default_test_agent_initial_permissions, within};
 use golem_worker_executor::durable_host::{
     DurableResourceLimiter, DurableWorkerCtx, DurableWorkerCtxView, PublicDurableWorkerState,
     SnapshotBoundaryBlocker,
@@ -149,7 +150,7 @@ use golem_worker_executor::native_tool::{
     NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, WasmRpc,
 };
 use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
@@ -182,9 +183,9 @@ use golem_worker_executor::services::golem_config::{
 
 use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValueService};
 use golem_worker_executor::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
-    OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, UnreadableOplog,
+    CallTracking, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
+    OplogAddReceipt, OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
+    ReservedRawStartBuilder, RetainedSnapshot, TEST_READ, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
 use golem_worker_executor::services::quota::QuotaService;
@@ -686,6 +687,11 @@ impl TestWorkerExecutor {
         self._run_details.grpc_port
     }
 
+    /// The executor's shutdown signal, for connections owned by an in-process fixture.
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self._run_details.shutdown.token()
+    }
+
     /// Exercises executor-internal external-tool admission without introducing a public transport.
     /// Resolves only an already-persisted owner, including when it is cold after an executor
     /// restart; unlike ordinary invocation ingress, this cannot create a missing owner.
@@ -787,18 +793,26 @@ impl TestWorkerExecutor {
                 caller,
                 scope_card,
                 env_overlay,
+                Some(self.auth_ctx().request_authority()),
             )
             .await
     }
 
+    /// Waits for every executor task to exit. The first panic of a test process reads the symbols
+    /// of the whole test binary for its backtrace, so a task that panics can exit late.
     pub async fn shutdown_and_wait_for_invocation_loops(&self) -> anyhow::Result<()> {
         self._run_details.shutdown.cancel();
         tokio::time::timeout(
-            Duration::from_secs(10),
+            SETTLE_TIMEOUT,
             self._run_details.invocation_loops.wait_for_exit(),
         )
         .await
-        .map_err(|_| anyhow!("executor tasks did not retire within 10s"))?
+        .map_err(|_| {
+            anyhow!(
+                "executor tasks did not retire within {SETTLE_TIMEOUT:?}: {}",
+                self._run_details.invocation_loops.describe_pending_exit()
+            )
+        })?
         .map_err(anyhow::Error::msg)?;
         let grace = golem_worker_executor::services::shutdown::SHUTDOWN_GRACE;
         anyhow::ensure!(
@@ -833,7 +847,13 @@ impl TestWorkerExecutor {
             .as_ref()
             .expect("test service graph is captured")
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1008,6 +1028,7 @@ impl TestWorkerExecutor {
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 agent_mode,
                 OplogIndex::INITIAL,
@@ -1074,6 +1095,7 @@ impl TestWorkerExecutor {
             .oplog_service();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 &owned_agent_id,
                 AgentMode::Durable,
                 OplogIndex::INITIAL,
@@ -1734,7 +1756,13 @@ impl TestWorkerExecutor {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
         let create = services
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                TEST_READ,
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1800,7 +1828,7 @@ impl TestWorkerExecutor {
             .expect("test service graph is captured")
             .oplog_service();
         let entries = oplog
-            .read_exact(&owned_agent_id, AgentMode::Durable, end_index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, end_index, 1)
             .await?;
         match entries.get(&end_index) {
             Some(OplogEntry::End {
@@ -1902,10 +1930,30 @@ impl TestWorkerExecutor {
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
         let entry = golem_worker_executor::services::HasOplog::oplog(worker.as_ref())
-            .read(snapshot_index)
+            .read(TEST_READ, snapshot_index)
             .await?;
         match entry {
             OplogEntry::Snapshot { .. } => {}
+            OplogEntry::PendingUpdate {
+                description:
+                    golem_common::model::oplog::UpdateDescription::SnapshotBased {
+                        payload: OplogPayload::External { payload_id, .. },
+                        ..
+                    },
+                ..
+            } => {
+                // A pending update downloads the description's payload directly. Only a
+                // subsequent recovery resolves this entry through retained_snapshot.
+                self.additional_test_deps
+                    .snapshot_download_failures
+                    .lock()
+                    .unwrap()
+                    .insert(
+                        (*agent_id, snapshot_index),
+                        (payload_id, SnapshotDownloadFailure::Empty),
+                    );
+                return Ok(());
+            }
             OplogEntry::PendingUpdate {
                 description: golem_common::model::oplog::UpdateDescription::SnapshotBased { .. },
                 ..
@@ -1920,14 +1968,42 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
-    pub fn return_non_snapshot_after_oplog_reads(
+    pub fn omit_snapshot_once(&self, agent_id: &AgentId, index: OplogIndex) {
+        self.additional_test_deps
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .insert((*agent_id, index));
+    }
+
+    /// Pauses the agent's next `Oplog::wait_for_replicas` before it waits. Dropping the release
+    /// sender also unblocks it.
+    pub fn gate_next_replica_wait(
         &self,
         agent_id: &AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
     ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         self.additional_test_deps
-            .return_non_snapshot_after_oplog_reads(*agent_id, oplog_index, reads_to_skip);
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .insert(
+                *agent_id,
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
+    /// Holds the append owner's answer to the next open-call check during stopped settlement.
+    pub fn gate_next_call_check(&self, agent_id: &AgentId) -> IndexedExecutionGateHandle {
+        IndexedExecutionGate::install(&self.additional_test_deps.call_check_gates, *agent_id)
     }
 
     /// Pauses one `Oplog::read` or `read_exact` starting at the given index before accessing storage.
@@ -2849,6 +2925,17 @@ impl TestWorkerExecutor {
         (entered, release)
     }
 
+    /// Holds the matching writer before its append can change the oplog.
+    pub async fn gate_before_next_append(
+        &self,
+        agent_id: &AgentId,
+        matches: fn(&OplogEntry) -> bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        self.additional_test_deps
+            .gate_next_append(*agent_id, matches)
+            .await
+    }
+
     /// Pauses after the next entry that `matches` is appended for `agent_id`, committing the
     /// retained prefix first. The host call that appends the entry waits until the handle is
     /// dropped, so a test can change agent state at that exact point of the guest's execution.
@@ -3544,6 +3631,7 @@ pub struct TestExecutorOverrides {
     pub native_tool_metadata: Option<golem_common::schema::tool::Tool>,
     pub native_replay_upgrade_probe: Option<Arc<NativeReplayUpgradeProbe>>,
     pub native_scratch_probe: Option<Arc<NativeScratchProbe>>,
+    pub native_cancellation_probe: Option<Arc<NativeCancellationProbe>>,
     /// Named retry policies that the executor's `EnvironmentStateService`
     /// should expose to running agents (mirrors `retryPolicyDefaults` in
     /// `golem.yaml`).  When `None`, an empty policy list is used.
@@ -4300,7 +4388,7 @@ async fn start_executor_with_config(
                     .unwrap()
                     .as_ref()
                     .map(|services| services.component_service());
-                worker_service.attach(client.clone(), component_service);
+                worker_service.attach(client.clone(), component_service, details.shutdown.token());
             }
             break Ok(TestWorkerExecutor {
                 _join_set: Arc::new(join_set),
@@ -4864,7 +4952,16 @@ pub struct NativeReplayUpgradeProbe {
     replay_gate_taken: std::sync::atomic::AtomicBool,
 }
 
-struct NativeTestToolImpl(Arc<AtomicUsize>, Option<Arc<NativeReplayUpgradeProbe>>);
+#[derive(Default)]
+pub struct NativeCancellationProbe {
+    pub observations: std::sync::Mutex<Vec<futures::future::BoxFuture<'static, ()>>>,
+}
+
+struct NativeTestToolImpl(
+    Arc<AtomicUsize>,
+    Option<Arc<NativeReplayUpgradeProbe>>,
+    Option<Arc<NativeCancellationProbe>>,
+);
 
 #[golem_native_tool::tool_implementation]
 impl NativeTestTool for NativeTestToolImpl {
@@ -5011,7 +5108,32 @@ impl NativeTestTool for NativeTestToolImpl {
             .map_err(|_| anyhow!("native effect counter did not reach {expected}"))?;
         }
 
+        if mode == "retain-cancel-wait" {
+            let probe = self
+                .2
+                .as_ref()
+                .expect("native cancellation probe configured");
+            let mut observation = Box::pin(async move { cancellation.cancelled().await });
+            tokio::select! {
+                biased;
+                _ = &mut observation => anyhow::bail!("unexpected cancellation"),
+                result = async {
+                    stdout.as_mut().expect("native stdout")
+                        .write(ctx, b"native:started".to_vec()).await
+                        .map_err(anyhow::Error::msg)?;
+                    let stdin = stdin.as_mut().expect("native stdin");
+                    while let Some(item) = stdin.read(ctx).await {
+                        item.map_err(anyhow::Error::msg)?;
+                    }
+                    anyhow::Ok(())
+                } => result?,
+            }
+            probe.observations.lock().unwrap().push(observation);
+            return Ok(());
+        }
+
         if mode == "wait-cancel" {
+            assert!(!cancellation.is_cancelled().await);
             if let Some(stdout) = &mut stdout {
                 stdout
                     .write(ctx, b"native:started".to_vec())
@@ -5025,6 +5147,7 @@ impl NativeTestTool for NativeTestToolImpl {
                     .map_err(anyhow::Error::msg)?;
             }
             cancellation.cancelled().await;
+            assert!(cancellation.is_cancelled().await);
             return Ok(());
         }
 
@@ -5073,7 +5196,7 @@ pub fn native_test_tool_metadata() -> golem_common::schema::tool::Tool {
 
 pub fn native_streaming_tool_metadata() -> golem_common::schema::tool::Tool {
     use golem_native_tool::NativeToolInvoker;
-    NativeTestToolImpl(Arc::new(AtomicUsize::new(0)), None)
+    NativeTestToolImpl(Arc::new(AtomicUsize::new(0)), None, None)
         .native_tool_invoker()
         .metadata()
 }
@@ -5364,7 +5487,7 @@ impl InvocationHooks for TestWorkerCtx {
         full_function_name: &str,
         error: AgentError,
         recorded_at: ResultRecordedAt,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<AgentError, WorkerExecutorError> {
         self.durable_ctx
             .record_agent_method_failure(full_function_name, error, recorded_at)
             .await
@@ -5875,30 +5998,6 @@ impl ResourceLimiterAsync for TestWorkerCtx {
 }
 
 impl HostWasmRpc for TestWorkerCtx {
-    async fn upsert(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.upsert(agent_type_name, constructor).await
-    }
-
-    async fn get_by_id(
-        &mut self,
-        agent_type_name: String,
-        agent_id: golem_schema::schema::wit::wire::AgentId,
-    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
-    }
-
-    async fn bind_self(
-        &mut self,
-    ) -> anyhow::Result<
-        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
-    > {
-        self.durable_ctx.bind_self().await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }
@@ -5962,6 +6061,7 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
             let native_test_tool = NativeTestToolImpl(
                 self.additional_test_deps.native_test_effects.clone(),
                 self.overrides.native_replay_upgrade_probe.clone(),
+                self.overrides.native_cancellation_probe.clone(),
             );
             registrations.push(NativeToolRegistration {
                 definition: golem_native_tool::NativeToolDefinition::new(
@@ -6592,7 +6692,7 @@ async fn run_production_context_bootstrap(
                 .max_decoding_message_size(32 * 1024 * 1024)
                 .max_encoding_message_size(32 * 1024 * 1024);
             if let Some(worker_service) = &worker_service {
-                worker_service.attach(client.clone(), None);
+                worker_service.attach(client.clone(), None, details.shutdown.token());
             }
             return Ok(TestWorkerExecutor {
                 _join_set: Arc::new(join_set),
@@ -7099,6 +7199,7 @@ impl TestOplog {
             {
                 Some(RpcCheckpoint::End)
             }
+            OplogEntry::AwaitedRpc { .. } => Some(RpcCheckpoint::AwaitedBinding),
             OplogEntry::StreamSession { record, .. }
                 if self
                     .additional_test_deps
@@ -7237,7 +7338,7 @@ impl TestOplog {
         if gate.abort_append.load(Ordering::SeqCst) {
             gate.shutdown.cancelled().await;
             return Err(golem_worker_executor::services::oplog::OplogError::Payload(
-                "test checkpoint abandoned at executor shutdown".into(),
+                restart::ABANDONED_CHECKPOINT.into(),
             ));
         }
         Ok(())
@@ -7413,17 +7514,8 @@ impl TestOplog {
     }
 
     async fn check_oplog_add(&self, entry: &OplogEntry) -> Result<(), String> {
-        if let OplogEntry::Start { function_name, .. } = entry {
-            let mut failures = self
-                .additional_test_deps
-                .oplog_start_failures
-                .lock()
-                .unwrap();
-            if failures.get(&self.owned_agent_id.agent_id) == Some(function_name) {
-                failures.remove(&self.owned_agent_id.agent_id);
-                return Err(format!("injected Start append failure for {function_name}"));
-            }
-        }
+        self.additional_test_deps
+            .take_oplog_start_failure(&self.owned_agent_id.agent_id, entry)?;
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(entry) {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
@@ -7603,7 +7695,19 @@ impl Oplog for TestOplog {
         Ok(index)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, golem_worker_executor::services::oplog::OplogError>
+    {
+        self.oplog.add_atomic_batch(entries).await
+    }
+
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: golem_worker_executor::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
@@ -7616,7 +7720,7 @@ impl Oplog for TestOplog {
                 .unwrap()
                 .remove(&self.owned_agent_id.agent_id);
             if let Some(gate) = gate {
-                let pending = self.oplog.enqueue_add(entry);
+                let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
                 return Box::pin(async move {
                     let _ = gate.entered_tx.send(());
                     let _ = gate.release_rx.await;
@@ -7625,7 +7729,7 @@ impl Oplog for TestOplog {
             }
         }
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(&entry) {
-            let pending = (!fail).then(|| self.oplog.enqueue_add(entry));
+            let pending = (!fail).then(|| self.oplog.enqueue_add_with_assignment(entry, assigned));
             return Box::pin(async move {
                 let _ = gate.entered_tx.send(());
                 let _ = gate.release_rx.await;
@@ -7654,10 +7758,10 @@ impl Oplog for TestOplog {
         if let Some(gate) = call_end_gate {
             // Successful appends reserve their position synchronously, even while their
             // receipt is gated. The before-End checkpoint only simulates a refused write.
-            let pending = gate
-                .after_append
-                .load(Ordering::SeqCst)
-                .then(|| self.oplog.enqueue_add(entry.clone()));
+            let pending = gate.after_append.load(Ordering::SeqCst).then(|| {
+                self.oplog
+                    .enqueue_add_with_assignment(entry.clone(), assigned)
+            });
             let this = self.clone();
             return Box::pin(async move {
                 let index = match pending {
@@ -7713,10 +7817,12 @@ impl Oplog for TestOplog {
             OplogEntry::Start { function_name, .. } => Some(function_name.clone()),
             _ => None,
         };
-        let rpc_checkpoint_entry =
-            matches!(&entry, OplogEntry::Start { .. } | OplogEntry::End { .. })
-                .then(|| entry.clone());
-        let pending = self.oplog.enqueue_add(entry);
+        let rpc_checkpoint_entry = matches!(
+            &entry,
+            OplogEntry::Start { .. } | OplogEntry::End { .. } | OplogEntry::AwaitedRpc { .. }
+        )
+        .then(|| entry.clone());
+        let pending = self.oplog.enqueue_add_with_assignment(entry, assigned);
         // Delivery hands its receipt to the drain queue and resumes the guest immediately.
         // Arm at enqueue time so the guest's next memory growth cannot race receipt polling.
         if let Some(start_index) = delivered_start {
@@ -7868,6 +7974,20 @@ impl Oplog for TestOplog {
         committed
     }
 
+    async fn track_calls(&self, request: CallTracking) -> (OplogIndex, bool) {
+        let check = matches!(request, CallTracking::Check(..));
+        let result = self.oplog.track_calls(request).await;
+        if check {
+            IndexedExecutionGate::enter_and_wait(
+                &self.additional_test_deps.call_check_gates,
+                &self.owned_agent_id.agent_id,
+                result.0,
+            )
+            .await;
+        }
+        result
+    }
+
     async fn current_oplog_index(&self) -> OplogIndex {
         self.oplog.current_oplog_index().await
     }
@@ -7917,10 +8037,24 @@ impl Oplog for TestOplog {
         replicas: u8,
         timeout: Duration,
     ) -> Result<bool, golem_worker_executor::services::oplog::OplogError> {
+        let gate = self
+            .additional_test_deps
+            .replica_wait_gates
+            .lock()
+            .unwrap()
+            .remove(&self.owned_agent_id.agent_id);
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.oplog.wait_for_replicas(replicas, timeout).await
     }
 
-    async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
+    async fn read(
+        &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
+        oplog_index: OplogIndex,
+    ) -> Result<OplogEntry, UnreadableOplog> {
         let gate = {
             let mut gates = self.additional_test_deps.oplog_read_gates.lock().unwrap();
             let key = (self.owned_agent_id.agent_id, oplog_index);
@@ -7930,14 +8064,31 @@ impl Oplog for TestOplog {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }
+        self.oplog.read(permit, oplog_index).await
+    }
+
+    fn retained_snapshot(
+        &self,
+        agent_id: &AgentId,
+        status: &AgentStatusRecord,
+        oplog_index: OplogIndex,
+    ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
+        let Some((mut data, mime)) = self
+            .oplog
+            .retained_snapshot(agent_id, status, oplog_index)?
+        else {
+            return Ok(None);
+        };
         if self
             .additional_test_deps
-            .take_non_snapshot_oplog_read(&self.owned_agent_id.agent_id, oplog_index)
+            .omitted_snapshots
+            .lock()
+            .unwrap()
+            .remove(&(*agent_id, oplog_index))
         {
-            return Ok(OplogEntry::grow_memory(0));
+            return Ok(None);
         }
-        let mut entry = self.oplog.read(oplog_index).await?;
-        if matches!(entry, OplogEntry::Snapshot { .. }) {
+        if status.history.snapshots.contains_key(&oplog_index) {
             self.additional_test_deps
                 .record_oplog_call(&self.owned_agent_id, "read_automatic_snapshot");
         }
@@ -7947,9 +8098,8 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .get(&(self.owned_agent_id.agent_id, oplog_index))
-            && let OplogEntry::Snapshot { data, .. } = &mut entry
         {
-            *data = OplogPayload::External {
+            data = OplogPayload::External {
                 payload_id: payload_id.clone(),
                 md5_hash: Vec::new(),
                 cached: None,
@@ -7962,23 +8112,14 @@ impl Oplog for TestOplog {
             .unwrap()
             .contains(&(self.owned_agent_id.agent_id, oplog_index))
         {
-            match &mut entry {
-                OplogEntry::Snapshot { data, .. } => {
-                    *data = OplogPayload::Inline(Box::new(Vec::new()))
-                }
-                OplogEntry::PendingUpdate {
-                    description:
-                        golem_common::model::oplog::UpdateDescription::SnapshotBased { payload, .. },
-                    ..
-                } => *payload = OplogPayload::Inline(Box::new(Vec::new())),
-                _ => panic!("{oplog_index} is not a snapshot"),
-            }
+            data = OplogPayload::Inline(Box::new(Vec::new()));
         }
-        Ok(entry)
+        Ok(Some((data, mime)))
     }
 
     async fn read_exact(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -7995,15 +8136,16 @@ impl Oplog for TestOplog {
             .record_oplog_call(&self.owned_agent_id, "read_exact");
         self.additional_test_deps
             .record_oplog_entries_read(&self.owned_agent_id, n);
-        self.oplog.read_exact(oplog_index, n).await
+        self.oplog.read_exact(permit, oplog_index, n).await
     }
 
     async fn read_source(
         &self,
+        permit: &golem_worker_executor::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.oplog.read_source(oplog_index, n).await
+        self.oplog.read_source(permit, oplog_index, n).await
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
@@ -8070,6 +8212,9 @@ impl Oplog for TestOplog {
                 }
                 Some((_, SnapshotDownloadFailure::Missing)) => {
                     return Err(RawOplogPayloadDownloadError::Missing(payload_id));
+                }
+                Some((_, SnapshotDownloadFailure::Empty)) => {
+                    return Ok(golem_common::serialization::serialize(&Vec::<u8>::new()).unwrap());
                 }
                 None => {}
             }
@@ -8175,8 +8320,15 @@ impl Oplog for TestOplog {
         let build_request: IndexedReservedStartBuilder = {
             let gate = gate.clone();
             let intercepted = intercepted.clone();
+            let test_deps = self.additional_test_deps.clone();
+            let agent_id = self.owned_agent_id.agent_id;
             Box::new(move |start_index| {
                 let (serialized_request, build_start) = build_request(start_index)?;
+                let build_start: ReservedRawStartBuilder = Box::new(move |raw| {
+                    let entry = build_start(raw)?;
+                    test_deps.take_oplog_start_failure(&agent_id, &entry)?;
+                    Ok(entry)
+                });
                 Ok((
                     serialized_request,
                     Self::intercept_consume_body_scope_start(gate, intercepted, build_start),
@@ -8539,6 +8691,8 @@ enum SnapshotDownloadFailure {
     Once,
     /// The payload is missing from the store.
     Missing,
+    /// The guest receives an empty snapshot.
+    Empty,
 }
 
 struct OplogReadGate {
@@ -8611,8 +8765,9 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::mpsc::UnboundedSender<usize>>>>,
     snapshot_download_failures: Arc<std::sync::Mutex<SnapshotDownloadFailures>>,
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
-    non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
+    omitted_snapshots: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    call_check_gates: IndexedExecutionGates,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_service_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
@@ -8621,6 +8776,7 @@ pub struct AdditionalTestDeps {
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
+    replica_wait_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
@@ -8713,8 +8869,9 @@ impl AdditionalTestDeps {
             runtime_disposal_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             snapshot_download_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            omitted_snapshots: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            call_check_gates: Arc::default(),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
             oplog_service_read_gates: Arc::default(),
@@ -8722,6 +8879,7 @@ impl AdditionalTestDeps {
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            replica_wait_gates: Arc::default(),
             prepared_instance_gates: Arc::default(),
             append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
@@ -9331,6 +9489,22 @@ impl AdditionalTestDeps {
             .insert(agent_id);
     }
 
+    /// Refuses `entry` when it is the `Start` that the test failed for `agent_id`.
+    fn take_oplog_start_failure(
+        &self,
+        agent_id: &AgentId,
+        entry: &OplogEntry,
+    ) -> Result<(), String> {
+        if let OplogEntry::Start { function_name, .. } = entry {
+            let mut failures = self.oplog_start_failures.lock().unwrap();
+            if failures.get(agent_id) == Some(function_name) {
+                failures.remove(agent_id);
+                return Err(format!("injected Start append failure for {function_name}"));
+            }
+        }
+        Ok(())
+    }
+
     fn take_oplog_download_failure(&self, agent_id: &AgentId) -> bool {
         self.oplog_download_failures
             .lock()
@@ -9426,34 +9600,6 @@ impl AdditionalTestDeps {
             .get(agent_id)
             .copied()
             .unwrap_or_default()
-    }
-
-    fn return_non_snapshot_after_oplog_reads(
-        &self,
-        agent_id: AgentId,
-        oplog_index: OplogIndex,
-        reads_to_skip: usize,
-    ) {
-        self.non_snapshot_oplog_reads
-            .lock()
-            .unwrap()
-            .insert((agent_id, oplog_index), reads_to_skip);
-    }
-
-    fn take_non_snapshot_oplog_read(&self, agent_id: &AgentId, oplog_index: OplogIndex) -> bool {
-        let key = (*agent_id, oplog_index);
-        let mut reads = self.non_snapshot_oplog_reads.lock().unwrap();
-        match reads.get_mut(&key) {
-            Some(0) => {
-                reads.remove(&key);
-                true
-            }
-            Some(reads_to_skip) => {
-                *reads_to_skip -= 1;
-                false
-            }
-            None => false,
-        }
     }
 
     /// Stores the executor's `ActiveAgents` registry on first call. Subsequent
@@ -9954,7 +10100,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
         }
     }
 
-    fn before_direct_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
+    fn before_replay_wait(&self, function: &'static str, start_index: OplogIndex) {
         if let Some(gate) = self
             .card_audits
             .lock()
@@ -9962,10 +10108,7 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
             .get_mut(&(self.agent_id, start_index))
             && function == "golem::permissions::derive::persist-derived-card"
         {
-            assert!(
-                gate.issuing_task.is_none(),
-                "direct audit Start was claimed twice"
-            );
+            assert!(gate.issuing_task.is_none(), "audit Start was claimed twice");
             gate.issuing_task = Some(tokio::task::id());
         }
         self.fire_direct_replay_wait(function, start_index);
@@ -10269,6 +10412,7 @@ impl Drop for ConsumeBodyScopeEndGateHandle {
 pub enum RpcCheckpoint {
     Start,
     StartSpan,
+    AwaitedBinding,
     ResultJournal,
     End,
 }
@@ -10397,6 +10541,7 @@ struct FakeOwnershipState {
     /// answers its callers directly, so it is the wrong instrument for a test
     /// aimed at the periodic ownership re-check.
     agent_moved: AtomicBool,
+    remote_once: Mutex<Option<AgentId>>,
     /// Make the next check announce itself, wait, and only then report that the
     /// agent is not ours.
     hold_next_check: AtomicBool,
@@ -10420,6 +10565,25 @@ struct FakeOwnership {
 
 impl ShardService for FakeOwnership {
     fn check_worker(&self, agent_id: &AgentId) -> Result<(), WorkerExecutorError> {
+        ObservedAwaits::ownership_checked();
+        let remote_once = {
+            let mut target = self.state.remote_once.lock().unwrap();
+            if target.as_ref() == Some(agent_id) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if remote_once {
+            self.state
+                .agent_moved_reports
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(WorkerExecutorError::invalid_shard_id(
+                ShardId::new(0),
+                HashSet::new(),
+            ));
+        }
         if self.state.assignment_missing.load(Ordering::SeqCst) {
             self.state
                 .assignment_missing_reports
@@ -10568,6 +10732,12 @@ pub struct OwnershipControls {
 }
 
 impl OwnershipControls {
+    /// Routes the next lookup of this agent through the worker service, then reports truth.
+    /// Admission is unchanged, so the emulated service can deliver back to this executor.
+    pub fn report_remote_once(&self, agent_id: AgentId) {
+        *self.state.remote_once.lock().unwrap() = Some(agent_id);
+    }
+
     /// Report every ownership check the way an executor whose shard assignment
     /// has not arrived reports it. Lasts until [`Self::stop_pretending`].
     pub fn pretend_the_assignment_is_missing(&self) {
@@ -10626,6 +10796,7 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
     let state = Arc::new(FakeOwnershipState {
         assignment_missing: AtomicBool::new(false),
         agent_moved: AtomicBool::new(false),
+        remote_once: Mutex::new(None),
         hold_next_check: AtomicBool::new(false),
         assignment_missing_reports: AtomicUsize::new(0),
         agent_moved_reports: AtomicUsize::new(0),
@@ -10652,6 +10823,85 @@ pub fn fake_ownership() -> (TestExecutorOverrides, OwnershipControls) {
             release,
         },
     )
+}
+
+/// Counts the `await()` calls on invocation handles that passed their first check and wait for
+/// the invocation.
+///
+/// The await of a local handle checks the ownership of the target agent twice before it waits:
+/// once to route the operation, and once when the wait for the result begins, which is after the
+/// check that refuses a reentrant await. Both run inside the RPC operation, so a task-local of that
+/// operation tells them from every other ownership check.
+#[derive(Clone, Default)]
+pub struct ObservedAwaits {
+    waiting: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+tokio::task_local! {
+    static OBSERVED_AWAIT: (std::cell::Cell<usize>, ObservedAwaits);
+}
+
+impl ObservedAwaits {
+    /// Overrides that observe the awaits of an executor configured with `configure`.
+    pub fn overrides(
+        &self,
+        configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
+    ) -> TestExecutorOverrides {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(configure)),
+            wrap_rpc: Some(Arc::new(self.clone()).wrap_rpc()),
+            ..fake_ownership().0
+        }
+    }
+
+    /// Waits until `count` awaits wait for their invocation.
+    pub async fn wait_for(&self, count: usize) -> anyhow::Result<()> {
+        within(
+            SETTLE_TIMEOUT,
+            "the await to pass its first check",
+            self.waiting
+                .subscribe()
+                .wait_for(|waiting| *waiting >= count),
+        )
+        .await??;
+        Ok(())
+    }
+
+    fn ownership_checked() {
+        let _ = OBSERVED_AWAIT.try_with(|(checks, awaits)| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                awaits.waiting.send_modify(|waiting| *waiting += 1);
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl RpcDecorator for ObservedAwaits {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn Rpc,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        let handled = inner.invocation_handle(invocation_id, caller, ancestors, operation, auth);
+        if operation
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await
+        {
+            OBSERVED_AWAIT
+                .scope((std::cell::Cell::new(0), self.clone()), handled)
+                .await
+        } else {
+            handled.await
+        }
+    }
 }
 
 pub struct FailingKeyValueService {
@@ -11164,6 +11414,7 @@ impl RpcDecorator for FailingRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         if self
             .remaining_failures
@@ -11191,6 +11442,7 @@ impl RpcDecorator for FailingRpc {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await
         }
@@ -11203,6 +11455,7 @@ pub struct RecordingRpc {
     method_name: String,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     call_count: Arc<AtomicUsize>,
+    reservation_error: Option<(WorkerExecutorError, Arc<AtomicUsize>)>,
 }
 
 impl RecordingRpc {
@@ -11214,7 +11467,17 @@ impl RecordingRpc {
             method_name: method_name.into(),
             attempts,
             call_count: Arc::default(),
+            reservation_error: None,
         }
+    }
+
+    pub fn with_reservation_error(
+        mut self,
+        error: WorkerExecutorError,
+        refusals: Arc<AtomicUsize>,
+    ) -> Self {
+        self.reservation_error = Some((error, refusals));
+        self
     }
 
     pub fn call_count(&self) -> Arc<AtomicUsize> {
@@ -11228,6 +11491,83 @@ impl RecordingRpc {
 
 #[async_trait]
 impl RpcDecorator for RecordingRpc {
+    async fn invoke_and_await_streaming(
+        &self,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
+        idempotency_key: IdempotencyKey,
+        method_name: String,
+        method_parameters: golem_schema::proto::golem::schema::SchemaValue,
+        input_mappings: Vec<golem_api_grpc::proto::golem::worker::DurableStreamMapping>,
+        expected_callee_fingerprint: golem_common::model::AgentFingerprint,
+        attempt_id: uuid::Uuid,
+        origin_invocation: golem_api_grpc::proto::golem::worker::StreamInvocationIdentity,
+        accepted_inputs: tokio::sync::oneshot::Sender<
+            golem_api_grpc::proto::golem::worker::InvocationAccepted,
+        >,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    ) -> Result<golem_worker_executor::services::rpc::DurableRpcInvocationResult, ServiceRpcError>
+    {
+        self.count();
+        if method_name == self.method_name {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(Some(idempotency_key.clone()));
+        }
+        inner
+            .invoke_and_await_streaming(
+                target,
+                idempotency_key,
+                method_name,
+                method_parameters,
+                input_mappings,
+                expected_callee_fingerprint,
+                attempt_id,
+                origin_invocation,
+                accepted_inputs,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
+            )
+            .await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        inner: &dyn Rpc,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        if matches!(
+            request.operation,
+            Some(awaited_rpc_relay_request::Operation::Reserve(_))
+        ) && let Some((error, refusals)) = &self.reservation_error
+        {
+            refusals.fetch_add(1, Ordering::SeqCst);
+            return Err(error.clone());
+        }
+        inner.relay_awaited_rpc(request).await
+    }
+
     async fn schedule_invocation(
         &self,
         inner: &dyn Rpc,
@@ -11341,6 +11681,7 @@ impl RpcDecorator for RecordingRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         self.count();
         if method_name == self.method_name {
@@ -11363,6 +11704,7 @@ impl RpcDecorator for RecordingRpc {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             )
             .await
     }
@@ -11473,6 +11815,382 @@ impl RpcDecorator for WakeRecording {
         }
         inner
             .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .await
+    }
+}
+
+/// Holds public and proof-bearing invocation cancels until [`HeldCancels::release`], and
+/// counts them. The other non-streaming calls pass through; the streaming calls and durable
+/// stream reads keep the trait's defaults.
+pub struct HeldCancelRpc {
+    inner: Arc<dyn Rpc>,
+    cancels: Arc<AtomicUsize>,
+    released: Arc<tokio::sync::watch::Sender<bool>>,
+    lost_replies: Arc<AtomicUsize>,
+    delay_dispatch: Arc<AtomicBool>,
+    delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
+    hold_reservation: Arc<AtomicBool>,
+    reservation_held: Arc<AtomicBool>,
+    accepted_reservations: Arc<AtomicUsize>,
+}
+
+type DelayedAwaitedDispatch =
+    futures::future::BoxFuture<'static, Result<SchemaValue, ServiceRpcError>>;
+
+/// The test's handle on a [`HeldCancelRpc`]: it counts the held cancels and releases them.
+#[derive(Clone, Default)]
+pub struct HeldCancels {
+    cancels: Arc<AtomicUsize>,
+    released: Arc<tokio::sync::watch::Sender<bool>>,
+    lost_replies: Arc<AtomicUsize>,
+    delay_dispatch: Arc<AtomicBool>,
+    delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
+    hold_reservation: Arc<AtomicBool>,
+    reservation_held: Arc<AtomicBool>,
+    accepted_reservations: Arc<AtomicUsize>,
+}
+
+impl HeldCancels {
+    /// Wraps `inner`, holding its cancels for this handle.
+    pub fn wrap(&self, inner: Arc<dyn Rpc>) -> Arc<dyn Rpc> {
+        Arc::new(HeldCancelRpc {
+            inner,
+            cancels: self.cancels.clone(),
+            released: self.released.clone(),
+            lost_replies: self.lost_replies.clone(),
+            delay_dispatch: self.delay_dispatch.clone(),
+            delayed_dispatch: self.delayed_dispatch.clone(),
+            hold_reservation: self.hold_reservation.clone(),
+            reservation_held: self.reservation_held.clone(),
+            accepted_reservations: self.accepted_reservations.clone(),
+        })
+    }
+
+    /// The number of reservations that a target accepted, repeated ones included.
+    pub fn accepted_reservations(&self) -> usize {
+        self.accepted_reservations.load(Ordering::SeqCst)
+    }
+
+    /// The number of cancels that reached the wrapper.
+    pub fn count(&self) -> usize {
+        self.cancels.load(Ordering::SeqCst)
+    }
+
+    /// Lets the held cancels, and every later one, through.
+    pub fn release(&self) {
+        self.released.send_replace(true);
+    }
+
+    /// Loses a successful proof-bearing cancellation reply after the target applied it.
+    pub fn lose_next_reply(&self) {
+        self.lost_replies.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Retains the next proof-bearing scalar dispatch even if its caller drops the await.
+    pub fn delay_next_dispatch(&self) {
+        self.delay_dispatch.store(true, Ordering::SeqCst);
+    }
+
+    /// Never sends the next reservation: it stays pending until its caller drops the call.
+    pub fn hold_next_reservation(&self) {
+        self.hold_reservation.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_held_reservation(&self) -> bool {
+        self.reservation_held.load(Ordering::SeqCst)
+    }
+
+    pub fn has_delayed_dispatch(&self) -> bool {
+        self.delayed_dispatch.lock().unwrap().is_some()
+    }
+
+    /// Sends the original retained dispatch, including its proof and original arguments.
+    pub async fn release_dispatch(&self) -> Result<SchemaValue, ServiceRpcError> {
+        let dispatch = self.delayed_dispatch.lock().unwrap().take().unwrap();
+        dispatch.await
+    }
+}
+
+#[async_trait]
+impl Rpc for HeldCancelRpc {
+    async fn wake_waiter(
+        &self,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        self.inner.wake_waiter(waiter).await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        let reservation = matches!(
+            request.operation,
+            Some(
+                golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Reserve(
+                    _
+                )
+            )
+        );
+        if reservation && self.hold_reservation.swap(false, Ordering::SeqCst) {
+            self.reservation_held.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        let cancellation = matches!(
+            request.operation,
+            Some(
+                golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Cancel(
+                    _
+                )
+            )
+        );
+        if cancellation {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            let mut released = self.released.subscribe();
+            let _ = released.wait_for(|released| *released).await;
+        }
+        let result = self.inner.relay_awaited_rpc(request).await;
+        if reservation && result.is_ok() {
+            self.accepted_reservations.fetch_add(1, Ordering::SeqCst);
+        }
+        if cancellation
+            && result.is_ok()
+            && self
+                .lost_replies
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+        {
+            Err(WorkerExecutorError::runtime(
+                "Cancellation reply lost after target commit",
+            ))
+        } else {
+            result
+        }
+    }
+
+    async fn invocation_handle(
+        &self,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        if operation
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel
+        {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            let mut released = self.released.subscribe();
+            let _ = released.wait_for(|released| *released).await;
+        }
+        self.inner
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .await
+    }
+
+    async fn create_and_initialize(
+        &self,
+        target: ResolvedTarget,
+        exclusive: bool,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
+        self.inner
+            .create_and_initialize(
+                target,
+                exclusive,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                idempotency_key,
+            )
+            .await
+    }
+
+    async fn schedule_invocation(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: golem_common::model::AgentFingerprint,
+        request_key: golem_common::model::InvocationRequestKey,
+        invocation: golem_common::model::AgentInvocation,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &golem_common::model::AgentId,
+        auth_ctx: &AuthCtx,
+    ) -> Result<(), ServiceRpcError> {
+        self.inner
+            .schedule_invocation(
+                owned_agent_id,
+                expected_fingerprint,
+                request_key,
+                invocation,
+                scheduled_at,
+                self_agent_id,
+                auth_ctx,
+            )
+            .await
+    }
+
+    async fn create_demand(
+        &self,
+        target: ResolvedTarget,
+        method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+    ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
+        self.inner
+            .create_demand(
+                target,
+                method_name,
+                invocation,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                idempotency_key,
+                freshness_disposition,
+            )
+            .await
+    }
+
+    async fn invoke_and_await(
+        &self,
+        target: ResolvedTarget,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
+        method_name: String,
+        method_parameters: SchemaValue,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    ) -> Result<SchemaValue, ServiceRpcError> {
+        if awaited_rpc_proof.is_some() && self.delay_dispatch.swap(false, Ordering::SeqCst) {
+            let inner = self.inner.clone();
+            let self_agent_id = *self_agent_id;
+            let self_env = self_env.to_vec();
+            let caller = caller.clone();
+            let ancestors = ancestors.clone();
+            let auth_ctx = auth_ctx.clone();
+            *self.delayed_dispatch.lock().unwrap() = Some(Box::pin(async move {
+                inner
+                    .invoke_and_await(
+                        target,
+                        idempotency_key,
+                        freshness_disposition,
+                        expected_callee_fingerprint,
+                        method_name,
+                        method_parameters,
+                        self_created_by,
+                        &self_agent_id,
+                        &self_env,
+                        self_stack,
+                        &caller,
+                        &ancestors,
+                        config,
+                        &auth_ctx,
+                        scope_card,
+                        awaited_rpc_proof,
+                    )
+                    .await
+            }));
+            return std::future::pending().await;
+        }
+        self.inner
+            .invoke_and_await(
+                target,
+                idempotency_key,
+                freshness_disposition,
+                expected_callee_fingerprint,
+                method_name,
+                method_parameters,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
+            )
+            .await
+    }
+
+    async fn invoke(
+        &self,
+        target: ResolvedTarget,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
+        method_name: String,
+        method_parameters: SchemaValue,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+    ) -> Result<(), ServiceRpcError> {
+        self.inner
+            .invoke(
+                target,
+                idempotency_key,
+                freshness_disposition,
+                expected_callee_fingerprint,
+                method_name,
+                method_parameters,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                ancestors,
+                config,
+                auth_ctx,
+            )
             .await
     }
 }

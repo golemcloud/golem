@@ -44,6 +44,15 @@ Generation handles all three categories together and emits empty registrations f
 component does not define. It auto-adds only the required imports to the target `moon.pkg`, while
 `reexports` uses the SDK's single `gen` package.
 
+### Generated client method collisions
+
+The actor identity accessor `actor_id` forwards to `agent_id` on durable clients.
+The generator adds a numeric suffix when the alias conflicts with an agent method or its
+generated trigger, scheduling or invocation lookup method. It does not reserve handwritten methods on the generated
+`<AgentName>Client` type in the same package. A handwritten method with the selected alias name
+causes a duplicate-method error. Avoid that name in handwritten client extensions; the generator
+does not rename or omit the alias for these extensions.
+
 ## Supported Annotations
 
 | Annotation | Target | Purpose |

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AgentError } from 'golem:agent/common@2.0.0';
+import { AgentError } from 'golem:core/types@2.0.0';
 
 export function createCustomError(error: string): AgentError {
   return {
@@ -54,6 +54,9 @@ export function isAgentError(error: unknown): error is AgentError {
     return false;
   }
   const e = error as Record<string, unknown>;
+  if (e.tag === 'cancelled') {
+    return true;
+  }
   return (
     e.tag !== undefined &&
     e.val !== undefined &&

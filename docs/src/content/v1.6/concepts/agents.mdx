@@ -1,13 +1,43 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Actors
+# Stateful actors
 
-An **actor** is the unit of code and state that Golem runs. You define an **actor type**, a class with constructor parameters, state, and methods. Golem runs any number of **actors** of that type, each with its own memory, filesystem, and history. A user, an order, a chat session, a document, or an AI assistant can each be an actor.
+A **stateful actor** is an object with methods, private memory, a filesystem and a durable history. Each actor runs in its own WebAssembly sandbox. Call the same actor tomorrow and its methods can still use the state they changed today, even after a server failure.
 
-In the [spending tracker](/v1.6/spending-tracker), three requests import three monthly statements into the same demo household actor. To serve multiple households, create a separate actor for each one and [check the caller’s membership](/v1.6/workloads#personal-apps) before selecting it.
+Define an **actor type** once. Golem can run many independent instances of it. Give each user, document or conversation its own actor when its updates can proceed independently.
 
-In Golem 1.6, **agent** and **actor** refer to the same runtime instance. You’ll see `agent` in [CLI help, manifest keys and the REST API](/v1.6/terminology).
+Calls to the same actor ID reach the same state. [Check access](/v1.6/concepts/permissions#three-decisions) before using an ID supplied by a caller. In Golem 1.6, **agent** and **actor** can refer to the same instance. See [names in 1.6.x](/v1.6/terminology) for the CLI, manifest and REST API spellings.
+
+## What each actor owns
+
+Each actor has its own:
+
+- **Memory.** No other actor can read or change it.
+- **Filesystem.** Files are private to the actor. The manifest can seed new actors with initial files.
+- **Oplog.** A record of invocations and durable operations that Golem uses for recovery and inspection.
+- **Permissions.** A wallet of permission cards that decides which effects the actor may perform. See [Permissions](/v1.6/concepts/permissions).
+- **Configuration and secrets**, as declared in the manifest.
+
+Actors share data only deliberately: by calling each other's methods, or through PostgreSQL or MySQL databases, key-value stores, and blob storage that their permissions allow. Actors written in TypeScript, Effect, and Rust can also use an embedded SQLite database that belongs to the actor.
+
+An actor can also run a [shell](/v1.6/cli/ssh) when the appropriate command is bound. Check its access to files, secrets and the network before running untrusted scripts. See [state and storage](/v1.6/concepts/state-and-storage) for the choice between fields, files and SQL.
+
+## One invocation at a time
+
+An actor runs one method at a time. Its methods can update private state without locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
+
+For long-running work, start a separate actor with a trigger call. For example, a chat actor can start a report and stay responsive to new messages. Use a [stream](/v1.6/concepts/communication#streaming) or a separate status actor for progress. A read on the busy report actor may have to wait.
+
+A method marked **read-only**, such as a counter’s `getCount`, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other actors, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
+
+## Choosing where state belongs
+
+**Does the next call need to remember this one?** Keep that state in an actor. For example, a counter’s `increment` and `getCount` methods must see the same value. A [function](/v1.6/concepts/tools) can validate each incoming request independently and call the counter only when the request is valid.
+
+If callers can retry after a lost response, decide which requests count as the same operation. The [sample file import](/v1.6/spending-tracker#import-three-statements) shows how an actor can recognize a duplicate.
+
+See [names in 1.6.x](/v1.6/terminology) for the API names and special instance modes you may encounter in generated projects.
 
 ## Defining an actor type
 
@@ -200,13 +230,13 @@ func init() {
   </Tabs.Tab>
 </Tabs>
 
-The state is an ordinary field. There is no database call and no save step: Golem keeps the state durable, as described in [Durable execution](/v1.6/concepts/durable-execution).
+The count is an ordinary field. You need no separate save step because Golem keeps the state durable, as described in [Durable execution](/v1.6/concepts/durable-execution).
 
 You build one or more actor types into a **component**, the WebAssembly binary that you deploy. An **application** is a set of components plus a `golem.yaml` manifest, deployed to an **environment** such as `local` or `prod`.
 
 ## Actor identity
 
-An actor is identified by its actor type and its constructor arguments. These are two different actors, each with its own count:
+The actor type and constructor arguments select the actor. A counter type with a name argument gives each name a separate count.
 
 ```text
 CounterAgent("alice")
@@ -215,7 +245,7 @@ CounterAgent("bob")
 
 Every call to `CounterAgent("alice")` reaches the same actor, whether it comes from the CLI, an HTTP endpoint, or another actor. Golem creates an actor the first time it is called; there is no separate "create" step, and deploying an application does not start any actors.
 
-From the command line:
+After deploying the counter example, increment the counter named `alice` from the command line. On a fresh actor, the first call returns 1 and the second returns 2.
 
 ```shell
 golem actor invoke 'CounterAgent("alice")' increment
@@ -223,35 +253,9 @@ golem actor invoke 'CounterAgent("alice")' increment
 
 Choose constructor parameters to match the thing the actor represents. One actor per user keeps a user's state in one place; one actor per conversation gives each conversation its own state. In a multi-tenant application, include the tenant in the constructor parameters, as in `ReportAgent("acme", "q3")`, so each tenant's actors have separate memory and files.
 
-## What each actor owns
-
-Each actor has its own:
-
-- **Memory.** No other actor can read or change it.
-- **Filesystem.** Files are private to the actor. The manifest can seed new actors with initial files.
-- **Oplog.** A durable log of everything the actor has done, used for recovery and inspection.
-- **Permissions.** A wallet of permission cards that decides which effects the actor may perform. See [Permissions](/v1.6/concepts/permissions).
-- **Configuration and secrets**, as declared in the manifest.
-
-Actors share data only deliberately: by calling each other's methods, or through PostgreSQL or MySQL databases, key-value stores, and blob storage that their permissions allow. Actors written in TypeScript, Effect, and Rust can also use an embedded SQLite database that belongs to the actor.
-
-## One invocation at a time
-
-An actor handles one method call at a time, in order, so its code needs no locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
-
-For long-running work, start a separate actor with a trigger call. For example, a chat actor can start a report and stay responsive to new messages. Use a [stream](/v1.6/concepts/communication#streaming) or a separate status actor for progress. A read on the busy report actor may have to wait.
-
-A method marked **read-only**, such as `getCount` above, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other actors, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
-
-## Choosing where state belongs
-
-Keep state in an actor when several calls belong to the same household or device. Use a [function](/v1.6/concepts/tools) for each independent job. A statement upload is a new request every time. The household that receives it stays the same.
-
-See [names in 1.6.x](/v1.6/terminology) for the API names and special instance modes you may encounter in generated projects.
-
 ## How actors are isolated
 
-Each actor runs as its own WebAssembly instance. Many actors share one Golem server process, with no container or virtual machine per actor, so each actor is lightweight.
+Each actor runs in its own WebAssembly sandbox. Many actors can share one Golem server process because each instance needs neither a dedicated container nor its own operating system.
 
 WebAssembly gives each actor its own memory, and an actor can reach files, the network, other actors, or tools only through calls to the Golem host. The host checks each of those calls against the actor's permissions. Per-actor memory limits apply. Per-actor disk quota enforcement requires the `ManagedXfs` filesystem backend. The `ReflinkXfs` and APFS backends do not account for or enforce per-actor disk quotas. See [Filesystem snapshots](/v1.6/operate/filesystem_snapshots) for backend requirements and operational limits.
 
@@ -264,7 +268,7 @@ TypeScript and Effect actors, and Scala actors compiled with Scala.js, run on a 
 
 ## Next
 
-[Functions and tools](/v1.6/concepts/tools) shows how to handle individual requests and run commands for an actor.
+[Stateless functions](/v1.6/concepts/tools) shows how to handle a request or run a command in isolation.
 
 Related guides:
 

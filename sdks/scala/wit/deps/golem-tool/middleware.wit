@@ -2,19 +2,8 @@ package golem:tool@0.1.0;
 
 /// Runtime-owned next-layer capabilities, independent of ambient tool dispatch.
 interface underlying {
-  use common.{tool-error};
   use streams.{byte-stream-item};
-  use golem:core/types@2.0.0.{typed-schema-value};
-
-  variant underlying-error {
-    tool-error(tool-error),
-    protocol-error(string),
-    denied(string),
-    internal-error(string),
-    /// This call's explicit cancellation won terminal arbitration.
-    cancelled,
-    resource-exhausted(string),
-  }
+  use golem:core/types@2.0.0.{typed-schema-value, rpc-error};
 
   resource underlying-tool {
     /// Admits one call to the pinned next layer. Calls on this capability may
@@ -33,7 +22,7 @@ interface underlying {
 
   resource underlying-invoke-result {
     /// Returns the immutable terminal. Only one get may be outstanding.
-    get: async func() -> result<option<typed-schema-value>, underlying-error>;
+    get: async func() -> result<option<typed-schema-value>, rpc-error>;
     /// Requests cancellation of this call only. Dropping this resource detaches
     /// observation; it does not cancel work admitted by the runtime.
     cancel: func();

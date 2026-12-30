@@ -14,9 +14,8 @@
 
 import { ResolvedAgent } from './resolvedAgent';
 import { Result } from 'golem:agent/host@2.0.0';
-import { AgentError } from 'golem:agent/common@2.0.0';
 import type { InvocationContext } from '../caller';
-import type { SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { SnapshotPart } from '../snapshot';
 import type { SnapshotDatabases } from './databaseSnapshot';
 

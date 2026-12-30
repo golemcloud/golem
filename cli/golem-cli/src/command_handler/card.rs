@@ -110,7 +110,7 @@ impl CardCommandHandler {
     ) -> anyhow::Result<()> {
         if let Some(agent) = agent {
             if filter.explicit_includes {
-                bail!("card list include flags cannot be used together with --agent");
+                bail!("card list include flags cannot be used together with --actor");
             }
             return self.cmd_list_agent_wallet(agent).await;
         }

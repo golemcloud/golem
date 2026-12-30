@@ -70,6 +70,7 @@ export {
   DynamicAgentClient,
   DynamicAgentMethod,
   type DynamicAgentClientSurface,
+  type DynamicAgentClientView,
   type DynamicAgentMethodSurface,
   type DynamicInvocation,
 } from './dynamicClient';
@@ -86,6 +87,36 @@ export interface ReflectedInvocation<T> {
   readonly metadata: InvocationMetadata;
   readonly value?: T;
 }
+
+export {
+  AgentMethod as ActorMethod,
+  AgentType as ActorType,
+  ReflectedAgentClient as ReflectedActorClient,
+  ReflectedAgentClientFactory as ReflectedActorClientFactory,
+  ReflectedAgentMethod as ReflectedActorMethod,
+  getAgentType as getActorType,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+  getAllAgentTypes as getAllActorTypes,
+};
+export {
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentMethod as DynamicActorMethod,
+  type DynamicAgentClientSurface as DynamicActorClientSurface,
+  type DynamicAgentClientView as DynamicActorClientView,
+  type DynamicAgentMethodSurface as DynamicActorMethodSurface,
+} from './dynamicClient';
+export type { RemoteAgentError as RemoteActorError } from './bridge/agent';
+export {
+  DynamicToolClient as DynamicFunctionClient,
+  ToolCommand as FunctionCommand,
+  ToolRemoteOutputError as FunctionRemoteOutputError,
+  ToolType as FunctionType,
+  getAllToolTypes as getAllFunctionTypes,
+  getToolType as getFunctionType,
+  type ReflectedToolClient as ReflectedFunctionClient,
+  type ReflectedToolFailure as ReflectedFunctionFailure,
+  type ToolArgument as FunctionArgument,
+} from './toolReflection';
 
 /** Canonical JSON values for declared local configuration paths. */
 export interface ReflectedConfigJsonEntry {
@@ -234,15 +265,18 @@ export class ReflectedAgentClientFactory {
    * Address the keyed agent of the constructor parameters, and create a durable one when it is
    * missing. For an ephemeral type, each invocation runs on a new one-shot instance.
    */
-  upsert(input: JsonValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsert(input: JsonValue, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     return this.upsertValue(this.agentType.constructorInput.packJson(input), options);
   }
 
-  upsertValue(input: SchemaValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsertValue(
+    input: SchemaValue,
+    options?: RemoteClientOptions,
+  ): Promise<ReflectedAgentClient> {
     this.validateConstructorValue(input);
     return new ReflectedAgentClient(
       this.agentType,
-      upsertRemoteAgent(this.agentType.name, input),
+      await upsertRemoteAgent(this.agentType.name, input),
       options?.scopeCard,
     );
   }
@@ -279,11 +313,11 @@ export class ReflectedAgentClientFactory {
    * Address the existing durable agent with this ID. Never creates the agent: an unknown ID, or
    * the ID of an agent of another type, throws a `not-found` `RemoteCallError`.
    */
-  getById(agentId: AgentId, options?: RemoteClientOptions): ReflectedAgentClient {
+  async getById(agentId: AgentId, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     this.requireMode('durable', 'getById');
     return new ReflectedAgentClient(
       this.agentType,
-      getRemoteAgentById(this.agentType.name, agentId),
+      await getRemoteAgentById(this.agentType.name, agentId),
       options?.scopeCard,
     );
   }
@@ -319,6 +353,10 @@ export class ReflectedAgentClient {
       throw new TypeError('agentId is not available for ephemeral agent types');
     }
     return this.remote.agentId();
+  }
+
+  actorId(): Promise<AgentId> {
+    return this.agentId();
   }
 
   method(name: string): ReflectedAgentMethod {
@@ -492,9 +530,9 @@ export class ReflectedAgentMethod {
   }
 }
 
-export function getAllAgentTypes(): readonly AgentType[] {
+export async function getAllAgentTypes(): Promise<readonly AgentType[]> {
   return Object.freeze(
-    hostGetAllAgentTypes()
+    (await hostGetAllAgentTypes())
       .filter((registered) => registered.agentType.kind === 'regular')
       .map((registered) => new AgentType(registered)),
   );
@@ -507,8 +545,8 @@ export function getAllAgentTypes(): readonly AgentType[] {
  * the current environment. Once returned, each schema operation is strict and throws for malformed
  * JSON or schema values.
  */
-export function getAgentType(name: string): AgentType | undefined {
-  const registered = hostGetAgentType(name);
+export async function getAgentType(name: string): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentType(name);
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 
@@ -518,8 +556,8 @@ export function getAgentType(name: string): AgentType | undefined {
  * Returns `undefined` for routers, and when no deployed agent type has that tag. It does not check
  * that the agent exists.
  */
-export function getAgentTypeByAgentId(agentId: AgentId): AgentType | undefined {
-  const registered = hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
+export async function getAgentTypeByAgentId(agentId: AgentId): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 

@@ -19,6 +19,25 @@
 // a log line or a snapshot.
 
 import type { Secret as RawSecret } from 'golem:core/types@2.0.0';
+import {
+  verifyMac as hostVerifyMac,
+  type MacAlgorithm,
+  type SignatureEncoding,
+} from 'golem:secrets/verify-mac@0.1.0';
+
+export type { MacAlgorithm, SignatureEncoding };
+
+/**
+ * A message and its signature. Text messages are checked as UTF-8. A text signature needs its
+ * `encoding`; a `Uint8Array` signature is the raw MAC.
+ */
+export type VerifyMacOptions = {
+  readonly algorithm: MacAlgorithm;
+  readonly message: string | Uint8Array;
+} & (
+  | { readonly signature: string; readonly encoding: SignatureEncoding }
+  | { readonly signature: Uint8Array; readonly encoding?: undefined }
+);
 
 type SecretHandleProvider = <R>(use: (handle: RawSecret) => R) => R;
 const handleProviders = new WeakMap<Secret<unknown>, SecretHandleProvider>();
@@ -36,7 +55,7 @@ const handleProviders = new WeakMap<Secret<unknown>, SecretHandleProvider>();
  */
 export class Secret<T> {
   constructor(
-    private readonly read: () => T,
+    private readonly read: () => Promise<T>,
     withHandle?: SecretHandleProvider,
   ) {
     if (withHandle !== undefined) handleProviders.set(this, withHandle);
@@ -52,8 +71,19 @@ export class Secret<T> {
    * Only resolves inside the Golem guest (the host bindings are unavailable in
    * plain Node), so it is exercised at invocation time, never at import time.
    */
-  get(): T {
+  get(): Promise<T> {
     return this.read();
+  }
+
+  /**
+   * Check the signature of a message with the current value of this secret, without exposing the
+   * key to the agent. Resolves to `false` for a signature that does not match, does not decode, or
+   * has another length.
+   *
+   * The agent needs `hold` on the secret, and does not need `reveal`.
+   */
+  async verifyMac(options: VerifyMacOptions): Promise<boolean> {
+    return withConfigSecretHandle(this, (handle) => verifyMac(handle, options));
   }
 
   /** Refuse serialization so secrets never leak through logs / JSON / snapshots. */
@@ -62,6 +92,19 @@ export class Secret<T> {
       'Secret values are not serializable; call .get() to read the plaintext (and avoid logging it)',
     );
   }
+}
+
+/** {@link Secret.verifyMac} for a secret handle that the agent received as a value. */
+export async function verifyMac(secret: RawSecret, options: VerifyMacOptions): Promise<boolean> {
+  const { algorithm, message, signature, encoding } = options;
+  if (typeof signature === 'string' && encoding === undefined) {
+    throw new TypeError("A text signature needs an encoding: 'hex' or 'base64'");
+  }
+  return hostVerifyMac(secret, algorithm, utf8(message), utf8(signature), encoding);
+}
+
+function utf8(value: string | Uint8Array): Uint8Array {
+  return typeof value === 'string' ? new TextEncoder().encode(value) : value;
 }
 
 export function withConfigSecretHandle<R>(

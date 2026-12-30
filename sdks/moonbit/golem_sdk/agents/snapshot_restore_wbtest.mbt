@@ -8,10 +8,10 @@ test "discovery rejects incomplete registration without trapping initialization"
   defer state.declaration_errors.clear()
   register_declaration_error(
     "BadAgent",
-    @common.AgentError::InvalidInput("config settings.limit: invalid default"),
+    @types.AgentError::InvalidInput("config settings.limit: invalid default"),
   )
   try get_all_registered_agents() catch {
-    @common.AgentError::InvalidInput(message) => {
+    @types.AgentError::InvalidInput(message) => {
       assert_true(message.contains("BadAgent"))
       assert_true(message.contains("settings.limit"))
     }
@@ -62,7 +62,7 @@ test "snapshot restoration installs only after success" {
     name: "RestoreTestAgent",
     agent_type: restore_test_agent_type(),
     construct: async fn(_input, _context) {
-      Err(@common.AgentError::InvalidInput("constructor must not run"))
+      Err(@types.AgentError::InvalidInput("constructor must not run"))
     },
     load_snapshot: None,
   }
@@ -124,7 +124,7 @@ test "failed snapshot restoration does not commit decoded identity resources" {
       name: "FailedRestore",
       agent_type: restore_test_agent_type(),
       construct: (_input, _context) => {
-        Err(@common.AgentError::InvalidInput("constructor must not run"))
+        Err(@types.AgentError::InvalidInput("constructor must not run"))
       },
       load_snapshot: Some((_bytes, context) => {
         let _secret : @model.GuestSecretHandle = context.identity(0)
@@ -173,7 +173,7 @@ test "multipart failed restore is retryable skips constructor and installs fresh
       agent_type: restore_test_agent_type(),
       construct: (_input, _context) => {
         initialized += 1
-        Err(@common.AgentError::InvalidInput("constructor must not run"))
+        Err(@types.AgentError::InvalidInput("constructor must not run"))
       },
       load_snapshot: Some((snapshot, _context) => {
         guard snapshot is Multipart(parts) else {

@@ -214,7 +214,7 @@ async fn rust_tool_middleware_forwards_refined_arguments() {
                 }}
             }}
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait SlugConsumerAgent {{
                 fn new(name: String) -> Self;
                 async fn call_all(&self) -> Vec<String>;

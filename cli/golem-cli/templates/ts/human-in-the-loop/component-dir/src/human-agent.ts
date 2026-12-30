@@ -58,7 +58,7 @@ export const HumanAgentImpl = HumanAgent.implement({
     listPendingApprovals() {
       return Array.from(this.pending.keys());
     },
-    decideApproval({ workflowId, decision }) {
+    async decideApproval({ workflowId, decision }) {
       if (!['approved', 'rejected'].includes(decision)) {
         return `Received invalid approval decision ${decision}`;
       }
@@ -68,7 +68,7 @@ export const HumanAgentImpl = HumanAgent.implement({
         return `No pending request found for workflow ${workflowId}`;
       }
 
-      completePromise(decodePromiseId(promiseId), new TextEncoder().encode(decision));
+      await completePromise(decodePromiseId(promiseId), new TextEncoder().encode(decision));
       this.pending.delete(workflowId);
 
       return `Workflow ${workflowId} was ${decision} by ${this.username}`;

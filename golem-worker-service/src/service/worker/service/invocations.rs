@@ -19,15 +19,15 @@ use super::{
     native_tool_result,
 };
 use crate::api::invocation::{
-    Invocation, InvocationBackgroundFailure, InvocationFailure, InvocationKind,
-    InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
-    InvocationToolResult,
+    Invocation, InvocationBackgroundFailure, InvocationCancellation, InvocationFailure,
+    InvocationKind, InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState,
+    InvocationSummary, InvocationToolResult,
 };
 use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
-use golem_common::model::authority::{CatalogOperation, Resource};
+use golem_common::model::authority::{CatalogOperation, Resource, ToolTarget};
 use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
 use golem_common::model::card::{
     AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, OplogResourcePattern,
@@ -153,8 +153,27 @@ impl WorkerService {
             && let Some(index) = details.request_index
             && !authorized.contains(&index)
         {
-            if agent.component.is_none() && !auth_ctx.is_system() {
-                return Err(read.denied(agent_id));
+            if agent.component.is_none() {
+                // No card allows a read of the request entry of a standalone tool invocation, so
+                // only the system reads its claims.
+                let InvocationOwner::Tool(tool_name) = invocation_id.owner() else {
+                    return Err(read.denied(agent_id));
+                };
+                let oplog_read = AgentAccess::new(
+                    CatalogOperation::ReadToolInvocationOplog,
+                    Resource::None,
+                    Vec::new(),
+                );
+                let tool = ToolTarget {
+                    environment_id,
+                    tool_name: tool_name.clone(),
+                };
+                let (operation, checks) = oplog_read
+                    .tool_invocation_decision(tool, invocation_id.id(), false)
+                    .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+                self.decide(&auth_ctx, &oplog_read, operation, checks, surface)
+                    .await
+                    .map_err(|error| error.hide_denial(|| read.denied(agent_id)))?;
             }
             if authorized.len() == MAX_CLAIMS_READS {
                 return Err(WorkerServiceError::Internal(format!(
@@ -493,15 +512,15 @@ impl WorkerService {
             .collect()
     }
 
-    /// Cancels a pending or scheduled invocation, and answers the invocation's state after the
-    /// request. A running invocation is a `CannotCancelRunningInvocation` error.
+    /// Cancels a pending or scheduled invocation, or records the cancel request of a running one,
+    /// and answers the invocation's state after the request.
     pub async fn cancel_invocation_by_id(
         &self,
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<InvocationSummary> {
+    ) -> WorkerResult<InvocationCancellation> {
         let (agent_id, agent) = async {
             let agent_id = self
                 .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -534,13 +553,12 @@ impl WorkerService {
         .await
         .map_err(|error| unknown_tool_invocation(invocation_id, error))?;
         // The executor rejects an unknown ID as an invalid request, so the ID is resolved first.
-        let summary = self
-            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
+        // A terminal invocation is still asked: a request after its result reaches the
+        // background work that runs until it settles.
+        self.invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
             .await?;
-        if summary.state.is_terminal() {
-            return Ok(summary);
-        }
-        self.worker_client
+        let accepted = self
+            .worker_client
             .cancel_invocation(
                 &agent_id,
                 &invocation_id.id(),
@@ -550,8 +568,15 @@ impl WorkerService {
                 Some(agent.metadata.fingerprint),
             )
             .await?;
-        self.invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx)
-            .await
+        let summary = self
+            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx)
+            .await?;
+        // The executor accepts a cancel when it withdraws a pending invocation, which is then
+        // `cancelled`, or when it records a request for code that still runs, also background
+        // work after a recorded result. An invocation that is not terminal is still running.
+        let requested = (accepted && summary.state != InvocationState::Cancelled)
+            || !summary.state.is_terminal();
+        Ok(InvocationCancellation { summary, requested })
     }
 
     async fn invocation_address(
@@ -577,8 +602,10 @@ impl WorkerService {
         }
     }
 
-    /// The invocation owner after the caller is authorized for `access`.
-    /// This also accepts standalone tool owners for result reads.
+    /// The invocation owner after the caller is authorized for `access`. For the owner of a
+    /// standalone tool invocation, `access` must name that invocation, and the decision is on the
+    /// invocation that the tool owns: its starter may read or cancel it, and no card lets another
+    /// caller do so.
     pub(super) async fn agent_for_invocation_read(
         &self,
         environment_id: EnvironmentId,
@@ -611,11 +638,21 @@ impl WorkerService {
                 || owner.as_ref().is_some_and(
                     |owner| !matches!(owner, InvocationOwner::Tool(name) if *name == pin.tool_name),
                 )
-                || (!auth_ctx.is_system()
-                    && !pin.caller.is_same_starter(&self.rest_caller(auth_ctx)))
             {
                 return Err(access.denied(*agent_id));
             }
+            let starter =
+                auth_ctx.is_system() || pin.caller.is_same_starter(&self.rest_caller(auth_ctx));
+            let tool = ToolTarget {
+                environment_id,
+                tool_name: pin.tool_name.clone(),
+            };
+            let (operation, checks) = access
+                .tool_invocation_decision(tool, pin.invocation_id, starter)
+                .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+            self.decide(auth_ctx, access, operation, checks, surface)
+                .await
+                .map_err(|error| error.hide_denial(|| access.denied(*agent_id)))?;
             return Ok(InvocationAgent {
                 agent_id: OwnedAgentId::new(environment_id, agent_id),
                 metadata: existing.metadata,
@@ -879,6 +916,7 @@ fn summary_from_proto(
         changed_at: golem_common::model::poem::datetime::OpenApiTimestamp(timestamp(
             summary.changed_at.ok_or_else(|| invalid("change time"))?,
         )?),
+        cancel_requested: summary.cancel_requested,
     })
 }
 

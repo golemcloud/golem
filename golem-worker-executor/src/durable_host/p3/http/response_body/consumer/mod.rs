@@ -237,7 +237,6 @@ where
                         .map(|drain| drain.progress.clone());
                     let readiness = require_recording_before_response_demand(
                         recorded_request_body_replayability(
-                            accessor,
                             rebuild,
                             recording_recovery.clone(),
                             false,
@@ -616,7 +615,7 @@ where
                         .or_else(|| {
                             resend
                                 .as_ref()
-                                .and_then(|resend| resend.durable_body.as_ref())
+                                .and_then(|resend| resend.durable_body())
                                 .and_then(|body| body.recovery.error())
                         })
                     {
@@ -668,8 +667,14 @@ where
                             break;
                         }
 
-                        let properties =
-                            RetryContext::http_with_response(method, uri, None, "transient");
+                        let properties = http_retry_properties::<Ctx, U>(
+                            accessor,
+                            method,
+                            uri,
+                            None,
+                            "transient",
+                            &resend.request.method,
+                        );
                         if resume_retry_ctx.is_none() {
                             resume_retry_ctx = Some(
                                 make_p3_http_retry_task_context::<Ctx, U>(

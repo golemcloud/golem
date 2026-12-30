@@ -210,7 +210,7 @@ export interface WebhookHandle {
  *
  * ```
  * const id  = yield* Agents.Promises.create
- * const url = host.createWebhook(id)
+ * const url = yield* Effect.tryPromise(() => host.createWebhook(id))
  * ```
  *
  * **Failure semantics.** This is two host calls, not one. If
@@ -237,7 +237,7 @@ export const create: Effect.Effect<
   const ah = yield* AgentHostClient
   const pc = yield* PromiseClient
   const promiseId: PromiseId = yield* Promises.create.pipe(Effect.provideService(PromiseClient, pc))
-  const url = yield* Effect.try({
+  const url = yield* Effect.tryPromise({
     try: () => ah.createWebhook(promiseId),
     catch: (e) => new WebhookHostError(e),
   })

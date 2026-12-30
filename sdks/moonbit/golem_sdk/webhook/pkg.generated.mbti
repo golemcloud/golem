@@ -2,7 +2,7 @@
 package "golemcloud/golem_sdk/webhook"
 
 // Values
-pub fn create() -> WebhookHandler
+pub async fn create() -> WebhookHandler
 
 // Errors
 

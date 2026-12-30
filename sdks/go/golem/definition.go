@@ -20,10 +20,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
@@ -76,9 +77,8 @@ func init() {
 	link.TypedValueWit = func(v any) types.TypedSchemaValue { return v.(TypedValue).wit }
 	link.AgentError = agentErrorToGo
 	link.TrapPanic = trapRegionPanic
-	link.Caller = func() (any, func(bool)) {
-		read, end := lazyCaller()
-		return read, end
+	link.InvocationContext = func() (any, func(bool)) {
+		return newInvocationContext()
 	}
 	link.LocalAgentTypes = func() ([]common.AgentType, error) {
 		found, errs := defs.discover()
@@ -89,6 +89,10 @@ func init() {
 	}
 	link.RemoteCallError = rpcErrorToGo
 	link.ReleaseCard = releaseCard
+	link.CachePolicyTTL = func(policy any) (time.Duration, bool) {
+		p := policy.(CachePolicy)
+		return p.ttl, p.kind == cacheTTL
+	}
 	link.ScopeCardHandle = func(card any) witTypes.Option[*types.PermissionCard] {
 		if card == nil {
 			return scopeCardHandle(ScopeCard{})

@@ -20,9 +20,11 @@ pub(crate) mod authorization;
 pub mod blobstore;
 mod call_coordinator;
 mod calls;
+pub(crate) mod cancel_delivery;
 mod construction;
 mod entity_context;
 mod error_history;
+pub use error_history::StderrRead;
 mod execution_state;
 mod file_lock;
 mod filesystem;
@@ -58,6 +60,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+pub(crate) use invocation::SettlementWalk;
 pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
@@ -283,7 +286,6 @@ use golem_common::model::invocation_context::{
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{
     SerializableToolAdmissionRefusal, SerializableToolPositionalRequest,
-    SerializableWebsocketReconstructionPolicy,
 };
 use golem_common::model::oplog::{
     AgentError, AgentResourceId, DurableFunctionType, DurableInvocationId,
@@ -292,12 +294,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFilter, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult,
-    AgentMetadata, AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
-    PendingCardEventRef, PendingUpdateRef, RetryContext, RetryVerdict, ScanCursor, ScheduledAction,
-    Timestamp,
+    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, AgentStatus,
+    AgentStatusRecord, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PendingUpdateRef,
+    RetryContext, RetryVerdict, ScheduledAction, Timestamp,
 };
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
 use golem_common::resource_runtime::ResourceTypeId;
@@ -368,7 +368,7 @@ pub(crate) struct LiveAuthorizationPermit {
 }
 
 /// The inputs from which [`Self::derive`] derives the idempotency key of one durable call once its
-/// `Start` index is known: the current invocation key, and the logical position that an entity
+/// `Start` index is known: the invocation the call belongs to, and the logical position that an entity
 /// Store assigns to the call. Without a logical position the key derives from the `Start` index,
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
@@ -668,6 +668,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         elements: Vec::new(),
                     },
                 ),
+                caching: Arc::default(),
             },
         );
         let operation = operation
@@ -1043,50 +1044,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ExecutionStatus::Interrupting { .. }
         )
     }
-
-    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
-    /// is loaded only when the connection actually reconnects.
-    pub(crate) fn register_open_websocket(
-        &mut self,
-        rep: u32,
-        request: golem_common::model::oplog::HostRequestWebsocketConnect,
-        recorded_start: Option<OplogIndex>,
-    ) {
-        self.state.open_websocket_connections.insert(
-            rep,
-            OpenWebSocketConnection {
-                request,
-                recorded_start,
-            },
-        );
-    }
-
-    pub(crate) fn adopt_recorded_websocket_substitutions(
-        &mut self,
-        rep: u32,
-        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
-    ) {
-        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
-            state.request.substitutions = substitutions;
-            state.recorded_start = None;
-        }
-    }
-
-    pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
-        self.state.open_websocket_connections.remove(&rep);
-    }
-
-    pub(crate) fn websocket_connection_info(&self, rep: u32) -> Option<WebSocketConnectionInfo> {
-        self.state
-            .open_websocket_connections
-            .get(&rep)
-            .map(|state| WebSocketConnectionInfo {
-                url: state.request.url.clone(),
-                headers: state.request.headers.clone(),
-                reconstruction_policy: state.request.reconstruction_policy,
-                recorded_start: state.recorded_start,
-            })
-    }
 }
 
 pub trait DurableWorkerCtxView<Ctx: WorkerCtx> {
@@ -1176,19 +1133,6 @@ pub(crate) enum TcpSocketStreamDirection {
     Receive,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionInfo {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-    pub recorded_start: Option<OplogIndex>,
-}
-
-struct OpenWebSocketConnection {
-    request: golem_common::model::oplog::HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
-}
-
 struct PrivateDurableWorkerState {
     // IMPORTANT: commits to the oplog must go via self.public_state.worker().commit_oplog_and_update_state
     oplog_service: Arc<dyn OplogService>,
@@ -1217,9 +1161,6 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
-    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
-    /// [`outgoing_caller::InvocationCallers`].
-    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1248,9 +1189,6 @@ struct PrivateDurableWorkerState {
     /// Transmission wiring and future identities for P3 HTTP bodies. Host transfers preserve
     /// their recorded result while the recipient owns any later guest delivery boundary.
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
-
-    /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
@@ -1304,7 +1242,6 @@ struct PrivateDurableWorkerState {
     wallet_generation: u64,
     published_authority_generation: Arc<AtomicU64>,
 
-    forward_trace_context_headers: bool,
     set_outgoing_http_idempotency_key: bool,
 
     worker_fork: Arc<dyn WorkerForkService>,
@@ -1599,7 +1536,7 @@ impl PrivateDurableWorkerState {
     /// add a tier here: with overlapping sibling scopes there is no meaningful "innermost" scope, so
     /// grouping is driven by the explicitly-maintained `current_retry_point` instead.
     fn effective_retry_point(&self) -> OplogIndex {
-        self.invocation_state().retry_point
+        self.invocations.retry_point(self.attribution.resolve())
     }
 
     pub fn current_idempotency_key_oplog_index(&mut self, oplog_index: OplogIndex) -> OplogIndex {
@@ -1767,8 +1704,9 @@ impl PrivateDurableWorkerState {
     /// Refuses a native operation that would reach a peer, such as a TCP connect or a name
     /// lookup, for a never-live owner. The caller decides when the operation executes: a TCP
     /// connect, a name lookup and an HTTP send call this only when the operation executes now,
-    /// after their recorded result replays; the quota throttle calls it on every path, because
-    /// a recorded throttle also schedules a `Resume` and suspends.
+    /// after their recorded result replays. Quota throttle checks before suspending or
+    /// scheduling a `Resume`; a durable throttle leaves the reserve incomplete, so its
+    /// never-live replay stops before it reaches this check.
     pub(crate) fn refuse_native_peer_effect(
         &self,
         boundary: &str,
@@ -1798,7 +1736,6 @@ impl PrivateDurableWorkerState {
                 | HostFunctionName::GolemApiInstallCard
                 | HostFunctionName::GolemPermissionsDerivePersist
                 | HostFunctionName::GolemPermissionsRevokePersist
-                | HostFunctionName::GolemPermissionsInstallChildPersist
                 | HostFunctionName::GolemPermissionsInstallTransfer
                 | HostFunctionName::GolemPermissionsInspectDecision
                 | HostFunctionName::GolemPermissionsDeriveDecision
@@ -1835,12 +1772,15 @@ impl PrivateDurableWorkerState {
         !self.is_live()
     }
 
-    /// The idempotency key of the invocation the running host code belongs to.
+    /// The invocation that the running host code belongs to, for the state it uses, the identities
+    /// it builds and the ownership it checks. The work of a closed invocation still belongs to that
+    /// invocation, so the answer does not depend on the invocation the loop runs. Unattributed
+    /// work, which is the loop's own, counts as the loop's invocation, and agent-level work as none.
     pub fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
         self.attributed_key().invocation_id()
     }
 
-    /// The invocation whose entry the running host code reads; see [`Invocations::key`].
+    /// The invocation that the running host code belongs to; see [`Invocations::key`].
     pub fn attributed_key(&self) -> attribution::InvocationKey {
         self.invocations.key(self.attribution.resolve())
     }
@@ -1851,16 +1791,28 @@ impl PrivateDurableWorkerState {
         self.invocations.owner_key(self.attribution.resolve())
     }
 
-    /// Begins the invocation the invocation loop runs next.
+    /// Whether the running host code is attributed to `invocation_key` and that invocation's
+    /// entry is still open, so that [`Self::authority_mut`] is its authority.
+    pub fn attributed_to_open_invocation(
+        &self,
+        invocation_key: golem_common::model::InvocationId,
+    ) -> bool {
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.attributed_key() == key && self.invocations.is_open(key)
+    }
+
+    /// Begins the invocation the invocation loop runs next. Returns whether work that an earlier
+    /// invocation left, and that could change what tools read, ended since the last one began.
     pub fn set_current_idempotency_key(
         &mut self,
         invocation_key: golem_common::model::InvocationId,
-    ) {
+    ) -> bool {
         let key = attribution::InvocationKey::Invocation(invocation_key);
         self.invocations.begin(key);
-        self.retain_open_export_returns();
+        let late_writer_ended = self.retain_open_export_returns();
         self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
+        late_writer_ended
     }
 
     /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
@@ -1887,16 +1839,16 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
-    /// invocations whose tasks all exited.
-    fn retain_open_export_returns(&mut self) {
+    /// has the agent's own authority, which no return cuts off. Forgets the records of the closed
+    /// invocations once their work all ended, and returns whether such work could change what tools
+    /// read.
+    fn retain_open_export_returns(&mut self) -> bool {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
-        let running = self.attribution.task_group_keys();
-        self.invocations
-            .retain_closed_numbering(|key| running.contains(&key));
+        let working = self.attribution.working_invocations();
+        self.invocations.retain_closed(|key| working.contains(&key))
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
@@ -1913,7 +1865,11 @@ impl PrivateDurableWorkerState {
         if start_index.is_some() && self.tail_work.current_invocation() == start_index {
             self.tail_work.end_invocation();
         }
-        self.invocations.close(self.invocations.loop_key());
+        let key = self.invocations.loop_key();
+        self.invocations.close(key);
+        if self.attribution.working_invocations().contains(&key) {
+            self.invocations.mark_late_writer(key);
+        }
     }
 
     /// Ends the loop's invocation without beginning another, as an entity Store does when its
@@ -1950,22 +1906,82 @@ impl PrivateDurableWorkerState {
     /// final outcome hides (see [`execution_state::AuthorityView`]).
     pub fn authority(&self) -> execution_state::AuthorityView<'_> {
         let attributed = self.attribution.resolve();
-        let key = self.invocations.key(attributed);
         execution_state::AuthorityView::new(
-            &self.invocations.get(attributed).authority,
-            attributed == Some(key) && self.attribution.issued_before_cut_off(),
+            self.invocations.authority(attributed),
+            attributed.is_some() && self.attribution.issued_before_cut_off(),
         )
     }
 
     pub fn authority_mut(&mut self) -> &mut execution_state::InvocationAuthority {
-        &mut self.invocation_state_mut().authority
+        let attributed = self.attribution.resolve();
+        self.invocations.authority_mut(attributed)
+    }
+
+    /// The delivery of the cancel request of the invocation the calling code is attributed to.
+    /// Closing an invocation closes its delivery, so the work of a closed one has none.
+    pub fn cancel_delivery(&self) -> Option<&Arc<cancel_delivery::CancelDelivery>> {
+        self.invocation_state().cancel_delivery()
+    }
+
+    /// The schema streams of the running host code; see [`execution_state::Invocations::streams`].
+    pub fn streams(&self) -> &stream_outcome::InvocationStreams {
+        self.invocations.streams(self.attribution.resolve())
+    }
+
+    pub fn streams_mut(&mut self) -> &mut stream_outcome::InvocationStreams {
+        let attributed = self.attribution.resolve();
+        self.invocations.streams_mut(attributed)
+    }
+
+    /// Keeps the span that a new guest resource owns, for its use by other invocations.
+    fn keep_resource_span(&mut self, span_id: &SpanId) {
+        let attributed = self.attribution.resolve();
+        self.invocations.keep_resource_span(attributed, span_id);
+    }
+
+    /// The span `span_id` for the calling code; see [`execution_state::Invocations::span`].
+    fn span(&self, span_id: &SpanId) -> Result<Arc<InvocationContextSpan>, String> {
+        self.invocations.span(self.attribution.resolve(), span_id)
+    }
+
+    /// The trace of the span `span_id`; see [`execution_state::Invocations::span_origin`].
+    fn span_origin(
+        &self,
+        span_id: &SpanId,
+    ) -> Option<(
+        golem_common::model::invocation_context::TraceId,
+        Vec<String>,
+    )> {
+        self.invocations
+            .span_origin(self.attribution.resolve(), span_id)
+    }
+
+    /// Ends a span whose owner, a guest resource or a host operation, ended it. The invocation
+    /// that ends it can be another one than its creator.
+    fn end_owned_span(&mut self, span_id: &SpanId) {
+        self.invocations.end_span(span_id);
+    }
+
+    /// Takes the mint ordinal of the next scope card that the calling code derives; see
+    /// [`execution_state::Invocations::take_scope_card_mint_ordinal`].
+    pub fn take_scope_card_mint_ordinal(&mut self) -> Option<u64> {
+        let attributed = self.attribution.resolve();
+        self.invocations.take_scope_card_mint_ordinal(attributed)
+    }
+
+    /// Forgets a scope-card handle that the guest dropped or the host took back. The calling code
+    /// can belong to another invocation than the one that holds the handle.
+    pub fn forget_scope_handle(&mut self, rep: u32) {
+        for authority in self.invocations.authorities_mut() {
+            authority.forget_scope_handle(rep);
+        }
     }
 
     /// Marks the authority of every invocation as not synchronized, after a change to the
     /// agent's wallet.
     pub fn invalidate_authority(&mut self) {
-        for entry in self.invocations.entries_mut() {
-            entry.authority.invalidate();
+        for authority in self.invocations.authorities_mut() {
+            authority.invalidate();
         }
     }
 
@@ -1978,28 +1994,6 @@ impl PrivateDurableWorkerState {
     /// The execution state of the invocation the invocation loop runs.
     pub fn loop_invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
         self.invocations.loop_entry_mut()
-    }
-
-    pub async fn get_workers(
-        &self,
-        type_id: TypeId,
-        filter: Option<AgentFilter>,
-        cursor: ScanCursor,
-        count: u64,
-        precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
-        self.worker_enumeration_service
-            .get(
-                &self.owned_agent_id.environment_id,
-                type_id,
-                filter,
-                cursor,
-                count,
-                precise,
-                None,
-            )
-            .await
-            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 

@@ -1,13 +1,13 @@
 ---
 name: golem-add-cors-go
-description: "Configuring CORS on a Go agent's HTTP endpoints. Use when the user asks to enable CORS, allow cross-origin requests, or configure allowed origins for HTTP endpoints in a Go Golem project."
+description: "Configuring CORS on a Go actor's (agent's) HTTP endpoints. Use when the user asks to enable CORS, allow cross-origin requests, or configure allowed origins for HTTP endpoints in a Go Golem project."
 ---
 
 # Configuring CORS on Go HTTP Endpoints
 
 ## Overview
 
-CORS allowed-origin patterns are declared on the agent **definition**: mount-wide with `Mount.CORS`, or per route with `golem.EndpointCORS`. Origins declared at both levels are **unioned** for that route. CORS is metadata only — declaring it advertises the origins the platform will allow; the gateway handles preflight automatically.
+CORS allowed-origin patterns are declared on the actor **definition**: mount-wide with `Mount.CORS`, or per route with `golem.EndpointCORS`. Origins declared at both levels are **unioned** for that route. CORS is metadata only — declaring it advertises the origins the platform will allow; the gateway handles preflight automatically.
 
 ## Steps
 
@@ -72,7 +72,7 @@ The platform handles `OPTIONS` preflight requests automatically for endpoints th
 
 - `Mount.CORS` and `golem.EndpointCORS(patterns...)` both take origin patterns; the effective set for a route is the **union** of the two.
 - An empty `CORS` means no cross-origin access is allowed for that scope.
-- CORS declared in code still requires the agent to be served behind an `httpApi` deployment (see `golem-add-http-endpoint-go`).
+- CORS declared in code still requires the actor to be served behind an `httpApi` deployment (see `golem-add-http-endpoint-go`).
 
 ### Related Skills
 

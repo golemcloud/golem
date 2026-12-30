@@ -454,33 +454,35 @@ fn decode_config_declaration(
 /// its wire form. The `CustomError` payload is a self-contained typed value.
 pub fn encode_agent_error(
     e: &golem_common::model::agent::AgentError,
-) -> Result<wire::AgentError, AgentWitError> {
+) -> Result<core_wire::AgentError, AgentWitError> {
     use golem_common::model::agent::AgentError as M;
     Ok(match e {
-        M::InvalidInput(s) => wire::AgentError::InvalidInput(s.clone()),
-        M::InvalidMethod(s) => wire::AgentError::InvalidMethod(s.clone()),
-        M::InvalidType(s) => wire::AgentError::InvalidType(s.clone()),
-        M::InvalidAgentId(s) => wire::AgentError::InvalidAgentId(s.clone()),
-        M::CustomError(typed) => wire::AgentError::CustomError(encode_typed(typed)?),
+        M::InvalidInput(s) => core_wire::AgentError::InvalidInput(s.clone()),
+        M::InvalidMethod(s) => core_wire::AgentError::InvalidMethod(s.clone()),
+        M::InvalidType(s) => core_wire::AgentError::InvalidType(s.clone()),
+        M::InvalidAgentId(s) => core_wire::AgentError::InvalidAgentId(s.clone()),
+        M::CustomError(typed) => core_wire::AgentError::CustomError(encode_typed(typed)?),
+        M::Cancelled => core_wire::AgentError::Cancelled,
     })
 }
 
-/// Decode a wire [`wire::AgentError`] into the canonical
+/// Decode a wire [`core_wire::AgentError`] into the canonical
 /// [`AgentError`](golem_common::model::agent::AgentError).
 pub fn decode_agent_error(
-    w: wire::AgentError,
+    w: core_wire::AgentError,
 ) -> Result<golem_common::model::agent::AgentError, AgentWitError> {
     use golem_common::model::agent::AgentError as M;
     Ok(match w {
-        wire::AgentError::InvalidInput(s) => M::InvalidInput(s),
-        wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
-        wire::AgentError::InvalidType(s) => M::InvalidType(s),
-        wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
-        wire::AgentError::CustomError(typed) => M::CustomError(decode_typed(&typed)?),
+        core_wire::AgentError::InvalidInput(s) => M::InvalidInput(s),
+        core_wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
+        core_wire::AgentError::InvalidType(s) => M::InvalidType(s),
+        core_wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
+        core_wire::AgentError::CustomError(typed) => M::CustomError(decode_typed(&typed)?),
+        core_wire::AgentError::Cancelled => M::Cancelled,
     })
 }
 
-/// Host-only decode of a guest-returned [`wire::AgentError`] at a boundary that
+/// Host-only decode of a guest-returned [`core_wire::AgentError`] at a boundary that
 /// does not permit quota tokens.
 ///
 /// A guest returns an `agent-error` (the `Err` arm of `initialize` / `invoke` /
@@ -497,17 +499,18 @@ pub fn decode_agent_error_rejecting_quota_with<
         + golem_schema::schema::wit::SecretHandleDropper
         + golem_schema::schema::wit::PermissionCardHandleDropper,
 >(
-    w: wire::AgentError,
+    w: core_wire::AgentError,
     dropper: &mut D,
 ) -> Result<golem_common::model::agent::AgentError, AgentWitError> {
     use golem_common::model::agent::AgentError as M;
     use golem_schema::schema::wit::decode_typed_rejecting_quota_with;
     Ok(match w {
-        wire::AgentError::InvalidInput(s) => M::InvalidInput(s),
-        wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
-        wire::AgentError::InvalidType(s) => M::InvalidType(s),
-        wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
-        wire::AgentError::CustomError(typed) => {
+        core_wire::AgentError::InvalidInput(s) => M::InvalidInput(s),
+        core_wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
+        core_wire::AgentError::InvalidType(s) => M::InvalidType(s),
+        core_wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
+        core_wire::AgentError::Cancelled => M::Cancelled,
+        core_wire::AgentError::CustomError(typed) => {
             M::CustomError(decode_typed_rejecting_quota_with(typed, dropper)?)
         }
     })
@@ -1528,6 +1531,7 @@ mod tests {
             golem_common::model::agent::AgentError::InvalidMethod("nope".to_string()),
             golem_common::model::agent::AgentError::InvalidType("type".to_string()),
             golem_common::model::agent::AgentError::InvalidAgentId("id".to_string()),
+            golem_common::model::agent::AgentError::Cancelled,
         ];
         for original in cases {
             let wire = encode_agent_error(&original).expect("encode");

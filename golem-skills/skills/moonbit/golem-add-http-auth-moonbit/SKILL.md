@@ -1,17 +1,17 @@
 ---
 name: golem-add-http-auth-moonbit
-description: "Enabling authentication on HTTP endpoints in MoonBit Golem agents. Use when the user asks to add auth, security, or access control to HTTP endpoints."
+description: "Enabling authentication on HTTP endpoints in MoonBit Golem actors (agents). Use when the user asks to add auth, security, or access control to HTTP endpoints."
 ---
 
 # Enabling Authentication on MoonBit HTTP Endpoints
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
-Set `#derive.mount_auth(true)` on the agent struct to require authentication for all endpoints:
+Set `#derive.mount_auth(true)` on the actor struct to require authentication for all endpoints:
 
 ```moonbit
 #derive.agent
@@ -98,7 +98,7 @@ When auth is enabled, add an `@agents.InvocationContext` parameter to the `new` 
 #derive.mount_auth(true)
 pub(all) struct AuthedAgent {
   name : String
-  // Who created the agent. A PrincipalRef is data: it grants nothing by itself.
+  // Who created the actor. A PrincipalRef is data: it grants nothing by itself.
   owner : @agents.PrincipalRef?
 }
 
@@ -121,7 +121,7 @@ pub fn AuthedAgent::get_data(self : Self, ctx : @agents.InvocationContext) -> St
 }
 ```
 
-The principal is one of `User` (a signed-in user; its `claims` field holds the claim set as JSON text), `Account` (a Golem account, for example the CLI), `Agent`, `Tool` and `Anonymous`. A `Principal` or `Caller` cannot appear in a method, constructor or tool signature or inside a value type: the build fails with a message that points to `ctx.caller()`. Store `principal_ref()` (a `PrincipalRef`) instead.
+The principal is one of `User` (a signed-in user; its `claims` field holds the claim set as JSON text), `Account` (a Golem account, for example the CLI), `Agent`, `Tool` and `Anonymous`. A `Principal` or `Caller` cannot appear in a method, constructor or function signature or inside a value type: the build fails with a message that points to `ctx.caller()`. Store `principal_ref()` (a `PrincipalRef`) instead.
 
 ## Deployment Configuration
 

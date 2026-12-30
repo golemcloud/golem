@@ -1,24 +1,24 @@
 ---
 name: golem-add-agent-go
-description: "Adding a new Go agent to a Golem component. Use when the user asks to create, add, or define a new agent type, split an agent into definition/implementation, or add agent methods in a Go Golem project."
+description: "Adding a new Go actor (agent) to a Golem component. Use when the user asks to create, add, or define a new actor type, split an actor into definition/implementation, or add actor methods in a Go Golem project."
 ---
 
-# Adding a New Agent to a Go Golem Component
+# Adding a New Actor to a Go Golem Component
 
 ## Overview
 
-An **agent** is a durable, stateful unit of computation in Golem. In Go each agent is split across two packages:
+An **actor** is a durable, stateful unit of computation in Golem. In Go each actor is split across two packages:
 
-- a state-free **definition** (`package <name>`) — the agent's identity, its method descriptors, and the input/output types. Other agents import this package to call it.
-- an **implementation** (`package impl`, in a nested `impl/` subpackage) — the private state and the method handlers. Importing this package registers the agent with the SDK.
+- a state-free **definition** (`package <name>`) — the actor's identity, its method descriptors, and the input/output types. Other actors import this package to call it.
+- an **implementation** (`package impl`, in a nested `impl/` subpackage) — the private state and the method handlers. Importing this package registers the actor with the SDK.
 
-This split lets agents call one another without a Go import cycle, and keeps state private to the implementation.
+This split lets actors call one another without a Go import cycle, and keeps state private to the implementation.
 
 ## Steps
 
 1. **Create the definition** — add `agents/<name>/<name>.go` with `package <name>`.
 2. **Declare identity + types** — an `ID` struct (its fields are the constructor parameters), plus any input/output structs.
-3. **Define the agent and its methods** — `golem.DefineAgent` + one `Agent.Method` descriptor per method.
+3. **Define the actor and its methods** — `golem.DefineAgent` + one `Agent.Method` descriptor per method.
 4. **Create the implementation** — add `agents/<name>/impl/impl.go` with `package impl`: a private `state`, `Agent.Implement`, and one `impl.Handle` per method.
 5. **Wire it in** — blank-import the impl package in `main.go`.
 6. **Build** — run `golem build`.
@@ -26,13 +26,13 @@ This split lets agents call one another without a Go import cycle, and keeps sta
 ## Definition (`agents/counter/counter.go`)
 
 ```go
-// Package counter is the DEFINITION of the counter agent.
+// Package counter is the DEFINITION of the counter actor.
 package counter
 
 import "github.com/golemcloud/golem/sdks/go/golem"
 
 // ID holds the constructor parameters, and is the type-level identity used by
-// cross-agent calls. As a key, the same ID names the same keyed agent.
+// cross-actor calls. As a key, the same ID names the same keyed actor.
 type ID struct{ Name string }
 
 // AddIn is a method's parameter list: one WIT parameter per exported field.
@@ -45,7 +45,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 })
 
 // Method descriptors are package-level vars: the same value drives the published
-// schema, the implementation binding, and calls from other agents.
+// schema, the implementation binding, and calls from other actors.
 var (
 	Increment = Agent.Method[golem.Unit, int64]("increment", golem.Description("Increase the count by one"))
 	Add       = Agent.Method[AddIn, int64]("add", golem.Description("Add to the count"))
@@ -55,14 +55,14 @@ var (
 
 `golem.Unit` is the empty parameter/result placeholder (a method with no input or no output).
 
-`golem.Description(...)` describes a method and `golem.PromptHint(...)` tells AI callers when to use it; `Spec.PromptHint` does the same for creating the agent.
+`golem.Description(...)` describes a method and `golem.PromptHint(...)` tells AI callers when to use it; `Spec.PromptHint` does the same for creating the actor.
 
-`Spec.Dependencies` lists other agents of the same component this one calls (`Dependencies: []golem.AgentDependency{billing.Agent}`); they are published with the agent's metadata.
+`Spec.Dependencies` lists other actors of the same component this one calls (`Dependencies: []golem.AgentDependency{billing.Agent}`); they are published with the actor's metadata.
 
 ## Implementation (`agents/counter/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the counter agent.
+// Package impl is the IMPLEMENTATION of the counter actor.
 package impl
 
 import (
@@ -71,7 +71,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem"
 )
 
-// state is the agent's private, durable state — invisible to callers.
+// state is the actor's private, durable state — invisible to callers.
 type state struct{ value int64 }
 
 func (s *state) current() int64 { return s.value }
@@ -98,7 +98,7 @@ The handler receives `*golem.Context[state]`; `ctx.State` is your `*state`. `gol
 
 ## Wiring: `main.go`
 
-`main.go` (`package main`) blank-imports each agent's **impl** package so its registration runs on import, plus the SDK runtime:
+`main.go` (`package main`) blank-imports each actor's **impl** package so its registration runs on import, plus the SDK runtime:
 
 ```go
 package main
@@ -112,7 +112,7 @@ import (
 func main() {}
 ```
 
-Adding another agent = another `agents/<name>/` folder + one more blank import here.
+Adding another actor = another `agents/<name>/` folder + one more blank import here.
 
 ## Custom Types
 
@@ -216,14 +216,14 @@ func init() {
 }
 ```
 
-Returning `golem.Err(...)` completes the invocation successfully — the caller receives the error as a value (and can unwrap with `.MustOk()`). Panicking instead fails the whole agent.
+Returning `golem.Err(...)` completes the invocation successfully — the caller receives the error as a value (and can unwrap with `.MustOk()`). Panicking instead fails the whole actor.
 
 ## Key Constraints
 
 - Method parameters/results are passed by value; wrap the parameter list in a struct (one field per WIT parameter).
 - A handler reads who is calling with `ctx.Caller()`: `Original` is the principal that started the call chain and `Immediate` made this call. A `golem.Principal` or `golem.Caller` field in an input struct or the `ID` is a definition error; to remember who called, store `ctx.Caller().Original.Ref()`, a `golem.PrincipalRef` (see `golem-add-http-auth-go`).
-- `ID` must be a struct; its fields are the constructor parameters and the agent's key. `Upsert(id)` addresses the keyed agent of the key, which is created implicitly on first use. An empty `ID` (`type ID struct{}`) is a **singleton** among keyed agents. `Create(id)` makes a new agent with a new agent ID and no key, reachable only by that ID (`GetByID`); it does not change the mode. Ephemeral targets are addressed with `Upsert` only, and each invocation runs on a new instance (see `golem-multi-instance-agent-go`).
-- An agent admits invocations **sequentially**, but goroutines within one invocation can interleave at yield points (for example, while waiting for RPC, HTTP, streams or promises). This is cooperative concurrency, not a promise of CPU-thread parallelism. Synchronize shared mutable state when goroutines can interleave; sequential invocation admission does not remove that need.
+- `ID` must be a struct; its fields are the constructor parameters and the actor's key. `Upsert(id)` addresses the keyed actor of the key, which is created implicitly on first use. An empty `ID` (`type ID struct{}`) is a **singleton** among keyed actors. `Create(id)` makes a new actor with a new actor ID and no key, reachable only by that ID (`GetByID`); it does not change the mode. Ephemeral targets are addressed with `Upsert` only, and each invocation runs on a new instance (see `golem-multi-instance-agent-go`).
+- An actor admits invocations **sequentially**, but goroutines within one invocation can interleave at yield points (for example, while waiting for RPC, HTTP, streams or promises). This is cooperative concurrency, not a promise of CPU-thread parallelism. Synchronize shared mutable state when goroutines can interleave; sequential invocation admission does not remove that need.
 - Method descriptors must be **package-level vars** in the definition package (the same value is used by the schema, the binding, and callers).
 - State lives only in the impl package (unexported) — callers never see it.
 - Target is **WASM only**: no raw sockets; outgoing HTTP goes through the SDK's WASI transport (see `golem-make-http-request-go`).
@@ -232,7 +232,7 @@ Returning `golem.Err(...)` completes the invocation successfully — the caller 
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-call-another-agent-go` | This agent needs to call another agent (RPC) |
-| `golem-add-http-endpoint-go` | Expose this agent's methods over HTTP |
-| `golem-multi-instance-agent-go` | Address many instances of an agent by ID |
-| `golem-custom-snapshot-go` | Customize how the agent's state is snapshotted |
+| `golem-call-another-agent-go` | This actor needs to call another actor (RPC) |
+| `golem-add-http-endpoint-go` | Expose this actor's methods over HTTP |
+| `golem-multi-instance-agent-go` | Address many instances of an actor by ID |
+| `golem-custom-snapshot-go` | Customize how the actor's state is snapshotted |

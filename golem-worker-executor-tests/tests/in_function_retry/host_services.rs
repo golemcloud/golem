@@ -15,11 +15,14 @@
 use super::InlineRetry;
 use super::count_oplog_errors_containing;
 use crate::Tracing;
+use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor_test_utils::{
     BlobStoreMutationCall, BlobStoreMutationRecorder, FailingBlobStoreService,
@@ -373,7 +376,11 @@ async fn blobstore_mutation_retries_receive_identical_inputs(
                 "delete-objects",
                 container_name.clone(),
                 "",
-                vec![object_name.to_string()],
+                vec![
+                    "missing-first".to_string(),
+                    object_name.to_string(),
+                    object_name.to_string()
+                ],
                 Vec::<u8>::new()
             ),
         )
@@ -390,7 +397,11 @@ async fn blobstore_mutation_retries_receive_identical_inputs(
     let expected_delete = BlobStoreMutationCall::DeleteObjects {
         environment_id: context.default_environment_id,
         container_name,
-        object_names: vec![object_name.to_string()],
+        object_names: vec![
+            "missing-first".to_string(),
+            "retry-object".to_string(),
+            "retry-object".to_string(),
+        ],
     };
     assert_eq!(
         recorder.calls(),
@@ -807,7 +818,8 @@ async fn blobstore_incomplete_write_replay_resumes_with_original_input(
 
 #[test]
 #[tracing::instrument]
-async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
+#[timeout("90s")]
+async fn keyvalue_get_waits_durably_above_inline_retry_limit(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -821,8 +833,8 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
         })),
         ..InlineRetry {
             max_attempts: 5,
-            min_delay: Duration::from_millis(100),
-            max_delay: Duration::from_millis(100),
+            min_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(30),
             multiplier: 1.0,
             max_in_function_delay: Duration::from_millis(1),
         }
@@ -835,7 +847,7 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_key!("KeyValue", "in-function-retry-trap-fallback-1");
+    let agent_id = agent_key!("KeyValue", "durable-retry-above-limit");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -847,21 +859,28 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
             &agent_id,
             "set",
             data_value!(
-                format!("{}-in-function-retry-trap-fallback-1-bucket", component.id),
+                format!("{}-durable-retry-above-limit-bucket", component.id),
                 "retry-key",
                 vec![7u8, 8u8, 9u8]
             ),
         )
         .await?;
 
-    // Get should eventually succeed via trap+replay (not inline retry)
+    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        before.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Create(create) if create.agent_mode == AgentMode::Durable)),
+        "the above-limit exception requires a durable agent"
+    );
+
+    // A durable async get waits inside its own call even above the inline delay limit.
     let result = executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "get",
             data_value!(
-                format!("{}-in-function-retry-trap-fallback-1-bucket", component.id),
+                format!("{}-durable-retry-above-limit-bucket", component.id),
                 "retry-key"
             ),
         )
@@ -869,22 +888,52 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
         .into_typed::<Option<Vec<u8>>>()?;
 
     assert_eq!(result, Some(vec![7, 8, 9]));
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
 
-    // Verify NO in-function retry error entries in oplog
-    // (because the retry fell back to trap+replay, not inline retry)
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
+    let history = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let gets = history.starts_of("keyvalue::eventual::get");
+    assert_eq!(gets.len(), 1, "the retry must retain the get's Start");
+    let errors = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Error(error) => Some(error),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        retry_count, 0,
-        "Expected 0 in-function retry error entries in oplog (should have fallen back to trap)"
+        errors.len(),
+        1,
+        "one transient failure, no worker-restart retry"
     );
+    let error = errors[0];
+    assert_eq!(error.retrying_start_index, Some(gets[0].oplog_index));
+    let retry_at = error.retry_at.expect("the durable retry has a deadline");
+    let delay_ms = retry_at.to_millis() - error.timestamp.to_millis();
+    assert!(
+        (29_000..=31_000).contains(&delay_ms),
+        "the deadline must be about 30s after the error, got {delay_ms}ms"
+    );
+    let end = history
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) if end.start_index == gets[0].oplog_index => Some(end),
+            _ => None,
+        })
+        .expect("the original get must complete");
+    assert!(
+        end.timestamp >= retry_at,
+        "get must wait through the recorded backoff"
+    );
+    OplogShape::of(&history).assert_settled();
 
     Ok(())
 }
 
 #[test]
 #[tracing::instrument]
-async fn in_function_retry_transitions_from_inline_to_trap_based(
+async fn keyvalue_get_keeps_one_retry_budget_across_the_inline_limit(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -892,22 +941,9 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    // Delay formula: get_delay(attempts) = min_delay * multiplier^(attempts.saturating_sub(1)),
-    // capped at max_delay.
-    //   get_delay(0) = 5ms, get_delay(1) = 5ms, get_delay(2) = 50ms
-    //
-    // Actual flow with decide_retry (total_attempts = retry_count + oplog_retry_count):
-    // - failure #1: total_attempts=0, delay=5ms → inline retry (retry_count becomes 1,
-    //   oplog gets 1 in-function retry error entry with retry_from=15)
-    // - failure #2: total_attempts=2 (retry_count=1 + oplog_retry_count=1), delay=50ms
-    //   → exceeds 20ms threshold → FallBackToTrap
-    // - after trap+replay: retry_count resets to 0 but current_retry_point stays at 15,
-    //   so oplog_retry_count_for(15) = 2. total_attempts=0+2=2, delay=50ms → still exceeds
-    //   threshold → FallBackToTrap again (budget is shared!)
-    // - after second trap+replay: same logic → FallBackToTrap once more (failure #3 consumed
-    //   by this trap cycle), then success
-    //
-    // Result: 1 "in-function retry" oplog error entry (only the first retry was inline).
+    // The delays after the three failures are 5 ms, 50 ms and 500 ms. Only the first one is within
+    // the inline limit of 20 ms. The get waits out all of them inside its own call.
+    let inline_limit = Duration::from_millis(20);
     let overrides = TestExecutorOverrides {
         wrap_key_value_service: Some(Arc::new(|inner| {
             Arc::new(FailingKeyValueService::new(inner, 3))
@@ -917,7 +953,7 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
             min_delay: Duration::from_millis(5),
             max_delay: Duration::from_millis(500),
             multiplier: 10.0,
-            max_in_function_delay: Duration::from_millis(20),
+            max_in_function_delay: inline_limit,
         }
         .overrides()
     };
@@ -947,7 +983,6 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
         )
         .await?;
 
-    // get fails 3 times: 2 inline retries then trap+replay recovery
     let result = executor
         .invoke_and_await_agent(
             &component,
@@ -963,16 +998,38 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
 
     assert_eq!(result, Some(vec![4, 5, 6]));
 
-    // Verify oplog has exactly 1 in-function retry error entry (the first inline retry).
-    // The subsequent retries all exceeded the delay threshold so they went through trap+replay,
-    // proving that the retry budget is shared: after replay, the oplog_retry_count from
-    // previous attempts is still consulted via the stable current_retry_point.
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
+    let history = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let gets = history.starts_of("keyvalue::eventual::get");
+    assert_eq!(gets.len(), 1, "the retries must retain the get's Start");
+    let errors = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Error(error) => Some(error),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        retry_count, 1,
-        "Expected 1 in-function retry error entry (only the first retry was inline; \
-         subsequent retries shared the budget and exceeded the delay threshold)"
+        errors.len(),
+        3,
+        "one entry for each failure, no worker-restart retry"
+    );
+    for error in &errors {
+        assert_eq!(error.retrying_start_index, Some(gets[0].oplog_index));
+    }
+    let delays = errors
+        .iter()
+        .map(|error| {
+            let retry_at = error.retry_at.expect("the retry has a deadline");
+            Duration::from_millis(
+                retry_at
+                    .to_millis()
+                    .saturating_sub(error.timestamp.to_millis()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        delays[0] <= inline_limit && delays[2] > inline_limit,
+        "the delays must grow across the inline limit: {delays:?}"
     );
 
     Ok(())

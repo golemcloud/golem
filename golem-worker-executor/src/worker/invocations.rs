@@ -49,7 +49,7 @@ pub enum ObservedInvocationResult {
     Session {
         value: crate::durable_host::durable_session::SessionValue,
         component_revision: Option<golem_common::model::component::ComponentRevision>,
-        external_tool: bool,
+        target: golem_common::model::durable_stream::PersistedInvocationTarget,
     },
 }
 
@@ -59,6 +59,7 @@ pub struct InvocationListEntry {
     pub key: InvocationId,
     /// The accepted request entry, when the status fold saw it.
     pub request_index: Option<OplogIndex>,
+    active_request: Option<Arc<golem_common::model::agent::InvocationPayloadRef>>,
     /// `None` when its request entry is not known: the fold that found its result did not see
     /// the request.
     pub operation: Option<InvocationOperation>,
@@ -73,6 +74,9 @@ pub struct InvocationListEntry {
     /// The oplog index of the last change of its state. Inside one agent this is the order of
     /// the changes.
     pub last_change: OplogIndex,
+    /// Whether a recorded cancel request is in effect: from the request until the invocation
+    /// and its background work end. A request is a flag, never a state.
+    pub cancel_requested: bool,
 }
 
 impl InvocationListEntry {
@@ -86,26 +90,36 @@ impl InvocationListEntry {
         Self {
             key,
             request_index: position.request,
+            active_request: position
+                .request
+                .and_then(|index| status.history.requests.get(&index).cloned()),
             state: match position.end {
                 InvocationEnd::Completed => InvocationState::Completed,
                 InvocationEnd::Retrying if position.terminal > status.oplog_idx => {
                     InvocationState::Retrying
                 }
                 InvocationEnd::Failed | InvocationEnd::Retrying => InvocationState::Failed,
-                InvocationEnd::Cancelled => InvocationState::Cancelled,
+                InvocationEnd::Withdrawn | InvocationEnd::Cancelled => InvocationState::Cancelled,
                 InvocationEnd::BackgroundFailed { .. } => InvocationState::BackgroundFailed,
             },
             last_change: position.last_change(),
             operation: position.operation,
             accepted_at: position.accepted_at.map(Timestamp::rounded),
             changed_at: position.changed_at.rounded(),
+            cancel_requested: false,
         }
     }
 
-    fn of_pending(key: InvocationId, pending: &PendingInvocationRef, now: Timestamp) -> Self {
+    fn of_pending(
+        key: InvocationId,
+        pending: &PendingInvocationRef,
+        now: Timestamp,
+        status: &AgentStatusRecord,
+    ) -> Self {
         Self {
             key,
             request_index: Some(pending.oplog_index),
+            active_request: status.history.requests.get(&pending.oplog_index).cloned(),
             operation: pending.operation.clone(),
             // A scheduled invocation becomes pending at its deadline without an entry, so this
             // changes neither its order nor its `changed_at`.
@@ -117,6 +131,7 @@ impl InvocationListEntry {
             accepted_at: Some(pending.timestamp.rounded()),
             changed_at: pending.timestamp.rounded(),
             last_change: pending.oplog_index,
+            cancel_requested: false,
         }
     }
 
@@ -132,10 +147,7 @@ impl InvocationListEntry {
             return None;
         };
         let state = match status.status {
-            AgentStatus::Failed if status.last_error_kind != Some(OplogErrorKind::Recovery) => {
-                InvocationState::Failed
-            }
-            AgentStatus::Exited => InvocationState::Failed,
+            _ if runs_no_more(status) => InvocationState::Failed,
             AgentStatus::Interrupted => InvocationState::Interrupted,
             AgentStatus::Suspended => InvocationState::Waiting,
             AgentStatus::Retrying => InvocationState::Retrying,
@@ -144,12 +156,29 @@ impl InvocationListEntry {
         Some(Self {
             key: *running.key(),
             request_index: Some(running.request().index),
+            active_request: status
+                .history
+                .requests
+                .get(&running.request().index)
+                .cloned(),
             operation: running.request().operation.clone(),
             state,
             accepted_at: Some(running.request().accepted_at.rounded()),
             changed_at: last_change_at.rounded(),
             last_change: *last_change,
+            cancel_requested: false,
         })
+    }
+}
+
+/// Whether the agent exited or failed for good: it runs no more code, so its running invocation
+/// has failed and a cancel request of it would reach nothing. A failure during recovery is not
+/// final.
+pub fn runs_no_more(status: &AgentStatusRecord) -> bool {
+    match status.status {
+        AgentStatus::Failed => status.last_error_kind != Some(OplogErrorKind::Recovery),
+        AgentStatus::Exited => true,
+        _ => false,
     }
 }
 
@@ -193,11 +222,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// The wait follows the agent across its generations: when the observed generation retires
     /// for an interrupt or a revert, the wait goes on in the generation that replaces it, which
     /// is loaded suspended, as this incarnation, once the retiring one has left the cache.
+    ///
+    /// While the invocation has not started, the wait is refused with `reentrant-call` when it
+    /// would wait for an invocation of the awaiter's call tree `ancestors`, so it would never
+    /// end; a started one is awaited whatever the call tree. Each generation marks the wait
+    /// before it checks this, so when the invocation starts to wait for that call tree after the
+    /// check, the invocation loop refuses the wait. The check runs again when background work of
+    /// a settled invocation of that call tree starts a host call. The invocation stays pending
+    /// for its other awaiters.
     pub async fn observe_invocation_result(
         self: &Arc<Self>,
         key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> Result<Result<ObservedInvocationResult, WorkerExecutorError>, WorkerExecutorError> {
         let mut owner = self.clone();
+        let ancestors_here = ancestors.on(&self.owned_agent_id.agent_id);
+        let reentrant_call = || {
+            Err(WorkerExecutorError::reentrant_call(
+                &self.owned_agent_id.agent_id,
+            ))
+        };
+        let mut awaiting = owner.await_invocation(*key, ancestors_here.clone());
         let mut subscription = self.events().subscribe();
         let mut ownership_check = tokio::time::interval(INVOCATION_OWNERSHIP_RECHECK_INTERVAL);
         // A streaming invocation prepares its session only when its execution starts, so a
@@ -217,11 +262,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if let Some(error) = reroute.take() {
                 return Err(error);
             }
+            // Before the check, so that a host call which starts during it is not missed.
+            let next_host_call = owner.resident_work().next_host_call(&ancestors_here);
+            if owner.await_reenters(key, &ancestors_here).await? {
+                return Ok(reentrant_call());
+            }
 
             let stopped = tokio::select! {
                 biased;
                 _ = owner.tasks.stopped() => true,
                 _ = owner.owner_retirement_requested.cancelled() => true,
+                () = awaiting.refused() => return Ok(reentrant_call()),
+                () = next_host_call => false,
                 _ = ownership_check.tick() => {
                     // Only a moved shard ends the wait; an assignment that is not set yet does
                     // not, as in `wait_for_invocation_result`.
@@ -265,6 +317,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     // A stream session is bound to the generation that opened it.
                     session = None;
                     owner = owner.successor_generation().await?;
+                    awaiting = owner.await_invocation(*key, ancestors_here.clone());
                 } else {
                     reroute = Some(owner.retirement_error());
                 }
@@ -380,10 +433,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .get_initial_worker_metadata()
                     .component_id
                     .map(|_| prepared.attempt.invocation.target_component_revision),
-                external_tool: matches!(
-                    prepared.attempt.invocation.target,
-                    golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }
-                ),
+                target: prepared.attempt.invocation.target.clone(),
             })));
         }
         // The handle found the invocation before the wait, so a later generation that has none
@@ -408,8 +458,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     return Ok(Some(Ok(ObservedInvocationResult::Session {
                         value,
-                        component_revision: self.get_initial_worker_metadata().component_id.map(|_| prepared.attempt.invocation.target_component_revision),
-                        external_tool: matches!(prepared.attempt.invocation.target, golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }),
+                        component_revision: self
+                            .get_initial_worker_metadata()
+                            .component_id
+                            .map(|_| prepared.attempt.invocation.target_component_revision),
+                        target: prepared.attempt.invocation.target.clone(),
                     })));
                 }
                 return match self.try_lookup_invocation_result(key).await? {
@@ -480,7 +533,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut results = HashMap::new();
         if !status.invocation_results.is_exact_complete()
             && status.invocation_results.might_contain(key)
-            && recent.is_none_or(|position| position.end == InvocationEnd::Cancelled)
+            && recent.is_none_or(|position| position.end == InvocationEnd::Withdrawn)
             && let Some(position) = self
                 .resolve_old_invocation_result_index(&status, key)
                 .await?
@@ -510,32 +563,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let Some(index) = entry.request_index else {
             return Ok(None);
         };
-        let entries = self.oplog.read_exact(index, 1).await?;
-        let payload = match entries.get(&index) {
-            Some(
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                }
-                | OplogEntry::AgentInvocationStarted {
-                    invocation_id,
-                    operation,
-                    payload,
-                    ..
-                },
-            ) if invocation_id == &entry.key => self
-                .oplog
-                .download_request(operation.as_ref().clone(), payload.clone())
-                .await
-                .map_err(WorkerExecutorError::runtime)?,
-            _ => {
-                return Err(WorkerExecutorError::runtime(
-                    "indexed request entry does not hold the accepted invocation",
-                ));
-            }
-        };
+        let payload = self
+            .request_payload(entry.active_request.as_ref(), &entry.key, index)
+            .await?;
         let caller = match &payload {
             golem_common::model::AgentInvocationPayload::AgentInitialization { caller, .. }
             | golem_common::model::AgentInvocationPayload::AgentMethod { caller, .. }
@@ -803,7 +833,7 @@ pub(crate) fn merge_invocations(
             && !results.contains_key(&key)
             && !status.is_executing(&key)
         {
-            entries.push(InvocationListEntry::of_pending(key, pending, now));
+            entries.push(InvocationListEntry::of_pending(key, pending, now, status));
         }
     }
     for (key, position) in results {
@@ -824,6 +854,11 @@ pub(crate) fn merge_invocations(
         entry.state = InvocationState::Failed;
         entry.changed_at = failed_at.rounded();
         entry.last_change = failure_index;
+    }
+    let agent_runs = !runs_no_more(status);
+    for entry in &mut entries {
+        entry.cancel_requested =
+            agent_runs && status.cancel_requests.contains_key(&entry.key.into());
     }
     entries.sort_by(|left, right| {
         right
@@ -855,7 +890,7 @@ fn keep_latest(
     match results.get(&key) {
         Some(known)
             if known.last_change() >= position.last_change()
-                || position.end == InvocationEnd::Cancelled => {}
+                || position.end == InvocationEnd::Withdrawn => {}
         _ => {
             results.insert(key, position);
         }

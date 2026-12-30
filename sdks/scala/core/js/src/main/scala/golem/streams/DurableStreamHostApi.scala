@@ -68,12 +68,14 @@ private[streams] abstract class DurableStreamHostApi(resource: js.Dynamic) exten
 private[streams] object DurableStreamHostApi {
   private val MaxDurationNs = BigInt("18446744073709551615")
 
-  def reader(url: String, json: Boolean, timeoutMs: Long, auth: Option[Secret[String]]): DurableStreamReadHost = {
-    val resource = construct(
+  def reader(url: String, json: Boolean, timeoutMs: Long, auth: Option[Secret[String]]): Future[DurableStreamReadHost] =
+    open(
       Host.DurableStreamReader,
       js.Dynamic.literal(url = url, mode = (if (json) "json" else "bytes"), timeoutMs = big(timeoutMs)),
       auth
-    )
+    ).map(resource => readHost(resource))(ExecutionContext.parasitic)
+
+  private def readHost(resource: js.Dynamic): DurableStreamReadHost =
     new DurableStreamHostApi(resource) with DurableStreamReadHost {
       override def read(request: DurableStreamReadRequest): Future[DurableStreamBatch] =
         call(
@@ -103,7 +105,6 @@ private[streams] object DurableStreamHostApi {
           )
         }
     }
-  }
 
   def writer(
     url: String,
@@ -111,9 +112,9 @@ private[streams] object DurableStreamHostApi {
     producer: DurableStreamProducer,
     timeoutMs: Long,
     auth: Option[Secret[String]]
-  ): DurableStreamWriteHost = {
+  ): Future[DurableStreamWriteHost] = {
     require(timeoutMs >= 1 && timeoutMs <= 300000)
-    val resource = construct(
+    open(
       Host.DurableStreamWriter,
       js.Dynamic.literal(
         url = url,
@@ -123,7 +124,10 @@ private[streams] object DurableStreamHostApi {
         timeoutMs = big(timeoutMs)
       ),
       auth
-    )
+    ).map(resource => writeHost(resource))(ExecutionContext.parasitic)
+  }
+
+  private def writeHost(resource: js.Dynamic): DurableStreamWriteHost =
     new DurableStreamHostApi(resource) with DurableStreamWriteHost {
       override def append(request: DurableStreamAppendRequest): Future[DurableStreamReceipt] = {
         val payload = request.payload match {
@@ -147,14 +151,21 @@ private[streams] object DurableStreamHostApi {
         }
       }
     }
-  }
 
-  private def construct(constructor: js.Dynamic, options: js.Object, auth: Option[Secret[String]]): js.Dynamic = {
-    val handle = auth.map(secret => ConfigLoader.loadSecretHandle[String](secret.path))
-    try {
-      val borrowed = handle.map(_.withHandle(_.asInstanceOf[js.Any]).get).orUndefined
-      js.Dynamic.newInstance(constructor)(options, borrowed)
-    } finally handle.foreach(_.take().foreach(raw => drop(raw.asInstanceOf[js.Dynamic])))
+  /** Lends the secret's handle to `open` until the host settles it. */
+  private def open(resource: js.Dynamic, options: js.Object, auth: Option[Secret[String]]): Future[js.Dynamic] = {
+    implicit val ec: ExecutionContext = ExecutionContext.parasitic
+    val handle                        = auth.map(secret => ConfigLoader.loadSecretHandle[String](secret.path))
+    Future
+      .fromTry(scala.util.Try {
+        val borrowed = handle.map(_.withHandle(_.asInstanceOf[js.Any]).get).orUndefined
+        resource.open(options, borrowed).asInstanceOf[js.Promise[js.Dynamic]]
+      })
+      .flatMap(FutureInterop.fromPromise)
+      .transform { result =>
+        handle.foreach(_.take().foreach(raw => drop(raw.asInstanceOf[js.Dynamic])))
+        result
+      }
   }
 
   private def drop(resource: js.Dynamic): Unit = {

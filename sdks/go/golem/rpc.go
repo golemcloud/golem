@@ -15,8 +15,13 @@
 package golem
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
@@ -24,12 +29,13 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	clock "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_clocks_0_3_0_system_clock"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witAsync "github.com/golemcloud/golem/sdks/go/golem/internal/witasync"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Cross-agent calls hang off the method descriptor rather than the client:
 //
-//	res, err := Charge.Call(pay, ChargeIn{AmountCents: 500})
+//	res, err := Charge.Call(ctx, pay, ChargeIn{AmountCents: 500})
 //
 // Go methods cannot introduce type parameters, so a Client[Id] could never have
 // a Call[In, Out] method. The descriptor already binds In and Out, and shares Id
@@ -60,7 +66,7 @@ import (
 // awaited call.
 //
 //	scope := golem.MustDeriveScope(bounds, parent)
-//	out, err := Charge.WithScopeCard(scope).Call(pay, ChargeIn{AmountCents: 500})
+//	out, err := Charge.WithScopeCard(scope).Call(ctx, pay, ChargeIn{AmountCents: 500})
 //
 // [Client.WithScopeCard] sets a default for every awaited call through the
 // client; a card attached to the call takes precedence.
@@ -89,18 +95,18 @@ func (m MethodDef[Id, In, Out]) WithScopeCard(card ScopeCard) ScopedMethod[Id, I
 }
 
 // Call is [MethodDef.Call] carrying the scope card.
-func (s ScopedMethod[Id, In, Out]) Call(c Client[Id], in In) (Out, error) {
-	return s.m.call(c, in, s.card)
+func (s ScopedMethod[Id, In, Out]) Call(ctx context.Context, c Client[Id], in In) (Out, error) {
+	return s.m.call(ctx, c, in, s.card)
 }
 
 // MustCall is [MethodDef.MustCall] carrying the scope card.
-func (s ScopedMethod[Id, In, Out]) MustCall(c Client[Id], in In) Out {
-	return Must(s.m.call(c, in, s.card))
+func (s ScopedMethod[Id, In, Out]) MustCall(ctx context.Context, c Client[Id], in In) Out {
+	return Must(s.m.call(ctx, c, in, s.card))
 }
 
 // Call invokes the method and waits for its result. A remote failure is
-// returned as a [RemoteCallError]; a call that the target withdrew before it
-// started is one of kind [RemoteCancelled].
+// returned as a [RemoteCallError]; a withdrawn or cooperatively cancelled
+// invocation is one of kind [RemoteCancelled].
 //
 // The call goes through the asynchronous import, as every other SDK's does,
 // which is the form the executor resumes into after suspending a caller that
@@ -114,31 +120,40 @@ func (s ScopedMethod[Id, In, Out]) MustCall(c Client[Id], in In) Out {
 // calls to the same agent instance do not run in parallel; concurrency is
 // across different targets.
 //
-// An awaited call cannot be withdrawn by abandoning it: Go cannot cancel one
-// call in flight, so the goroutine that makes it waits for its result. Use
-// [MethodDef.Trigger] and [Invocation.Cancel] for work that may need to be
-// withdrawn before it starts.
-func (m MethodDef[Id, In, Out]) Call(c Client[Id], in In) (Out, error) {
-	return m.call(c, in, ScopeCard{})
+// Cancelling ctx drops the awaited call and requests cooperative cancellation
+// at its target. The call joins native cleanup before returning cancellation.
+func (m MethodDef[Id, In, Out]) Call(ctx context.Context, c Client[Id], in In) (Out, error) {
+	return m.call(ctx, c, in, ScopeCard{})
 }
 
 // MustCall is [MethodDef.Call] that panics on a remote failure.
-func (m MethodDef[Id, In, Out]) MustCall(c Client[Id], in In) Out {
-	return Must(m.call(c, in, ScopeCard{}))
+func (m MethodDef[Id, In, Out]) MustCall(ctx context.Context, c Client[Id], in In) Out {
+	return Must(m.call(ctx, c, in, ScopeCard{}))
 }
 
 // call makes an awaited call carrying scope, or the client's default scope
 // card when scope is the zero ScopeCard.
-func (m MethodDef[Id, In, Out]) call(c Client[Id], in In, scope ScopeCard) (Out, error) {
+func (m MethodDef[Id, In, Out]) call(ctx context.Context, c Client[Id], in In, scope ScopeCard) (Out, error) {
 	var zero Out
 	if c.rpc == nil {
 		panic(fmt.Errorf("golem: %s: called on a zero Client", m.name))
 	}
-	tree, card, err := m.awaitedCallArgs(c, in, scope)
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	var b engine.ValBuilder
+	tree, card, err := m.awaitedCallArgs(&b, c, in, scope)
 	if err != nil {
 		return zero, err
 	}
-	res := c.rpc.InvokeAndAwait(m.name, tree, card)
+	res, err := c.rpc.InvokeAndAwaitWithContext(ctx, m.name, tree, card)
+	if err != nil {
+		var cancelled *witAsync.CallCancelled
+		if !errors.As(err, &cancelled) || !cancelled.InputsConsumed {
+			b.Restore()
+		}
+		return zero, err
+	}
 	if res.IsErr() {
 		return zero, rpcErrorToGo(c.target(), m.name, res.Err())
 	}
@@ -157,7 +172,7 @@ func (m MethodDef[Id, In, Out]) Trigger(c Client[Id], in In) (*Invocation[Out], 
 		panic(fmt.Errorf("golem: %s: called on a zero Client", m.name))
 	}
 	m.refuseStreams("Trigger")
-	tree, err := m.encodeInput(c.target(), in)
+	tree, err := m.encodeInput(&engine.ValBuilder{}, c.target(), in)
 	if err != nil {
 		return nil, err
 	}
@@ -175,8 +190,9 @@ func (m MethodDef[Id, In, Out]) MustTrigger(c Client[Id], in In) *Invocation[Out
 
 // Schedule arranges for the method to be invoked at the given time, and
 // returns the handle of the invocation once the target has durably accepted
-// it. The handle's [Invocation.Cancel] withdraws the invocation until it
-// starts. A failure to schedule is returned as a [RemoteCallError].
+// it. The handle's [Invocation.Cancel] withdraws pending work or requests
+// cooperative cancellation of running work. A failure to schedule is
+// returned as a [RemoteCallError].
 //
 // A Schedule never carries a scope card, and it panics for a method that takes
 // or returns a stream.
@@ -185,7 +201,7 @@ func (m MethodDef[Id, In, Out]) Schedule(c Client[Id], at time.Time, in In) (*In
 		panic(fmt.Errorf("golem: %s: called on a zero Client", m.name))
 	}
 	m.refuseStreams("Schedule")
-	tree, err := m.encodeInput(c.target(), in)
+	tree, err := m.encodeInput(&engine.ValBuilder{}, c.target(), in)
 	if err != nil {
 		return nil, err
 	}
@@ -224,12 +240,12 @@ func typedInvocation[Out any](raw *host.Invocation, method string) *Invocation[O
 // client's default when scope is the zero ScopeCard — and then encodes the
 // input. The order matters: a released scope card panics before any card in
 // the input moves.
-func (m MethodDef[Id, In, Out]) awaitedCallArgs(c Client[Id], in In, scope ScopeCard) (types.SchemaValueTree, witTypes.Option[*types.PermissionCard], error) {
+func (m MethodDef[Id, In, Out]) awaitedCallArgs(b *engine.ValBuilder, c Client[Id], in In, scope ScopeCard) (types.SchemaValueTree, witTypes.Option[*types.PermissionCard], error) {
 	if scope.sst == nil {
 		scope = c.scopeCard
 	}
 	card := scopeCardHandle(scope)
-	tree, err := m.encodeInput(c.target(), in)
+	tree, err := m.encodeInput(b, c.target(), in)
 	return tree, card, err
 }
 
@@ -237,12 +253,12 @@ func (m MethodDef[Id, In, Out]) awaitedCallArgs(c Client[Id], in In, scope Scope
 // derives the same field list from the same Go type, which is what keeps the two
 // sides symmetric. A value that does not encode is a [RemoteProtocolError] of
 // the call to target.
-func (m MethodDef[Id, In, Out]) encodeInput(target string, in In) (types.SchemaValueTree, error) {
+func (m MethodDef[Id, In, Out]) encodeInput(b *engine.ValBuilder, target string, in In) (types.SchemaValueTree, error) {
 	inType := reflect.TypeFor[In]()
 	if problem := engine.ParamsTypeProblem("In", inType); problem != "" {
 		panic(fmt.Errorf("golem: %s: %s", m.name, problem))
 	}
-	tree, err := tryEncodeParams(defs.StructFields(inType), reflect.ValueOf(&in).Elem())
+	tree, err := tryEncodeParams(b, defs.StructFields(inType), reflect.ValueOf(&in).Elem())
 	if err != nil {
 		return tree, &RemoteCallError{
 			Target: target, Method: m.name, Kind: RemoteProtocolError,
@@ -289,22 +305,44 @@ func decodeOutput[Out any](target, method string, out witTypes.Option[types.Sche
 // invocation identity and scheduling
 // ---------------------------------------------------------------------------
 
-// InvocationID identifies one invocation: the agent that runs it and a UUID.
-// Its text form, from String, is <agent-id>.<uuid>, where both parts are
-// UUIDs.
+// InvocationID identifies hosted work by agent ID and standalone work by tool
+// name. UUID identifies the accepted invocation within that owner.
 type InvocationID struct {
 	AgentID AgentID
-	UUID    UUID
+	// ToolName is set for a standalone tool owner instead of AgentID.
+	ToolName string
+	UUID     UUID
 }
 
-// String returns the text form <agent-id>.<uuid>.
-func (id InvocationID) String() string { return id.AgentID.String() + "." + id.UUID.String() }
+// String returns <agent-id>.<uuid> or tool:<escaped-name>.<uuid>.
+func (id InvocationID) String() string {
+	if id.ToolName != "" {
+		return "tool:" + url.PathEscape(id.ToolName) + "." + id.UUID.String()
+	}
+	return id.AgentID.String() + "." + id.UUID.String()
+}
 
-// ParseInvocationID reads the text form of an [InvocationID]: two hyphenated
-// UUIDs separated by a ".".
+var toolOwnerPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+
+// ParseInvocationID reads the text form of hosted or standalone work.
 func ParseInvocationID(s string) (InvocationID, error) {
 	invalid := func(reason string) (InvocationID, error) {
 		return InvocationID{}, fmt.Errorf("golem: invalid invocation id %q: %s", s, reason)
+	}
+	if strings.HasPrefix(s, "tool:") {
+		separator := len(s) - 37
+		if separator <= 5 || s[separator] != '.' {
+			return invalid("expected tool:<name>.<uuid>")
+		}
+		name, err := url.PathUnescape(s[5:separator])
+		if err != nil || !toolOwnerPattern.MatchString(name) {
+			return invalid("invalid tool owner")
+		}
+		uuid, err := ParseUUID(s[separator+1:])
+		if err != nil {
+			return invalid(err.Error())
+		}
+		return InvocationID{ToolName: name, UUID: uuid}, nil
 	}
 	const uuidLen = 36
 	if len(s) != 2*uuidLen+1 || s[uuidLen] != '.' {
@@ -337,16 +375,18 @@ func invocationMetadataFrom(m host.InvocationMetadata) InvocationMetadata {
 	}
 }
 
-// invocationIDFromWit reads the ID of an agent invocation. An agent method
-// invocation always belongs to an agent, so another owner is a broken host.
+// invocationIDFromWit reads hosted and standalone invocation owners.
 func invocationIDFromWit(id types.InvocationId) InvocationID {
-	if id.Owner.Tag() != types.InvocationOwnerAgent {
-		panic(fmt.Errorf("golem: the host returned an agent invocation that a tool owns (%q)", id.Owner.Tool()))
+	if id.Owner.Tag() == types.InvocationOwnerTool {
+		return InvocationID{ToolName: id.Owner.Tool(), UUID: uuidFromWit(id.Id)}
 	}
 	return InvocationID{AgentID: agentIDFromWit(id.Owner.Agent()), UUID: uuidFromWit(id.Id)}
 }
 
 func invocationIDToWit(id InvocationID) types.InvocationId {
+	if id.ToolName != "" {
+		return types.InvocationId{Owner: types.MakeInvocationOwnerTool(id.ToolName), Id: uuidToWit(id.UUID)}
+	}
 	return types.InvocationId{
 		Owner: types.MakeInvocationOwnerAgent(agentIDToWit(id.AgentID)),
 		Id:    uuidToWit(id.UUID),
@@ -384,11 +424,12 @@ const (
 	// key, or the agent at the ID that a key derives has another key.
 	RemoteConflict
 	// RemoteCancelled means the awaited invocation was withdrawn before it
-	// started.
+	// started, or ended early because a cancel request reached it.
 	RemoteCancelled
-	// RemoteCannotCancelRunning means a cancellation found the invocation
-	// already running, which cannot be withdrawn.
-	RemoteCannotCancelRunning
+	// RemoteToolError means the remote returned a tool error; see Cause.
+	RemoteToolError
+	// RemoteResourceExhausted means a quota or limit stopped the call.
+	RemoteResourceExhausted
 	// RemoteReentrantCall means the call would wait for an invocation of its
 	// target that the call itself descends from, so it would never run.
 	RemoteReentrantCall
@@ -398,8 +439,6 @@ func (k RemoteCallErrorKind) String() string {
 	switch k {
 	case RemoteCancelled:
 		return "cancelled"
-	case RemoteCannotCancelRunning:
-		return "cannot cancel running"
 	case RemoteReentrantCall:
 		return "reentrant call"
 	case RemoteDenied:
@@ -412,6 +451,10 @@ func (k RemoteCallErrorKind) String() string {
 		return "remote agent error"
 	case RemoteConflict:
 		return "conflict"
+	case RemoteToolError:
+		return "remote tool error"
+	case RemoteResourceExhausted:
+		return "resource exhausted"
 	default:
 		return "protocol error"
 	}
@@ -441,29 +484,37 @@ func (e *RemoteCallError) Error() string {
 
 func (e *RemoteCallError) Unwrap() error { return e.Cause }
 
-func rpcErrorToGo(target, method string, e host.RpcError) error {
+func rpcErrorToGo(target, method string, e types.RpcError) error {
 	err := &RemoteCallError{Target: target, Method: method}
 	switch e.Tag() {
-	case host.RpcErrorProtocolError:
+	case types.RpcErrorProtocolError:
 		err.Kind, err.Message = RemoteProtocolError, e.ProtocolError()
-	case host.RpcErrorDenied:
+	case types.RpcErrorDenied:
 		err.Kind, err.Message = RemoteDenied, e.Denied()
-	case host.RpcErrorNotFound:
+	case types.RpcErrorNotFound:
 		err.Kind, err.Message = RemoteNotFound, e.NotFound()
-	case host.RpcErrorRemoteInternalError:
+	case types.RpcErrorRemoteInternalError:
 		err.Kind, err.Message = RemoteInternalError, e.RemoteInternalError()
-	case host.RpcErrorRemoteAgentError:
+	case types.RpcErrorRemoteAgentError:
 		remote := e.RemoteAgentError()
 		err.Kind = RemoteAgentError
 		err.Cause = agentErrorToGo(remote)
 		err.Message = err.Cause.Error()
-	case host.RpcErrorConflict:
+	case types.RpcErrorConflict:
 		err.Kind, err.Message = RemoteConflict, e.Conflict()
-	case host.RpcErrorCancelled:
+	case types.RpcErrorCancelled:
 		err.Kind, err.Message = RemoteCancelled, e.Cancelled()
-	case host.RpcErrorCannotCancelRunning:
-		err.Kind, err.Message = RemoteCannotCancelRunning, e.CannotCancelRunning()
-	case host.RpcErrorReentrantCall:
+	case types.RpcErrorResourceExhausted:
+		err.Kind, err.Message = RemoteResourceExhausted, e.ResourceExhausted()
+	case types.RpcErrorRemoteToolError:
+		err.Kind = RemoteToolError
+		if link.ToolCallError != nil {
+			err.Cause = link.ToolCallError(target, strings.Split(method, "."), e)
+		} else {
+			err.Cause = toolErrorToGo(e.RemoteToolError())
+		}
+		err.Message = err.Cause.Error()
+	case types.RpcErrorReentrantCall:
 		err.Kind, err.Message = RemoteReentrantCall, e.ReentrantCall()
 	default:
 		panic(fmt.Sprintf("golem: unhandled rpc-error case %d", e.Tag()))

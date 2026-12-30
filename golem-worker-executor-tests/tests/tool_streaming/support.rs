@@ -37,10 +37,12 @@ use golem_common::model::component::{
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
+use golem_common::model::oplog::payload::types::{
+    PublicToolOperationTerminal, SerializableToolError, SerializableToolRpcError,
+};
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentEntityKind, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex,
+    HostResponseP3HttpClientRequestBodyTransmission, OplogIndex, PublicAgentEntityKind,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::{
     HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner, ToolDeploymentState,
@@ -64,7 +66,9 @@ use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component as ComponentMetadata;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, StoreComponentBuilder, TestDsl, spin_until, within,
+};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::component::ComponentService;
@@ -1119,6 +1123,7 @@ pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
 
 /// The host function that writes one chunk of a tool's output stream.
 pub(super) const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
+pub const TOOL_OUTPUT_FAIL_FN: &str = "golem::tool::streams::tool-output-writer::fail";
 
 /// The host function that generates a durable idempotency key.
 pub(super) const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
@@ -1217,17 +1222,34 @@ pub(super) fn fast_retry(max_attempts: u32) -> RetryConfig {
     }
 }
 
-/// When the agent has active entity metadata, asserts that it holds no tool operation, no active
-/// lane invocation and no slot invocation. Absent metadata passes.
+/// When the agent has active entity metadata, asserts that it holds no tool operation and no slot
+/// invocation, then waits until its lane is empty. Absent metadata passes.
+///
+/// Tool children settle before the result of their owner is published, so nothing of them may be
+/// left. The lane also holds the owner's own invocation, which ends only when its background work
+/// has drained, after the result.
 pub(super) async fn assert_no_active_tool_work(
     executor: &TestWorkerExecutor,
     agent_id: &OwnedAgentId,
 ) {
     if let Some(active) = executor.active_entity_metadata(agent_id).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }
+    let what = "the owner's lane to empty after its background work";
+    spin_until(SETTLE_TIMEOUT, what, || async {
+        let active = executor.active_entity_metadata(agent_id).await;
+        if active
+            .as_ref()
+            .is_none_or(|active| active.lane.active_invocation_count == 0)
+        {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(format!("active metadata: {active:#?}")))
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("{error:#}"));
 }
 
 /// Waits for the next promise checkpoint, asserts that it is `name`, then waits until the agent
@@ -1346,6 +1368,8 @@ pub(super) async fn wait_for_completed_entity_terminal(
         SETTLE_TIMEOUT,
         what,
         spin_until(SETTLE_TIMEOUT, what, || async {
+            // An entity `End` does not commit, and a sibling that waits commits nothing after it.
+            executor.commit_oplog(worker_id).await?;
             let oplog = executor
                 .get_oplog(
                     &OwnedAgentId::new(executor.context.default_environment_id, worker_id),
@@ -1444,29 +1468,66 @@ pub(super) fn nearest_entity_body(
     }
 }
 
+/// Checks that the entity body at `body` received a cooperative cancellation and returned: it has
+/// one terminal, an `End` whose tool terminal reports cancellation. Returns the index of the `End`.
+pub fn assert_cooperatively_cancelled_tool_body(
+    oplog: &[PublicOplogEntryWithIndex],
+    body: OplogIndex,
+) -> OplogIndex {
+    let body_call = oplog.call(body);
+    assert!(
+        body_call.ends.len() == 1 && body_call.cancellations.is_empty(),
+        "the cooperative body at {body} must have one terminal, an End: {body_call:?}"
+    );
+    let terminal = body_call
+        .end_response::<PublicToolOperationTerminal>()
+        .expect("tool terminal");
+    assert!(
+        matches!(terminal.result, Err(SerializableToolRpcError::Cancelled)),
+        "the cooperative body at {body} returns cancellation: {terminal:?}"
+    );
+    body_call.ends[0].oplog_index
+}
+
 /// Checks the history of a Wasm tool body that the caller cancelled while `open_call` was in
-/// flight under it: the body has one `Cancelled`, the in-flight call has no terminal and is the only
-/// `Start` without one, and every invocation finishes once.
-pub(super) fn assert_cancelled_open_call_history(
+/// flight under it: the body has one `End` with a cancelled result, only the named call may
+/// remain incomplete, and every invocation finishes once. HTTP upload cleanup may complete
+/// successfully after the guest drops its request-body writer, when `allow_completed_upload`
+/// is set. Returns the index of the body's `End`.
+pub fn assert_cancelled_open_call_history(
     oplog: &[PublicOplogEntryWithIndex],
     body: OplogIndex,
     open_call: OplogIndex,
-) {
-    let body_call = oplog.call(body);
-    assert!(
-        body_call.ends.is_empty() && body_call.cancellations.len() == 1,
-        "the cancelled body at {body} has one terminal, a Cancelled: {body_call:?}"
-    );
-    assert_eq!(
-        oplog.call(open_call).terminal_count(),
-        0,
-        "the call in flight at the cancellation keeps no terminal"
-    );
+    allow_completed_upload: bool,
+) -> OplogIndex {
+    let body_end = assert_cooperatively_cancelled_tool_body(oplog, body);
+    let open = oplog.call(open_call);
+    if allow_completed_upload && open.terminal_count() == 1 {
+        assert!(
+            open.cancellations.is_empty(),
+            "the upload must not have a Cancelled terminal: {open:?}"
+        );
+        let response = open
+            .end_response::<HostResponseP3HttpClientRequestBodyTransmission>()
+            .expect("typed upload response");
+        assert_eq!(response.result, Ok(()));
+        assert!(
+            open.ends[0].oplog_index < body_end,
+            "the upload completes before the body's End at {body_end}: {open:?}"
+        );
+    } else {
+        assert_eq!(
+            open.terminal_count(),
+            0,
+            "the call in flight at the cancellation must stay incomplete"
+        );
+    }
     OplogRules::of(oplog)
         .calls(Calls::all().except(open_call))
         .each_has(Terminals::at_least(1))
         .each_invocation_finished(Count::exactly(1))
         .check();
+    body_end
 }
 
 /// The native streaming tool's metadata, with its root command named `native-streaming`.
@@ -1705,6 +1766,20 @@ impl ToolCallerFixture {
         caller: &PrecompiledComponent,
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
+        Self::start_with_caller(deps, last_unique_id, caller, overrides, |builder| builder).await
+    }
+
+    /// Starts the executor like [`Self::start`], and stores `caller` after `configure` changed
+    /// its builder, for example the caller's grants. Tool entities use the grants of their owner.
+    pub(super) async fn start_with_caller(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        caller: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        configure: impl FnOnce(
+            StoreComponentBuilder<'_, TestWorkerExecutor>,
+        ) -> StoreComponentBuilder<'_, TestWorkerExecutor>,
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
         let executor = start_with_overrides(
@@ -1713,8 +1788,7 @@ impl ToolCallerFixture {
             overrides.with_environment_state(&environment_state),
         )
         .await?;
-        let caller = executor
-            .component_dep(&context.default_environment_id, caller)
+        let caller = configure(executor.component_dep(&context.default_environment_id, caller))
             .store()
             .await?;
         Ok(Self {

@@ -17,6 +17,7 @@
 package example.integrationtests
 
 import golem.runtime.annotations.agentImplementation
+import golem.concurrent.Implicits.global
 
 import scala.concurrent.Future
 
@@ -39,5 +40,5 @@ final class StatefulCallerImpl(private val initialCount: Int) extends StatefulCa
   private val counter = StatefulCounterClient.upsert(initialCount)
 
   override def remoteIncrement(): Future[Int] =
-    counter.increment()
+    counter.flatMap(_.increment())
 }

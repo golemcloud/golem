@@ -67,11 +67,11 @@ fn initializer_environment_size() -> u32 {
     initializer_state().environment_size
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 trait SnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
-    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn create_promise(&self) -> golem_rust::PromiseId;
     async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32;
     fn get(&self) -> u32;
     /// Differs between agent-counters and agent-counters-v2, so a replay across
@@ -103,8 +103,8 @@ impl SnapshotCounter for SnapshotCounterImpl {
         self.count
     }
 
-    fn create_promise(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32 {
@@ -157,7 +157,7 @@ impl SnapshotCounter for SnapshotCounterImpl {
 
 /// A durable counter that snapshots every 10 invocations whatever the executor policy is, so
 /// density benchmarks can size their replay work around a fixed snapshot interval.
-#[agent_definition(snapshotting = "every(10)")]
+#[agent_definition(serial = true, snapshotting = "every(10)")]
 trait PeriodicSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -247,7 +247,7 @@ fn count_of(bytes: Vec<u8>) -> Result<u32, String> {
 
 /// An ephemeral counter with snapshot hooks. An ephemeral agent cannot enable snapshots in its
 /// definition; the hooks run only if the executor takes a snapshot of the agent.
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 trait EphemeralSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -282,7 +282,7 @@ impl EphemeralSnapshotCounter for EphemeralSnapshotCounterImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 trait JsonSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -293,7 +293,7 @@ trait JsonSnapshotCounter {
     fn peek(&self) -> u32;
     /// Creates a promise and gives the count. When the storage refuses the promise, the call
     /// fails with an error that the executor retries.
-    fn create_promise(&mut self) -> u32;
+    async fn create_promise(&mut self) -> u32;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,8 +326,8 @@ impl JsonSnapshotCounter for JsonSnapshotCounterImpl {
         self.count
     }
 
-    fn create_promise(&mut self) -> u32 {
-        let _promise = golem_rust::create_promise();
+    async fn create_promise(&mut self) -> u32 {
+        let _promise = golem_rust::create_promise().await;
         self.count
     }
 }

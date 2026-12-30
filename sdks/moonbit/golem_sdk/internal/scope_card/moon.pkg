@@ -6,11 +6,14 @@ import {
 
 import {
   "golemcloud/golem_sdk/gen",
+  "golemcloud/golem_sdk/internal/test_support",
 } for "test"
 
 warnings = "-44"
 
 supported_targets = "+wasm+wasm-gc"
+
+pkgtype(kind: "library")
 
 options(
   link: { "wasm-gc": { "export-memory-name": "memory" } },

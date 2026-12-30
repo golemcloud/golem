@@ -129,12 +129,12 @@ Use `manifest-trace` to inspect manifest layers without requiring built componen
 golem component manifest-trace
 ```
 
-This command outputs a manifest-only trace for each component. Pass `--build` to incrementally build components and include their agent types. The trace shows:
+This command outputs a manifest-only trace for each component. Pass `--build` to incrementally build components and include their actor types. The trace shows:
 
-- **Applied Layers** — the ordered list of configuration layers that contributed to the final values (e.g., component template, component definition, agent template, agent common, environment presets, custom presets)
+- **Applied Layers** — the ordered list of configuration layers that contributed to the final values (e.g., component template, component definition, actor template, actor common, environment presets, custom presets)
 - **Property Values and Origins** — for `env`, `plugins`, `files`, `initialCard`, `build`, and `componentWasm`, the merged value and the layers that supplied it
 - **Config** — `properties.config` with its layer history, not a schema-free claim about effective config
-- **Agents** — with `--build`, `agents` contains the resolved layers of each agent type: its `config`, `env`, `plugins`, `files`, `initialCard` and tool bindings. Without `--build`, `manifestOnly` is `true` and no agent metadata is read, even if a Wasm file already exists
+- **Actors** — with `--build`, `agents` contains the resolved layers of each actor type: its `config`, `env`, `plugins`, `files`, `initialCard` and function bindings. Without `--build`, `manifestOnly` is `true` and no actor metadata is read, even if a Wasm file already exists
 - **Merge Operations** — whether values were merged (showing inserted/updated entries) or entirely replaced, and from which layer
 
 ### Example Usage
@@ -146,11 +146,11 @@ golem component manifest-trace
 # Trace one component
 golem component manifest-trace app:main
 
-# Incrementally build and include agent types, effective static config and provenance
+# Incrementally build and include actor types, effective static config and provenance
 golem component manifest-trace app:main --build
 ```
 
-Use `golem component manifest-trace --build` to incrementally build components and add effective static config, code defaults and provenance in `resolvedConfig`. Without `--build`, `resolvedConfig` is `null`; with it, the field is an array, which can be empty. Resolution uses local built component metadata and evaluates environment substitutions through the same resolver as `golem config list` and staging. It does not read deployed state or show agent creation overrides. Missing or invalid build output fails rather than falling back to manifest-only output. Each component's trace is printed when ready, so a later failure can leave partial output.
+Use `golem component manifest-trace --build` to incrementally build components and add effective static config, code defaults and provenance in `resolvedConfig`. Without `--build`, `resolvedConfig` is `null`; with it, the field is an array, which can be empty. Resolution uses local built component metadata and evaluates environment substitutions through the same resolver as `golem config list` and staging. It does not read deployed state or show actor creation overrides. Missing or invalid build output fails rather than falling back to manifest-only output. Each component's trace is printed when ready, so a later failure can leave partial output.
 
 Config payloads are masked by default. Use `--show-secrets` only in a trusted terminal; do not share credential-bearing output.
 
@@ -160,7 +160,7 @@ Config payloads are masked by default. Use `--show-secrets` only in a trusted te
 2. **Wrong config values**: Inspect the layer history in `properties.config`, then use `--build` to check schema-validated values and provenance. Catalog selectors and changed union cases can replace inherited values; do not infer the final value by merging JSON objects yourself
 3. **Plugin not applied**: Check the `plugins` property trace to see if the plugin was defined in a layer that is not in the `appliedLayers` list (e.g., an environment that is not active)
 4. **Unexpected merge behavior**: Check `envMergeMode`, `pluginsMergeMode`, or `filesMergeMode` — these control whether later layers merge with or replace earlier values
-5. **Wrong permissions**: Check the `initialCard` trace of the agent type under `agents`. The most specific layer that sets a card replaces the inherited card completely, and an agent with no card in any layer gets the default card
+5. **Wrong permissions**: Check the `initialCard` trace of the actor type under `agents`. The most specific layer that sets a card replaces the inherited card completely, and an actor with no card in any layer gets the default card
 6. **Preset not active**: Verify that the expected preset appears in `appliedLayers` — if it is missing, it may not be set as the default or selected via the environment
 
 ### Combining with Environment Selection

@@ -32,7 +32,7 @@ describe("websocket reconstruction", () => {
     Effect.gen(function* () {
       const fake = yield* WsFake.make
       const conn = new WsMock.WebsocketConnection("wss://test", undefined)
-      conn.close = () => {
+      conn.close = async () => {
         throw { tag: "other", val: "close rejected" }
       }
       yield* fake.setResponder(() => conn)
@@ -162,7 +162,7 @@ describe("websocket reconstruction", () => {
           Effect.runSync(Deferred.succeed(reading, undefined))
           return new Promise(() => {})
         }
-        conn.send = (message) => {
+        conn.send = async (message) => {
           events.push(`new-${message.val}`)
         }
         yield* fake.setResponder(() => conn)
@@ -213,11 +213,11 @@ describe("websocket reconstruction", () => {
             }
             const reader = yield* Effect.forkChild(socket.runString<void, never, never>(() => {}))
             if (operation === "send")
-              conn.send = () => {
+              conn.send = async () => {
                 throw loss
               }
             else
-              conn.close = () => {
+              conn.close = async () => {
                 throw loss
               }
             const writer = yield* socket.writer
@@ -230,10 +230,9 @@ describe("websocket reconstruction", () => {
             expect(Websocket.isSessionLost(decoded)).toBe(true)
             if (Websocket.isSessionLost(decoded))
               expect(decoded.reason.cause).toEqual({ _tag: "SessionLost" })
-            if (operation === "close") {
-              const readError = yield* Effect.flip(Fiber.join(reader))
-              expect(readError).toBe(error)
-            }
+            // The local close ended the read side before the host close settled, so only the
+            // close write reports the loss.
+            if (operation === "close") yield* Fiber.join(reader)
           }),
         ).pipe(Effect.provide(fake.layer))
         expect((yield* fake.recordedConnects)[0]?.reconstructionPolicy).toBe(

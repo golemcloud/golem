@@ -27,6 +27,7 @@
 /// content to compare.
 pub(all) struct GuestQuotaTokenHandle {
   priv mut cell : @types.QuotaToken?
+  priv mut borrows : Int32
 }
 
 ///|
@@ -34,7 +35,7 @@ pub(all) struct GuestQuotaTokenHandle {
 pub fn GuestQuotaTokenHandle::new(
   handle : @types.QuotaToken,
 ) -> GuestQuotaTokenHandle {
-  { cell: Some(handle), }
+  { cell: Some(handle), borrows: 0, }
 }
 
 ///|
@@ -49,6 +50,9 @@ pub fn GuestQuotaTokenHandle::is_present(self : GuestQuotaTokenHandle) -> Bool {
 pub fn GuestQuotaTokenHandle::take(
   self : GuestQuotaTokenHandle,
 ) -> @types.QuotaToken? {
+  if self.borrows != 0 {
+    abort("quota token has a pending reservation")
+  }
   let current = self.cell
   self.cell = None
   current
@@ -66,6 +70,32 @@ pub fn[R] GuestQuotaTokenHandle::with_handle(
     Some(h) => Some(f(h))
     None => None
   }
+}
+
+///|
+/// Borrow the handle until the asynchronous host operation returns or is cancelled.
+pub async fn[R] GuestQuotaTokenHandle::with_handle_async(
+  self : GuestQuotaTokenHandle,
+  f : async (@types.QuotaToken) -> R,
+) -> R? {
+  match self.cell {
+    Some(h) => {
+      self.borrows += 1
+      defer {
+        self.borrows -= 1
+      }
+      Some(f(h))
+    }
+    None => None
+  }
+}
+
+///|
+/// Whether the handle can be moved without invalidating an active host borrow.
+pub fn GuestQuotaTokenHandle::can_transfer(
+  self : GuestQuotaTokenHandle,
+) -> Bool {
+  self.borrows == 0 && self.is_present()
 }
 
 ///|

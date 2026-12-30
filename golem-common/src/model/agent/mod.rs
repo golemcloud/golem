@@ -41,13 +41,14 @@ pub use status::{
     DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, DURABLE_STREAM_SESSION_RECENT_CAPACITY,
     DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
     EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
-    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationEnd, InvocationOperation,
-    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
-    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
-    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
-    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot, WebhookRecord, WebhookState,
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationCancelScope, InvocationEnd,
+    InvocationOperation, InvocationPayloadRef, InvocationRequestRef, InvocationResultBloom,
+    InvocationResultMembership, InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES,
+    OpenEntityReplayScope, OplogProcessorCheckpointState, PendingCardEventRef,
+    PendingInvocationContext, PendingUpdateKind, PendingUpdateRef, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, RecordedError, RpcWaiter, RunningInvocation, RunningInvocations,
+    RunningPhase, SnapshotFiles, SnapshotRecord, StderrHistory, SuccessfulUpdateRecord,
+    UsableAutomaticSnapshot, WebhookRecord, WebhookState, WorkerHistory,
 };
 
 #[cfg(test)]
@@ -169,6 +170,8 @@ pub enum AgentError {
     InvalidType(String),
     InvalidAgentId(String),
     CustomError(TypedSchemaValue),
+    /// The invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for AgentError {
@@ -191,6 +194,7 @@ impl Display for AgentError {
                     .unwrap_or_else(|_| "Unprintable error".to_string());
                 write!(f, "{rendered}")
             }
+            AgentError::Cancelled => write!(f, "Cancelled"),
         }
     }
 }
@@ -420,7 +424,9 @@ pub fn constructor_parameter_record(agent_type: &AgentTypeSchema) -> SchemaType 
 }
 
 /// Status of an idempotency key lookup on a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum, BinaryCodec,
+)]
 #[serde(rename_all = "camelCase")]
 #[oai(rename_all = "camelCase")]
 pub enum InvocationStatus {
@@ -553,6 +559,14 @@ pub enum ScheduledAction {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// Starts the agent only when its status leaves work that only a start runs
+    /// (`AgentStatusRecord::needs_start`), so it never resumes an interrupted agent. A revert
+    /// schedules it to retry the start of the agent after the revert. Delivery requires the
+    /// existing incarnation identified by `target_worker_fingerprint`.
+    StartPendingWork {
+        owned_agent_id: OwnedAgentId,
+        target_worker_fingerprint: AgentFingerprint,
+    },
 }
 
 impl ScheduledAction {
@@ -569,7 +583,8 @@ impl ScheduledAction {
             | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
-            ScheduledAction::Resume { owned_agent_id, .. } => owned_agent_id.clone(),
+            ScheduledAction::Resume { owned_agent_id, .. }
+            | ScheduledAction::StartPendingWork { owned_agent_id, .. } => owned_agent_id.clone(),
         }
     }
 }
@@ -597,6 +612,9 @@ impl Display for ScheduledAction {
             ScheduledAction::Resume { owned_agent_id, .. } => write!(f, "resume[{owned_agent_id}]"),
             ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. } => {
                 write!(f, "delete-finished-invocation[{owned_agent_id}]")
+            }
+            ScheduledAction::StartPendingWork { owned_agent_id, .. } => {
+                write!(f, "start-pending-work[{owned_agent_id}]")
             }
         }
     }

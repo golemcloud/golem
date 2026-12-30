@@ -14,6 +14,17 @@
 
 use super::*;
 use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
+mod effect;
+use effect::EffectPersistenceRecovery;
+pub use effect::EffectRead;
+
+pub(crate) struct PreparedEffectCompletion<Ctx: WorkerCtx> {
+    oplog: Arc<dyn Oplog>,
+    recorder: CompletionMarkerRecorder,
+    worker: Arc<crate::worker::Worker<Ctx>>,
+    recovery: Option<EffectPersistenceRecovery>,
+}
+
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Completes a live call: upload the response, append the matching host-call `End`, then close
     /// the durable scope / commit / checkpoint via `end_durable_function`.
@@ -271,36 +282,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// cleanup may join the receipt without depending on itself. Runtime replacement and
     /// worker retirement retain the coordinator until cleanup completes.
     /// Replay uses the ordinary deferred replay interface; this callback is live-only.
-    pub async fn complete_access_deferred_with_effect<T, D, Ctx, R, A, F, E, EF>(
-        self,
-        store: &Accessor<T, D>,
-        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        response: Pair::Resp,
-        accept: A,
-        publish: F,
-        failed: E,
-    ) -> Result<Result<(Pair::Resp, CompletionDelivery), (Self, Pair::Resp)>, TerminalCallError>
-    where
-        T: 'static,
-        D: HasData + ?Sized,
-        Ctx: WorkerCtx,
-        R: Send + 'static,
-        A: FnOnce(&Pair::Resp, Box<dyn FnOnce(R) + '_>),
-        F: FnOnce(R, OplogIndex) + Send + 'static,
-        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
-        EF: Future<Output = ()> + Send + 'static,
-    {
-        self.complete_deferred_with_effect(
-            &mut AccessorContext::new(store, get_ctx),
-            response,
-            accept,
-            publish,
-            failed,
-        )
-        .await
-    }
-
-    /// Shared append-before-publication protocol; see [`Self::complete_access_deferred_with_effect`].
     pub(crate) async fn complete_deferred_with_effect<Ctx, R, A, F, E, EF>(
         mut self,
         access: &mut impl DurableContext<Ctx>,
@@ -317,6 +298,18 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
         EF: Future<Output = ()> + Send + 'static,
     {
+        let prepared = self.prepare_effect_completion(access, false).await?;
+        self.complete_prepared_effect(access, prepared, response, accept, publish, failed)
+            .await
+    }
+
+    /// Drain and capture Store-owned context before acquiring local effect locks. Completion
+    /// needs no Store access until the coordinator has published or abandoned the effect.
+    pub(crate) async fn prepare_effect_completion<Ctx: WorkerCtx>(
+        &mut self,
+        access: &mut impl DurableContext<Ctx>,
+        reconcile_persistence: bool,
+    ) -> Result<PreparedEffectCompletion<Ctx>, TerminalCallError> {
         let context = self.trap_context();
         if let Err(err) = access.drain().await {
             self.abandon_for_trap();
@@ -330,15 +323,186 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 context,
             ));
         }
-        let (oplog, recorder, worker) = access.with_ctx(|ctx| {
-            (
-                ctx.state.oplog.clone(),
-                ctx.state
-                    .completion_marker_recorder()
-                    .for_store(ctx.runtime_suspension.clone()),
-                ctx.public_state.worker(),
-            )
+        let mut prepared = access.with_ctx(|ctx| PreparedEffectCompletion {
+            oplog: ctx.state.oplog.clone(),
+            recorder: ctx
+                .state
+                .completion_marker_recorder()
+                .for_store(ctx.runtime_suspension.clone()),
+            worker: ctx.public_state.worker(),
+            recovery: None,
         });
+        if reconcile_persistence {
+            let start = self
+                .recorded_request_ref()
+                .map_err(|error| TerminalCallError::new(error, context))?;
+            prepared.recovery = Some(
+                access
+                    .with_ctx(|ctx| EffectPersistenceRecovery::new(ctx, start))
+                    .map_err(|error| TerminalCallError::new(error, context))?,
+            );
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) async fn complete_prepared_effect<Ctx, R, A, F, E, EF>(
+        self,
+        access: &mut impl DurableContext<Ctx>,
+        prepared: PreparedEffectCompletion<Ctx>,
+        response: Pair::Resp,
+        accept: A,
+        publish: F,
+        failed: E,
+    ) -> Result<Result<(Pair::Resp, CompletionDelivery), (Self, Pair::Resp)>, TerminalCallError>
+    where
+        Ctx: WorkerCtx,
+        R: Send + 'static,
+        A: FnOnce(&Pair::Resp, Box<dyn FnOnce(R) + '_>),
+        F: FnOnce(R, OplogIndex) + Send + 'static,
+        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+        EF: Future<Output = ()> + Send + 'static,
+    {
+        match self
+            .persist_prepared_effect(prepared, response, accept, publish, failed, None)
+            .await?
+        {
+            Ok((mut call, response, mut guard)) => {
+                let context = call.trap_context();
+                call.finish_terminal_scope(access, &mut guard)
+                    .await
+                    .map_err(|err| TerminalCallError::new(err, context))?;
+                Ok(Ok((response, guard.take_completion_delivery())))
+            }
+            Err(rejected) => Ok(Err(rejected)),
+        }
+    }
+
+    /// Run lock-owning preparation through publication independently of Store polling. A
+    /// synchronous import may keep the Store while awaiting one of those locks. Guest drop
+    /// cancels preparation; an accepted terminal remains owned by its existing coordinator.
+    /// `forfeit` takes the effect when its persistence cannot be resolved (see
+    /// [`TerminalEffectRecovery`]): it must neither publish nor refund it.
+    pub(crate) async fn complete_owned_effect<Ctx, R, X, W, F, E, EF>(
+        mut self,
+        access: &mut impl DurableContext<Ctx>,
+        prepared: PreparedEffectCompletion<Ctx>,
+        prepare: W,
+        publish: F,
+        failed: E,
+        forfeit: impl FnOnce(R) + Send + 'static,
+    ) -> anyhow::Result<(Pair::Resp, CompletionDelivery, X)>
+    where
+        Ctx: WorkerCtx,
+        R: Send + 'static,
+        X: Send + 'static,
+        W: Future<Output = anyhow::Result<(Pair::Resp, R, X)>> + Send + 'static,
+        F: FnOnce(R, OplogIndex) + Send + 'static,
+        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+        EF: Future<Output = ()> + Send + 'static,
+    {
+        let context = self.trap_context();
+        let Some(recording) = prepared.worker.runtime_append_tasks().register() else {
+            return Err(self.trap(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            }));
+        };
+        let tasks = prepared.worker.tasks.clone();
+        let (start, started) = oneshot::channel::<Self>();
+        let (send, receive) = oneshot::channel();
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancelled.clone().drop_guard();
+        let acceptance_cancelled = cancelled.clone();
+        drop(
+            tasks
+                .spawn_metadata(async move {
+                    let _recording = recording;
+                    let Ok(mut call) = started.await else {
+                        return;
+                    };
+                    let work = async move {
+                        let (response, reservation, extra) =
+                            prepare.await.map_err(|err| call.trap(err))?;
+                        let result = call
+                            .persist_prepared_effect(
+                                prepared,
+                                response,
+                                move |_, enqueue| {
+                                    // This check selects acceptance. Cancellation after it cannot
+                                    // revoke the synchronous enqueue or its owned publication.
+                                    if !acceptance_cancelled.is_cancelled() {
+                                        enqueue(reservation);
+                                    }
+                                },
+                                publish,
+                                failed,
+                                Some(Box::new(forfeit)),
+                            )
+                            .await?;
+                        match result {
+                            Ok(completed) => Ok::<_, anyhow::Error>((completed, extra)),
+                            Err((call, _)) => {
+                                drop(call);
+                                Err(TerminalCallError::new(
+                                    WorkerExecutorError::Interrupted {
+                                        kind: InterruptKind::Jump,
+                                    },
+                                    context,
+                                )
+                                .into())
+                            }
+                        }
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return,
+                        result = work => result,
+                    };
+                    let _ = send.send(result);
+                })
+                .map_err(|err| self.trap(WorkerExecutorError::runtime(err)))?,
+        );
+        assert!(start.send(self).is_ok());
+        let ((mut call, response, mut guard), extra) = receive.await.map_err(|_| {
+            TerminalCallError::new(
+                WorkerExecutorError::Interrupted {
+                    kind: InterruptKind::Jump,
+                },
+                context,
+            )
+        })??;
+        call.finish_terminal_scope(access, &mut guard)
+            .await
+            .map_err(|err| TerminalCallError::new(err, context))?;
+        Ok((response, guard.take_completion_delivery(), extra))
+    }
+
+    async fn persist_prepared_effect<Ctx, R, A, F, E, EF>(
+        mut self,
+        prepared: PreparedEffectCompletion<Ctx>,
+        response: Pair::Resp,
+        accept: A,
+        publish: F,
+        failed: E,
+        forfeit: Option<Box<dyn FnOnce(R) + Send>>,
+    ) -> Result<
+        Result<(Self, Pair::Resp, AccessTerminalGuard<P>), (Self, Pair::Resp)>,
+        TerminalCallError,
+    >
+    where
+        Ctx: WorkerCtx,
+        R: Send + 'static,
+        A: FnOnce(&Pair::Resp, Box<dyn FnOnce(R) + '_>),
+        F: FnOnce(R, OplogIndex) + Send + 'static,
+        E: FnOnce(WorkerExecutorError) -> EF + Send + 'static,
+        EF: Future<Output = ()> + Send + 'static,
+    {
+        let context = self.trap_context();
+        let PreparedEffectCompletion {
+            oplog,
+            recorder,
+            worker,
+            recovery,
+        } = prepared;
         let prepared = prepare_end_entry::<Pair>(
             &oplog,
             &self.state.request_upload(),
@@ -366,19 +530,33 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         };
         let tasks = worker.tasks.clone();
         let commits = *self.retry.function_type() == DurableFunctionType::WriteRemote;
-        let coordinator = prepare_access_terminal_effect(
+        let (assigned, recovery) = recovery
+            .map(|recovery| {
+                use futures::FutureExt;
+                let (assigned, index) = tokio::sync::oneshot::channel();
+                (
+                    assigned,
+                    TerminalEffectRecovery {
+                        resolve: recovery.resolve(oplog.clone(), index, end.clone()).boxed(),
+                        forfeit: forfeit.unwrap_or_else(|| Box::new(drop)),
+                    },
+                )
+            })
+            .unzip();
+        let coordinator = prepare_access_terminal_effect_with_recovery(
             &tasks,
             recording,
             async move {
                 if commits {
                     worker
-                        .commit_oplog_and_update_state(CommitLevel::DurableOnly)
+                        .commit_oplog_before_status_update(CommitLevel::DurableOnly)
                         .await?;
                 }
                 Ok(())
             },
             publish,
             failed,
+            recovery,
         );
         let (handoff, terminal) = match coordinator {
             Ok(coordinator) => coordinator,
@@ -394,7 +572,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             self.teardown_probe(),
         )
         .with_tool_trap_disposal(self.tool_trap_disposal.clone());
-        let accepted = accept_access_terminal_effect(&response, &oplog, end, accept);
+        let accepted = accept_access_terminal_effect(&response, &oplog, assigned, end, accept);
         let (reservation, append) = match accepted {
             Some(accepted) => accepted,
             None => {
@@ -420,10 +598,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             guard.disarm();
             return Err(TerminalCallError::new(err, context));
         }
-        self.finish_terminal_scope(access, &mut guard)
-            .await
-            .map_err(|err| TerminalCallError::new(err, context))?;
-        Ok(Ok((response, guard.take_completion_delivery())))
+        Ok(Ok((self, response, guard)))
     }
 
     pub async fn complete_access_deferred_with_span<T, D, Ctx>(
@@ -686,6 +861,7 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseMonotonicClockTimestamp>(),
         TypeId::of::<HostResponseWallClock>(),
         TypeId::of::<HostResponseGolemAgentWebhookUrl>(),
+        TypeId::of::<HostResponseGolemAgentCancelRequested>(),
         TypeId::of::<HostResponseGolemApiIdempotencyKey>(),
         TypeId::of::<HostResponseGolemApiPromiseCompletion>(),
         TypeId::of::<HostResponseGolemApiPromiseResult>(),
@@ -696,6 +872,7 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseKVDelete>(),
         TypeId::of::<HostResponseKVKeys>(),
         TypeId::of::<HostResponseKVUnit>(),
+        TypeId::of::<HostResponseCacheAdmissionUnit>(),
         TypeId::of::<HostResponsePollReady>(),
         TypeId::of::<HostResponsePollResult>(),
         TypeId::of::<HostResponseRandomBytes>(),
@@ -830,41 +1007,13 @@ pub(crate) async fn record_released_resource_span<Ctx: WorkerCtx>(
     Ok(())
 }
 
-/// Finishes a span in the in-memory invocation context only, without writing or consuming any
-/// oplog entry: pops the current-span pointer if it points at this span, then marks the span
+/// Finishes a span in the in-memory invocation contexts only, without writing or consuming any
+/// oplog entry: pops the current-span pointers that point at this span, then marks the span
 /// finished. The owning durable operation records the span transition separately.
 pub(crate) fn finish_span_in_memory<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     span_id: &SpanId,
 ) -> Result<(), WorkerExecutorError> {
-    if &ctx.state.invocation_state().current_span_id == span_id {
-        let span = ctx
-            .state
-            .invocation_state()
-            .invocation_context
-            .get(span_id)
-            .map_err(|err| {
-                WorkerExecutorError::runtime(format!(
-                    "span {span_id} missing during finish_span replay: {err}"
-                ))
-            })?;
-        ctx.state.invocation_state_mut().current_span_id = span
-            .parent()
-            .map(|p| p.span_id().clone())
-            .unwrap_or_else(|| {
-                ctx.state
-                    .invocation_state()
-                    .invocation_context
-                    .root
-                    .span_id()
-                    .clone()
-            });
-    }
-    let _ = ctx
-        .state
-        .invocation_state_mut()
-        .invocation_context
-        .finish_span(span_id)
-        .map_err(WorkerExecutorError::runtime);
+    ctx.state.end_owned_span(span_id);
     Ok(())
 }

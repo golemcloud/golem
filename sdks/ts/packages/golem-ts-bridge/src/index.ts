@@ -465,6 +465,21 @@ export interface TypedSchemaValue {
 
 export type AgentInvocationMode = 'await' | 'schedule';
 
+export { agentStream as actorStream, createAgent as createActor, invokeAgent as invokeActor };
+export type {
+  AgentTypeName as ActorTypeName,
+  AgentBinary as ActorBinary,
+  AgentText as ActorText,
+  AgentStream as ActorStream,
+  AgentInvocationMode as ActorInvocationMode,
+  AgentInvocationRequest as ActorInvocationRequest,
+  AgentInvocationResult as ActorInvocationResult,
+  AgentConfigEntry as ActorConfigEntry,
+  CreateAgentRequest as CreateActorRequest,
+  AgentId as ActorId,
+  GolemAgentErrorDetails as GolemActorErrorDetails,
+};
+
 /**
  * Invokes a method of an agent of `agentTypeName`. It names the agent by exactly one of `agentId`
  * or `parameters`: with `parameters`, a durable agent is upserted, and an ephemeral invocation

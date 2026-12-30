@@ -67,20 +67,17 @@ fn middleware_bypass_wit_exposes_only_definition_discovery_and_runtime_owned_und
     assert_eq!(
         wit_functions(wit_interface(host, "host")),
         [
-            "async-invoke-and-await",
-            "cancel",
             "create",
             "create-output",
             "create-stdin",
             "create-stdin-from-stream",
             "fail",
             "finish",
-            "get",
             "get-all-tools",
-            "get-invoke-results",
             "get-tool",
-            "invoke",
             "invoke-and-await",
+            "schedule",
+            "trigger",
             "wait",
             "write",
         ]
@@ -247,14 +244,24 @@ fn arb_error_kind() -> impl Strategy<Value = ErrorKind> {
 }
 
 fn arb_command_annotations() -> impl Strategy<Value = CommandAnnotations> {
-    (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-        |(read_only, destructive, idempotent, open_world)| CommandAnnotations {
-            read_only,
-            destructive,
-            idempotent,
-            open_world,
-        },
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::of(any::<u64>()),
     )
+        .prop_map(
+            |(read_only, destructive, idempotent, open_world, cache_ttl_nanos)| {
+                CommandAnnotations {
+                    read_only,
+                    destructive,
+                    idempotent,
+                    open_world,
+                    cache_ttl_nanos,
+                }
+            },
+        )
 }
 
 fn arb_duplicate_key_policy() -> impl Strategy<Value = DuplicateKeyPolicy> {

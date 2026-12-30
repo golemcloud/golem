@@ -17,7 +17,7 @@
 package golem.runtime.guest
 
 import golem.host.{SchemaWireInterop, ToolWireInterop}
-import golem.host.js.{JsAgentId, JsSnapshot, LegacySnapshotPrincipal}
+import golem.host.js.{JsSnapshot, LegacySnapshotPrincipal}
 import golem.host.js.schema.{
   JsAgentError,
   JsMetadataEnvelope,
@@ -31,12 +31,12 @@ import golem.host.js.schema.{
 import golem.host.js.tool.{JsInvocationResult, JsTool}
 import golem.config.ConfigHolder
 import golem.runtime.autowire.AgentRegistry
-import golem.runtime.rpc.host.AgentHostApi
 import golem.runtime.tool.{JsToolInputStream, JsToolOutputStream, ToolRegistry}
 import golem.schema.AgentStreamOwnership
 import golem.tool.{ToolInputStream, ToolOutputStream}
 import golem.tool.wire.WitToolError
 import golem.FutureInterop
+import golem.concurrent.{CancellationController, InvocationCancellation}
 import golem.runtime.{AgentMethodFailure, MultipartSnapshot, SnapshotData, SnapshotError, SnapshotPayload}
 import zio.blocks.schema.json.Json
 
@@ -93,12 +93,8 @@ object Guest {
   private def asAgentError(err: Any, fallbackTag: String): JsAgentError =
     if (err == null) customError("null")
     else {
-      val dyn       = err.asInstanceOf[js.Dynamic]
-      val hasTagVal =
-        try !js.isUndefined(dyn.selectDynamic("tag")) && !js.isUndefined(dyn.selectDynamic("val"))
-        catch { case _: Throwable => false }
-
-      if (hasTagVal) dyn.asInstanceOf[JsAgentError]
+      val dyn = err.asInstanceOf[js.Dynamic]
+      if (isJsAgentError(err)) dyn.asInstanceOf[JsAgentError]
       else
         err match {
           case s: String =>
@@ -116,7 +112,8 @@ object Guest {
   private def isJsAgentError(err: Any): Boolean =
     try {
       val dyn = err.asInstanceOf[js.Dynamic]
-      !js.isUndefined(dyn.selectDynamic("tag")) && !js.isUndefined(dyn.selectDynamic("val"))
+      val tag = dyn.selectDynamic("tag")
+      !js.isUndefined(tag) && (tag.asInstanceOf[Any] == "cancelled" || !js.isUndefined(dyn.selectDynamic("val")))
     } catch { case _: Throwable => false }
 
   private def normalizeMethodName(methodName: String): String =
@@ -165,7 +162,9 @@ object Guest {
           // The host is asked for the caller only if the constructor reads it.
           val context = InvocationContextHost.current()
           // Avoid calling `.then` directly (Scala 3 scaladoc / TASTy reader can error on it during `doc`).
-          val initPromise              = defnAny.initializeAny(input.asInstanceOf[JsSchemaValueTree], context)
+          val initPromise = InvocationCancellation.run(context.signal) {
+            defnAny.initializeAny(input.asInstanceOf[JsSchemaValueTree], context)
+          }
           val initFuture: Future[Unit] =
             FutureInterop
               .fromPromise(initPromise)
@@ -174,6 +173,8 @@ object Guest {
                 ()
               }
               .recoverWith {
+                case error if CancellationController.isCancellation(context.signal, error) =>
+                  Future.failed(js.JavaScriptException(JsAgentError.cancelled))
                 // Only recover SDK-level errors (JsAgentError with {tag, val} shape).
                 // User code errors must propagate as WASM traps.
                 case js.JavaScriptException(err) if isJsAgentError(err) =>
@@ -193,6 +194,11 @@ object Guest {
       val onRejected: js.Function1[Any, js.Thenable[js.Any]] =
         js.Any.fromFunction1 { (err: Any) =>
           err match {
+            case failure: AgentMethodFailure
+                if CancellationController.isCancellation(context.signal, failure.getCause) =>
+              js.Promise.reject(JsAgentError.cancelled).asInstanceOf[js.Thenable[js.Any]]
+            case error if CancellationController.isCancellation(context.signal, error) =>
+              js.Promise.reject(JsAgentError.cancelled).asInstanceOf[js.Thenable[js.Any]]
             case failure: AgentMethodFailure =>
               val cause = failure.getCause match {
                 case js.JavaScriptException(value) => value
@@ -210,7 +216,9 @@ object Guest {
           endWhenDone[js.Any](
             context,
             FutureInterop
-              .fromPromise(r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context))
+              .fromPromise(InvocationCancellation.run(context.signal) {
+                r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context)
+              })
               .map {
                 case Some(tree) => tree.asInstanceOf[js.Any]
                 case None       => js.undefined
@@ -276,7 +284,9 @@ object Guest {
                     toolContext = Some(context)
                     scalaStdout = stdout.toOption.map(new JsToolOutputStream(_))
                     scalaStderr = stderr.toOption.map(new JsToolOutputStream(_))
-                    invoker(path, in, scalaStdin, scalaStdout, scalaStderr, context)
+                    InvocationCancellation.run(context.signal) {
+                      invoker(path, in, scalaStdin, scalaStdout, scalaStderr, context)
+                    }
                 }
             }
         }
@@ -287,7 +297,10 @@ object Guest {
     // A `Left` (declared tool error) is surfaced as a rejection carrying the
     // wire-encoded `tool-error`; a failed Future (user code error) propagates as
     // an unhandled rejection so it becomes a WASM trap.
-    val completed = invoked.transformWith { invocationResult =>
+    val completed = invoked.recover {
+      case error if toolContext.exists(context => CancellationController.isCancellation(context.signal, error)) =>
+        Left(WitToolError.Cancelled)
+    }.transformWith { invocationResult =>
       val encoded = Future
         .fromTry(invocationResult)
         .flatMap {
@@ -529,29 +542,46 @@ object Guest {
       if (!js.isUndefined(resolved)) {
         js.Promise.reject(customError("Agent is already initialized in this container"))
       } else {
-        val self          = AgentHostApi.getSelfMetadata()
-        val agentId       = JsAgentId.toAgentId(self.agentId)
-        val agentTypeName = self.agentTypeName.getOrElse("")
-        AgentRegistry.get(agentTypeName) match {
-          case None                                        => js.Promise.reject(invalidType(s"Invalid agent '$agentTypeName'"))
-          case Some(defn) if defn.snapshotHandlers.isEmpty =>
-            js.Promise.reject(customError(s"Agent '$agentTypeName' has no snapshot handlers"))
-          case Some(defn) =>
-            decodeSnapshotPayload(fromUint8Array(snapshot.payload), snapshot.mimeType) match {
-              case Left(error)       => js.Promise.reject(error)
-              case Right(agentState) =>
-                FutureInterop.toPromise(
-                  FutureInterop
-                    .fromPromise(
-                      defn.restoreAny(agentState, agentId, constructorInput)
-                    )
-                    .map { restored =>
-                      val newResolved = Resolved(defn, restored.instance)
-                      restored.config.foreach(ConfigHolder.set)
-                      resolved = newResolved
-                      ()
+        val env = golem.wasi.Environment.getEnvironment()
+        (env.get("GOLEM_AGENT_ID"), env.get("GOLEM_AGENT_TYPE")) match {
+          case (None, _) =>
+            js.Promise.reject(
+              customError(
+                "GOLEM_AGENT_ID is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+              )
+            )
+          case (_, None) =>
+            js.Promise.reject(
+              customError(
+                "GOLEM_AGENT_TYPE is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
+              )
+            )
+          case (Some(agentIdText), Some(agentTypeName)) =>
+            golem.AgentId.parse(agentIdText) match {
+              case Left(error)    => js.Promise.reject(customError(s"Invalid GOLEM_AGENT_ID: $error"))
+              case Right(agentId) =>
+                AgentRegistry.get(agentTypeName) match {
+                  case None                                        => js.Promise.reject(invalidType(s"Invalid agent '$agentTypeName'"))
+                  case Some(defn) if defn.snapshotHandlers.isEmpty =>
+                    js.Promise.reject(customError(s"Agent '$agentTypeName' has no snapshot handlers"))
+                  case Some(defn) =>
+                    decodeSnapshotPayload(fromUint8Array(snapshot.payload), snapshot.mimeType) match {
+                      case Left(error)       => js.Promise.reject(error)
+                      case Right(agentState) =>
+                        FutureInterop.toPromise(
+                          FutureInterop
+                            .fromPromise(
+                              defn.restoreAny(agentState, agentId, constructorInput)
+                            )
+                            .map { restored =>
+                              val newResolved = Resolved(defn, restored.instance)
+                              restored.config.foreach(ConfigHolder.set)
+                              resolved = newResolved
+                              ()
+                            }
+                        )
                     }
-                )
+                }
             }
         }
       }

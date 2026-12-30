@@ -196,6 +196,7 @@ object Retry {
     val function: Prop          = Prop("function")
     val targetComponentId: Prop = Prop("target-component-id")
     val targetAgentType: Prop   = Prop("target-agent-type")
+    val targetActorType: Prop   = targetAgentType
     val dbType: Prop            = Prop("db-type")
     val trapType: Prop          = Prop("trap-type")
 

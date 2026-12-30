@@ -5,16 +5,16 @@ external Durable Streams URL. The Golem host owns HTTP, SSE framing, authenticat
 status validation and durable call recording. This package owns application codecs,
 one pending batch, its item index, checkpoints and producer state.
 
-The SDK constructs one `durable-stream-reader` or `durable-stream-writer`
-resource in `golem:agent/durable-streams@2.0.0` per reader or writer. Construction
-is synchronous and journaled, captures an immutable descriptor, and performs no
-HTTP. All batches and retries reuse that resource. Reader methods pass only the
+The SDK opens one `durable-stream-reader` or `durable-stream-writer`
+resource in `golem:agent/durable-streams@2.0.0` per reader or writer, so the
+reader and writer constructors are `async`. Opening is journaled, captures an
+immutable descriptor, and performs no HTTP. All batches and retries reuse that resource. Reader methods pass only the
 checkpoint, transport and pinned content type; writer methods pass only payload,
 sequence and close flag. Custom component worlds must import that interface.
 
 ```mbt check
 ///|
-test "construct an external source without starting HTTP" {
+async fn open_external_source() -> Unit {
   let reader : @durable_streams.Reader[Int32] = @durable_streams.json_reader(
     "https://streams.example/events",
     offset="now",

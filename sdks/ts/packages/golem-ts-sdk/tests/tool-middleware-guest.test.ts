@@ -119,6 +119,7 @@ describe('tool middleware registry and guest boundary', () => {
     universalToolMiddleware({
       name: 'a-policy',
       aliases: ['a-alias'],
+      skipOnCacheHit: true,
       invoke: async () => ({}),
     });
 
@@ -130,6 +131,7 @@ describe('tool middleware registry and guest boundary', () => {
       version: '0.0.0',
       aliases: ['a-alias'],
       scope: { tag: 'universal' },
+      skipOnCacheHit: true,
     });
     expect(discovered[0].scope).not.toHaveProperty('val');
     expect(discovered[1]).toMatchObject({
@@ -137,6 +139,7 @@ describe('tool middleware registry and guest boundary', () => {
       version: '7.1.0',
       aliases: ['z-alias'],
       doc: { summary: 'Transparent policy' },
+      skipOnCacheHit: false,
       scope: {
         tag: 'monomorphic',
         val: {
@@ -178,6 +181,8 @@ describe('tool middleware registry and guest boundary', () => {
     universalToolMiddleware({
       name: 'universal-boundary',
       invoke: async (request, { underlying }) => {
+        expect(request.functionName).toBe(request.toolName);
+        expect(request.functionMetadata).toBe(request.toolMetadata);
         observed(request.toolName, request.toolMetadata, request.caller.immediate.kind);
         return underlying.invokeAndAwait(request.commandPath, request.input, undefined);
       },
@@ -265,6 +270,49 @@ describe('tool middleware registry and guest boundary', () => {
       ),
     ).rejects.toEqual({ tag: 'constraint-violation', val: 'denied' });
   });
+
+  it.each(['universal', 'monomorphic'] as const)(
+    'ends a %s middleware that stops for its cancel request as cancelled',
+    async (kind) => {
+      const host = await import('golem:agent/invocation-context@2.0.0');
+      const delivered = Promise.resolve();
+      vi.mocked(host.cancelRequested).mockReturnValueOnce(
+        Object.assign(delivered, { weak: () => delivered }),
+      );
+      const stop = async (signal: AbortSignal): Promise<never> => {
+        await vi.waitFor(() => expect(signal.aborted).toBe(true));
+        throw signal.reason;
+      };
+      if (kind === 'universal') {
+        universalToolMiddleware({
+          name: 'cooperative-cancel',
+          invoke: (request) => stop(request.signal),
+        });
+      } else {
+        toolDefinition('presented')
+          .body((body) => body.returns(z.string()))
+          .middleware({
+            name: 'cooperative-cancel',
+            implementation: { presented: (_, context) => stop(context.signal) },
+          });
+      }
+
+      await expect(
+        combinedGuest.invokeToolMiddleware(
+          'cooperative-cancel',
+          'runtime-tool',
+          rawTool(),
+          wireValue(z.object({}), {}),
+          [],
+          wireValue(z.object({}), {}),
+          undefined,
+          undefined,
+          undefined,
+          adaptLegacyRawUnderlying({ invoke: vi.fn(async () => ({})) } as RawUnderlyingTool),
+        ),
+      ).rejects.toEqual({ tag: 'cancelled' });
+    },
+  );
 
   it('rejects an unknown name before converting the caller or touching wrapped', async () => {
     const wrapped = {} as RawUnderlyingTool;

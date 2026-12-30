@@ -1,14 +1,214 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Schema, Stream } from "effect"
+import { Deferred, Effect, Fiber, Schema, Stream } from "effect"
+import { vi } from "vitest"
+import * as BlobHost from "wasi:blobstore/blobstore"
 import * as Blobstore from "../src/Blobstore.js"
 import { BlobstoreLive } from "../src/host/BlobstoreClient.js"
 import { make as makeBlobFake } from "./host/BlobFake.js"
-import { __deleteContainerEntry, __ensureContainer } from "./mocks/wasi-blobstore-container.js"
+import {
+  Container as HostContainer,
+  __deleteContainerEntry,
+  __ensureContainer,
+} from "./mocks/wasi-blobstore-container.js"
+import { __takeDroppedImports } from "./mocks/wasm-rquickjs-import-abort.js"
 
 const u8 = (s: string): Uint8Array => new TextEncoder().encode(s)
 const s = (b: Uint8Array): string => new TextDecoder().decode(b)
 
 describe("Blobstore.createContainer / getContainer / containerExists", () => {
+  for (const operation of ["copyObject", "moveObject"] as const) {
+    it.effect(`interrupting Live ${operation} aborts the pending host import`, () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const pending = vi.spyOn(BlobHost, operation).mockImplementation(() => {
+          Effect.runSync(Deferred.succeed(started, undefined))
+          return new Promise<never>(() => {})
+        })
+        __takeDroppedImports()
+        yield* Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            Blobstore[operation](
+              { container: "source", object: "original" },
+              { container: "target", object: "replacement" },
+            ).pipe(Effect.provide(BlobstoreLive)),
+          )
+          yield* Deferred.await(started)
+          expect(__takeDroppedImports()).toBe(0)
+          yield* Fiber.interrupt(fiber)
+          expect(__takeDroppedImports()).toBe(1)
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }),
+    )
+
+    it.effect(`Live ${operation} maps an asynchronous refusal`, () =>
+      Effect.gen(function* () {
+        const refusal = vi.spyOn(BlobHost, operation).mockRejectedValue("denied")
+        yield* Effect.gen(function* () {
+          const error = yield* Effect.flip(
+            Blobstore[operation](
+              { container: "source", object: "original" },
+              { container: "target", object: "replacement" },
+            ),
+          )
+          expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+          expect(error.operation).toBe(operation)
+        }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+      }).pipe(Effect.provide(BlobstoreLive)),
+    )
+  }
+
+  it.effect("Live copy and move await completion and preserve source semantics", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* Blobstore.createContainer("live-copy-source")
+        const target = yield* Blobstore.createContainer("live-copy-target")
+        yield* source.writeData("original", u8("source-data"))
+        yield* target.writeData("replacement", u8("old"))
+        yield* Blobstore.copyObject(
+          { container: source.name, object: "original" },
+          { container: target.name, object: "replacement" },
+        )
+        expect(yield* source.hasObject("original")).toBe(true)
+        expect(s(yield* target.getData("replacement", { start: 0n, end: 10n }))).toBe("source-data")
+        yield* Blobstore.moveObject(
+          { container: source.name, object: "original" },
+          { container: target.name, object: "moved" },
+        )
+        expect(yield* source.hasObject("original")).toBe(false)
+        expect(s(yield* target.getData("moved", { start: 0n, end: 10n }))).toBe("source-data")
+      }).pipe(Effect.provide(BlobstoreLive)),
+    ),
+  )
+
+  for (const operation of [
+    "hasObject",
+    "objectInfo",
+    "getData",
+    "listObjects",
+    "clear",
+    "deleteObject",
+    "deleteObjects",
+    "writeData",
+  ] as const) {
+    it.effect(`interrupting Live container.${operation} aborts the pending host import`, () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const container = yield* Blobstore.createContainer(`held-${operation}`)
+          const started = yield* Deferred.make<void>()
+          const pending = vi.spyOn(HostContainer.prototype, operation).mockImplementation(() => {
+            Effect.runSync(Deferred.succeed(started, undefined))
+            return new Promise<never>(() => {})
+          })
+          __takeDroppedImports()
+          yield* Effect.gen(function* () {
+            const read =
+              operation === "hasObject"
+                ? container.hasObject("held").pipe(Effect.asVoid)
+                : operation === "objectInfo"
+                  ? container.objectInfo("held").pipe(Effect.asVoid)
+                  : operation === "getData"
+                    ? container.getData("held", { start: 1n, end: 3n }).pipe(Effect.asVoid)
+                    : operation === "clear"
+                      ? container.clear
+                      : operation === "deleteObject"
+                        ? container.deleteObject("held")
+                        : operation === "deleteObjects"
+                          ? container.deleteObjects(["held"])
+                          : operation === "writeData"
+                            ? container.writeData("held", u8("pending"))
+                            : Stream.runCollect(container.listObjects).pipe(Effect.asVoid)
+            const fiber = yield* Effect.forkChild(read)
+            yield* Deferred.await(started)
+            expect(__takeDroppedImports()).toBe(0)
+            yield* Fiber.interrupt(fiber)
+            expect(__takeDroppedImports()).toBe(1)
+          }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+        }).pipe(Effect.provide(BlobstoreLive)),
+      ),
+    )
+  }
+
+  it.effect("Live object reads await results and preserve missing-object behavior", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const container = yield* Blobstore.createContainer("live-object-reads")
+        yield* container.writeData("present", u8("seven!!"))
+        expect(yield* container.hasObject("present")).toBe(true)
+        expect(yield* container.hasObject("missing")).toBe(false)
+        const metadata = yield* container.objectInfo("present")
+        expect(metadata.name).toBe("present")
+        expect(metadata.container).toBe("live-object-reads")
+        expect(metadata.size).toBe(7n)
+        expect(yield* container.getData("present", { start: 1n, end: 3n })).toEqual(u8("eve"))
+        expect(Array.from(yield* Stream.runCollect(container.listObjects))).toEqual(["present"])
+        const missingData = yield* Effect.flip(container.getData("missing", { start: 0n, end: 0n }))
+        expect(missingData).toBeInstanceOf(Blobstore.BlobstoreHostError)
+        expect(missingData.operation).toBe("container.getData")
+        const missing = yield* Effect.flip(container.objectInfo("missing"))
+        expect(missing).toBeInstanceOf(Blobstore.BlobstoreHostError)
+        expect(missing.operation).toBe("container.objectInfo")
+      }).pipe(Effect.provide(BlobstoreLive)),
+    ),
+  )
+
+  for (const operation of [
+    "createContainer",
+    "getContainer",
+    "containerExists",
+    "deleteContainer",
+  ] as const) {
+    it.effect(`interrupting Live ${operation} aborts the pending host import`, () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const pending = vi.spyOn(BlobHost, operation).mockImplementation(() => {
+          Effect.runSync(Deferred.succeed(started, undefined))
+          return new Promise<never>(() => {})
+        })
+        __takeDroppedImports()
+        yield* Effect.gen(function* () {
+          const read =
+            operation === "createContainer"
+              ? Blobstore.createContainer("held").pipe(Effect.asVoid)
+              : operation === "getContainer"
+                ? Blobstore.getContainer("held").pipe(Effect.asVoid)
+                : operation === "containerExists"
+                  ? Blobstore.containerExists("held").pipe(Effect.asVoid)
+                  : Blobstore.deleteContainer("held")
+          const fiber = yield* Effect.forkChild(
+            Effect.scoped(read).pipe(Effect.provide(BlobstoreLive)),
+          )
+          yield* Deferred.await(started)
+          expect(__takeDroppedImports()).toBe(0)
+          yield* Fiber.interrupt(fiber)
+          expect(__takeDroppedImports()).toBe(1)
+        }).pipe(Effect.ensuring(Effect.sync(() => pending.mockRestore())))
+      }),
+    )
+  }
+
+  it.effect("Live getContainer awaits the handle and preserves host refusals", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        __ensureContainer("live-open")
+        const container = yield* Blobstore.getContainer("live-open")
+        expect(container.name).toBe("live-open")
+        __deleteContainerEntry("live-open")
+        const missing = yield* Effect.exit(Blobstore.getContainer("live-open"))
+        expect(missing._tag).toBe("Failure")
+      }).pipe(Effect.provide(BlobstoreLive)),
+    ),
+  )
+
+  it.effect("Live containerExists awaits the asynchronous host result", () =>
+    Effect.gen(function* () {
+      __deleteContainerEntry("live-existence")
+      expect(yield* Blobstore.containerExists("live-existence")).toBe(false)
+      __ensureContainer("live-existence")
+      expect(yield* Blobstore.containerExists("live-existence")).toBe(true)
+      __deleteContainerEntry("live-existence")
+    }).pipe(Effect.provide(BlobstoreLive)),
+  )
+
   it.effect("Live writes await asynchronous body consumption before persisting", () =>
     Effect.gen(function* () {
       const container = yield* Blobstore.createContainer("live-body-drain")
@@ -17,6 +217,13 @@ describe("Blobstore.createContainer / getContainer / containerExists", () => {
       expect(yield* container.getData("body")).toEqual(bytes)
       yield* container.writeData("empty", new Uint8Array())
       expect(yield* container.getData("empty")).toEqual(new Uint8Array())
+      const refusal = vi.spyOn(HostContainer.prototype, "writeData").mockRejectedValue("denied")
+      yield* Effect.gen(function* () {
+        const error = yield* Effect.flip(container.writeData("body", u8("replacement")))
+        expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+        expect(error.operation).toBe("container.writeData")
+        expect(yield* container.getData("body")).toEqual(bytes)
+      }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
     }).pipe(Effect.provide(BlobstoreLive)),
   )
 
@@ -89,13 +296,27 @@ describe("Blobstore.createContainer / getContainer / containerExists", () => {
 
   it.effect("deleteContainer removes the container", () =>
     Effect.gen(function* () {
-      const fake = yield* makeBlobFake
       yield* Effect.gen(function* () {
         yield* Blobstore.createContainer("d")
         yield* Blobstore.deleteContainer("d")
         const exists = yield* Blobstore.containerExists("d")
         expect(exists).toBe(false)
-      }).pipe(Effect.provide(fake.layer))
+      }).pipe(Effect.scoped, Effect.provide(BlobstoreLive))
+    }),
+  )
+
+  it.effect("Live deleteContainer maps an asynchronous host refusal", () =>
+    Effect.gen(function* () {
+      const refusal = vi.spyOn(BlobHost, "deleteContainer").mockRejectedValue("denied")
+      yield* Effect.gen(function* () {
+        const error = yield* Effect.flip(Blobstore.deleteContainer("denied"))
+        expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+        expect(error.operation).toBe("deleteContainer")
+        expect(error.trace).toBe("denied")
+      }).pipe(
+        Effect.provide(BlobstoreLive),
+        Effect.ensuring(Effect.sync(() => refusal.mockRestore())),
+      )
     }),
   )
 })
@@ -169,6 +390,71 @@ describe("Container — write/read/list", () => {
         expect(list.slice().sort()).toEqual(["a", "b", "c"])
       }).pipe(Effect.provide(fake.layer))
     }),
+  )
+
+  it.effect(
+    "Live deleteObject ignores missing names and preserves unrelated bytes on refusal",
+    () =>
+      Effect.gen(function* () {
+        const c = yield* Blobstore.createContainer("live-delete-object")
+        yield* c.writeData("remove", u8("one"))
+        yield* c.writeData("keep", u8("untouched"))
+        yield* c.deleteObject("remove")
+        yield* c.deleteObject("remove")
+        expect(yield* c.hasObject("remove")).toBe(false)
+        const refusal = vi
+          .spyOn(HostContainer.prototype, "deleteObject")
+          .mockRejectedValue("denied")
+        yield* Effect.gen(function* () {
+          const error = yield* Effect.flip(c.deleteObject("keep"))
+          expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+          expect(error.operation).toBe("container.deleteObject")
+        }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+        expect(yield* c.getData("keep", { start: 0n, end: 8n })).toEqual(u8("untouched"))
+      }).pipe(Effect.provide(BlobstoreLive)),
+  )
+
+  it.effect(
+    "Live deleteObjects ignores missing and duplicate names and preserves other objects",
+    () =>
+      Effect.gen(function* () {
+        const c = yield* Blobstore.createContainer("live-batch-delete")
+        yield* c.writeData("first", u8("one"))
+        yield* c.writeData("second", u8("longer"))
+        yield* c.writeData("keep", u8("untouched"))
+        yield* c.deleteObjects(["missing", "second", "first", "second"])
+        yield* c.deleteObjects([])
+        expect(Array.from(yield* Stream.runCollect(c.listObjects))).toEqual(["keep"])
+        expect(yield* c.getData("keep", { start: 0n, end: 8n })).toEqual(u8("untouched"))
+        const refusal = vi
+          .spyOn(HostContainer.prototype, "deleteObjects")
+          .mockRejectedValue("denied")
+        yield* Effect.gen(function* () {
+          const error = yield* Effect.flip(c.deleteObjects(["keep"]))
+          expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+          expect(error.operation).toBe("container.deleteObjects")
+        }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+        expect(yield* c.hasObject("keep")).toBe(true)
+      }).pipe(Effect.provide(BlobstoreLive)),
+  )
+
+  it.effect("Live clear removes all objects and leaves the container writable", () =>
+    Effect.gen(function* () {
+      const c = yield* Blobstore.createContainer("live-clear")
+      yield* c.writeData("first", u8("one"))
+      yield* c.writeData("second", u8("longer"))
+      yield* c.clear
+      expect(Array.from(yield* Stream.runCollect(c.listObjects))).toEqual([])
+      expect(yield* Blobstore.containerExists("live-clear")).toBe(true)
+      yield* c.writeData("after", u8("new"))
+      expect(yield* c.getData("after", { start: 0n, end: 2n })).toEqual(u8("new"))
+      const refusal = vi.spyOn(HostContainer.prototype, "clear").mockRejectedValue("denied")
+      yield* Effect.gen(function* () {
+        const error = yield* Effect.flip(c.clear)
+        expect(error).toBeInstanceOf(Blobstore.BlobstoreHostError)
+        expect(error.operation).toBe("container.clear")
+      }).pipe(Effect.ensuring(Effect.sync(() => refusal.mockRestore())))
+    }).pipe(Effect.provide(BlobstoreLive)),
   )
 
   it.effect("clear removes all objects", () =>

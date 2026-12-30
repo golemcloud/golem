@@ -29,7 +29,7 @@ trait StreamingRpcTarget extends BaseAgent {
   def benchmark_gated_siblings(length: UInt, left_gate: Gate, right_gate: Gate): (AgentStream[UInt], AgentStream[UInt])
   def benchmark_gated_nested_siblings(length: UInt, left_gate: Gate, right_gate: Gate): (AgentStream[NestedStreamItem], AgentStream[NestedStreamItem])
   def produce_binary_chunks(chunk_count: UInt, chunk_size: UInt): AgentStream[Array[UByte]]
-  def create_output_gate(): Gate
+  def create_output_gate(): Future[Gate]
   def ping(): ULong
   def increment(): ULong
 }
@@ -70,7 +70,7 @@ final class StreamingRpcTargetImpl(name: String) extends StreamingRpcTarget {
       else { val bytes = Array.fill(chunk_size.value.toInt)(UByte((index % 251).toShort)); index += 1; Some(bytes) }
     })
   }
-  def create_output_gate(): Gate = Gate.fromHost(HostApi.createPromise())
+  def create_output_gate(): Future[Gate] = HostApi.createPromise().map(Gate.fromHost)
   def ping(): ULong = ULong(42)
   def increment(): ULong = { scalar += 1; ULong(scalar) }
 }
@@ -84,11 +84,11 @@ trait StreamingRpcCaller extends BaseAgent {
 
 @agentImplementation()
 final class StreamingRpcCallerImpl(name: String) extends StreamingRpcCaller {
-  def call_stream_free(): Future[ULong] = StreamingRpcTargetClient.upsert(name).increment()
+  def call_stream_free(): Future[ULong] = StreamingRpcTargetClient.upsert(name).flatMap(_.increment())
   def benchmark_producer(chunk_count: UInt, chunk_size: UInt): Future[StreamReport] = {
     require(chunk_count.value > 0, "chunk count must be positive")
     val started = System.nanoTime()
-    StreamingRpcTargetClient.upsert(name).produce_binary_chunks(chunk_count, chunk_size).flatMap { stream =>
+    StreamingRpcTargetClient.upsert(name).flatMap(_.produce_binary_chunks(chunk_count, chunk_size)).flatMap { stream =>
       var count = 0L
       var first = 0L
       def read(): Future[StreamReport] = stream.pull().flatMap {
