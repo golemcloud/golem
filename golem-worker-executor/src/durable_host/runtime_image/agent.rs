@@ -393,6 +393,7 @@ impl AgentImages {
                     bodies: Vec::new(),
                     transmissions: Vec::new(),
                     inputs: Vec::new(),
+                    outputs: Vec::new(),
                 }],
                 host_state: HostState::default(),
             },

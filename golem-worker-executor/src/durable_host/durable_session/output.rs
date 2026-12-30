@@ -29,6 +29,18 @@ fn invalid_output_item(sequence: u64, errors: &[ValueError]) -> StreamTerminal {
     )))
 }
 
+/// Whether the recorded output has the event `sequence`.
+fn is_recorded(
+    sequence: u64,
+    high_water: Option<&InputStreamHighWater>,
+    terminal: Option<&CommittedProducerStreamEvent>,
+) -> bool {
+    match terminal {
+        Some(terminal) => sequence <= terminal.producer_sequence,
+        None => high_water.is_some_and(|water| sequence <= water.highest_contiguous_sequence),
+    }
+}
+
 fn stops_at_control_terminal(error: &StreamStoreError, history_pending: bool) -> bool {
     !history_pending
         && matches!(error, StreamStoreError::FencedByTerminal(event)
@@ -580,6 +592,16 @@ impl StreamSession {
             });
             let role = binding.role;
             self.insert_binding_mapping(binding, mapping)?;
+            if invocation_return && let Some(endpoint) = &pending.endpoint {
+                self.bind_output(
+                    endpoint,
+                    &handle,
+                    transport_stream_id,
+                    role,
+                    &graph,
+                    &pending.element_type,
+                );
+            }
             if let Some(endpoint) = pending.endpoint
                 && !pending.cancelled
             {
@@ -992,6 +1014,7 @@ impl StreamSession {
         mut activity: Option<ExternalActivity>,
         invalid_bytes: &HashMap<u8, Vec<ValueError>>,
     ) -> Result<(), SessionError> {
+        let start = endpoint.start();
         let lifecycle = endpoint.lifecycle();
         let runtime_source = endpoint.runtime_source();
         let cancelled = lifecycle.source_cancellation();
@@ -1029,10 +1052,14 @@ impl StreamSession {
                 .map(|terminal| terminal.producer_sequence),
         );
         let mut source = endpoint.activate();
-        let mut history = if high_water.is_some() || historical_terminal.is_some() {
+        let mut history = if is_recorded(
+            start.sequence,
+            high_water.as_ref(),
+            historical_terminal.as_ref(),
+        ) {
             Some(
                 self.producer
-                    .catch_up(handle.clone(), None)
+                    .catch_up(handle.clone(), start.after)
                     .await
                     .map_err(SessionError::from)?,
             )
@@ -1041,7 +1068,7 @@ impl StreamSession {
         };
         let result: Result<(), SessionError> = async {
         let mut pending = None;
-        let mut sequence = 0;
+        let mut sequence = start.sequence;
         loop {
             let recorded = if let Some(reader) = history.as_mut() {
                 let recorded = reader
@@ -1273,6 +1300,7 @@ impl StreamSession {
         }
         // Root drains require admission; children are admitted by their committed parent item.
         // A child returned unread to its producer is consumed locally, without an attachment.
+        let start = endpoint.start();
         let lifecycle = endpoint.lifecycle();
         let runtime_source = endpoint.runtime_source();
         let source_cancelled = lifecycle.source_cancellation();
@@ -1310,8 +1338,10 @@ impl StreamSession {
             control_terminal.map(|terminal| terminal.producer_sequence),
         );
         let mut source = endpoint.activate();
-        let mut history_pending = high_water.is_some() || historical_terminal.is_some();
-        let mut next_sequence = 0;
+        let history_holds =
+            |sequence| is_recorded(sequence, high_water.as_ref(), historical_terminal.as_ref());
+        let mut next_sequence = start.sequence;
+        let mut history_pending = history_holds(next_sequence);
         loop {
             // A control terminal stops the source, but cannot hide a changed replay prefix.
             if control_terminal
@@ -1762,14 +1792,7 @@ impl StreamSession {
                 break;
             }
             next_sequence = event.offset.saturating_add(1);
-            history_pending = historical_terminal.as_ref().map_or_else(
-                || {
-                    high_water
-                        .as_ref()
-                        .is_some_and(|water| next_sequence <= water.highest_contiguous_sequence)
-                },
-                |terminal| next_sequence <= terminal.producer_sequence,
-            );
+            history_pending = history_holds(next_sequence);
             if !is_item {
                 break;
             }

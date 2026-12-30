@@ -144,8 +144,8 @@ pub enum AgentStart<Ctx: WorkerCtx> {
     WaitsForIdle,
 }
 
-/// An invocation in flight in the busy period of an agent that is not serial, with what the loop
-/// keeps for its outcome handling.
+/// An invocation in flight in the busy period of an agent, with what the loop keeps for its
+/// outcome handling.
 pub struct BusyInvocation<Ctx: WorkerCtx> {
     in_flight: InFlightInvocation,
     display_name: String,
@@ -197,10 +197,10 @@ impl<Ctx: WorkerCtx> BusyInvocation<Ctx> {
     }
 }
 
-/// An invocation of a durable agent that is not serial, which replay left in flight when it
-/// reached the replay tail. The invocation loop takes it into its busy period
-/// ([`BusyInvocation::recovered`]) and continues it as a live invocation, so new invocations
-/// start while it waits.
+/// An invocation of the busy period of a durable agent, which replay left in flight when it reached
+/// the replay tail. The invocation loop takes it into its busy period
+/// ([`BusyInvocation::recovered`]) and continues it as a live invocation, so new invocations of an
+/// agent that is not serial start while it waits.
 pub struct RecoveredInvocation {
     in_flight: InFlightInvocation,
     display_name: String,

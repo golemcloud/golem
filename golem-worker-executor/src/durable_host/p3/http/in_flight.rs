@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The HTTP streams and futures that a guest holds an end of, in a runtime image.
+//! The streams and futures that a guest holds an end of, in a runtime image.
 //!
-//! The host's part of each is a producer that a task of the Store feeds. An image cannot hold
+//! The host's part of an HTTP body or transmission is a producer that a task of the Store feeds. An image cannot hold
 //! the task. It holds what the task needs to start again: which consume-body call it runs, how
 //! far the guest has read, and how to send the request again. A restore makes new producers for
 //! the guest's ends, and the task starts when replay begins the invocation that opened the body.
 //! It claims its recorded `Start`, and continues the body after the bytes that the guest has.
+//!
+//! The state of the durable streams that the guest reads or writes is in
+//! `durable_session::input_image` and `durable_session::output_image`. This registry only gives their
+//! ends identifiers.
 
 use super::request_body::{
     DurableRequestBody, OpenTransmission, RestoredTransmission, TransmissionWiring,
@@ -29,17 +33,21 @@ use super::send::HttpSendAccess;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::InvocationKey;
 use crate::durable_host::concurrent::InvocationIdSource;
-use crate::durable_host::durable_session::{OpenInput, ReopenedInput, RestoredInput};
+use crate::durable_host::durable_session::{
+    OpenInput, OpenOutput, ReopenedInput, ReopenedResult, RestoredInput, RestoredResult,
+    restore_results,
+};
 use crate::durable_host::golem::agent_invocation_context::restored_cancel_requested;
 use crate::durable_host::p3::{DurableP3, durable_p3_view, durable_worker_ctx};
 use crate::durable_host::runtime_image::codec::{
     Decline, GuestTaskImage, GuestTasks, HostEndRecord, HostEndState, HostPart, ResponseBodyImage,
-    StreamInputImage, TransmissionImage,
+    StoreImage, StreamInputImage, TransmissionImage,
 };
 use crate::durable_host::runtime_image::suspended::{FeedingCall, task_context};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::payload::types::SerializableP3HttpClientSend;
 use golem_common::model::oplog::{DurableInvocationId, OplogEntry, OplogIndex};
+use golem_schema::schema::wit::wire::{SchemaValueTree, StreamOutcome};
 use http_body_util::{BodyExt, Empty};
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
@@ -61,14 +69,14 @@ pub(super) const BODY_RESULT_ID: u64 = 0;
 /// transmission task. The host has both ends of these.
 pub(crate) const RAW_TRANSMISSION_ID: u64 = u64::MAX;
 
-/// The host's parts of the HTTP streams and futures that the guest holds an end of, and the sends
+/// The host's parts of the streams and futures that the guest holds an end of, and the HTTP sends
 /// that have no response yet.
 #[derive(Default)]
 pub(crate) struct HostEnds {
     last_id: u64,
     parts: HashMap<u64, OpenPart>,
     tasks: Arc<AtomicUsize>,
-    /// The restored tasks, by the invocation that starts them.
+    /// The restored HTTP tasks, by the invocation that starts them.
     restored: BTreeMap<OplogIndex, Vec<RestoredTask>>,
     /// The wiring of the restored transmission futures of sends that run again, by the `Start`
     /// of the send.
@@ -76,6 +84,8 @@ pub(crate) struct HostEnds {
     sends: Sends,
     /// The restored durable streams, by the invocation that reads them.
     restored_inputs: BTreeMap<OplogIndex, Vec<RestoredInput>>,
+    /// The restored results with streams, by the invocation that returned them.
+    restored_results: BTreeMap<OplogIndex, RestoredResult>,
     /// The request resources that [`send_again`] made.
     sent_again: HashMap<u32, SentAgain>,
 }
@@ -115,6 +125,8 @@ enum OpenPart {
     CancelRequested(Weak<OplogIndex>),
     InputStream(Weak<OpenInput>),
     InputOutcome(Weak<OpenInput>),
+    OutputStream(Weak<OpenOutput>),
+    OutputOutcome(Weak<OpenOutput>),
 }
 
 impl OpenPart {
@@ -123,6 +135,7 @@ impl OpenPart {
             Self::BodyStream(body) | Self::BodyTrailers(body) => body.strong_count() > 0,
             Self::CancelRequested(invocation) => invocation.strong_count() > 0,
             Self::InputStream(input) | Self::InputOutcome(input) => input.strong_count() > 0,
+            Self::OutputStream(output) | Self::OutputOutcome(output) => output.strong_count() > 0,
             Self::Transmission(transmission) => transmission
                 .upgrade()
                 .is_some_and(|transmission| transmission.has_reader()),
@@ -171,6 +184,21 @@ impl HostEnds {
     /// The identifier of the future that gives the outcome of `input` to the guest.
     pub(crate) fn input_outcome(&mut self, input: &Arc<OpenInput>) -> u64 {
         self.add(OpenPart::InputOutcome(Arc::downgrade(input)))
+    }
+
+    /// The identifier of the stream whose items the guest writes to `output`.
+    pub(crate) fn output_stream(&mut self, output: &Arc<OpenOutput>) -> u64 {
+        self.add(OpenPart::OutputStream(Arc::downgrade(output)))
+    }
+
+    /// The identifier of the future whose outcome the guest gives to `output`.
+    pub(crate) fn output_outcome(&mut self, output: &Arc<OpenOutput>) -> u64 {
+        self.add(OpenPart::OutputOutcome(Arc::downgrade(output)))
+    }
+
+    /// Takes the restored result of the invocation that started at `start`.
+    pub(crate) fn take_restored_result(&mut self, start: OplogIndex) -> Option<RestoredResult> {
+        self.restored_results.remove(&start)
     }
 
     /// Takes the restored durable streams of the invocation that started at `start`.
@@ -261,13 +289,15 @@ pub(crate) struct OpenHostEnds {
 }
 
 /// Records the host's parts of the guest's `ends`, whose identifiers are `ids`. Declines when one
-/// of them, or a live HTTP task, cannot be in an image. `start_of` gives the
-/// `AgentInvocationStarted` of an invocation in flight.
+/// of them, or a live HTTP task, cannot be in an image. `outputs` are the streams in the results of
+/// the invocations that returned, and `start_of` gives the `AgentInvocationStarted` of an
+/// invocation in flight.
 pub(crate) fn record<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     ends: &[HostEndImage],
     ids: &[Option<u64>],
     entries: &BTreeMap<OplogIndex, OplogEntry>,
+    outputs: &[Arc<OpenOutput>],
     start_of: impl Fn(Option<InvocationKey>) -> Option<OplogIndex>,
     is_in_flight: impl Fn(OplogIndex) -> bool,
 ) -> Result<OpenHostEnds, Decline> {
@@ -321,6 +351,19 @@ pub(crate) fn record<Ctx: WorkerCtx>(
                 open.parts.push(Some(match part {
                     OpenPart::InputStream(_) => HostPart::InputStream(position),
                     _ => HostPart::InputOutcome(position),
+                }));
+                continue;
+            }
+            OpenPart::OutputStream(output) | OpenPart::OutputOutcome(output) => {
+                let position = outputs
+                    .iter()
+                    .position(|open| std::ptr::eq(Arc::as_ptr(open), output.as_ptr()))
+                    .ok_or_else(|| {
+                        Decline("the guest writes a stream that no returned result has".to_string())
+                    })? as u32;
+                open.parts.push(Some(match part {
+                    OpenPart::OutputStream(_) => HostPart::OutputStream(position),
+                    _ => HostPart::OutputOutcome(position),
                 }));
                 continue;
             }
@@ -380,18 +423,30 @@ pub(crate) fn record<Ctx: WorkerCtx>(
     Ok(open)
 }
 
-/// Makes the host's parts of the ends of `guest` again. Keeps their tasks until [`start_tasks`],
+/// The durable streams of an image, opened again.
+#[derive(Default)]
+pub(crate) struct ReopenedStreams {
+    pub(crate) inputs: Vec<ReopenedInput>,
+    pub(crate) results: Vec<ReopenedResult>,
+}
+
+/// Makes the host's parts of the guest's ends in `saved` again. Keeps their tasks until [`start_tasks`],
 /// and the wiring of a transmission whose send runs again until [`send_again`]. `images` are the
 /// ends in the form that Wasmtime takes.
 pub(crate) fn restore<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     images: &[HostEndImage],
-    guest: &GuestTasks,
-    bodies: &[ResponseBodyImage],
-    transmissions: &[TransmissionImage],
-    inputs: &[StreamInputImage],
-    reopened: Vec<ReopenedInput>,
+    saved: &StoreImage,
+    reopened: ReopenedStreams,
 ) -> Result<Vec<HostEnd>, String> {
+    let StoreImage {
+        guest_tasks: guest,
+        bodies,
+        transmissions,
+        inputs,
+        outputs,
+        ..
+    } = saved;
     let hook = store.data().p3_http_body_producer_hook();
     let mut restored = bodies
         .iter()
@@ -403,9 +458,14 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
     let mut transmissions = transmissions.iter().map(Some).collect::<Vec<_>>();
     let mut inputs = inputs
         .iter()
-        .zip(reopened)
+        .zip(reopened.inputs)
         .map(|(image, reopened)| RestoredInput::new(image, reopened))
         .collect::<Vec<_>>();
+    let (mut outputs, results) = restore_results(
+        store.data_mut().durable_ctx_mut(),
+        outputs,
+        reopened.results,
+    )?;
     let mut host_ends = Vec::with_capacity(guest.host_ends.len());
     for (image, end) in images.iter().zip(&guest.host_ends) {
         host_ends.push(match end.host {
@@ -489,6 +549,34 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
                     )
                 }
             }
+            Some(part @ (HostPart::OutputStream(position) | HostPart::OutputOutcome(position))) => {
+                let output = outputs.get_mut(position as usize).ok_or_else(|| {
+                    format!("no result stream {position} for an end of the image")
+                })?;
+                let ends = &mut store.data_mut().durable_ctx_mut().state.host_ends;
+                let twice = || format!("two ends of the image write the result stream {position}");
+                if matches!(part, HostPart::OutputStream(_)) {
+                    let id = ends.output_stream(&output.open);
+                    let consumer = output.stream.take().ok_or_else(twice)?;
+                    image.consume_stream::<Ctx, SchemaValueTree>(
+                        store.as_context_mut(),
+                        move |mut store, mut reader| {
+                            reader.set_host_end_id(store.as_context_mut(), id)?;
+                            reader.pipe(store, consumer)
+                        },
+                    )
+                } else {
+                    let id = ends.output_outcome(&output.open);
+                    let consumer = output.outcome.take().ok_or_else(twice)?;
+                    image.consume_future::<Ctx, Option<StreamOutcome>>(
+                        store.as_context_mut(),
+                        move |mut store, mut reader| {
+                            reader.set_host_end_id(store.as_context_mut(), id)?;
+                            reader.pipe(store, consumer)
+                        },
+                    )
+                }
+            }
             Some(HostPart::BodyResult) => image.consume_future::<Ctx, Result<(), ErrorCode>>(
                 store.as_context_mut(),
                 |mut store, mut reader| {
@@ -504,6 +592,9 @@ pub(crate) fn restore<Ctx: WorkerCtx>(
             .entry(input.invocation())
             .or_default()
             .push(input);
+    }
+    for result in results {
+        ends.restored_results.insert(result.invocation(), result);
     }
     for (body, image) in restored.into_iter().zip(bodies) {
         ends.restored

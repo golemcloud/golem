@@ -34,7 +34,9 @@ mod replay_to_live;
 mod resources;
 pub(crate) mod snapshots;
 mod wasi;
-pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
+pub(crate) use attribution::{
+    ExportReturned, InvocationAttribution, InvocationKey, with_import_access,
+};
 pub(crate) use authorization::context::{
     add_wallet_card, adopt_recorded_wallet_generation,
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,

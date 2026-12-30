@@ -32,10 +32,11 @@
 use super::agent::{AgentImages, restore_bytes};
 use super::codec::{
     FORMAT_VERSION, HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
-    RuntimeImage,
+    RuntimeImage, StoreImage,
 };
 use super::suspended::{self, ReadCallsError};
 use super::{open_entries, recipes};
+use crate::durable_host::p3::http::in_flight::ReopenedStreams;
 use crate::durable_host::{DurableWorkerCtx, durable_session};
 use crate::services::active_agents::{ActiveAgents, MemoryGrant};
 use crate::services::oplog::{OplogOps, OplogPayloadDownloadError, UnreadableOplog};
@@ -271,9 +272,9 @@ async fn restore_with<Ctx: WorkerCtx>(
     let read = started.elapsed();
     let (_, last) = chain.last().expect("a chain holds at least one image");
     let recorded_calls = read_open_calls(store, index, &open, last).await?;
-    let inputs = durable_session::reopen(
+    let streams = reopen_streams(
         store.as_context_mut().data_mut().durable_ctx_mut(),
-        &last.store().inputs,
+        last.store(),
     )
     .await
     .map_err(|error| {
@@ -363,7 +364,7 @@ async fn restore_with<Ctx: WorkerCtx>(
         instance,
         last.store(),
         recorded_calls,
-        inputs,
+        streams,
         &host_reps,
     )
     .map_err(RestoreFailure::Broken)?;
@@ -378,6 +379,17 @@ async fn restore_with<Ctx: WorkerCtx>(
         decode: restored.decode,
         write: restored.write,
         state: restored.state,
+    })
+}
+
+/// Opens the durable streams that the guest reads or writes in `image`.
+async fn reopen_streams<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    image: &StoreImage,
+) -> Result<ReopenedStreams, WorkerExecutorError> {
+    Ok(ReopenedStreams {
+        inputs: durable_session::reopen(ctx, &image.inputs).await?,
+        results: durable_session::reopen_results(ctx, &image.invocations, &image.outputs).await?,
     })
 }
 

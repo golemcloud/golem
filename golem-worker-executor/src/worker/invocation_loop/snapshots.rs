@@ -679,10 +679,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .map_err(|error| Decline(format!("the entries cannot be read: {error}"))),
                     None => Ok(Default::default()),
                 };
+                let outputs = in_flight.stream_outputs().await;
                 let ctx = store.data().durable_ctx();
                 entries
                     .and_then(|entries| {
-                        suspended::add_to_image(ctx, &mut pending, in_flight, &entries)
+                        suspended::add_to_image(ctx, &mut pending, in_flight, outputs?, &entries)
                     })
                     .map(|()| pending)
             }

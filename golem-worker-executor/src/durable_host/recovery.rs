@@ -62,6 +62,8 @@ struct BegunReplay<Ctx: WorkerCtx> {
     kind: AgentInvocationKind,
     worker: Arc<Worker<Ctx>>,
     uses_streams: bool,
+    /// Whether the restored runtime image holds the invocation.
+    continues_from_image: bool,
     recorded_local_failure: Option<OplogIndex>,
     /// The spans of its invocation context, which replay removes at its end.
     span_ids: Vec<SpanId>,
@@ -492,7 +494,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         // The read of the start can consume a `SuccessfulUpdate` that changes
                         // the mode, so the invocation runs in the mode after its start.
                         let overlap = replay_state.invocation_overlap().await;
+                        // Only the busy period continues every invocation of an image, so an image
+                        // taken in flight needs it also when the agent takes no more of them.
                         let in_busy_period = overlap == InvocationOverlap::Overlapping
+                            || replay.continues_from_image
                             || store.with_data(|ctx| ctx.durable_ctx().takes_images_in_flight());
                         if in_busy_period
                             && lowered.runs_in_busy_period(stream_session.as_ref(), overlap)
@@ -730,10 +735,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             if continues_from_image {
                 lowered.drop_input();
             }
-            Ok::<_, WorkerExecutorError>((worker, uses_streams, lowered))
+            Ok::<_, WorkerExecutorError>((worker, uses_streams, continues_from_image, lowered))
         }
         .await;
-        let (worker, uses_streams, lowered) = match preparation {
+        let (worker, uses_streams, continues_from_image, lowered) = match preparation {
             Ok(preparation) => preparation,
             Err(error) => {
                 store
@@ -837,6 +842,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 kind,
                 worker,
                 uses_streams,
+                continues_from_image,
                 recorded_local_failure,
                 span_ids: local_span_ids
                     .into_iter()

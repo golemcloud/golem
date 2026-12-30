@@ -683,8 +683,8 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
 
 /// How the preparation of an instance ended ([`ExternalOperations::prepare_instance`]).
 pub enum PreparedInstance {
-    /// The instance is ready for the invocation loop. On a durable agent that is not serial,
-    /// the invocations that replay left in flight continue in the loop's busy period; the
+    /// The instance is ready for the invocation loop. On a durable agent that is not serial
+    /// or takes images while its invocations run, the invocations that replay left in flight continue in the loop's busy period; the
     /// Store keeps running them meanwhile.
     Ready(Vec<crate::worker::RecoveredInvocation>),
     /// The preparation stopped, and the start goes on as the decision says.

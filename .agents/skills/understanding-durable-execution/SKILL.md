@@ -463,7 +463,7 @@ Rules that follow from it:
 | Attribution | `durable_host/attribution.rs` | `InvocationKey`, the task-group hook, Golem's scoped value, arming of export calls |
 | Per-invocation state | `durable_host/execution_state.rs` | `Invocations` entries keyed by `InvocationKey`, `InvocationAuthority`, the loop-key fallback |
 | Tail work | `durable_host/tail_work.rs` | Keeps store tasks running until no durable work is active before the invocation settles: before `AgentInvocationSettled` after a result recorded at the return, before `AgentInvocationFinished` on the settled path |
-| Settlement | `worker/invocation.rs` | `InFlightInvocation` (`step`, `continue_at_return`), `ReturnRecorder`, `run_until_settled`, `run_until_idle`, `run_busy_period`: the result at the export's return, the unbounded drain until the invocation's own work ended or the agent is idle (D8), `AgentInvocationSettled`, then the serial gate until idle on a serial agent; on an agent that is not serial, the busy period drives every invocation in flight in one event-loop run; a serial agent that takes images in flight runs each invocation in a busy period of its own, with the serial waits (`wait_alone`) |
+| Settlement | `worker/invocation.rs` | `InFlightInvocation` (`step`, `continue_at_return`), `ReturnRecorder`, `run_until_settled`, `run_until_idle`, `run_busy_period`: the result at the export's return, the unbounded drain until the invocation's own work ended or the agent is idle (D8), `AgentInvocationSettled`, then the serial gate until idle on a serial agent; on an agent that is not serial, the busy period drives every invocation in flight in one event-loop run; a serial agent that takes images in flight, or continues an invocation from one, runs the invocation in a busy period of its own, with the serial waits (`wait_alone`) |
 | RPC | `durable_host/rpc/mod.rs` | Key derivation, first dispatch vs `MayExist`, replay claims, ephemeral target identity |
 | Worker | `worker/{mod.rs,invocation_loop.rs,lifecycle.rs,instance/mod.rs,status.rs}` | Queue persistence, dedupe, interrupt/resume/update decisions, eviction, retry decisions |
 | Owner wallet | `worker/owner_wallet.rs`, `worker/instance/mod.rs` | Generation-bound live wallet, recorded replay baseline and shared cursor installation |
@@ -3559,7 +3559,17 @@ constructor and agent methods whose declared result contains no stream can recor
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
 (including a manual update's), oplog-processor batches and, on a serial agent, external-tool
 invocations keep the settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. On an agent that is not serial, methods that use streams and
+`AgentInvocationSettled`. A serial agent that takes images while its invocations run is the
+exception for methods that use streams: they run in a busy period of their own with the waits of the
+settled path. `wait_alone` stops for an image while the guest writes
+(`run_until_guest_tasks_exited`), and `settle_stream_producers`, which the settled path runs too,
+then drives what is left. They write the same entries, so a history replays with the setting on and
+off. For the same reason both keep the authority of the invocation until its producers ended, and
+not only until the return. A start restores an image in flight also with the setting off. Replay
+then runs the invocation of the image in a busy period, which alone continues every kind of it, and
+hands it over at the tail as usual. The agent takes no more images in flight, and its next
+invocation starts on the settled path after the end of that one. On an agent that is not serial,
+methods that use streams and
 external-tool invocations do not take the settled path, which runs the whole Store until every
 guest task exited: they run in the busy period, under the running bound. An external-tool
 invocation's task runs the tool's body under the invocation's own attribution (not an armed
@@ -3582,7 +3592,8 @@ invocation (`Invocations::settle_producers`). In replay the terminal is read at 
 (`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
 `TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
 wait for the invocation's own work is bounded by the agent's idle, not by
-`tail_work_settle_timeout`; on a serial agent the settled path keeps that bound. Of a constructor, only a success is recorded at the return. On a
+`tail_work_settle_timeout`; a serial agent keeps that bound once every guest task exited, on the
+settled path and in its busy period. Of a constructor, only a success is recorded at the return. On a
 constructor error, `dispatch_call` first drains the background work through
 `run_guest_call_settled`, within the invocation deadline and `tail_work_settle_timeout`; the error
 then takes the constructor's fatal path (`unrecorded_at_return`) with no `awaits_settlement`
@@ -4027,7 +4038,7 @@ of an invocation start at zero after a restore, as in a full replay. A new kind 
 must keep its identity in its `Start`, and must not depend on host state outside the image.
 
 An invocation whose export returned stays open while its background work runs, and an image holds it
-too (`InvocationImage::terminal`). Its record names the `AgentInvocationFinished` or
+too (`InvocationReturn::Recorded`). Its record names the `AgentInvocationFinished` or
 `AgentInvocationFailed` next to its start. Replay begins the invocation as returned: the authority
 cut-off applies at once, and the invocation takes its result from the recorded terminal without
 waiting for its export (`recorded_result` in `worker/invocation.rs`), because Wasmtime runs no
@@ -4035,6 +4046,27 @@ restored task before every open invocation started. The export call of its task 
 `TaskAlreadyReturned`; a tail activity keeps the invocation from settling until that task runs. Each
 waiting call keeps whether the guest made it before the cut-off (`HostCallImage::before_cut_off`).
 Between the return and the recorded result, an image is postponed.
+
+An invocation whose method returned streams has no terminal while the guest writes them, so its image
+is `InvocationReturn::Streaming`, and its record names no result. The session of the invocation has
+the result. Replay begins such an invocation as returned too, and puts it in `Draining` with the
+recorded result without its streams. The invocation deadline ends only with the recorded result, so
+this invocation gets a whole new one, as in a full replay, and an `InvocationReturn::Recorded` one
+gets none. On a serial agent the invocation keeps its authority while the guest writes, so the
+cut-off does not apply there. An image of it is postponed while the result is not in the session
+yet, on a serial agent also after a result whose type holds a stream and whose value has none, and
+also (`OpenOutput::record` and `result_outputs`):
+
+- while the host takes an item from the guest, or has items that the history of the stream lacks.
+  A byte stream collects a batch for up to 50 ms before it records it;
+- after the guest closed the stream or gave its outcome, until the history has the terminal;
+- when the history has the terminal and the guest still has to repeat something that it did before
+  the crash: to write a recorded item, or the invalid one that ended the stream, or to give the
+  outcome of a stream that it ended itself (`reached_end`). The restored end of such a stream would
+  refuse an item that the host took before. A restore rejects an image like that too;
+- when the type of the items contains a stream;
+- when the invocation also writes a stream that is not in its result, such as one for a tool call or
+  for a reader in the same agent, or when the task that writes the result to the oplog failed.
 
 The executor gives an identifier to each host end of a stream or future that the guest gets and an
 image can hold (`HostEnds` in `p3/http/in_flight.rs`, `set_host_end_id`). A capture turns each
@@ -4061,6 +4093,14 @@ begins the invocation that owned it (`start_tasks` in `InvocationCall::begin`):
   the consumed items of its journal (`reopen`) before it writes to the instance, so an image that
   does not fit the journal is rejected. The restored ends wait. When replay begins the invocation,
   `start_restored` goes on with the rest of the journal and then with the source.
+- A stream in the result that the guest writes, and the future of its outcome, keep the stream in the
+  session, how many items the host took, the offset of the last one, and whether the guest gave the
+  outcome (`durable_session/output_image.rs`). The restore checks them against the history of the
+  stream (`reopen_results`) before it writes to the instance. The consumers of the restored ends
+  start after those items (`OutputStart`). When replay begins the invocation,
+  `RestoredResult::start` starts the drains, which compare an item that the history already has with
+  the one that the guest writes again. When the history has the terminal, for example because the
+  reader dropped the stream, the restored end takes no more items.
 
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 

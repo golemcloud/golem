@@ -1442,7 +1442,8 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     /// Which pending invocation starts next, from the running bound and the agent type's
     /// `serial` flag in the running component revision.
     admission_policy: AdmissionPolicy,
-    /// The invocations in flight in the busy period of an agent that is not serial.
+    /// The invocations in flight in the busy period of the agent. Without images in flight, a serial
+    /// agent has only the one that replay handed over from such an image.
     busy: BusyPeriod<Ctx>,
     /// Mutable reference to the concurrent-agent permit held by the outer
     /// `InvocationLoop`. Set to `None` when entering idle (releasing the

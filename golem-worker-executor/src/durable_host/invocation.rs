@@ -627,6 +627,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .result_recorded_at_return = true;
     }
 
+    /// Sets the fuel that the export of the loop's invocation consumed, while the guest writes the
+    /// streams in its result; see
+    /// [`execution_state::InvocationExecutionState::streaming_result_fuel`].
+    pub(crate) fn set_streaming_result_fuel(&mut self, consumed_fuel: Option<u64>) {
+        self.state.loop_invocation_state_mut().streaming_result_fuel = consumed_fuel;
+    }
+
     /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
     /// focuses an invocation in flight before it records its result, drains its background work
     /// or ends its call. Returns whether the loop's entry holds the state of `invocation`: false

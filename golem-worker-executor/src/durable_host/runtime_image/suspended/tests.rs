@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{CallTrees, FeedingCall};
-use golem_common::model::Timestamp;
+use super::{CallTrees, FeedingCall, check_entries};
+use crate::durable_host::runtime_image::codec::{
+    GuestTaskImage, GuestTasks, InvocationImage, InvocationReturn, StoreImage, StreamOutputImage,
+};
+use crate::durable_host::runtime_image::open_entries::tests::invocation_with_id;
+use golem_common::model::durable_stream::SessionStreamRole;
+use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
     DurableFunctionType, DurableInvocationId, OplogEntry, OplogIndex,
 };
+use golem_common::model::{InvocationId, Timestamp};
 use std::collections::BTreeMap;
 use test_r::test;
 
@@ -235,4 +241,93 @@ fn a_call_needs_exactly_one_start() {
 
     let error = find([(3, timer(0)), (4, timer(0))], &[id(0)]).unwrap_err();
     assert!(error.contains("start the same call"), "{error}");
+}
+
+/// An image of the invocation at 2, whose export returned as `returned`, and which writes the
+/// stream of the invocation at `writer`. Its guest task returned if `task_returned`.
+fn image_of_writer(returned: InvocationReturn, task_returned: bool, writer: u64) -> StoreImage {
+    StoreImage {
+        memories: vec![],
+        globals: vec![],
+        tables: vec![],
+        dropped_segments: vec![],
+        gc_heap: None,
+        handles: vec![],
+        host_resources: vec![],
+        guest_tasks: GuestTasks {
+            tasks: vec![GuestTaskImage {
+                instance: 0,
+                export: 0,
+                context_slots: vec![],
+                thread: 1,
+                set: 1,
+                returned: task_returned,
+                retry_scopes: vec![],
+            }],
+            ..Default::default()
+        },
+        invocations: vec![InvocationImage {
+            start: index(ANCHOR),
+            returned,
+            import_ordinals: vec![],
+            retry_point: index(ANCHOR),
+            scope_card_mint_ordinal: 0,
+            tool_attempt_ordinals: vec![],
+            trap_retry_scopes: vec![],
+            spans: vec![],
+            current_span_id: SpanId::generate(),
+            cancel_delivered: false,
+        }],
+        bodies: vec![],
+        transmissions: vec![],
+        inputs: vec![],
+        outputs: vec![StreamOutputImage {
+            invocation: index(writer),
+            role: SessionStreamRole::Output,
+            transport_stream_id: 0,
+            accepted: 0,
+            last: None,
+            ended: false,
+            outcome_given: false,
+        }],
+    }
+}
+
+fn streaming(invocation: u128) -> InvocationReturn {
+    InvocationReturn::Streaming {
+        invocation: InvocationId(uuid::Uuid::from_u128(invocation)),
+        consumed_fuel: 0,
+    }
+}
+
+#[test]
+fn a_returned_invocation_that_writes_streams_has_no_result_in_the_open_entries() {
+    let entries = BTreeMap::from([(index(ANCHOR), invocation_with_id(1))]);
+    check_entries(&image_of_writer(streaming(1), true, ANCHOR), &entries).unwrap();
+
+    for (image, reason) in [
+        (
+            image_of_writer(streaming(1), false, ANCHOR),
+            "do not agree on their return",
+        ),
+        (
+            image_of_writer(streaming(2), true, ANCHOR),
+            "is not the one whose result has streams",
+        ),
+        (
+            image_of_writer(streaming(1), true, ANCHOR + 1),
+            "in the result of no returned invocation",
+        ),
+        (
+            image_of_writer(InvocationReturn::Running, false, ANCHOR),
+            "in the result of no returned invocation",
+        ),
+        (
+            image_of_writer(InvocationReturn::Recorded(index(3)), true, ANCHOR),
+            "names other invocations",
+        ),
+    ] {
+        let error = check_entries(&image, &entries).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }

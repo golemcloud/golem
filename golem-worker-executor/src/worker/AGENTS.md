@@ -130,8 +130,10 @@ rewinding a cursor.
   Snapshot save and load (including a manual update's), oplog-processor
   batches and, on a serial agent, external-tool invocations keep the settled path: they settle their active
   durable-call work before their terminal (`tail_work.rs`) and write no `Settled`. Methods whose
-  declared result type contains a stream keep the settled path on a serial agent; on an
-  agent that is not serial they run in the busy period and record their terminal after their own
+  declared result type contains a stream run on a serial agent until every guest task of the Store
+  exited: on the settled path, or in the busy period when the agent takes images while its
+  invocations run (`run_until_guest_tasks_exited`, then `settle_stream_producers` as on the
+  settled path). On an agent that is not serial they run in the busy period and record their terminal after their own
   work, the materialization of their result and the settlement of their own schema producers
   (`InFlightPhase::Draining`, `Materializing`), and write no `Settled` either. External-tool
   invocations do the same on an agent that is not serial: they run in the busy period under the

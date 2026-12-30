@@ -160,6 +160,25 @@ impl DurableStreamStore {
         }
     }
 
+    /// The producer sequence of the item at `offset`.
+    pub(crate) async fn item_sequence(
+        &self,
+        stream_id: StreamId,
+        offset: StreamOffset,
+    ) -> Result<u64, StreamStoreError> {
+        self.validate_cursor(stream_id, Some(offset)).await?;
+        let position = (stream_id, offset.producer_oplog_index());
+        self.index_for([
+            ProducerMetadataKey::Stream(stream_id),
+            ProducerMetadataKey::Position(position.0, position.1),
+        ])
+        .await?
+        .batch_positions
+        .get(&position)
+        .map(|(first, _)| first + u64::from(offset.sub_index()))
+        .ok_or(StreamStoreError::CursorUnavailable)
+    }
+
     pub(super) async fn validate_cursor(
         &self,
         stream_id: StreamId,
