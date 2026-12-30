@@ -93,20 +93,6 @@ impl IntoSchema for super::PublicInvocationAwait {
 }
 
 impl super::RecordedInvocationOutput {
-    /// The recorded form of `output` and the schema of its tool value.
-    pub fn from_output(output: super::SerializableInvocationOutput) -> (Self, Option<SchemaGraph>) {
-        match output {
-            super::SerializableInvocationOutput::Agent(value) => (Self::Agent(value), None),
-            super::SerializableInvocationOutput::Tool(result) => match result.result {
-                Some(value) => {
-                    let (schema, value) = value.into_parts();
-                    (Self::Tool(Some(value)), Some(schema))
-                }
-                None => (Self::Tool(None), None),
-            },
-        }
-    }
-
     /// Whether the output is a tool value whose schema the record leaves out.
     pub fn has_declared_schema(&self) -> bool {
         matches!(self, Self::Tool(Some(_)))

@@ -2099,9 +2099,7 @@ fn guest_tool_client_tree_compiles_and_uses_sdk_native_protocol() {
         assert!(source.contains(shape), "missing {shape}:\n{source}");
     }
     assert!(
-        source.contains(
-            "base.schemaValueConforms(expectedResultGraph, invocationResult.result)"
-        )
+        source.contains("base.schemaValueConforms(expectedResultGraph, invocationResult.result)")
     );
     assert!(source.contains("base.typedSchemaValueConforms(expectedGraph, typed)"));
     assert!(source.contains(

@@ -199,7 +199,7 @@ fn named_process_status_drives_shell_status_and_conditionals() {
                     &mut output,
                     self.0.stdout,
                     self.0.result_is_status,
-                    self.0.result.as_ref(),
+                    self.0.result.as_deref(),
                     Some(wire),
                 );
                 Ok(output)

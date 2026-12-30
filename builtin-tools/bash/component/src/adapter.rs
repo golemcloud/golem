@@ -116,7 +116,7 @@ struct Invocation {
     stdin: bool,
     stdout: bool,
     stderr: bool,
-    result: Option<SchemaGraph>,
+    result: Option<Box<SchemaGraph>>,
     result_is_status: bool,
     errors: BTreeMap<String, u8>,
 }

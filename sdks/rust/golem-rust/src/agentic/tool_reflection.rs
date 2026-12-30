@@ -744,6 +744,7 @@ impl ToolCommand {
             ),
         )
     }
+
     fn decode_result(
         &self,
         result: InvocationResult,

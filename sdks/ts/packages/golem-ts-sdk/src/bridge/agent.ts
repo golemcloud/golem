@@ -295,10 +295,10 @@ export class Invocation<T> {
       }
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
-    if (output.tag === 'tool') {
-      const value = output.val;
-      if (value) return withWireTreeOwnership(value, () => this.#decode(output));
-    }
+    // Only the handle of a tool invocation has a failure decoder. It also releases the value of an
+    // agent output, which it refuses.
+    if (output.val && (output.tag === 'tool' || this.decodeFailure))
+      return withWireTreeOwnership(output.val, () => this.#decode(output));
     return this.#decode(output);
   }
 

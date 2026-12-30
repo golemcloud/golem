@@ -55,11 +55,13 @@ export const toolInvocation = <A, E, E2, R>(
           ): Promise<Core.Result<Core.SchemaValueTree | undefined, Core.RpcError>> => {
             try {
               const output = await withSignal(signal, () => raw.await_())
-              if (output.tag !== "tool")
+              if (output.tag !== "tool") {
+                if (output.val) await discardSchemaValueTree(output.val)
                 throw {
                   tag: "protocol-error",
                   val: `expected a tool invocation output, got ${output.tag}`,
                 }
+              }
               return { tag: "ok", val: output.val }
             } catch (cause) {
               return { tag: "err", val: cause as Core.RpcError }

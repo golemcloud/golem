@@ -300,6 +300,19 @@ describe('tool invocation handles and native calls', () => {
     });
   });
 
+  it('disposes the value of an agent output that a tool handle refuses', async () => {
+    const secret = { [Symbol.dispose]: vi.fn() };
+    const value = { valueNodes: [{ tag: 'secret-value', val: secret }], root: 0 };
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return accepted({ tag: 'agent', val: value } as never) as never;
+    });
+    const method = client(toolDefinition('probe').body((body) => body.returns(z.string()))).probe;
+    await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
+      cause: { tag: 'rpc', error: { tag: 'protocol-error' } },
+    });
+    expect(secret[Symbol.dispose]).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { name: 'fitting', value: v.string('done'), message: undefined },
     { name: 'mistyped', value: v.bool(true), message: 'returned an invalid output' },

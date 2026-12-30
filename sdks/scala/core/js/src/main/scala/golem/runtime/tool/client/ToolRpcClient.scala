@@ -280,9 +280,19 @@ object ToolRpcClient {
     }
   }
 
-  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsSchemaValueTree] =
-    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
-    else throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
+  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsSchemaValueTree] = {
+    val result = output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
+    if (output.tag != "tool") {
+      result.foreach { value =>
+        AgentStreamOwnership.cleanup {
+          SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value)))
+          Future.successful(())
+        }
+      }
+      throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
+    }
+    result
+  }
 
   private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
     Invocation.fromHostDecoded(raw)(

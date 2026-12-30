@@ -44,7 +44,7 @@ struct Command {
     stderr: bool,
     status: bool,
     /// The declared result of the command.
-    result: Option<golem_rust::SchemaGraph>,
+    result: Option<Box<golem_rust::SchemaGraph>>,
     /// The call runs a shell command through `bash run`, whose result carries its exit code.
     shell: bool,
     errors: BTreeMap<String, u8>,
@@ -694,7 +694,7 @@ fn render_collection<'js>(
                     render_result(
                         output_on_stdout,
                         call.command.status,
-                        call.command.result.as_ref(),
+                        call.command.result.as_deref(),
                         value.as_ref(),
                     )
                 });

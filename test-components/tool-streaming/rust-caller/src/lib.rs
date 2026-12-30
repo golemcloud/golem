@@ -1607,9 +1607,7 @@ fn closed_raw_stdin() -> tool_host::ToolStdin {
     pump_tool_stdin(reader)
 }
 
-async fn raw_result(
-    future: &NestedCall,
-) -> Result<std::rc::Rc<ToolValue>, std::rc::Rc<RpcError>> {
+async fn raw_result(future: &NestedCall) -> Result<std::rc::Rc<ToolValue>, std::rc::Rc<RpcError>> {
     future.observe().await
 }
 
@@ -4335,7 +4333,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .invoke_and_await(vec!["consume".to_string()], input, None, None, None)
             .await
             .expect("invoke typed input tool");
-        Vec::<TypedInputEvidence>::from_value(&decode_tool_value(result)).expect("typed input evidence shape")
+        Vec::<TypedInputEvidence>::from_value(&decode_tool_value(result))
+            .expect("typed input evidence shape")
     }
 
     async fn reject_typed_input(&self, missing_tool: bool) -> bool {

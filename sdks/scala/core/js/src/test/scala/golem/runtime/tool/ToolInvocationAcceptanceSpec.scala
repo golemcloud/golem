@@ -158,70 +158,87 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
     },
     test("rejected accepted payloads and decoder exceptions release terminal streams exactly once") {
       ZIO
-        .foreach(List("wire-unknown", "wire-wrong", "wire-throw", "model-wrong", "model-throw", "model-error-throw")) {
-          mode =>
-            val host = new Host(InvocationId.Owner.Tool("standalone-tool"))
-            host.install()
-            var releases = 0
-            val released = Promise[Unit]()
-            val stream   = AgentStream.fromPull[String](
-              () => Future.successful(None),
-              () => {
-                releases += 1; released.trySuccess(()); Future.successful(())
-              }
-            )
-            val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
-            for {
-              encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
-              _        = host.toolOutcome = encoded.value
-              _        = host.outerFailure =
-                    if (mode.endsWith("unknown") || mode == "model-error-throw")
-                      Some(
-                        variant(
-                          "remote-tool-error",
-                          variant("custom-error", js.Dynamic.literal(name = "unknown", payload = encoded))
-                        )
+        .foreach(
+          List(
+            "wire-unknown",
+            "wire-wrong",
+            "wire-throw",
+            "wire-agent",
+            "model-wrong",
+            "model-throw",
+            "model-error-throw",
+            "model-agent"
+          )
+        ) { mode =>
+          val host = new Host(InvocationId.Owner.Tool("standalone-tool"))
+          if (mode.endsWith("agent")) host.outputCase = "agent"
+          host.install()
+          var releases = 0
+          val released = Promise[Unit]()
+          val stream   = AgentStream.fromPull[String](
+            () => Future.successful(None),
+            () => {
+              releases += 1; released.trySuccess(()); Future.successful(())
+            }
+          )
+          val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
+          for {
+            encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
+            _        = host.toolOutcome = encoded.value
+            _        = host.outerFailure =
+                  if (mode.endsWith("unknown") || mode == "model-error-throw")
+                    Some(
+                      variant(
+                        "remote-tool-error",
+                        variant("custom-error", js.Dynamic.literal(name = "unknown", payload = encoded))
                       )
-                    else None
-              result <- ZIO.fromFuture { _ =>
-                          if (mode.startsWith("wire"))
-                            ToolRpcClient
-                              .triggerWire[Nothing, String](
-                                "lookup-alias",
-                                Nil,
-                                Right(wireInput),
-                                None,
-                                _ => Left("undeclared")
-                              ) { _ =>
-                                if (mode.endsWith("throw")) throw new IllegalArgumentException("decode failed")
-                                else Left(ToolError.MalformedRemoteOutput("wrong result"))
-                              }
-                              .flatMap(_.toOption.get.awaitResult())
-                              .map(_.isLeft)
-                              .recover { case _: IllegalArgumentException => mode.endsWith("throw") }
-                          else {
-                            ToolRpcClient
-                              .trigger[String](
-                                "lookup-alias",
-                                Nil,
-                                input,
-                                None,
-                                _ => throw new IllegalArgumentException("error decode failed")
-                              )
-                              .flatMap { accepted =>
-                                ToolRpcClient
-                                  .decodeInvocation(accepted.toOption.get) { _ =>
-                                    if (mode.endsWith("throw")) throw new IllegalArgumentException("decode failed")
-                                    else Left(ToolError.MalformedRemoteOutput("wrong result"))
-                                  }
-                                  .awaitResult()
-                              }
-                              .map(_.isLeft)
-                              .recover { case _: IllegalArgumentException => mode.endsWith("throw") }
-                          }
+                    )
+                  else None
+            result <- ZIO.fromFuture { _ =>
+                        if (mode.startsWith("wire"))
+                          ToolRpcClient
+                            .triggerWire[Nothing, String](
+                              "lookup-alias",
+                              Nil,
+                              Right(wireInput),
+                              None,
+                              _ => Left("undeclared")
+                            ) { _ =>
+                              if (mode.endsWith("throw")) throw new IllegalArgumentException("decode failed")
+                              else Left(ToolError.MalformedRemoteOutput("wrong result"))
+                            }
+                            .flatMap(_.toOption.get.awaitResult())
+                            .map(_.isLeft)
+                            .recover {
+                              case _: IllegalArgumentException => mode.endsWith("throw")
+                              case _: AgentRpcException        => mode.endsWith("agent")
+                            }
+                        else {
+                          ToolRpcClient
+                            .trigger[String](
+                              "lookup-alias",
+                              Nil,
+                              input,
+                              None,
+                              _ => throw new IllegalArgumentException("error decode failed")
+                            )
+                            .flatMap { accepted =>
+                              ToolRpcClient
+                                .decodeInvocation(accepted.toOption.get) { _ =>
+                                  if (mode.endsWith("throw")) throw new IllegalArgumentException("decode failed")
+                                  else Left(ToolError.MalformedRemoteOutput("wrong result"))
+                                }
+                                .awaitResult()
+                            }
+                            .map(_.isLeft)
+                            .recover {
+                              case _: IllegalArgumentException => mode.endsWith("throw")
+                              case _: AgentRpcException        => mode.endsWith("agent")
+                            }
                         }
-              _ <- ZIO.fromFuture(_ => released.future)
-            } yield assertTrue(result, releases == 1)
+                      }
+            _ <- ZIO.fromFuture(_ => released.future)
+          } yield assertTrue(result, releases == 1)
         }
         .map(_.reduce(_ && _))
     },

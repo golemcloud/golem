@@ -88,7 +88,7 @@ pub(super) async fn invoke(
                 &mut output,
                 call.stdout,
                 call.result_is_status,
-                call.result.as_ref(),
+                call.result.as_deref(),
                 result,
             );
             if let Err(error) = pumped {

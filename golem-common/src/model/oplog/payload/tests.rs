@@ -77,9 +77,12 @@ fn invocation_handle_terminals_roundtrip_in_recorded_and_public_form() {
         }),
     ] {
         let (recorded, schema) = match result.clone() {
-            Ok(output) => {
-                let (output, schema) = RecordedInvocationOutput::from_output(output);
-                (Ok(output), schema)
+            Ok(SerializableInvocationOutput::Agent(value)) => {
+                (Ok(RecordedInvocationOutput::Agent(value)), None)
+            }
+            Ok(SerializableInvocationOutput::Tool(output)) => {
+                let (schema, value) = output.result.map(|value| value.into_parts()).unzip();
+                (Ok(RecordedInvocationOutput::Tool(value)), schema)
             }
             Err(error) => (Err(error), None),
         };

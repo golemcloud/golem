@@ -27,7 +27,7 @@ pub enum ParsedProcessCommand {
         stdout: bool,
         stderr: bool,
         /// The declared result, or `None` when the command declares none.
-        result: Option<SchemaGraph>,
+        result: Option<Box<SchemaGraph>>,
         result_is_status: bool,
         errors: BTreeMap<String, u8>,
     },
@@ -65,9 +65,11 @@ pub fn parse_command(
                 stdin: body.stdin.is_some(),
                 stdout: body.stdout.is_some(),
                 stderr: body.stderr.is_some(),
-                result: body.result.as_ref().map(|result| SchemaGraph {
-                    defs: reachable_defs(&tool.schema, &result.type_),
-                    root: result.type_.clone(),
+                result: body.result.as_ref().map(|result| {
+                    Box::new(SchemaGraph {
+                        defs: reachable_defs(&tool.schema, &result.type_),
+                        root: result.type_.clone(),
+                    })
                 }),
                 result_is_status,
                 errors: body

@@ -3553,9 +3553,12 @@ fn invocation_handle_public_result_retains_tool_values_and_errors() {
     ] {
         let expected = PublicInvocationAwait { result };
         let (recorded, schema) = match expected.result.clone() {
-            Ok(output) => {
-                let (output, schema) = RecordedInvocationOutput::from_output(output);
-                (Ok(output), schema)
+            Ok(SerializableInvocationOutput::Agent(value)) => {
+                (Ok(RecordedInvocationOutput::Agent(value)), None)
+            }
+            Ok(SerializableInvocationOutput::Tool(output)) => {
+                let (schema, value) = output.result.map(|value| value.into_parts()).unzip();
+                (Ok(RecordedInvocationOutput::Tool(value)), schema)
             }
             Err(error) => (Err(error), None),
         };

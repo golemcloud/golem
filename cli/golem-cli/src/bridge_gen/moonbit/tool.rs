@@ -593,9 +593,14 @@ impl MoonBitToolBridgeGenerator {
                 self.inner
                     .decode_expr_with_multimodal("value", &result.type_)?,
             );
-            writer.line(format!("let decoded = try {{ {decoded} }} catch{{"));
+            writer.line(format!("let decoded = try {{ {decoded} }} catch {{"));
             writer.indent();
-            writer.line("error => return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
+            writer.line("error => {");
+            writer.indent();
+            writer.line("value.release_resources(@model_host.resource_drops())");
+            writer.line("return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
+            writer.dedent();
+            writer.line("}");
             writer.dedent();
             writer.line("}");
             writer.line("Ok(decoded)");
@@ -1304,6 +1309,11 @@ mod tests {
         ] {
             assert!(source.contains(expected), "missing {expected}:\n{source}");
         }
+        let words = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("error => { value.release_resources(@model_host.resource_drops())"),
+            "a result that does not decode is not released:\n{source}"
+        );
         assert!(source.contains("::trigger_required_pair("));
         assert!(source.contains("::schedule_required_pair("));
         assert!(source.contains("::get_required_pair_invocation("));
