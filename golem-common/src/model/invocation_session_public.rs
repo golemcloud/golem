@@ -551,20 +551,23 @@ impl TryFrom<PublicTypedValue> for crate::schema::TypedSchemaValue {
 }
 
 impl TryFrom<crate::schema::TypedSchemaValue> for PublicTypedValue {
-    type Error = String;
+    type Error = crate::schema::public_json::PublicSchemaValueError;
 
     fn try_from(value: crate::schema::TypedSchemaValue) -> Result<Self, Self::Error> {
         use crate::schema::public_json::{PublicSchemaValueError, encode_public_schema_value};
-        crate::schema::validation::validate_graph(value.graph())
-            .map_err(|errors| format!("invalid typed stream failure schema: {errors:?}"))?;
+        crate::schema::validation::validate_graph(value.graph()).map_err(|errors| {
+            PublicSchemaValueError::new(
+                PublicErrorCode::ValidationError,
+                format!("invalid typed stream failure schema: {errors:?}"),
+            )
+        })?;
         let json =
             encode_public_schema_value(value.graph(), value.root_type(), value.value(), |_, _| {
                 Err(PublicSchemaValueError::new(
                     PublicErrorCode::UnsupportedValue,
                     "stream failures cannot contain stream references",
                 ))
-            })
-            .map_err(|error| error.to_string())?;
+            })?;
         Ok(Self {
             graph: value.graph().clone(),
             value: json,
@@ -599,7 +602,7 @@ impl TryFrom<PublicStreamOutcome> for crate::model::durable_stream::StreamTermin
 }
 
 impl TryFrom<crate::model::durable_stream::StreamTerminal> for PublicStreamOutcome {
-    type Error = String;
+    type Error = crate::schema::public_json::PublicSchemaValueError;
 
     fn try_from(value: crate::model::durable_stream::StreamTerminal) -> Result<Self, Self::Error> {
         use crate::model::durable_stream::{StreamError, StreamTerminal};
