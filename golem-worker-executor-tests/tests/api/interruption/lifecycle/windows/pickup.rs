@@ -591,18 +591,14 @@ async fn interrupt_during_the_retry_delay_of_an_unhydrated_invocation_tells_its_
     let (component, id, started_before) =
         idle_counter(&executor, &context, agent_counters, &name).await?;
 
+    // The agent is `Retrying` already while the loop unloads the Store, and an interrupt then
+    // takes an earlier path. Only the trace of the wait shows that the loop entered it.
+    let mut delay = crate::delayed_retry_waits::delayed_retry(&id.agent_id);
     executor.set_oplog_download_outage(&id.agent_id, true);
     let taken = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.oplog_download_outage_hits(&id.agent_id).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("the loop did not try to hydrate the invocation")?;
-    // The loop records the failure and then sleeps for the whole retry delay of a minute, so the
-    // interrupt reaches it in the delay.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(10), delay.entered())
+        .await
+        .context("the loop did not enter the delayed retry")??;
 
     tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&id))
         .await
