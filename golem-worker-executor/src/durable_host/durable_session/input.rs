@@ -956,7 +956,17 @@ impl StreamSession {
                     let nested_tx = nested_tx.clone();
                     tasks.spawn(async move {
                         if streams.require_root_attachment_before_production {
-                            streams.wait_for_active_attachment(&drain.handle).await?;
+                            // The task outlives the Store of the source. The drain of the next
+                            // Store registers the same stream, so a drain whose source was
+                            // aborted must end here instead of replacing that registration.
+                            let source = drain.endpoint.lifecycle();
+                            tokio::select! {
+                                biased;
+                                _ = source.cancelled() => return Ok(()),
+                                attached = streams.wait_for_active_attachment(&drain.handle) => {
+                                    attached?
+                                }
+                            }
                         }
                         streams.drain_output(drain, graph, nested_tx).await
                     });

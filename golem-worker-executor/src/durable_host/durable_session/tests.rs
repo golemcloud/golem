@@ -3362,6 +3362,78 @@ async fn activate_test_root_attachment(
     producer.activate_attachment(attachment, now).await.unwrap();
 }
 
+#[test]
+#[test_r::timeout("30s")]
+async fn an_input_drain_of_a_lost_store_leaves_the_rebuilt_source_alone() {
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let producer = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let root = SchemaType::stream(Some(SchemaType::u32()));
+    let graph = SchemaGraph::anonymous(root.clone());
+    let (rebuilt_publisher, rebuilt_endpoint) = test_output_stream_pair(4).unwrap();
+    let (_lost_publisher, lost_endpoint) = test_output_stream_pair(4).unwrap();
+    let rebuilt = rebuilt_endpoint.lifecycle();
+    let lost = lost_endpoint.lifecycle();
+    // The drain of the rebuilt Store parks first, so it also registers its source first.
+    for endpoint in [rebuilt_endpoint, lost_endpoint] {
+        StreamSession::new(
+            producer.clone(),
+            oplog.clone(),
+            StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+            [],
+        )
+        .with_consumer_journal(Arc::new(TestConsumerJournal(oplog.clone())))
+        .require_root_attachment_before_production()
+        .materialize_agent_input(
+            &SchemaValue::Stream(SchemaValueStream::from_host_endpoint(endpoint)),
+            &graph,
+            &root,
+            ComponentRevision::INITIAL,
+        )
+        .await
+        .unwrap();
+    }
+    let handle = producer
+        .handle_for_coordinate(&StreamRegistrationCoordinate::Root {
+            invocation_id: identity.invocation.clone(),
+            root_kind: StreamRootKind::MethodInput,
+            recursive_value_path: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    lost.abort();
+    activate_test_root_attachment(&producer, &identity, &handle).await;
+    rebuilt_publisher
+        .publish_item(SchemaValue::U32(41))
+        .await
+        .unwrap();
+    rebuilt_publisher.publish_end().await.unwrap();
+
+    wait_for_terminal_commit(&producer, handle.stream_id).await;
+    let terminal = producer.terminal_event(&handle).await.unwrap().unwrap();
+    assert_eq!(
+        (terminal.producer_sequence, terminal.payload),
+        (
+            1,
+            CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
+        )
+    );
+    assert!(
+        !rebuilt.source_cancellation().is_cancelled(),
+        "the drain of the lost Store cancelled the rebuilt source"
+    );
+}
+
 async fn assert_local_nested_stream_drains_after_root_admission(root_kind: StreamRootKind) {
     let identity = identity();
     let oplog = Arc::new(TestOplog::default());
