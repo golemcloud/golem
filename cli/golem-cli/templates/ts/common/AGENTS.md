@@ -95,10 +95,10 @@ The SDK is schema-driven: method inputs and return values are described with [St
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**: the agent type and its `id` record values (the constructor parameters). There is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID.
 - Agents are **durable by default** — state persists across invocations, failures, and restarts.
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no locks needed.
+- Invocations overlap by default and interleave at waits, without CPU-thread parallelism. Use `serial: true` on `defineAgent` for whole-agent exclusion, or `navigator.locks.request(name, async () => { ... })` to protect state across awaits.
 - Agents can **spawn / call other agents** via **RPC** (see Calling Other Agents).
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed.
-- **Futures cannot outlive invocations** — every `Promise` started during an invocation must be `await`ed before the handler returns; do not store unresolved promises in state to poll them from a later invocation.
+- Background work can continue after the result with its invocation's caller and cancellation signal. Await work when the result must include its effects; schedule a later invocation for long-lived work that must survive snapshots.
 
 ## Durability & Automatic Retries
 

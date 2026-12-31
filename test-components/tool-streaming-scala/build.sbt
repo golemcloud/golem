@@ -1,4 +1,4 @@
-import org.scalajs.linker.interface.{ModuleInitializer, ModuleKind}
+import org.scalajs.linker.interface.ModuleKind
 
 ThisBuild / scalaVersion := "3.8.2"
 
@@ -10,8 +10,6 @@ lazy val root = project
     scalaJSUseMainModuleInitializer := false,
     scalacOptions += "-experimental",
     Compile / scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.ESModule)),
-    Compile / scalaJSModuleInitializers +=
-      ModuleInitializer.mainMethod("golem.CancellationProbeMetadata", "main"),
     libraryDependencies ++= Seq(
       "cloud.golem" %%% "golem-scala-core" % "0.0.0-SNAPSHOT",
       "cloud.golem" %%% "golem-scala-model" % "0.0.0-SNAPSHOT",

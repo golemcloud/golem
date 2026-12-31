@@ -10,8 +10,6 @@ import {
   getAgentTypeByAgentId,
   getAllAgentTypes,
   getReflectedAgentType,
-  golemAgent200Guest,
-  guest,
   Invocation,
   isRemoteCallError,
   method,
@@ -360,6 +358,7 @@ export const TsCounterImpl = TsCounter.implement({
 export const TsBlockingAgent = defineAgent({
   name: "TsBlockingAgent",
   id: { name: z.string() },
+  serial: true,
   methods: {
     prepareBlock: method({ input: {}, returns: PromiseIdSchema }),
     doBlock: method({ input: {}, returns: z.number() }),
@@ -451,16 +450,6 @@ export const TsCancellationProbeImpl = TsCancellationProbe.implement({
     },
   },
 });
-
-// Only this fixture bypasses the SDK's serial-only declaration API. Dispatch is unchanged.
-if (guest !== golemAgent200Guest) throw new Error("guest export aliases differ");
-const discoverProbeTypes = guest.discoverAgentTypes;
-const getProbeDefinition = guest.getDefinition;
-function nonserialProbe(metadata: ReturnType<typeof getProbeDefinition>) {
-  return metadata.typeName === "TsCancellationProbe" ? { ...metadata, serial: false } : metadata;
-}
-guest.discoverAgentTypes = () => discoverProbeTypes().map(nonserialProbe);
-guest.getDefinition = () => nonserialProbe(getProbeDefinition());
 
 export const TsCancelTester = defineAgent({
   name: "TsCancelTester",

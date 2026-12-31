@@ -49,11 +49,11 @@ private[runtime] object InvocationContextHost {
     CallerConverter.callerFromJs(InvocationContextModule.caller().asInstanceOf[js.Dynamic])
 
   /**
-   * The context of the running invocation: the host is asked on first use only.
+   * Capture the caller before the context can be read by a sibling invocation.
    */
   def current(): InvocationContext = {
     val controller = new CancellationController
     InvocationContextModule.cancelRequested().weak().`then`[Unit]((_: Unit) => controller.abort())
-    InvocationContext.lazily(caller(), controller.signal)
+    InvocationContext.of(caller(), controller.signal)
   }
 }

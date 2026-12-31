@@ -286,7 +286,7 @@ Module._load = function (request) {
     };
   }
   if (request === "golem:agent/invocation-context@2.0.0") {
-    const anonymousCaller = () => ({ original: { tag: "anonymous" }, immediate: { tag: "anonymous" } });
+    const anonymousCaller = () => ({ original: { tag: "anonymous" }, immediate: { tag: "anonymous" }, tokens: [] });
     return {
       invocationId: missingHostImport("invocationId"),
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
@@ -380,6 +380,13 @@ Module._load = function (request) {
   }
   if (request === "wasm-rquickjs:custom-invocation-context") {
     return customContext.module;
+  }
+  if (request === "wasm-rquickjs:task-context") {
+    return {
+      capture: () => ({}),
+      isCurrent: () => true,
+      enqueue: (_, callback) => queueMicrotask(callback),
+    };
   }
   if (request === "golem:durability/durability@1.6.0") {
     return durability.module;

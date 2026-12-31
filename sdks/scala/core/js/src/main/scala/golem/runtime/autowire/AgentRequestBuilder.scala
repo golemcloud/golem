@@ -82,7 +82,7 @@ private[golem] object AgentRequestBuilder {
       }.toJSArray,
       new js.Array[JsAgentDependency](),
       mode,
-      true,
+      metadata.serial,
       encodeSnapshotting(metadata.snapshotting),
       metadata.config.map { c =>
         JsAgentConfigDeclaration(
@@ -145,7 +145,8 @@ private[golem] object AgentRequestBuilder {
       snapshotting = encodeSnapshotting(metadata.snapshotting),
       config = metadata.config.map(toConfigDecl),
       httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m)),
-      a2a = metadata.a2a.map(encodeA2a).orUndefined
+      a2a = metadata.a2a.map(encodeA2a).orUndefined,
+      serial = metadata.serial
     )
   }
 
