@@ -183,6 +183,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             unloaded_interrupt = Some(interrupt.clone());
                             break self.interrupt(interrupt).await;
                         }
+                        // No work may start on this filesystem. In particular, an update that
+                        // cannot take its snapshot fails for good.
+                        if self.busy.is_empty()
+                            && filesystem_activity(self.filesystem).has_terminal_failure()
+                        {
+                            break CommandOutcome::BreakInnerLoop(RetryDecision::Immediate);
+                        }
 
                         let selected = self.select_next_work().await;
                         // Only the start of an agent invocation stores a deferred settlement
@@ -422,8 +429,16 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
+        // The loop ends no wait on every pass that starts nothing. Only an entry that lists an
+        // invocation of this agent can be occupied, and only a marked await can be refused, so
+        // an agent with neither reads no entry.
+        let lists_own_agent = status.pending_invocations.any_lists_own_agent();
+        let awaits_marked = self.parent.awaits_pending_invocations();
+        if !lists_own_agent && !awaits_marked {
+            return Ok(());
+        }
         let resident = self.parent.resident_work();
-        let reenters = |ancestors_here: &std::collections::BTreeSet<_>| {
+        let reenters = |ancestors_here: &golem_common::base_model::LocalAncestors| {
             resident.occupied_by(ancestors_here, &status.running)
         };
         let mut reentrant = Vec::new();
@@ -437,7 +452,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             };
             if pending.caller_waits && reenters(&pending.ancestors_here) {
                 reentrant.push(*key);
-            } else {
+            } else if awaits_marked {
                 self.parent.refuse_reentrant_awaits(key, reenters);
             }
         }

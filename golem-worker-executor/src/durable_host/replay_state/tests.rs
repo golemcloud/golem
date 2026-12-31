@@ -337,6 +337,7 @@ fn start_now() -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -379,6 +380,7 @@ fn rejected_tool_reconstruction_start(parent_start_index: OplogIndex) -> OplogEn
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -535,6 +537,7 @@ fn custom_start_with_request(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -1233,6 +1236,7 @@ fn fork_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -3926,6 +3930,7 @@ async fn dropped_scan_ahead_claim_leaves_no_residue_once_cursor_passes() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 
@@ -4132,6 +4137,7 @@ fn start_with_parent(parent_start_index: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -5164,6 +5170,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::Start {
             timestamp: Timestamp::now_utc(),
@@ -5177,6 +5184,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::End {
             timestamp: Timestamp::now_utc(),
@@ -11701,6 +11709,7 @@ fn transaction_scope_start(parent: Option<u64>) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -11897,6 +11906,7 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
             durable_function_type: function_type.clone(),
             span_started: None,
             denial: None,
+            creation_record: None,
         },
     ])
     .await;
@@ -12800,6 +12810,7 @@ fn batched_scope_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -12848,6 +12859,7 @@ fn batched_child_start(parent: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -13689,6 +13701,7 @@ async fn custom_claim_rejects_invocation_id_collision() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         remove_retry_policy(),
@@ -13739,6 +13752,7 @@ async fn entity_owned_scope_claim_requires_the_recorded_parent() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -13792,6 +13806,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
 
     assert!(
@@ -13817,6 +13832,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     assert!(
         StartClaim::unowned(
@@ -15713,6 +15729,7 @@ fn wait_for_start(duration_in_nanos: u64, invocation_id: Option<u64>) -> OplogEn
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -16113,6 +16130,7 @@ fn scope_claim_requires_the_recorded_invocation_id() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let claim = |invocation_id: Option<u64>| {
         StartClaim::scope(&scope_name, &DurableFunctionType::WriteRemote, None)
@@ -20758,6 +20776,7 @@ fn transaction_scope_start_inside_custom_invocation(observer: Option<u64>) -> Op
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -21070,6 +21089,155 @@ async fn a_filesystem_ordering_point_without_a_marker_continues_live_at_the_natu
     assert!(matches!(next.await.unwrap(), OrderingPointReplay::Live));
 }
 
+/// The recorded history of a tool that removes its private directories: the body ended at
+/// `terminal`, the ordering point of the removal is anchored at the entity `Start`, and the
+/// invocation settled after it.
+async fn replay_of_an_entity_ordering_point(terminal: OplogEntry) -> ReplayState {
+    replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(2)),
+        terminal,
+        ordering_point(4, 0),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await
+}
+
+/// The ordering point of an entity `Start` follows the entity's terminal, so its body settled
+/// already. Closing the anchor waits for it while the reconstruction of the entity is held, and
+/// closes after the ordering point ended.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_the_ordering_point_of_a_held_entity() {
+    for terminal in [end_for(4, 42), cancelled_with_partial_for(4, 42)] {
+        let rs = replay_of_an_entity_ordering_point(terminal).await;
+        let anchor = start_open_invocation(&rs).await;
+        read_open_anchor_terminal(&rs, replayed_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let (body, mut reconstruction) = claim_replaying_body(&rs, 2).await;
+        reconstruction.body_settled();
+        rs.await_resolution(body).await.unwrap();
+
+        let invocation_id = replayed_invocation_id();
+        let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+        assert_pending(&mut close, "closing the anchor behind the ordering point").await;
+        let OrderingPointReplay::Recorded(point) = rs
+            .await_filesystem_ordering_point(OplogIndex::from_u64(4), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("the ordering point of the entity is recorded");
+        };
+        assert_pending(&mut close, "closing the anchor before the point ended").await;
+        point.acknowledge();
+        drop(reconstruction);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), close)
+                .await
+                .expect("the close is decided once the ordering point ended")
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(7))
+        );
+    }
+}
+
+/// Nothing consumes the ordering point of an entity whose reconstruction ended.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_rejects_the_ordering_point_of_a_released_entity() {
+    let rs = replay_of_an_entity_ordering_point(end_for(4, 42)).await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let (body, reconstruction) = claim_replaying_body(&rs, 2).await;
+    rs.await_resolution(body).await.unwrap();
+    drop(reconstruction);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+    )
+    .await
+    .expect("the close must not wait for a released entity")
+    .expect_err("an ordering point nothing consumes is a divergence");
+    assert!(
+        error.to_string().contains("FilesystemOrderingPoint"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The release of an entity wakes a close that waits for its ordering point, and nothing consumes
+/// the ordering point any more.
+#[test]
+#[test_r::timeout("30s")]
+async fn releasing_an_entity_wakes_the_close_that_waits_for_its_ordering_point() {
+    let rs = replay_of_an_entity_ordering_point(end_for(4, 42)).await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let (body, mut reconstruction) = claim_replaying_body(&rs, 2).await;
+    reconstruction.body_settled();
+    rs.await_resolution(body).await.unwrap();
+
+    let invocation_id = replayed_invocation_id();
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    assert_pending(&mut close, "closing the anchor behind the ordering point").await;
+    drop(reconstruction);
+    let error = tokio::time::timeout(Duration::from_secs(2), close)
+        .await
+        .expect("the release of the entity must wake the close")
+        .expect_err("an ordering point nothing consumes is a divergence");
+    assert!(
+        error.to_string().contains("FilesystemOrderingPoint"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A nested tool removes its private directories after its body settled and its terminal was
+/// consumed, while the outer body still waits for its own terminal. The ordering point at the
+/// head is not a record the outer body left behind.
+#[test]
+#[test_r::timeout("30s")]
+async fn the_ordering_point_of_a_held_nested_entity_is_not_an_unconsumed_scope_entry() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(2)),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(3)),
+        end_for(4, 42),
+        ordering_point(4, 0),
+        end_for(3, 1),
+        invocation_finished(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let (_outer, mut outer_reconstruction) = claim_replaying_body(&rs, 2).await;
+    let (nested, mut nested_reconstruction) = claim_replaying_body(&rs, 3).await;
+    nested_reconstruction.body_settled();
+    rs.await_resolution(nested).await.unwrap();
+    outer_reconstruction.body_settled();
+
+    let outer = OplogIndex::from_u64(3);
+    let unconsumed = async || {
+        rs.unconsumed_scope_head(
+            outer,
+            rs.historical_reconstruction_bodies().borrow().clone(),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(unconsumed().await, None);
+    drop(nested_reconstruction);
+    assert_eq!(unconsumed().await, Some(OplogIndex::from_u64(6)));
+}
+
 #[test]
 #[test_r::timeout("10s")]
 async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
@@ -21126,6 +21294,7 @@ async fn quota_credit_follows_retained_end_order_before_and_after_materializatio
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let end = |start_index, credit_after, seconds| OplogEntry::End {
             timestamp: Timestamp::now_utc(),

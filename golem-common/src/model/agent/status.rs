@@ -21,12 +21,14 @@ use desert_rust::{
 };
 use im::{OrdMap, Vector};
 
-use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use super::{AgentMode, OwnedAgentId, PendingInvocations};
+use crate::base_model::InvocationCreationRecord;
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginInstallationId;
+use crate::model::entity::EntityCreationRecord;
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
@@ -338,6 +340,8 @@ pub struct InvocationResultPosition {
     pub operation: Option<InvocationOperation>,
     /// The timestamp of the acceptance entry, when the fold saw it.
     pub accepted_at: Option<Timestamp>,
+    /// The creation record of the acceptance entry, when it has one and the fold saw it.
+    pub creation_record: Option<InvocationCreationRecord>,
     /// The timestamp of the last change: of `terminal`, or of the give-up entry of a background
     /// failure.
     pub changed_at: Timestamp,
@@ -366,6 +370,8 @@ pub struct InvocationRequestRef {
     pub accepted_at: Timestamp,
     /// `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The creation record of the `PendingAgentInvocation` entry, when it has one.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 /// An invocation that started and has not settled.
@@ -498,6 +504,7 @@ impl RunningInvocations {
                     index: result.request.unwrap_or(result.terminal),
                     accepted_at: result.accepted_at.unwrap_or(result.changed_at),
                     operation: result.operation.clone(),
+                    creation_record: result.creation_record.clone(),
                 };
                 self.by_start.insert(
                     request.index,
@@ -814,10 +821,15 @@ impl InvocationResultMembership {
         Some(position)
     }
 
-    /// The bytes of an exact entry beyond the fixed overhead.
+    /// The bytes of an exact entry beyond the fixed overhead: its key, its operation, its
+    /// creation record and its stderr ranges.
     fn entry_bytes(position: &InvocationResultPosition) -> usize {
         size_of::<InvocationId>()
             + InvocationOperation::kept_bytes(&position.operation)
+            + position
+                .creation_record
+                .as_ref()
+                .map_or(0, |record| record.0.len())
             + position.stderr.len() * size_of::<(OplogIndex, OplogIndex)>()
     }
 
@@ -1266,7 +1278,7 @@ pub struct AgentStatusRecord {
     pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
-    pub pending_invocations: Vec<PendingInvocationRef>,
+    pub pending_invocations: PendingInvocations,
     pub pending_card_events: Vec<PendingCardEventRef>,
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
@@ -1282,6 +1294,10 @@ pub struct AgentStatusRecord {
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
+    /// The creation records of the agent's tool invocations, by their `Start` entry. A record
+    /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
+    /// a revert of the `Start` removes it.
+    pub tool_creation_records: OrdMap<OplogIndex, EntityCreationRecord>,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
     /// raw-socket connects as in the run that recorded the lookups.
@@ -1399,7 +1415,7 @@ impl Default for AgentStatusRecord {
             suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
-            pending_invocations: Vec::new(),
+            pending_invocations: PendingInvocations::default(),
             pending_card_events: Vec::new(),
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
@@ -1410,6 +1426,7 @@ impl Default for AgentStatusRecord {
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
+            tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
             awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),
@@ -2072,6 +2089,15 @@ impl AgentStatusRecord {
     /// Whether the invocation `key` started and has no result yet.
     pub fn is_executing(&self, key: &InvocationId) -> bool {
         self.running.is_executing(key)
+    }
+
+    /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
+    /// nor settles. Only `true` is certain. A status that lags can miss an end, and once the
+    /// result membership is indexed it keeps only the recent results exactly, so an end that
+    /// later results evicted is missed too. A missed end keeps the invocation in an outgoing call
+    /// tree, which is safe because an ended invocation never occupies the agent again.
+    pub fn has_ended(&self, key: &InvocationId) -> bool {
+        self.invocation_results.contains_key(key) && self.running.get(key).is_none()
     }
 
     /// Whether a start of the agent may run. A never-live agent runs only to replay its history

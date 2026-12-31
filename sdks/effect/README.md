@@ -716,7 +716,8 @@ Other errors remain ordinary command failures. Reflection exposes `command.resou
 the original `{ tag: "result" }` or `{ tag: "stream", val: "stdout" }` (or `"stderr"`) payload.
 Without a declaration the property is absent. This metadata does not imply read-only, export a
 command, change invocation, or serve MCP resources. The host validates the metadata; MCP
-eligibility is checked at deployment.
+eligibility is checked at deployment. Resource export requires explicit opt-in through
+`mcp.resources`.
 
 ```ts
 import { Effect, Schema } from "effect"

@@ -339,7 +339,7 @@ impl SharedSpan for SharedSpanImpl {
         let checks = Checks::default();
         // The agent has ended the first nested invocation when it runs the second one.
         for _ in 0..2 {
-            let mut client = SharedSpanClient::upsert(self.name.clone()).await;
+            let client = SharedSpanClient::upsert(self.name.clone()).await;
             let nested = client.span_stack().await;
             record(
                 &checks,

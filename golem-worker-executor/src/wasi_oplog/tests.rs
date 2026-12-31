@@ -31,17 +31,18 @@ use wasmtime_wasi_http::p2::bindings::http::types::{
 fn p2_denials_are_typed_and_generic_errors_trap() {
     use super::filesystem::{record_fs_error, replay_fs_error};
     use golem_common::model::oplog::denied;
+    use golem_common::model::oplog::types::FileSystemError;
     use wasmtime_wasi::p2::SocketError;
     use wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode as FsCode;
     use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode as SocketCode;
 
     let stat = denied::filesystem::stat(&(), "denied").result.unwrap_err();
-    assert_eq!(stat, record_fs_error(Ok(FsCode::NotPermitted)));
+    assert_eq!(stat, record_fs_error(FsCode::NotPermitted));
     assert_eq!(
         replay_fs_error(stat).downcast().unwrap(),
         FsCode::NotPermitted
     );
-    let trap = replay_fs_error(record_fs_error(Err("trap".into())));
+    let trap = replay_fs_error(FileSystemError::Generic("trap".into()));
     assert_eq!(trap.downcast().unwrap_err().to_string(), "trap");
 
     let lookup = denied::sockets::resolve_name(&(), "denied")

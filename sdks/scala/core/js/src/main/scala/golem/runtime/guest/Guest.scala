@@ -122,35 +122,6 @@ object Guest {
       methodName.substring(start, methodName.length - 1)
     } else methodName
 
-  /**
-   * Ends the context of a call when its future completes, however it completes.
-   * A result that holds a stream keeps the caller for its producer.
-   */
-  private def endWhenDone[A](context: golem.InvocationContext, call: Future[A])(
-    returnedStream: A => Boolean = (_: A) => false
-  ): Future[A] =
-    call.transform { result =>
-      context.end(result.toOption.exists(returnedStream))
-      result
-    }
-
-  private[runtime] def invocationResultHoldsStream(result: JsInvocationResult): Boolean = {
-    val typed = result.asInstanceOf[js.Dynamic].selectDynamic("result")
-    !js.isUndefined(typed) && typed != null && holdsStream(typed.selectDynamic("value"))
-  }
-
-  /**
-   * Whether an encoded value tree holds a stream, whose producer runs after the
-   * call returns.
-   */
-  private[runtime] def holdsStream(tree: js.Any): Boolean =
-    !js.isUndefined(tree) && tree != null && {
-      val nodes = tree.asInstanceOf[js.Dynamic].selectDynamic("valueNodes")
-      !js.isUndefined(nodes) && nodes.asInstanceOf[js.Array[js.Dynamic]].exists { node =>
-        node.selectDynamic("tag").asInstanceOf[Any] == "stream-value"
-      }
-    }
-
   private def initialize(agentTypeName: String, input: js.Dynamic): js.Promise[Unit] =
     if (!js.isUndefined(resolved)) {
       js.Promise.reject(customError("Agent is already initialized in this container")).asInstanceOf[js.Promise[Unit]]
@@ -159,7 +130,6 @@ object Guest {
         case None =>
           js.Promise.reject(invalidType("Invalid agent '" + agentTypeName + "'")).asInstanceOf[js.Promise[Unit]]
         case Some(defnAny) =>
-          // The host is asked for the caller only if the constructor reads it.
           val context = InvocationContextHost.current()
           // Avoid calling `.then` directly (Scala 3 scaladoc / TASTy reader can error on it during `doc`).
           val initPromise = InvocationCancellation.run(context.signal) {
@@ -180,7 +150,7 @@ object Guest {
                 case js.JavaScriptException(err) if isJsAgentError(err) =>
                   Future.failed(scala.scalajs.js.JavaScriptException(err))
               }
-          FutureInterop.toPromise(endWhenDone(context, initFuture)()).asInstanceOf[js.Promise[Unit]]
+          FutureInterop.toPromise(initFuture).asInstanceOf[js.Promise[Unit]]
       }
     }
 
@@ -213,17 +183,14 @@ object Guest {
         }
       val resultPromise: js.Promise[js.Any] =
         FutureInterop.toPromise(
-          endWhenDone[js.Any](
-            context,
-            FutureInterop
-              .fromPromise(InvocationCancellation.run(context.signal) {
-                r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context)
-              })
-              .map {
-                case Some(tree) => tree.asInstanceOf[js.Any]
-                case None       => js.undefined
-              }
-          )(holdsStream)
+          FutureInterop
+            .fromPromise(InvocationCancellation.run(context.signal) {
+              r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context)
+            })
+            .map {
+              case Some(tree) => tree.asInstanceOf[js.Any]
+              case None       => js.undefined
+            }
         )
       resultPromise.`catch`[js.Any](onRejected)
     }
@@ -311,11 +278,6 @@ object Guest {
             }
           case Left(error) =>
             ToolWireInterop.toolErrorToJsAsync(error).flatMap(error => Future.failed(js.JavaScriptException(error)))
-        }
-        .transform { result =>
-          // A tool result that holds a stream keeps the caller for its producer.
-          toolContext.foreach(_.end(result.toOption.exists(invocationResultHoldsStream)))
-          result
         }
       val cleanup = List(
         () => inputOwnership.close(),

@@ -1,6 +1,6 @@
 # Parallel Workers with Effect
 
-Golem runs invocations to one durable actor instance sequentially. For actual parallel work, send
+Golem admits overlapping invocations to one durable actor by default. They share state and interleave at waits, without CPU-thread parallelism. For independently scheduled CPU work, send
 the work to distinct actor instances and compose their typed remote-call Effects with Effect v4
 structured-concurrency operators. Do not translate `Promise.all`, floating promises, or `async`
 handlers from the Promise-based TypeScript SDK.
@@ -237,11 +237,10 @@ a peer that completes it.
 
 ## Key Constraints
 
-- Calls to the same actor identity are still processed sequentially; use distinct identities for
-  real worker parallelism.
+- Calls to the same actor identity interleave at waits. Use distinct identities for CPU parallelism, or `serial: true` on `defineAgent` when all calls need exclusive access.
 - Compose SDK-returned Effects. Do not use `Promise.all`, plain `async` handlers, or floating Effects.
 - Use named records for `client.upsert` and remote method inputs, including `{}` for no parameters.
-- Avoid synchronous RPC cycles in which two sequential actors await each other; use `.trigger`
+- Avoid awaited RPC cycles through serial actors; use `.trigger`
   only when the callback result is not required.
 - Durable child actors remain addressable after fan-in. The pinned Effect SDK client has no remote
   actor deletion method, so do not invent `delete`, `remove`, or `destroy` on a remote handle.

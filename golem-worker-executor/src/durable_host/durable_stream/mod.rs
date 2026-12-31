@@ -369,12 +369,15 @@ pub struct ProducerWriteOutcome<T> {
 #[derive(Clone, Debug, PartialEq, desert_rust::BinaryCodec)]
 /// A bounded durable read plus the cursor and terminal state needed to continue it.
 pub struct StreamHandleReadResult {
+    /// The item events; `next_offset` also passes the terminal event.
     pub events: Vec<CommittedProducerStreamEvent>,
     pub next_offset: Option<StreamOffset>,
     pub head_offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
-    /// The recorded terminal once the stream is closed.
+    /// The recorded terminal once the stream is closed, for a read that returns no events. Events
+    /// and a declared failure can together exceed a message. A declared failure that is larger than
+    /// an item may be is replaced with `ResourceExhausted`.
     pub terminal: Option<StreamTerminal>,
 }
 
@@ -457,6 +460,8 @@ pub enum StreamStoreError {
     Unreadable(UnreadableOplog),
     RecoveryRequired,
     LiveBus(DurableLiveStreamBusError),
+    /// The acceptance hook refused the invocation of a new session, so nothing was stored.
+    InvocationRefused(Box<WorkerExecutorError>),
 }
 
 /// A refused write keeps its type as `Fenced` instead of joining `Oplog` as text, so the
@@ -631,9 +636,9 @@ impl std::fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 impl StreamStoreError {
-    /// Converts at a boundary that reports `WorkerExecutorError`: a fence and an unreadable oplog
-    /// keep their types, and every other error is rendered through `otherwise`, which says how that
-    /// boundary classifies it.
+    /// Converts at a boundary that reports `WorkerExecutorError`: a fence, an unreadable oplog and
+    /// the refusal of an invocation keep their types, and every other error is rendered through
+    /// `otherwise`, which says how that boundary classifies it.
     pub(crate) fn into_worker_executor_error(
         self,
         otherwise: impl FnOnce(String) -> WorkerExecutorError,
@@ -641,6 +646,7 @@ impl StreamStoreError {
         match self {
             Self::Fenced(fence) => WorkerExecutorError::from(OplogError::Fenced(fence)),
             Self::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
+            Self::InvocationRefused(refused) => *refused,
             error => otherwise(error.to_string()),
         }
     }

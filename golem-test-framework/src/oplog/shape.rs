@@ -475,6 +475,11 @@ impl<'a> OplogShape<'a> {
                         .parent_start_index
                         .and_then(|parent| roots.get(&parent).copied())
                 })
+                .or_else(|| {
+                    params
+                        .observational_owner
+                        .and_then(|owner| roots.get(&owner).copied())
+                })
             {
                 roots.insert(entry.oplog_index, root);
             }
@@ -752,6 +757,42 @@ mod tests {
             error
                 .to_string()
                 .contains("the terminal at 8 of Start(scope) at 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn observed_calls_follow_their_custom_operations_invocation() {
+        let first = InvocationId::new();
+        let second = InvocationId::new();
+        let PublicOplogEntry::Start(mut observed) = scope_start(2) else {
+            unreachable!()
+        };
+        observed.parent_start_index = None;
+        observed.observational_owner = Some(OplogIndex::from_u64(2));
+        let mut entries = vec![
+            method_started(first),
+            scope_start(1),
+            method_started(second),
+            failed(second, 3),
+            settled(second),
+            PublicOplogEntry::Start(observed),
+            end(6),
+            end(2),
+            failed(first, 1),
+            settled(first),
+        ];
+        OplogShape::of(&indexed(entries.clone())).assert_settled();
+
+        let terminal = entries.remove(6);
+        entries.push(terminal);
+        let error = OplogShape::of(&indexed(entries))
+            .ensure_settled()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the terminal at 10 of Start(scope) at 6"),
             "{error}"
         );
     }

@@ -92,6 +92,7 @@ mod linux {
         let native_root = NativeRoot::new(
             root.clone(),
             directory,
+            cap_std::fs::Dir::from_std_file(File::open(&root).unwrap()),
             tree_copy::native_seed_sync_platform(),
         )
         .unwrap();
@@ -678,13 +679,13 @@ mod unix {
 fn namespace_resolution_final_identity_probe_is_metadata_only() {
     let source = include_str!("mod.rs");
     let resolver = source
-        .split_once("fn resolve_host_path_target(")
+        .split_once("fn resolved_entry(")
         .unwrap()
         .1
-        .split_once("fn native_name_comparison_mode(")
+        .split_once("mod platform {")
         .unwrap()
         .0;
 
-    assert!(resolver.contains("parent.symlink_metadata(&name)"));
-    assert!(!resolver.contains("parent.open_dir_nofollow(&name)"));
+    assert!(resolver.contains("parent.symlink_metadata(name)"));
+    assert!(!resolver.contains("open_dir"));
 }

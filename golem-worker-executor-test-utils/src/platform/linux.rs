@@ -133,6 +133,28 @@ pub async fn start_with_agent_storage_quota_on_managed_xfs(
     .await
 }
 
+/// The overrides of an executor on managed XFS whose agents can each use `max_disk_space_bytes`.
+pub fn agent_storage_quota_on_managed_xfs(
+    max_disk_space_bytes: u64,
+    managed_xfs_root: PathBuf,
+) -> anyhow::Result<TestExecutorOverrides> {
+    let managed_xfs_root: Box<Path> = managed_xfs_root.into_boxed_path();
+    let xfs_quotad_socket: Box<Path> =
+        golem_xfs_quotad::start_in_process(&managed_xfs_root)?.into_boxed_path();
+    Ok(TestExecutorOverrides {
+        resource_limits: Some(Arc::new(FixedFilesystemStorageQuotaResourceLimits {
+            max_disk_space_bytes,
+        })),
+        ..TestExecutorOverrides::configured(move |config| {
+            config.filesystem_storage.mode = FilesystemStorageMode::ManagedXfs {
+                root: managed_xfs_root.clone(),
+                xfs_quotad_socket: xfs_quotad_socket.clone(),
+            };
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        })
+    })
+}
+
 pub async fn start_with_agent_storage_quota_without_metering_on_managed_xfs(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,

@@ -282,7 +282,7 @@ export class BodyBuilder<
 }
 
 export type HandlerContext = {
-  /** Who caused the running invocation. The host is asked on first use. */
+  /** Who caused this invocation, captured at entry. */
   readonly caller: Caller
   /** The cancellation signal of this tool command. */
   readonly signal: AbortSignal

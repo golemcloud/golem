@@ -32,6 +32,7 @@ use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy};
 use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::agent_deployments_service::environment_secret_argument;
 use std::sync::{Mutex, OnceLock};
 use test_r::{test, timeout};
@@ -68,6 +69,21 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 fn leaked_fields() -> &'static Mutex<Vec<String>> {
     static LEAKS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     LEAKS.get_or_init(Default::default)
+}
+
+/// Checks captured log and span fields for a secret marked with [`MARKER_PREFIX`].
+pub(crate) fn assert_no_logged_secret(id: &str) {
+    let leaks = leaked_fields()
+        .lock()
+        .expect("leak list lock poisoned")
+        .iter()
+        .filter(|field| field.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        leaks.is_empty(),
+        "no log or span field may contain the secret value: {leaks:?}"
+    );
 }
 
 struct LeakVisitor(Vec<String>);
@@ -128,13 +144,13 @@ pub fn layer() -> Box<dyn Layer<Registry> + Send + Sync> {
 }
 
 /// A unique secret value, and the fresh id in it that marks it in records.
-struct MarkedValue {
-    value: String,
-    id: String,
+pub(super) struct MarkedValue {
+    pub(super) value: String,
+    pub(super) id: String,
 }
 
 /// The marker prefix, a fresh id and the URL-special characters.
-fn marked_value() -> MarkedValue {
+pub(super) fn marked_value() -> MarkedValue {
     let id = Uuid::new_v4().to_string();
     MarkedValue {
         value: format!("{MARKER_PREFIX}{id}{URL_SPECIAL}"),
@@ -231,21 +247,21 @@ enum Reply {
 
 /// One request as a test server received it.
 #[derive(Clone, Debug)]
-struct Received {
-    path_with_query: String,
-    headers: HeaderMap,
-    body: String,
+pub(super) struct Received {
+    pub(super) path_with_query: String,
+    pub(super) headers: HeaderMap,
+    pub(super) body: String,
 }
 
 impl Received {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .get(name)
             .map(|value| value.to_str().expect("test header values are ASCII"))
     }
 
     /// The query parameters as a form parser decodes them.
-    fn query(&self) -> Vec<(String, String)> {
+    pub(super) fn query(&self) -> Vec<(String, String)> {
         let query = self
             .path_with_query
             .split_once('?')
@@ -256,7 +272,7 @@ impl Received {
     }
 
     /// The path, percent-decoded.
-    fn decoded_path(&self) -> String {
+    pub(super) fn decoded_path(&self) -> String {
         let path = self
             .path_with_query
             .split_once('?')
@@ -399,9 +415,9 @@ impl RecordingServer {
     }
 }
 
-/// The network grant that lets an agent reach `server`.
-fn network_grant(server: &RecordingServer) -> PolymorphicPermissionPattern {
-    parse_polymorphic_permission(&format!("network() @ * : connect : {}", server.authority()))
+/// The network grant that lets an agent reach the server at `authority`.
+pub(super) fn network_grant(authority: &str) -> PolymorphicPermissionPattern {
+    parse_polymorphic_permission(&format!("network() @ * : connect : {authority}"))
         .expect("valid test network grant")
 }
 
@@ -422,24 +438,46 @@ fn destined_secret(
 /// `SecretHandleAgent`s that hold the environment secret at `secretPath`, may hold every
 /// secret, and reach the networks of their grants. The card service answers from `authority`,
 /// and the environment state, which serves the secret, from `environments`.
-struct EgressFixture {
-    authority: Arc<ScopeCardAuthority>,
-    environments: Arc<TestEnvironmentStateService>,
-    executor: TestWorkerExecutor,
-    component: ComponentDto,
-    agent: ParsedAgentKey,
-    worker: OwnedAgentId,
-    secret: AgentSecret,
+pub(super) struct EgressFixture {
+    pub(super) authority: Arc<ScopeCardAuthority>,
+    pub(super) environments: Arc<TestEnvironmentStateService>,
+    pub(super) executor: TestWorkerExecutor,
+    pub(super) component: ComponentDto,
+    pub(super) agent: ParsedAgentKey,
+    pub(super) worker: OwnedAgentId,
+    pub(super) secret: AgentSecret,
 }
 
 impl EgressFixture {
-    async fn start(
+    pub(super) async fn start(
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
         wasm: &PrecompiledComponent,
         value: &str,
         destinations: Vec<SecretDestination>,
         network: Vec<PolymorphicPermissionPattern>,
+    ) -> anyhow::Result<Self> {
+        Self::start_configured(
+            deps,
+            last_unique_id,
+            wasm,
+            value,
+            destinations,
+            network,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Like [`Self::start`], with `configure` applied to the executor's configuration.
+    pub(super) async fn start_configured(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        wasm: &PrecompiledComponent,
+        value: &str,
+        destinations: Vec<SecretDestination>,
+        network: Vec<PolymorphicPermissionPattern>,
+        configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let authority = Arc::new(ScopeCardAuthority::default());
@@ -454,8 +492,9 @@ impl EgressFixture {
         // Recovery replays the oplog instead of loading a snapshot, so the replay of completed
         // sends runs.
         let overrides = TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
+            configure: Some(Arc::new(move |config| {
                 config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+                configure(config);
             })),
             ..scope_card_overrides(&authority)
         }
@@ -483,13 +522,13 @@ impl EgressFixture {
         })
     }
 
-    async fn restart(self) -> anyhow::Result<Self> {
+    pub(super) async fn restart(self) -> anyhow::Result<Self> {
         let executor = self.executor.restart(Teardown::Drop).await?;
         Ok(Self { executor, ..self })
     }
 
     /// Disguises the held secret and returns its stand-in.
-    async fn disguise(&self, agent: &ParsedAgentKey) -> anyhow::Result<String> {
+    pub(super) async fn disguise(&self, agent: &ParsedAgentKey) -> anyhow::Result<String> {
         let mut stand_ins = self
             .executor
             .invoke_and_await_typed::<Vec<Result<String, String>>>(
@@ -564,26 +603,98 @@ impl EgressFixture {
     }
 
     /// Makes `value` the secret's next revision, as a rotation does.
-    fn rotate(&mut self, value: &str) -> anyhow::Result<()> {
-        self.secret = AgentSecret {
-            revision: self.secret.revision.next()?,
-            secret_value: Some(SchemaValue::String(value.to_string())),
-            ..self.secret.clone()
-        };
+    pub(super) fn rotate(&mut self, value: &str) -> anyhow::Result<()> {
+        self.secret.secret_value = Some(SchemaValue::String(value.to_string()));
+        self.publish_next_revision()
+    }
+
+    /// Makes `destinations` the destinations of the secret's next revision.
+    pub(super) fn set_destinations(
+        &mut self,
+        destinations: Vec<SecretDestination>,
+    ) -> anyhow::Result<()> {
+        self.secret.destinations = destinations;
+        self.publish_next_revision()
+    }
+
+    fn publish_next_revision(&mut self) -> anyhow::Result<()> {
+        self.secret.revision = self.secret.revision.next()?;
         self.environments.set_agent_secret(self.secret.clone());
         Ok(())
     }
 
-    /// Installs a card that grants network access to `server` in the agent's wallet, so the
-    /// test can revoke that grant alone. The next invocation applies the install.
-    async fn install_network_card(&self, server: &RecordingServer) -> anyhow::Result<CardId> {
+    /// Calls `method` in a tool and in a tool middleware that run the agent's component for the
+    /// agent, and returns each entity with the method's output.
+    pub(super) async fn invoke_in_entities(
+        &self,
+        method: &'static str,
+        arguments: SchemaValue,
+    ) -> anyhow::Result<Vec<(AgentEntity, SchemaValue)>> {
+        let active = self
+            .executor
+            .active_agent(&self.worker)
+            .await
+            .expect("the holding agent is active");
+        let metadata =
+            owner_component_metadata(&active, self.component.id, self.component.revision).await?;
+        let executable = ExecutableTarget::new(self.component.id, self.component.revision);
+        let tool = ToolName::try_from("egress-probe").unwrap();
+        let middleware = ToolMiddlewareName::try_from("egress-probe").unwrap();
+        let entities = [
+            (
+                AgentEntity::Tool(tool.clone()),
+                ToolActivation::new(
+                    executable.clone(),
+                    "test:egress-probe",
+                    self.agent.agent_type.clone(),
+                    tool,
+                    self.executor.context.account_id,
+                )
+                .filesystem(FilesystemCapability::Incapable)
+                .build(),
+            ),
+            (
+                AgentEntity::ToolMiddleware(middleware.clone()),
+                middleware_activation(executable, middleware),
+            ),
+        ];
+
+        let mut outputs = Vec::new();
+        for (entity, activation) in entities {
+            let arguments = arguments.clone();
+            let result = run_synchronous_entity_invocation(
+                &active,
+                metadata.clone(),
+                &self.worker,
+                &entity,
+                Arc::new(activation),
+                move |instance, store, caller| {
+                    Box::pin(async move {
+                        let agent = store.data().parsed_agent_id().unwrap();
+                        initialize_entity(instance, store, &agent, caller.clone()).await?;
+                        invoke_entity_method(instance, store, &agent, caller, method, arguments)
+                            .await
+                    })
+                },
+            )
+            .await?;
+            let AgentInvocationResult::AgentMethod { output } = result else {
+                panic!("the entity guest did not return a method result: {result:?}");
+            };
+            outputs.push((entity, output));
+        }
+        Ok(outputs)
+    }
+
+    /// Installs a card that grants network access to the server at `authority` in the agent's
+    /// wallet, so the test can revoke that grant alone. The next invocation applies the install.
+    pub(super) async fn install_network_card(&self, authority: &str) -> anyhow::Result<CardId> {
         let card_id = CardId::new();
         let card = StoredCard::Concrete(Card {
             card_id,
             parent_ids: self.authority.root_card_id().into_iter().collect(),
             lower_positive: vec![parse_permission(&format!(
-                "network() @ * : connect : {}",
-                server.authority()
+                "network() @ * : connect : {authority}"
             ))?],
             lower_negative: Vec::new(),
             upper_positive: Vec::new(),
@@ -615,7 +726,7 @@ impl EgressFixture {
 
     /// Checks that the agent's history is settled: every send that a crash interrupted was
     /// completed under its own `Start`.
-    async fn assert_settled_history(&self) -> anyhow::Result<()> {
+    pub(super) async fn assert_settled_history(&self) -> anyhow::Result<()> {
         let oplog = self
             .executor
             .get_oplog(&self.worker, OplogIndex::INITIAL)
@@ -626,7 +737,7 @@ impl EgressFixture {
 
     /// Fails when the secret marker `id` appears in the agent's public or raw oplog, or in a
     /// captured log or span field.
-    async fn assert_marker_absent(&self, id: &str) -> anyhow::Result<()> {
+    pub(super) async fn assert_marker_absent(&self, id: &str) -> anyhow::Result<()> {
         let public = self
             .executor
             .get_oplog(&self.worker, OplogIndex::INITIAL)
@@ -644,23 +755,13 @@ impl EgressFixture {
                 "the raw oplog entry {entry:?} must not contain the secret value"
             );
         }
-        let leaks = leaked_fields()
-            .lock()
-            .expect("leak list lock poisoned")
-            .iter()
-            .filter(|field| field.contains(id))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            leaks.is_empty(),
-            "no log or span field may contain the secret value: {leaks:?}"
-        );
+        assert_no_logged_secret(id);
         Ok(())
     }
 }
 
 /// The public rendering of a recorded substitution of `revision` of `secretPath`.
-fn substitution_marker(revision: AgentSecretRevision) -> String {
+pub(super) fn substitution_marker(revision: AgentSecretRevision) -> String {
     format!("‹secret secretPath r{}›", revision.get())
 }
 
@@ -694,7 +795,7 @@ async fn stand_ins_in_headers_path_and_query_reach_an_allowed_destination(
         wasm,
         &value,
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -771,7 +872,10 @@ async fn a_non_destination_host_is_refused_before_connecting(
         wasm,
         &value,
         vec![allowed.destination()],
-        vec![network_grant(&allowed), network_grant(&other)],
+        vec![
+            network_grant(&allowed.authority()),
+            network_grant(&other.authority()),
+        ],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -823,7 +927,7 @@ async fn every_redirect_hop_is_checked_against_the_destinations(
         ],
         [&target, &outside, &to_target, &to_outside]
             .into_iter()
-            .map(network_grant)
+            .map(|server| network_grant(&server.authority()))
             .collect(),
     )
     .await?;
@@ -934,7 +1038,7 @@ async fn another_agents_stand_in_is_refused(
         wasm,
         &value,
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1016,7 +1120,7 @@ async fn send_before_and_after_a_rotation(
         wasm,
         &first,
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1164,12 +1268,12 @@ async fn crash_a_send(
         if revokes_network {
             Vec::new()
         } else {
-            vec![network_grant(&server)]
+            vec![network_grant(&server.authority())]
         },
     )
     .await?;
     let network_card = if revokes_network {
-        Some(fixture.install_network_card(&server).await?)
+        Some(fixture.install_network_card(&server.authority()).await?)
     } else {
         None
     };
@@ -1467,7 +1571,10 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
         wasm,
         &first,
         vec![held.destination(), answering.destination()],
-        vec![network_grant(&held), network_grant(&answering)],
+        vec![
+            network_grant(&held.authority()),
+            network_grant(&answering.authority()),
+        ],
     )
     .await?;
     let first_stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1564,9 +1671,7 @@ async fn a_transport_error_does_not_echo_the_substituted_url(
         wasm,
         &value,
         vec![format!("http://{authority}").parse()?],
-        vec![parse_polymorphic_permission(&format!(
-            "network() @ * : connect : {authority}"
-        ))?],
+        vec![network_grant(&authority)],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1608,7 +1713,7 @@ async fn a_connect_path_stand_in_is_refused_before_connecting(
         wasm,
         &value,
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1651,7 +1756,7 @@ async fn an_invalid_header_value_fails_without_a_retry(
         wasm,
         &format!("{value}\r\nx-injected: 1"),
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     fixture
@@ -1711,69 +1816,17 @@ async fn tool_and_middleware_sends_with_a_stand_in_fail_closed(
         wasm,
         &value,
         vec![server.destination()],
-        vec![network_grant(&server)],
+        vec![network_grant(&server.authority())],
     )
     .await?;
     let stand_in = fixture.disguise(&fixture.agent).await?;
     let requests =
         vec![OutgoingRequest::get(&server.authority(), "/").header("x-api-key", stand_in)];
-    let active = fixture
-        .executor
-        .active_agent(&fixture.worker)
-        .await
-        .expect("the holding agent is active");
-    let metadata =
-        owner_component_metadata(&active, fixture.component.id, fixture.component.revision).await?;
-    let executable = ExecutableTarget::new(fixture.component.id, fixture.component.revision);
-    let tool = ToolName::try_from("egress-probe").unwrap();
-    let middleware = ToolMiddlewareName::try_from("egress-probe").unwrap();
-    let entities = [
-        (
-            AgentEntity::Tool(tool.clone()),
-            ToolActivation::new(
-                executable.clone(),
-                "test:egress-probe",
-                fixture.agent.agent_type.clone(),
-                tool,
-                fixture.executor.context.account_id,
-            )
-            .filesystem(FilesystemCapability::Incapable)
-            .build(),
-        ),
-        (
-            AgentEntity::ToolMiddleware(middleware.clone()),
-            middleware_activation(executable, middleware),
-        ),
-    ];
-
-    for (entity, activation) in entities {
-        let arguments = data_value!(requests.clone()).value().clone();
-        let result = run_synchronous_entity_invocation(
-            &active,
-            metadata.clone(),
-            &fixture.worker,
-            &entity,
-            Arc::new(activation),
-            move |instance, store, caller| {
-                Box::pin(async move {
-                    let agent = store.data().parsed_agent_id().unwrap();
-                    initialize_entity(instance, store, &agent, caller.clone()).await?;
-                    invoke_entity_method(
-                        instance,
-                        store,
-                        &agent,
-                        caller,
-                        "send_requests",
-                        arguments,
-                    )
-                    .await
-                })
-            },
-        )
+    let outputs = fixture
+        .invoke_in_entities("send_requests", data_value!(requests).value().clone())
         .await?;
-        let AgentInvocationResult::AgentMethod { output } = result else {
-            panic!("the entity guest did not return a method result: {result:?}");
-        };
+
+    for (entity, output) in outputs {
         let results = Vec::<SendResult>::from_value(&output)?;
         assert_refused(
             &results[0],

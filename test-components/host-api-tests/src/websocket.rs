@@ -4,6 +4,7 @@ use golem_rust::{
     PromiseId, WebSocketMessage, WebsocketConnection, agent_definition, agent_implementation,
 };
 use std::cell::RefCell;
+use std::rc::Rc;
 
 #[agent_definition(serial = true)]
 pub trait WebsocketTest {
@@ -173,8 +174,18 @@ impl EphemeralWebsocketTest for EphemeralWebsocketTestImpl {
 pub struct WebsocketTestImpl {
     _name: String,
     echo_history: RefCell<Vec<String>>,
-    persisted_ws: RefCell<Option<WebsocketConnection>>,
-    automatic_ws: RefCell<Option<WebsocketConnection>>,
+    persisted_ws: RefCell<Option<Rc<WebsocketConnection>>>,
+    automatic_ws: RefCell<Option<Rc<WebsocketConnection>>>,
+}
+
+impl WebsocketTestImpl {
+    /// The persisted connection, shared so that no borrow of the cell is held across an await.
+    fn persisted(&self) -> Rc<WebsocketConnection> {
+        self.persisted_ws
+            .borrow()
+            .clone()
+            .expect("persisted websocket was not initialized")
+    }
 }
 
 #[agent_implementation]
@@ -213,7 +224,7 @@ impl WebsocketTest for WebsocketTestImpl {
             WebSocketMessage::Text(t) => t,
             WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
         };
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
@@ -225,7 +236,7 @@ impl WebsocketTest for WebsocketTestImpl {
             WebSocketMessage::Text(t) => t,
             WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
         };
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
@@ -255,20 +266,14 @@ impl WebsocketTest for WebsocketTestImpl {
     }
 
     async fn send_persisted_result(&self, message: String) -> Result<(), String> {
-        let mut ws_ref = self.persisted_ws.borrow_mut();
-        let ws = ws_ref
-            .as_mut()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         ws.send(&WebSocketMessage::Text(message))
             .await
             .map_err(|e| format!("Send error: {:?}", e))
     }
 
     async fn receive_lock_contention_from_persisted(&self, timeout_ms: u64) -> (String, String) {
-        let ws = self.persisted_ws.borrow();
-        let ws = ws
-            .as_ref()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         fn text(message: WebSocketMessage) -> String {
             match message {
                 WebSocketMessage::Text(t) => t,
@@ -314,10 +319,7 @@ impl WebsocketTest for WebsocketTestImpl {
     }
 
     async fn close_persisted_result(&self) -> Result<(), String> {
-        let mut ws_ref = self.persisted_ws.borrow_mut();
-        let ws = ws_ref
-            .as_mut()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         ws.close(None, None)
             .await
             .map_err(|e| format!("Close error: {:?}", e))
@@ -346,7 +348,7 @@ impl WebsocketTest for WebsocketTestImpl {
                 .expect("timeout failed")
                 .is_none()
         );
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
@@ -361,7 +363,7 @@ impl WebsocketTest for WebsocketTestImpl {
         let first = ws
             .blocking_receive()
             .map_err(|error| format!("Initialize error: {error:?}"));
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         match first? {
             WebSocketMessage::Text(text) => Ok(text),
             WebSocketMessage::Binary(_) => panic!("expected text greeting"),
@@ -385,7 +387,7 @@ impl WebsocketTest for WebsocketTestImpl {
         else {
             panic!("expected text greeting");
         };
-        *self.automatic_ws.borrow_mut() = Some(automatic);
+        *self.automatic_ws.borrow_mut() = Some(Rc::new(automatic));
         (report, first)
     }
 
@@ -411,10 +413,7 @@ impl WebsocketTest for WebsocketTestImpl {
     }
 
     async fn probe_report_loss(&self) -> (bool, bool, bool, bool) {
-        let ws = self.persisted_ws.borrow();
-        let ws = ws
-            .as_ref()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         let (received, timed) = (ws.receive(), ws.receive_with_timeout(0)).join().await;
         (
             matches!(received, Err(WebSocketError::SessionLost)),
@@ -432,8 +431,7 @@ impl WebsocketTest for WebsocketTestImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let ws = self.persisted_ws.borrow();
-        let ws = ws.as_ref().expect("persisted websocket missing");
+        let ws = self.persisted();
         let mut receive = Box::pin(ws.receive());
         poll_fn(|cx| match receive.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
@@ -506,7 +504,7 @@ impl WebsocketTest for WebsocketTestImpl {
             .send(&WebSocketMessage::Text("replacement only".into()))
             .await
             .expect("replacement send failed");
-        *self.persisted_ws.borrow_mut() = Some(replacement);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(replacement));
         println!("replacement websocket ready");
         false
     }

@@ -94,7 +94,8 @@ object AgentTypeEncoderV2 {
     config: List[ConfigDecl] = Nil,
     httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined,
     sourceLanguage: String = "scala",
-    a2a: js.UndefOr[JsA2aDetails] = js.undefined
+    a2a: js.UndefOr[JsA2aDetails] = js.undefined,
+    serial: Boolean = false
   )
 
   // --- Encoder --------------------------------------------------------------
@@ -167,7 +168,7 @@ object AgentTypeEncoderV2 {
       methods = methodsJs,
       dependencies = new js.Array[JsAgentDependency](),
       mode = req.mode,
-      serial = true,
+      serial = req.serial,
       snapshotting = req.snapshotting,
       config = configJs,
       httpMount = req.httpMount,

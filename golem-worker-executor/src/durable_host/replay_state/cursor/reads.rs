@@ -932,6 +932,7 @@ impl ReplayState {
             let active_bodies = active_entity_bodies.borrow_and_update().clone();
             let bodies_changed = active_entity_bodies.changed();
             tokio::pin!(bodies_changed);
+            let mut fences = self.cursor.reconstruction_claims.subscribe_fences();
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
@@ -942,6 +943,7 @@ impl ReplayState {
 
             tokio::select! {
                 _ = progress.as_mut() => {}
+                _ = fences.changed() => {}
                 changed = &mut bodies_changed => {
                     if changed.is_err() {
                         return Err(WorkerExecutorError::runtime(
@@ -966,7 +968,9 @@ impl ReplayState {
                 return Ok(None);
             }
 
-            Ok(st.stalled_at(root, head, &active_entity_bodies))
+            Ok(st.stalled_at(root, head, &active_entity_bodies, |anchor| {
+                cursor.reconstruction_claims.is_reconstruction_held(anchor)
+            }))
         })
         .await
     }
@@ -1821,7 +1825,8 @@ impl CursorTx<'_> {
             }
             // Another invocation that overlaps this one consumes its own records. Only a guest task
             // consumes a delivery marker, an ordering point or a retry-policy change, so the
-            // agent's idle decides those below, whether or not their invocation is open.
+            // agent's idle decides those below, whether or not their invocation is open. The holder
+            // of an entity's reconstruction also consumes an ordering point, and is asked first.
             let guest_consumes_head = matches!(
                 self.st.replay_buffer.front(),
                 Some((
@@ -1833,6 +1838,16 @@ impl CursorTx<'_> {
                 ))
             );
             if !guest_consumes_head && self.head_waits_for_another_invocation(Some(anchor)) {
+                return Ok(AnchorClose::Waits);
+            }
+            // The work that follows an entity's terminal can outlive the primary Store's guest
+            // tasks, so its ordering point at the head waits for it.
+            if self
+                .st
+                .replay_buffer
+                .front()
+                .is_some_and(|(_, head)| self.cursor.held_entity_consumes(head))
+            {
                 return Ok(AnchorClose::Waits);
             }
             // An entity body replays in its own Store and can outlive the primary Store's guest
@@ -2123,6 +2138,7 @@ impl ReplayState {
             tokio::pin!(progress);
             progress.as_mut().enable();
             let bodies = self.cursor.reconstruction_claims.subscribe_bodies();
+            let fences = self.cursor.reconstruction_claims.subscribe_fences();
             park.set(None);
             match self
                 .look_for_settlement(anchor, invocation_id, None)
@@ -2132,7 +2148,7 @@ impl ReplayState {
                 AnchorClose::Waits => {}
                 AnchorClose::WaitsForOtherWork(index) => park.set(Some(index)),
             }
-            self.wait_while_blocked(BlockedOn::ActiveBody(bodies), progress)
+            self.wait_while_blocked(BlockedOn::Reconstruction { bodies, fences }, progress)
                 .await?;
         }
     }

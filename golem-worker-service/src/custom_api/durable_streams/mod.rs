@@ -12,12 +12,15 @@ mod fork;
 mod load;
 mod read;
 mod session;
+mod sse;
+mod sse_events;
 
 use super::call_agent::{CallAgentHandler, route_agent_binding, validate_query_parameters};
 use super::error::RequestHandlerError;
 use super::route_resolver::ResolvedRouteEntry;
 use super::{ResponseBody, RichRequest, RouteExecutionResult};
 use crate::config::DurableStreamsConfig;
+use crate::invocation_session_token::InvocationSessionTokenKeyring;
 use crate::service::worker::{AgentBinding, RoutedTarget, WorkerService, WorkerServiceError};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotRequest, ReadStreamSlotSuccess,
@@ -41,18 +44,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
+pub use sse::SseTarget;
+
 const MAX_ITEMS: u32 = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 fn route_family_id(route: &ResolvedRouteEntry) -> golem_service_base::custom_api::RouteId {
     match &route.route.behavior {
-        super::RichRouteBehaviour::CallAgent(behaviour) => {
-            behaviour
-                .durable_streams
-                .as_ref()
-                .expect("Durable Streams handler requires a resolved policy")
-                .family_id
-        }
+        // A route in another mode is one route, not a family.
+        super::RichRouteBehaviour::CallAgent(behaviour) => behaviour
+            .durable_streams
+            .as_ref()
+            .map_or(route.route.route_id, |policy| policy.family_id),
         _ => unreachable!("Durable Streams handler requires an agent route"),
     }
 }
@@ -84,6 +87,7 @@ pub struct DurableStreamsHandler {
     max_append_body_bytes: usize,
     forks: crate::config::DurableStreamsForksConfig,
     route_authority: Arc<super::route_authority::RouteAuthority>,
+    cursor_keys: Arc<InvocationSessionTokenKeyring>,
 }
 
 impl DurableStreamsHandler {
@@ -93,6 +97,7 @@ impl DurableStreamsHandler {
         call_agent: Arc<CallAgentHandler>,
         config: &DurableStreamsConfig,
         route_authority: Arc<super::route_authority::RouteAuthority>,
+        cursor_keys: Arc<InvocationSessionTokenKeyring>,
     ) -> Self {
         Self {
             worker_service,
@@ -102,6 +107,7 @@ impl DurableStreamsHandler {
             max_append_body_bytes: config.max_append_body_bytes,
             forks: config.forks.clone(),
             route_authority,
+            cursor_keys,
         }
     }
 
@@ -200,38 +206,13 @@ impl DurableStreamsHandler {
             return Ok(response(StatusCode::NOT_FOUND));
         }
         let scope = route_scope(route);
-        let session_name = suffix.session.clone().unwrap_or_default();
-        let binding = route_agent_binding(request, route, &behaviour.agent_selection, |_| {
-            AgentBinding::StreamSession {
-                route_scope: scope.clone(),
-                session: session_name.clone(),
-            }
-        })?;
-        let constructor = if matches!(binding, AgentBinding::Id(_)) {
-            None
-        } else {
-            Some(CallAgentHandler::route_constructor(
+        let root = self
+            .session_target(
+                request,
                 route,
-                &behaviour.agent_type,
-                &behaviour.constructor_input,
-                &behaviour.constructor_parameters,
-            )?)
-        };
-        let request_key = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
-            scope: scope.clone(),
-            key: IdempotencyKey::new(session_name),
-        };
-        let (root, _, _) = self
-            .worker_service
-            .bound_invocation_target(
-                behaviour.component_id,
-                &behaviour.agent_type,
-                constructor.as_ref(),
-                binding,
-                &request_key,
-                &behaviour.method_name,
-                &AuthCtx::System,
-                Surface::HttpRoute,
+                behaviour,
+                &scope,
+                suffix.session.as_deref().unwrap_or_default(),
             )
             .await?;
         let target = match suffix.fork.as_deref() {
@@ -275,7 +256,8 @@ impl DurableStreamsHandler {
             }
             (&Method::POST, _, _) => unreachable!("POST resource policy checked before dispatch"),
             (&Method::DELETE, Some(session), slot) => {
-                self.delete(request, route, &agent_id, session, slot).await
+                self.delete(request, route, behaviour, &agent_id, session, slot)
+                    .await
             }
             (&Method::PUT, Some(session), None) if generated_session => {
                 self.create_generated(request, route, behaviour, &target, &session, expiry_policy)
@@ -307,6 +289,51 @@ impl DurableStreamsHandler {
             }
             _ => unreachable!("method and resource policy checked before dispatch"),
         }
+    }
+
+    /// The agent that the route selects for the invocation of `session` in `scope`.
+    async fn session_target(
+        &self,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        scope: &str,
+        session: &str,
+    ) -> Result<RoutedTarget, RequestHandlerError> {
+        let binding = route_agent_binding(request, route, &behaviour.agent_selection, |_| {
+            AgentBinding::StreamSession {
+                route_scope: scope.to_owned(),
+                session: session.to_owned(),
+            }
+        })?;
+        let constructor = if matches!(binding, AgentBinding::Id(_)) {
+            None
+        } else {
+            Some(CallAgentHandler::route_constructor(
+                route,
+                &behaviour.agent_type,
+                &behaviour.constructor_input,
+                &behaviour.constructor_parameters,
+            )?)
+        };
+        let request_key = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
+            scope: scope.to_owned(),
+            key: IdempotencyKey::new(session.to_owned()),
+        };
+        let (target, _, _) = self
+            .worker_service
+            .bound_invocation_target(
+                behaviour.component_id,
+                &behaviour.agent_type,
+                constructor.as_ref(),
+                binding,
+                &request_key,
+                &behaviour.method_name,
+                &AuthCtx::System,
+                Surface::HttpRoute,
+            )
+            .await?;
+        Ok(target)
     }
 
     /// Reads one slot of a session. The empty slot name addresses the session
@@ -347,28 +374,38 @@ impl DurableStreamsHandler {
         admission: golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission,
         invocation_key: Option<golem_schema::proto::golem::common::Uuid>,
     ) -> Result<Option<ReadStreamSlotSuccess>, RequestHandlerError> {
-        let result = self
+        self.read_slot_request(
+            agent_id,
+            ReadStreamSlotRequest {
+                agent_id: Some((*agent_id).into()),
+                environment_id: Some(route.route.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                route_scope: route_scope(route),
+                session: session.into(),
+                slot: slot.into(),
+                from_offset,
+                max_items,
+                max_bytes: MAX_BYTES,
+                wait_millis,
+                expected_method: route_method(route).to_owned(),
+                admission: admission as i32,
+                invocation_key,
+                await_outcome: false,
+            },
+        )
+        .await
+    }
+
+    async fn read_slot_request(
+        &self,
+        agent_id: &AgentId,
+        request: ReadStreamSlotRequest,
+    ) -> Result<Option<ReadStreamSlotSuccess>, RequestHandlerError> {
+        match self
             .worker_service
-            .read_stream_slot(
-                agent_id,
-                ReadStreamSlotRequest {
-                    agent_id: Some((*agent_id).into()),
-                    environment_id: Some(route.route.environment_id.into()),
-                    auth_ctx: Some(AuthCtx::System.into()),
-                    route_scope: route_scope(route),
-                    session: session.into(),
-                    slot: slot.into(),
-                    from_offset,
-                    max_items,
-                    max_bytes: MAX_BYTES,
-                    wait_millis,
-                    expected_method: route_method(route).to_owned(),
-                    admission: admission as i32,
-                    invocation_key,
-                },
-            )
-            .await;
-        match result {
+            .read_stream_slot(agent_id, request)
+            .await
+        {
             Err(WorkerServiceError::AgentNotFound(_))
             | Err(WorkerServiceError::GolemError(WorkerExecutorError::AgentNotFound { .. })) => {
                 Ok(None)
@@ -399,7 +436,20 @@ pub(super) fn error_response(
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
         )) if details.starts_with("IdempotencyConflict:") => {
-            return Ok(idempotency_key_conflict());
+            return Ok(idempotency_key_problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "idempotency-key-conflict",
+            ));
+        }
+        // Only a creating request gets this answer, so no other request learns that the session
+        // existed.
+        RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
+            WorkerExecutorError::InvalidRequest { details },
+        )) if details.starts_with("IdempotencyKeyExpired:") => {
+            return Ok(idempotency_key_problem(
+                StatusCode::CONFLICT,
+                "idempotency-key-expired",
+            ));
         }
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
@@ -627,15 +677,14 @@ pub(crate) fn response(status: StatusCode) -> RouteExecutionResult {
     }
 }
 
-/// A creating request that repeats a session ID with a different request.
-fn idempotency_key_conflict() -> RouteExecutionResult {
-    let status = StatusCode::UNPROCESSABLE_ENTITY;
+/// A creating request whose session ID cannot start its invocation.
+fn idempotency_key_problem(status: StatusCode, error: &str) -> RouteExecutionResult {
     body_response(
         status,
         serde_json::json!({
             "type": "about:blank",
             "status": status.as_u16(),
-            "error": "idempotency-key-conflict",
+            "error": error,
         })
         .to_string()
         .into_bytes(),
@@ -686,6 +735,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut compiled = test_route(1, "/run", Some("PUT"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -741,7 +791,8 @@ mod tests {
             let created = handler
                 .create(&mut request, &route, &call, &target, "session", None)
                 .await
-                .unwrap();
+                .unwrap()
+                .unwrap_or_else(|denied| panic!("the start was denied: {}", denied.status));
             assert_eq!(created.replayed, replayed);
             let receipt = request.accepted_invocation.unwrap();
             assert_eq!(receipt.id, expected);
@@ -862,6 +913,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut compiled = test_route(1, "/run/invocations/{session}", Some("GET"), "typed");
         let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
@@ -1069,6 +1121,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         for (method, path) in [
             ("PUT", "/run"),
@@ -1150,6 +1203,7 @@ mod tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &DurableStreamsConfig::default(),
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let valid = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let uppercase = valid.to_uppercase();
@@ -1389,26 +1443,47 @@ mod tests {
     }
 
     #[test]
-    async fn invocation_identity_conflict_is_unprocessable_but_other_stream_errors_are_unchanged() {
-        for (details, expected) in [
+    async fn session_id_errors_have_a_problem_body_but_other_stream_errors_are_unchanged() {
+        for (details, expected, problem) in [
             (
                 "IdempotencyConflict: invocation identity was already accepted with a different request",
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Some((422, "idempotency-key-conflict")),
             ),
             (
                 "IdempotencyConflict: runtime card changed",
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Some((422, "idempotency-key-conflict")),
             ),
-            ("NotFound: session is unavailable", StatusCode::NOT_FOUND),
-            ("StaleEpoch: stale attachment", StatusCode::BAD_REQUEST),
+            (
+                "IdempotencyKeyExpired: the session has expired",
+                StatusCode::CONFLICT,
+                Some((409, "idempotency-key-expired")),
+            ),
+            (
+                "NotFound: session is unavailable",
+                StatusCode::NOT_FOUND,
+                None,
+            ),
+            (
+                "StaleEpoch: stale attachment",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
             (
                 "InvalidAttachmentState: active attachment",
                 StatusCode::BAD_REQUEST,
+                None,
             ),
-            ("InputConflict: input changed", StatusCode::BAD_REQUEST),
+            (
+                "InputConflict: input changed",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
             (
                 "invalid IdempotencyConflict: other validation",
                 StatusCode::BAD_REQUEST,
+                None,
             ),
         ] {
             let error = RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
@@ -1417,10 +1492,8 @@ mod tests {
             let response = error_response(error).unwrap();
             assert_eq!(response.status, expected, "{details}");
             assert!(!response.headers.contains_key(http::header::RETRY_AFTER));
-            match response.body {
-                ResponseBody::PoemBody { body, content_type }
-                    if expected == StatusCode::UNPROCESSABLE_ENTITY =>
-                {
+            match (response.body, problem) {
+                (ResponseBody::PoemBody { body, content_type }, Some((status, error))) => {
                     assert_eq!(content_type, Some("application/problem+json"));
                     let body: serde_json::Value =
                         serde_json::from_slice(&body.into_vec().await.unwrap()).unwrap();
@@ -1428,13 +1501,13 @@ mod tests {
                         body,
                         serde_json::json!({
                             "type": "about:blank",
-                            "status": 422,
-                            "error": "idempotency-key-conflict",
+                            "status": status,
+                            "error": error,
                         }),
                         "{details}"
                     );
                 }
-                ResponseBody::NoBody if expected != StatusCode::UNPROCESSABLE_ENTITY => {}
+                (ResponseBody::NoBody, None) => {}
                 _ => panic!("unexpected body for {details}"),
             }
         }

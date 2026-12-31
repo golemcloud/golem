@@ -139,5 +139,5 @@ If the throw happens **after** a durable side effect has completed, it does not 
 - State is the object returned by `init()` and is accessed through `this` in the handlers — do not use class fields
 - String enums need a schema: use `z.enum(MyEnum)` (Zod 4) or `z.nativeEnum(MyEnum)` (Zod 3), or use `z.enum([...])` for string-literal unions
 - A keyed actor is created implicitly on its first invocation — no separate creation step
-- Invocations are processed sequentially; async work within one invocation can overlap cooperatively, without CPU-thread parallelism
+- Invocations overlap by default and interleave at waits, without CPU-thread parallelism. Set `serial: true` on `defineAgent` for whole-actor exclusion, or use `navigator.locks.request(name, async () => { ... })` for a critical section across awaits
 - Each method's `input` is a record of one schema per named parameter; `returns` is the success-value schema (use `z.void()` for no return value)

@@ -375,7 +375,7 @@ error exist. Without the attribute, the command has no resource read projection.
 
 The attribute only adds metadata. It does not imply read-only behavior, enable
 resource export, change caching, or change ordinary command calls. Resource
-export requires deployment opt-in.
+export requires explicit deployment opt-in through `mcp.resources`.
 
 ## Tool output and result ownership
 

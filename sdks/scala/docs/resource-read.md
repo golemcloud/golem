@@ -14,4 +14,5 @@ required. Grouping methods cannot carry `@resource`.
 The descriptor and reflection expose `resourceRead: Option[ResourceReadSpec]`.
 These declarations do not change invocation behavior, enable caching, imply
 read-only behavior, or export the command. MCP eligibility is checked at
-deployment, not by the Scala declaration validator.
+deployment, not by the Scala declaration validator. Resource export requires
+explicit deployment opt-in through `mcp.resources`.

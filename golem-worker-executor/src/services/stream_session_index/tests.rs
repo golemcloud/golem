@@ -155,6 +155,7 @@ async fn a_manual_update_has_no_pending_stream_request() {
             Vec::new(),
             Default::default(),
             false,
+            None,
         ))
         .await
         .unwrap();

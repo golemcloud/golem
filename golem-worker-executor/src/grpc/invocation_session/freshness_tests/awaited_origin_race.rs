@@ -367,6 +367,7 @@ async fn queued_origin_acceptance_race() {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -465,6 +466,7 @@ async fn queued_origin_acceptance_race() {
                 context.to_oplog_data(),
                 Box::default(),
                 true,
+                None,
             ))
             .await
             .unwrap();

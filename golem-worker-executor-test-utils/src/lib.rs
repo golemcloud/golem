@@ -24,6 +24,7 @@ pub mod checkpoint_server;
 pub mod component_service;
 pub mod component_service_outage;
 pub mod component_writer;
+pub mod creation_records;
 pub mod dsl_impl;
 pub mod emulated_registry_service;
 pub mod emulated_worker_service;
@@ -79,6 +80,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::application::ApplicationId;
@@ -221,7 +223,7 @@ use golem_worker_executor::worker::{
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
     CallCountManagement, EntityCallIdentity, EntityInvocationBodyHook, EntityInvocationManagement,
-    ExternalOperations, FuelManagement, InvocationContextManagement, InvocationHooks,
+    ExternalOperations, FuelManagement, GuestCallEnd, InvocationContextManagement, InvocationHooks,
     InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance,
     ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
@@ -2776,6 +2778,28 @@ impl TestWorkerExecutor {
         handle
     }
 
+    /// Pauses at the next filesystem ordering point append, committing the retained prefix first.
+    /// In after-append mode the ordering point is committed too, so a crash at the pause keeps it;
+    /// in before-append mode it never reaches the oplog.
+    pub async fn gate_next_filesystem_ordering_point_append(
+        &self,
+        agent_id: &AgentId,
+        after_append: bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(entry, OplogEntry::FilesystemOrderingPoint { .. })
+            })
+            .await;
+        handle
+            .gate
+            .after_append
+            .store(after_append, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
     /// Pauses at the next update outcome append, committing the retained prefix first. In
     /// after-append mode the outcome is committed too, so a crash at the pause keeps it; in
     /// before-append mode it never reaches the oplog.
@@ -3646,6 +3670,9 @@ pub struct TestExecutorOverrides {
     /// The worker service that the executor calls; see
     /// [`TestExecutorOverrides::with_worker_service`].
     pub worker_service: Option<EmulatedWorkerService>,
+    /// The owner of the creation records of accepted invocations; see
+    /// [`TestExecutorOverrides::with_creation_records`]. When `None`, no invocation has one.
+    pub creation_records: Option<Arc<creation_records::CreationRecordSupplier>>,
 }
 
 impl TestExecutorOverrides {
@@ -4344,7 +4371,10 @@ async fn start_executor_with_config(
     // between the bootstrap (via `create_additional_deps`) and the
     // `TestWorkerExecutor` returned to the test (so tests can observe and
     // mutate per-worker test-only state, e.g. eviction).
-    let additional_test_deps = AdditionalTestDeps::new();
+    let additional_test_deps = AdditionalTestDeps {
+        creation_records: overrides.creation_records.clone(),
+        ..AdditionalTestDeps::new()
+    };
     let services = Arc::new(Mutex::new(None));
     let worker_service = overrides.worker_service.clone();
 
@@ -4713,78 +4743,23 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
         self.head(ctx, format!("{uri}/after")).await
     }
 
+    /// The outcome of the descriptor checks on a file of the agent, and then on one in `TMPDIR`.
     async fn filesystem_rights(
         &self,
         ctx: &mut NativeTestContext,
     ) -> golem_native_tool::HostResult<String> {
-        use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
-
-        let path = "native-rights.txt";
-        match ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    read: true,
-                    write: true,
-                    create: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(mut file) => {
-                file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
-                    .await?;
-            }
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<WorkerExecutorError>(),
-                    Some(WorkerExecutorError::PermissionDenied { .. })
-                ) =>
-            {
-                return Ok("denied".into());
-            }
-            Err(error) => return Err(error),
-        }
-        let read_only = ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    read: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        match read_only.write_via_stream(None).await {
-            Err(error) => {
-                anyhow::ensure!(matches!(
-                    error.downcast_ref::<ErrorCode>(),
-                    Some(ErrorCode::NotPermitted)
-                ))
-            }
-            Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
-        }
-        let write_only = ctx
-            .open_file(
-                path,
-                NativeFileOptions {
-                    write: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        match write_only.read_via_stream(0).await {
-            Err(error) => {
-                anyhow::ensure!(matches!(
-                    error.downcast_ref::<ErrorCode>(),
-                    Some(ErrorCode::NotPermitted)
-                ))
-            }
-            Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
-        }
-        let mut reader = read_only.read_via_stream(0).await?;
-        anyhow::ensure!(reader.read(100).await? == "rights-17");
-        Ok("descriptor-rights-enforced".into())
+        let environment = ctx.get_environment().await?;
+        let (_, scratch) = environment
+            .iter()
+            .find(|(name, _)| name == "TMPDIR")
+            .ok_or_else(|| anyhow!("TMPDIR is not set"))?;
+        let scratch = scratch.trim_start_matches('/');
+        let file = "native-rights.txt";
+        Ok(format!(
+            "{};{}",
+            check_descriptor_rights(ctx, file).await?,
+            check_descriptor_rights(ctx, &format!("{scratch}{file}")).await?
+        ))
     }
 
     async fn head(
@@ -4926,6 +4901,77 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
             .push((live, observed.clone(), nonce));
         Ok(observed)
     }
+}
+
+/// Checks that a descriptor of the new file `path` allows only what its open asked for. Gives
+/// `read-only` when the filesystem refuses to create the file. The type of that error is private to
+/// the executor, so its text tells it.
+async fn check_descriptor_rights(
+    ctx: &NativeTestContext,
+    path: &str,
+) -> golem_native_tool::HostResult<&'static str> {
+    use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
+
+    match ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                read: true,
+                write: true,
+                create: true,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(mut file) => {
+            file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
+                .await?;
+        }
+        Err(error) if error.to_string() == "filesystem directory lacks mutation capability" => {
+            return Ok("read-only");
+        }
+        Err(error) => return Err(error),
+    }
+    let read_only = ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    match read_only.write_via_stream(None).await {
+        Err(error) => {
+            anyhow::ensure!(matches!(
+                error.downcast_ref::<ErrorCode>(),
+                Some(ErrorCode::NotPermitted)
+            ))
+        }
+        Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
+    }
+    let write_only = ctx
+        .open_file(
+            path,
+            NativeFileOptions {
+                write: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    match write_only.read_via_stream(0).await {
+        Err(error) => {
+            anyhow::ensure!(matches!(
+                error.downcast_ref::<ErrorCode>(),
+                Some(ErrorCode::NotPermitted)
+            ))
+        }
+        Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
+    }
+    let mut reader = read_only.read_via_stream(0).await?;
+    anyhow::ensure!(reader.read(100).await? == "rights-17");
+    Ok("descriptor-rights-enforced")
 }
 
 #[golem_native_tool::tool_definition(version = "1.0.0")]
@@ -5331,6 +5377,16 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         .await
     }
 
+    fn on_invocation_accepted<T: HasAll<TestWorkerCtx> + Send + Sync>(
+        this: &T,
+        acceptance: &golem_worker_executor::worker::InvocationAcceptance<'_>,
+    ) -> Result<Option<InvocationCreationRecord>, WorkerExecutorError> {
+        this.extra_deps()
+            .creation_records
+            .map(|supplier| supplier.supply(acceptance))
+            .transpose()
+    }
+
     async fn prepare_instance(
         agent_id: &AgentId,
         store: &mut golem_worker_executor::worker::instance::PrimaryRuntime<TestWorkerCtx>,
@@ -5445,8 +5501,8 @@ impl InvocationHooks for TestWorkerCtx {
             .await
     }
 
-    async fn on_agent_invocation_finished(&mut self) {
-        self.durable_ctx.on_agent_invocation_finished().await
+    async fn on_agent_invocation_finished(&mut self, end: GuestCallEnd) {
+        self.durable_ctx.on_agent_invocation_finished(end).await
     }
 
     async fn on_invocation_failure(
@@ -8728,6 +8784,7 @@ type InvocationFailureReturnGates = HashMap<
 
 #[derive(Clone)]
 pub struct AdditionalTestDeps {
+    creation_records: Option<Arc<creation_records::CreationRecordSupplier>>,
     primary_context_probes: Arc<std::sync::Mutex<HashMap<AgentId, PrimaryContextProbe>>>,
     invocation_failure_return_gates: Arc<std::sync::Mutex<InvocationFailureReturnGates>>,
     instance_preparation_probes: Arc<
@@ -8844,6 +8901,7 @@ impl AdditionalTestDeps {
         let oplog_failures = Arc::new(scc::HashMap::new());
         let rdbms_tx_failures = Arc::new(scc::HashMap::new());
         Self {
+            creation_records: None,
             primary_context_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             invocation_failure_return_gates: Arc::default(),
             instance_preparation_probes: Arc::default(),

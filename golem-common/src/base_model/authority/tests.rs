@@ -426,6 +426,9 @@ fn linked_operations() -> Vec<(CatalogOperation, Vec<OperationPart>, Vec<Operati
             Target::Agent(agent),
         )
     };
+    let cancel_on = |agent: AgentTarget| {
+        OperationPart::new(InvocationVerb::Cancel, Resource::None, Target::Agent(agent))
+    };
     let view_agent = |agent: AgentTarget| {
         OperationPart::new(AgentVerb::View, Resource::None, Target::Agent(agent))
     };
@@ -462,6 +465,12 @@ fn linked_operations() -> Vec<(CatalogOperation, Vec<OperationPart>, Vec<Operati
                 exec(agent()),
                 invoke_tool(tool_of_another_environment()),
             ],
+        ),
+        // A session with an expiry policy on agent A, with `cancel` on agent B.
+        (
+            CatalogOperation::CreateExpiringSession,
+            vec![invoke_agent(agent()), cancel_on(agent())],
+            vec![invoke_agent(agent()), cancel_on(other_agent())],
         ),
         // A retry of an invocation of agent A, with `invoke` on agent B.
         (

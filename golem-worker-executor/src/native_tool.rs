@@ -4,7 +4,6 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use crate::durable_host::EffectRelease;
 use crate::durable_host::authorization::targets::CanonicalGuestPath;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallReplayOutcome, DurableCallSession,
@@ -16,13 +15,15 @@ use crate::durable_host::durability::{
 use crate::durable_host::tool::attachment::{AttachmentController, AttachmentWriter};
 use crate::durable_host::tool::durability::native_host_failure;
 use crate::durable_host::tool::input::NativeAttachmentInput;
+use crate::durable_host::{EffectRelease, filesystem_gone};
 use crate::services::HasWorker;
 use crate::services::agent_filesystem::{
-    FilesystemGenerationHandle, OpenNode, PathTarget, WritePlacement,
+    AccessError, Error as AgentFilesystemError, FilesystemGenerationHandle, OpenNode,
+    WritePlacement,
 };
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, agent_descriptor_guest_path,
-    filesystem_permission_targets, permission_check_request, route_agent_open,
+    agent_path_target, filesystem_permission_targets, permission_check_request, route_agent_open,
 };
 use crate::worker::tasks::NativeReconstructionSpawner;
 use crate::workerctx::WorkerCtx;
@@ -30,7 +31,6 @@ use async_trait::async_trait;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::FilesystemVerb;
-use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::oplog::host_functions::{FilesystemPermissionCheck, HostFunctionName};
 use golem_common::model::oplog::payload::types::{
     SerializableToolError, SerializableToolResultValue, SerializableToolRpcError,
@@ -274,7 +274,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         options: NativeFileOptions,
     ) -> anyhow::Result<NativeFile<'_, Ctx>> {
         let (preopen, guest_path) = self.shared.with_ctx(|ctx| {
-            if ctx.filesystem_capability() != FilesystemCapability::Capable {
+            if !ctx.has_filesystem() {
                 return Err(WorkerExecutorError::permission_denied(
                     "tool has no filesystem access",
                 )
@@ -295,10 +295,8 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
             mutate_directory: false,
             unsupported_sync: false,
         };
-        let target = preopen.with_node(|node| match node {
-            OpenNode::Directory(directory) => Ok(PathTarget::at(directory, path)),
-            _ => anyhow::bail!("sandbox preopen is not a directory"),
-        })?;
+        let target = agent_path_target(&preopen, path)
+            .ok_or_else(|| anyhow::anyhow!("sandbox preopen is not a directory"))?;
         let node = self
             .ordered_filesystem_effect(
                 open.permissions(guest_path.clone()),
@@ -322,6 +320,9 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
                         AgentOpenRouteError::Interrupted(kind) => {
                             WorkerExecutorError::Interrupted { kind }.into()
                         }
+                        AgentOpenRouteError::Filesystem(AgentFilesystemError::Access(
+                            AccessError::Revoked,
+                        )) => filesystem_gone().into(),
                         AgentOpenRouteError::Filesystem(error) => error.into(),
                     })?;
                     Ok(opened.node)

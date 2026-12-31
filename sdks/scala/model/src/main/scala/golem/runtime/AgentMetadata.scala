@@ -85,7 +85,8 @@ final case class AgentMetadata(
   httpMount: Option[HttpMountDetails] = None,
   config: List[AgentConfigDeclaration] = Nil,
   snapshotting: Snapshotting = Snapshotting.Disabled,
-  a2a: Option[A2aDetails] = None
+  a2a: Option[A2aDetails] = None,
+  serial: Boolean = false
 )
 
 /**

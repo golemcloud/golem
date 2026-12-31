@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::base_model::OwnedInvocationId;
 use crate::base_model::caller::{Caller, Principal};
+use crate::base_model::{InvocationCreationRecord, OwnedInvocationId};
 use crate::model::card::{ScopeCard, StoredCard};
 use crate::model::component::{ComponentId, ComponentRevision};
 use crate::model::deployment::DeploymentRevision;
@@ -138,6 +138,15 @@ impl From<&EntityInvocationRef> for EntityInvocationId {
             start_index: value.start_index(),
         }
     }
+}
+
+/// The creation record of a tool or middleware invocation, with the entity that the invocation runs.
+/// With the index of the `Start` that stores it, the entity identifies the invocation, so a lookup
+/// needs nothing else from the `Start`.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct EntityCreationRecord {
+    pub entity: AgentEntity,
+    pub record: InvocationCreationRecord,
 }
 
 #[derive(Deserialize)]

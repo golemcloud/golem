@@ -11,10 +11,10 @@ A Golem actor can act as its own scheduler by calling `schedule_` on its own cli
 
 ## Basic Pattern
 
-The actor schedules its own method to run again after a delay. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
+The actor schedules its own method to run again after a delay. These recipes use `#derive.agent(serial)` so a poll blocked on I/O prevents another poll from starting. Bare `#derive.agent` admits overlapping invocations. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
 }
@@ -53,7 +53,7 @@ repeated start: another start creates a second scheduling chain.
 Increase the delay on repeated failures, reset on success:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
   mut consecutive_failures : UInt
@@ -95,7 +95,7 @@ pub async fn PollerAgent::poll(self : Self) -> Unit {
 `schedule_<method>` returns an `@rpc.Invocation` handle whose `cancel()` withdraws the scheduled invocation before it starts. The handle is a host resource and is not snapshot-serializable, so store the text of its ID in state and rebuild the handle with the generated static `get_<method>_invocation` when cancelling:
 
 ```moonbit
-#derive.agent
+#derive.agent(serial)
 struct PollerAgent {
   name : String
   mut cancelled : Bool
@@ -227,7 +227,7 @@ async fn PollerAgent::schedule_next(self : Self, delay_secs : Int64) -> Unit {
 ## Key Points
 
 - The actor is durable — if it crashes, the pending scheduled invocation still fires and the actor recovers
-- Use schedule, not `trigger_`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
+- Use schedule, not `trigger_`, for a self-loop, even to run the next step at once: a trigger chain stays in the call tree of the call that started it, so a serial actor above the loop refuses an awaited call from any step with `reentrant-call`, while a scheduled invocation starts a new call tree
 - Invocations are sequential — no concurrent executions of `poll` on the same actor
 - Each `schedule_` call waits only until the target accepted the invocation; the current invocation continues and completes when its method returns
 - Use a state flag to stop the loop gracefully

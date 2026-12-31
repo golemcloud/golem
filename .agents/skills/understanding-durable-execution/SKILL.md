@@ -1362,12 +1362,12 @@ address when the guest holds streams. A loss is recorded as `lost: true` and rep
 again.
 
 WebSocket initial `connect` in `durable_host/websocket/client.rs` opens its `WriteRemote`
-Start before acquiring the executor-wide connection-pool permit. The live pool acquisition
-selects the existing typed interrupt signal without a Store lock. An interrupted acquisition
+Start before acquiring the executor-wide connection-pool permit. `open_connection` acquires
+the permit, decides the network permission and the secrets, and performs the handshake; one select races
+all of it against the existing typed interrupt signal without a Store lock. An interrupt
 abandons the call for a trap, leaving its Start incomplete; it does not append `Cancelled`.
-Only successful acquisition transfers the permit to the live socket. The subsequent handshake
-has its own interrupt select; neither call completion nor resource-table registration is raced
-with this pool wait. `tests/api/interruption/host/websocket/pool.rs` holds the sole pool slot with a
+Only a successful handshake transfers the permit to the live socket. Neither call completion nor
+resource-table registration is raced with this wait. `tests/api/interruption/host/websocket/pool.rs` holds the sole pool slot with a
 completed, loaded-idle Worker whose monthly permit and monitor have been released. A second
 Worker parks on initial connect with no peer connection or receive Start. Six resource/mode
 cases stop and physically unload that target before evicting the holder. Durable reconstruction
@@ -3210,13 +3210,13 @@ a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it}` and
   `trap_retry_scopes`, written only through the invocation's own entry.
 - **Authority.** `InvocationAuthority` holds the scope card, its root cards and handles, its card
   interest and the effective surface with its cache state. Its fields are private. The scope
-  transitions (`install_scope`, `clear_scope`, `remove_scope_for_revoked_roots`,
-  `reach_final_outcome`) keep the card, its handles and its interest consistent; `invalidate` and
+  transitions (the lifecycle hooks below, `clear_scope` and
+  `remove_scope_for_revoked_roots`) keep the card, its handles and its interest consistent; `invalidate` and
   `synchronize_at` change the cache state. The setters for the surface, its expiry, the root cards
   and an entity Store's interest leave invalidation to the caller. Wallet-wide changes
   (re-derivation, root revocation, `interested_card_ids`, invalidation) loop over every entry.
   Two states are explicit. `ScopeBinding` is `Unscoped`, `Bound(card)` or
-  `FinalOutcome { admitted }`: `reach_final_outcome` enters `FinalOutcome` at the export's return
+  `FinalOutcome { admitted }`: the final-outcome hook enters `FinalOutcome` at the export's return
   or when its failure gives up, so `bound_scope_card()` is none and the invocation has the agent's
   authority only. The export call's return signal marks the invocation's `ExportReturned` inside
   `task.return` (the waker of its `StagedCall` oneshot; a dropped sender counts too), and the
@@ -3231,13 +3231,29 @@ a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it}` and
   handle to the hidden card, or to a scope card derived from it (whose `lineage` names the hidden
   card), after the cut-off; cards derived from the agent's own wallet stay usable. Code that must
   see the installed card for every caller, such as replay application of root cards, reads the
-  admitted card explicitly. Removing the card keeps the reached final outcome. `install_scope`
-  binds a new card; `begin` after a reached final outcome binds the admitted card again, if any,
+  admitted card explicitly. Removing the card keeps the reached final outcome. The start and
+  recovery hooks bind a new card; `begin` after a reached final outcome binds the admitted card again, if any,
   and marks the surface stale. `Synchronization` is `Stale { last_generation }` or
   `Synchronized { generation }`; a stale surface keeps the generation it was last synchronized at,
   which a durable call's admission reads. `is_current_at` lets the cached surface authorize only
   when it is synchronized at the published generation, card authority is open and none of its
   cards expired.
+- **Lifecycle hooks.** An owner keeps data per invocation by implementing `InvocationData`
+  (`durable_host/invocation_lifecycle.rs`); the entry holds it in an `InvocationLifecycle`, and the
+  loop calls the hooks without reading the data. `InvocationAuthority` is the first such data.
+  `start` runs for a live invocation before its first host call and validates the card
+  (`start_invocation_authority`). `recover` replaces it for a replayed invocation, before its first
+  replayed host call and without a card-service call (`recover_invocation_authority`).
+  `reach_final_outcome` runs once, at the result, the failure or the cancellation. A suspension, a
+  crash or a trap that is retried calls no hook: `GuestCallEnd::Undecided` ends the guest call
+  without an outcome, and `on_invocation_failure` reports the outcome of a trap that gives up. An
+  interrupt of a durable agent is not an outcome, because a resume continues the invocation; an
+  ephemeral agent is never resumed, so there the interrupt is the final outcome. A failure of the
+  agent that gives up ends every invocation it stops, also one that waits and gets no turn again; a
+  rejection ends only its own invocation (`given_up`). Nothing about the hooks is recorded: replay
+  passes the same export return or recorded terminal and reaches the outcome again. `fork` gives the
+  data of a forked copy, without what the owner excludes; for the authority that is the lent card
+  and all that depends on it.
 - **Card decisions** name the attributed invocation in their request
   (see "Card authorization decisions").
 
@@ -3260,6 +3276,29 @@ result and waits for the commit receipt before waiters are notified. Durable age
 handoff, without waiting for storage). Completion does not await the status fold; freshness-sensitive
 reads queued on the same state actor wait behind it. Actual traps and constructor errors go through
 `on_invocation_failure`; decoded outer method errors take the separate path below.
+
+**Creation records.** `ExternalOperations::on_invocation_accepted` lets the owner of the `WorkerCtx`
+supply an opaque `InvocationCreationRecord` for a new invocation. It runs once per acceptance, after
+the dedupe and the admission checks, inside the step that writes the acceptance entry: the append
+job, the streaming acceptance (`prepare_session`, after its checks and right before its batch), or
+the append of the `Start` of a tool or middleware invocation. The raw entry stores the record in the
+same write; the public oplog omits it. An error of the hook refuses the invocation: no entry is
+stored, and `OplogOps::delete_unappended_payload` deletes the uploaded request. A same-key retry, a
+scheduled wake and replay do not run the hook. The hook's error keeps its type; a refused tool or
+middleware call fails the calling invocation with it. A `Start` with a record is committed at
+`CommitLevel::Always` before the body runs, so a crash in the body does not lose the acceptance,
+also on an ephemeral agent. The `Start` stores the entity beside the record
+(`EntityCreationRecord`). The fold keeps the record with the pending, running or finished agent
+invocation, and the records of tools by `Start` index in `tool_creation_records`, until a revert
+drops the `Start`. `Worker::invocation_creation_record` and `Worker::tool_creation_record` read the
+status only: they neither start the agent nor read the oplog. The executor's own work, webhook
+deliveries, manual updates and refused tool calls have no record. Tests:
+`tests/creation_records.rs`,
+`tests/scheduled_durable.rs::scheduled_invocation_carries_the_creation_record_of_its_pending_entry`,
+`tests/tool_streaming/caller_chains.rs::{a_tool_invocation_keeps_the_creation_record_of_its_start,
+a_tool_body_runs_only_after_its_creation_record_is_stored,
+a_tool_body_of_an_ephemeral_agent_runs_only_after_its_creation_record_is_stored,
+a_refused_tool_invocation_fails_its_caller_with_the_refusal}`.
 
 **Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
 `ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the
@@ -3307,9 +3346,10 @@ validation and recorded-result precedence. Explicit creation remains a separate 
 A proven lowering rejection before guest entry commits the keyed rejection and settles that
 invocation without tearing down a healthy durable runtime. A failed or fenced rejection commit,
 guest-entered failure, interruption or infrastructure error keeps its recovery path. Lazy HTTP
-appends validate producer headers, body limits, content type, JSON syntax, item count and values
-against the deployed element schema before creating a missing session. After readiness, the retained
-body is also converted against the session's element schema before append.
+appends validate producer headers, body limits, content type, JSON syntax and item count before
+creating a missing session, and values against the deployed element schema once no read finds the
+session. After readiness, the retained body is converted against the session's element schema before
+append, which is the only value check of an append to an existing session.
 
 Read-only cache observations are a resident exception, not durable admission for each follower.
 Establish hits and joins under the existing lifecycle boundary after rechecking the captured
@@ -3817,7 +3857,7 @@ Async `wasm-rpc.upsert` retains its type-lookup prelude and connection in an att
 
 Async `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and retains a non-cancellable local binding call in an attributed Store task. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner. The original accessor constructs the resource after delivery admission. A tail-registered terminal-consumed hook transfers ownership on both normal delivery and cancellation of an already-lowered result; the cancelling guest must dispose that result. Abandonment before transfer queues resident cleanup of the span, with a span check before deleting a reused table rep. Completion observation still records delivery or discard independently of resource ownership.
 
-Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
+Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself, without the invocations of the calling agent that its published status shows ended, `AgentStatusRecord::has_ended`, and whose late work can no longer run in the Store, `Invocations::may_run`; a schedule sends an empty tree). An end that the status misses, because it lags or because an indexed result membership evicted the result, keeps the invocation listed; that only costs size. A resend after replay builds the tree again from a status that can show other ends; same-key matching does not compare trees, and an ended invocation never occupies the target again. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 
 Typed clients in every SDK validate the type parsed from the returned recorded ID before constructing the client. They reuse the returned connection rather than creating another target. Rust and MoonBit expose fallible `bind_self()`, TypeScript and Effect expose `bindSelf()`, Go exposes `BindSelf()`, and Scala generates `bindSelf()`. Use these for constructor self-scheduling. Do not replace the returned recorded ID with a separate current-environment read. Later scheduling still checks the exact method authority. Ephemeral clients without a fixed target remain
 logical per-invocation proxies. Fixed ephemeral handles remain observation/control identities,
@@ -5173,13 +5213,16 @@ Async `golem:secrets/verify-mac` compares a signature with the HMAC of a message
 
 P3 HTTP sends substitute stand-ins (`durable_host/http/egress.rs`, `p3/http/send/egress.rs`). The scan reads header values (whole or mid-value), the path and the query of the recorded head, never the body. Only a new live claim resolves them, inside `start_send`'s build closure after the network decision: each stand-in must be in the sender's table, the sender must hold the secret and reach the origin, and the origin must be a destination of the current revision. The `Start` records one `SecretSubstitution` per (secret, location) with that revision; a refusal is the send's recorded `HttpError` with its `golem-egress-auth: <kind>` text and charges no HTTP call, and a network denial of a send with stand-ins is egress-auth `network` instead of `HttpRequestDenied`. Values never enter a record: `convert_physical_send_request` substitutes them once into the physical request head before the first attempt (headers marked sensitive, path and query percent-encoded outside RFC 3986 unreserved), so every attempt sends the same head while the recorded head keeps the stand-in, and any transport `ErrorCode` text that contains a value is dropped. A value that cannot go to its location (a non-string secret, CR, LF or NUL in a header) fails the send there as a conversion `HttpError`, `internal-error("secret value is not valid in <location>")`, which no retry policy sees. A CONNECT request with a stand-in in its path or query fails the same way, because hyper-util logs at `warn` the path that it strips from a CONNECT request. Every resend re-decides its recorded substitutions only when it actually sends: the `Incomplete` resend records a refusal as its `HttpError`; a refused re-issue or Range resume in `resend_recorded_request` returns `Refused`, so the body ends and nothing is sent. Recorded entries are found by secret identity in the resend's own `Start`, never by position. Completed replay reads no secret. Tool and entity Stores, including native tool sends, refuse any stand-in as `hold`. Redirects are followed by the guest, so each hop is a new send. Tests: `scope_cards::secret_egress`.
 
+WebSocket handshakes use the same scan, resolver and rewriter (`durable_host/websocket/client.rs`): `Handshake` presents the built request as a P3 send head without `Host`. A new connect decides the current revision in its `Start` builder, after the network decision. The `Start` records the outcome: `substitutions` when the connect is allowed, `refused` with the guest's error when it is not. From there a live connect and the repair of an incomplete one are the same. A recorded refusal is the result, without a connection or a new decision. An allowed connect decides the recorded revisions again after the pool permit, because its authority can end while it waits for the pool. An automatic reconnect decides the current revisions after the permit and records nothing about them. An interrupt stops the permit wait, the decision and the handshake alike. Every reconnect needs the current network permission, with or without stand-ins. A network denial with stand-ins is `egress-auth(network)`, and without them `other("permission denied")`. A guest `Host` that differs from the URL's refuses a handshake with stand-ins as `egress-auth(destination)`, because a shared front end routes by `Host`. `egress-auth` and `permission denied` leave a refused reconnect reconnectable, so the next call decides again; every `connection-failure` is terminal, including a value that cannot go to its location. Replay of the recorded error leaves the handle in the same state. A connect with `report-connection-loss` reads no secret after reconstruction. `tungstenite` logs the whole request at TRACE, sensitive headers included, so `perform_handshake` runs under `NoSubscriber`. Messages are never scanned. Tests: `scope_cards::websocket_egress`.
+
 `disguise` records a holder-scoped `golem_secret_` token plus 64 random lowercase hex characters only in the `SecretStandInCreated` hint. Each new live call authorizes before reusing or joining the Store-local per-identity reservation. A Store-owned tail task commits the hint before publishing the mapping or releasing successful waiters; pending tokens cannot resolve. No Store borrow or ordinary mutex spans an await, and cancelling the creator cannot cancel that commit or strand followers. Refused commits publish no success. The call's `End` holds a token-free reference to that committed mapping, including the recorded holder. Construction seeds committed mappings from retained status folded through the captured recovery horizon, including hints after an older snapshot, rather than waiting on the status cache. Completed replay resolves the reference through that table without minting or authorizing again; a missing mapping is a recovery error. Suppressed/read-only calls may reuse a committed token but cannot mint one. Revert before mint removes the mapping. Fork copies its original holder and secret owner: completed prefix replay returns the source token, live fork lookup refuses it, and a new authorized fork disguise mints its own token. Public oplog/search render the hint and typed disguise result as `‹secret <path>›`. Processor projection redacts only the hint and forwards token-free terminals without reading their Starts or payloads; arbitrary guest strings are not globally scrubbed. Integration tests live in `scope_cards.rs`; unit tests live in the colocated disguise/status/resolver modules.
 
 The custom Durable Streams HTTP surface uses the public session ID as the invocation's
 idempotency key: the invocation ID is derived from the route scope, the session ID, the method,
 the agent ID and its fingerprint, and each request derives it again and reads the session's
-`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired;
-every request for it answers as for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
+`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired:
+a creating request for it gets `IdempotencyKeyExpired` (HTTP 409), and every other request answers as
+for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
 records; expiry scheduling uses `ExpireDurableStreamSession` fenced by agent fingerprint, invocation
 key and expected deadline. Sliding refreshes are coalesced until they extend the deadline by at
 least 10% of the TTL. Only a new origin GET and an accepted or duplicate append count as sliding

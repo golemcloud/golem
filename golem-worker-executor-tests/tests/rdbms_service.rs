@@ -21,6 +21,7 @@ use golem_common::model::{AgentId, RdbmsPoolKey, TransactionId};
 use golem_service_base::repo::SqlDateTime;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};
 use golem_worker_executor::services::golem_config::{RdbmsConfig, RdbmsPoolConfig};
 use golem_worker_executor::services::rdbms::RdbmsService;
 use golem_worker_executor::services::rdbms::mysql::{MysqlType, types as mysql_types};
@@ -35,14 +36,17 @@ use jiff::tz::TimeZone;
 use mac_address::MacAddress;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use sqlx::{Connection as _, MySqlConnection};
 use std::any::{Any, TypeId};
 use std::collections::{Bound, HashMap};
 use std::fmt::Debug;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
-use test_r::{test, test_dep};
+use test_r::{test, test_dep, timeout};
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, info};
 use uuid::Uuid;
 
@@ -64,6 +68,12 @@ async fn postgres() -> DockerPostgresRdb {
 async fn mysql() -> DockerMysqlRdb {
     let unique_network_id = Uuid::new_v4().to_string();
     DockerMysqlRdb::new(&unique_network_id).await
+}
+
+/// A server of its own, because its backup lock stalls the DDL of every other test.
+#[test_dep(scope = Shared, tagged_as = "backup_lock")]
+async fn mysql_backup_lock() -> DockerMysqlRdb {
+    DockerMysqlRdb::new(&Uuid::new_v4().to_string()).await
 }
 
 #[test_dep(scope = Shared, tagged_as = "prepared_transaction")]
@@ -2948,6 +2958,115 @@ async fn mysql_connection_err_test(rdbms_service: &RdbmsServiceDefault) {
         ),
     )
     .await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn postgres_connection_of_a_cancelled_caller_does_not_block_the_next_caller(
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    rdbms_cancelled_connection_test(rdbms_service.postgres(), "postgres").await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn mysql_connection_of_a_cancelled_caller_does_not_block_the_next_caller(
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    rdbms_cancelled_connection_test(rdbms_service.mysql(), "mysql").await;
+}
+
+/// The server accepts the connection of the first caller and does not answer it. The caller is
+/// cancelled at that point. The server then closes every connection, so the next caller must get
+/// a connection failure instead of waiting for the cancelled one.
+async fn rdbms_cancelled_connection_test<T: RdbmsType + 'static>(
+    rdbms: Arc<dyn Rdbms<T> + Send + Sync>,
+    scheme: &str,
+) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let db_address = format!("{scheme}://user:password@127.0.0.1:{port}/db");
+
+    let first = tokio::spawn({
+        let rdbms = rdbms.clone();
+        let db_address = db_address.clone();
+        async move { rdbms.create(&db_address, &new_agent_id()).await }
+    });
+    let (first_connection, _) = within(
+        GATE_TIMEOUT,
+        "the connection of the first caller",
+        server.accept(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    drop(first_connection);
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((connection, _)) = server.accept().await {
+            drop(connection);
+        }
+    }));
+
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the answer to the next caller",
+        rdbms.create(&db_address, &new_agent_id()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(RdbmsError::ConnectionFailure(_))),
+        "{result:?}"
+    );
+}
+
+/// A backup lock stalls the creation of the transaction table, which the MySQL pool creation
+/// runs on its first connection. The pool creation must fail within the acquire timeout, so
+/// that the callers of the address get an answer and a caller after the lock gets a pool.
+#[test]
+#[timeout("120s")]
+async fn mysql_pool_creation_under_a_backup_lock_fails_and_the_next_caller_retries(
+    #[tagged_as("backup_lock")] mysql: &DockerMysqlRdb,
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    let db_address = mysql.public_connection_string();
+    let rdbms = rdbms_service.mysql();
+    let mut backup = MySqlConnection::connect(&db_address).await.unwrap();
+    sqlx::raw_sql("LOCK INSTANCE FOR BACKUP")
+        .execute(&mut backup)
+        .await
+        .unwrap();
+
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the pool creation under the backup lock",
+        rdbms.create(&db_address, &new_agent_id()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(RdbmsError::ConnectionFailure(_))),
+        "{result:?}"
+    );
+
+    sqlx::raw_sql("UNLOCK INSTANCE")
+        .execute(&mut backup)
+        .await
+        .unwrap();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the pool creation after the backup lock",
+        rdbms.create(&db_address, &new_agent_id()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.is_ok(),
+        "a failed pool creation leaves no entry that blocks the next caller: {result:?}"
+    );
 }
 
 async fn rdbms_connection_err_test<T: RdbmsType>(

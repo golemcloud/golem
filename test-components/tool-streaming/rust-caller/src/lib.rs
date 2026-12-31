@@ -35,6 +35,7 @@ use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunEr
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
 mod call_tree;
+mod file_probe;
 mod nested_call;
 mod result_cache;
 mod wallet_recovery;
@@ -671,6 +672,28 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
 
     fn read_native_file(&self) -> String {
         std::fs::read_to_string("/native-overlap.txt").unwrap()
+    }
+}
+
+/// Calls the streaming tool from an agent that runs one invocation and is never resumed.
+#[agent_definition(mode = "ephemeral", serial = true)]
+pub trait EphemeralStreamingCaller {
+    fn new() -> Self;
+
+    /// Echoes `text` through the streaming tool.
+    async fn echo(&self, text: String) -> String;
+}
+
+struct EphemeralStreamingCallerImpl;
+
+#[agent_implementation]
+impl EphemeralStreamingCaller for EphemeralStreamingCallerImpl {
+    fn new() -> Self {
+        Self
+    }
+
+    async fn echo(&self, text: String) -> String {
+        echo_through_tool(&text).await
     }
 }
 

@@ -4374,6 +4374,7 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -4665,6 +4666,78 @@ async fn export_cancelled_flag_distinguishes_interim_terminal_outcomes_after_rec
 
 #[test]
 #[test_r::timeout("30s")]
+async fn an_export_read_returns_a_bounded_failure_and_only_without_items() {
+    use golem_common::model::durable_stream::StreamHandleReadRequest;
+    use golem_common::schema::IntoTypedSchemaValue;
+
+    let declared = |len: usize| {
+        let value = "x".repeat(len).into_typed_schema_value().unwrap();
+        StreamTerminal::Failed(StreamError::Failed(Box::new(value)))
+    };
+    // Leaves room for the schema and the framing of the value.
+    let fits = declared(MAX_DURABLE_STREAM_ITEM_SIZE - 1024);
+    let exhausted = StreamTerminal::Failed(StreamError::ResourceExhausted(format!(
+        "the declared failure is larger than {MAX_DURABLE_STREAM_ITEM_SIZE} bytes"
+    )));
+    for (written, returned) in [
+        (fits.clone(), fits),
+        (declared(MAX_DURABLE_STREAM_ITEM_SIZE), exhausted),
+    ] {
+        let identity = identity();
+        let live = producer(Arc::new(TestOplog::default()), &identity, None).await;
+        let handle = live
+            .register(None, root_registration(&identity))
+            .await
+            .unwrap()
+            .value;
+        live.write_items(
+            None,
+            handle.stream_id,
+            0,
+            StreamItemsPayload::PackedU8(vec![3, 19]),
+        )
+        .await
+        .unwrap();
+        live.end(
+            None,
+            handle.stream_id,
+            2,
+            StreamTerminalAuthor::Guest,
+            written,
+        )
+        .await
+        .unwrap();
+        let read = async |after, max_items| {
+            live.read_by_handle(StreamHandleReadRequest {
+                handle: handle.clone(),
+                after,
+                max_items,
+                max_bytes: 10,
+                wait_millis: 0,
+            })
+            .await
+            .unwrap()
+        };
+
+        let page = read(None, 10).await;
+        assert_eq!(page.events.len(), 2);
+        assert!(page.closed && page.next_offset == page.head_offset);
+        assert!(page.terminal.is_none());
+        let last_item = Some(page.events[1].offset);
+        for (what, end) in [
+            ("after the page", read(page.next_offset, 10).await),
+            ("after the last item", read(last_item, 10).await),
+            ("metadata only", read(None, 0).await),
+        ] {
+            assert!(end.events.is_empty(), "{what}");
+            // Not `assert_eq!`, which would print the whole failure.
+            assert!(end.terminal.as_ref() == Some(&returned), "{what}");
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn blocked_terminal_publication_wakes_export_reader_after_durable_commit() {
     use golem_common::model::durable_stream::StreamHandleReadRequest;
     let identity = identity();
@@ -4731,7 +4804,9 @@ async fn blocked_terminal_publication_wakes_export_reader_after_durable_commit()
         .expect("durably committed terminal must wake the export reader")
         .unwrap();
     assert!(read.closed);
-    assert_eq!(read.events.len(), 1);
+    assert!(read.events.is_empty());
+    assert!(read.next_offset > Some(offset) && read.next_offset == read.head_offset);
+    assert_eq!(read.terminal, Some(StreamTerminal::Finished));
     reader.recv().await.unwrap();
     terminal.await.unwrap().unwrap();
 }
@@ -6416,6 +6491,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
         Vec::new(),
         Default::default(),
         true,
+        None,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6428,8 +6504,9 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                     vec![(29, output_registration), (17, registration)],
                     Vec::new(),
                     pending,
+                    |_| Ok(()),
                     committed,
-                    move |bindings| StreamSessionPreparedRecord {
+                    StreamSessionPreparedRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
                         public_session_id: session_key.idempotency_key.to_string(),
                         route_scope: None,
@@ -6457,7 +6534,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                             effective_identity: vec![3],
                             live_join_buffer_events: 8,
                         },
-                        stream_mappings: bindings,
+                        stream_mappings: Vec::new(),
                     },
                 )
                 .await
@@ -6620,6 +6697,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
         Vec::new(),
         Default::default(),
         true,
+        None,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6633,8 +6711,9 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
                 Vec::new(),
                 vec![topology],
                 pending,
+                |_| Ok(()),
                 committed,
-                move |_| prepared,
+                prepared,
             )
             .await
         }

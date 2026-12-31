@@ -18,7 +18,7 @@ Single-component applications keep `src/` and `tsconfig.json` at the application
 - Define APIs with `defineAgent`, `method`, and Effect `Schema` values.
 - Agent `id` fields define the agent key: `client.upsert(id)` reaches the keyed agent of those values, and every agent also has an agent ID, a UUID that Golem issues.
 - Implement methods as Effects and compose services with normal Effect operators.
-- Agents are durable by default and invocations are processed sequentially.
+- Agents are durable and concurrent by default. Invocations interleave at waits, without CPU-thread parallelism. Set `serial: true` on `defineAgent` for whole-agent exclusion, or use an Effect semaphore to protect state across waits.
 - Declare method inputs with `input`, mark side-effect-free methods with `readOnly`, and use
   `Snapshot.define(...)` through the agent's `snapshotting` field for schema-driven snapshots.
 - Use `WitTypes.AgentStream(...)` in schemas and native Effect `Stream` values in handlers.
@@ -138,10 +138,10 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Invocations run **concurrently by default**, interleaving at awaits on one thread. Methods take `&self`; use `Cell`, `RefCell` or an async mutex for changing state. Release `RefCell` borrows before `.await`; the generated Cargo manifest denies Clippy's `await_holding_refcell_ref` lint. Use `#[agent_definition(serial = true)]` to admit one invocation at a time and allow `&mut self` methods
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
-- **Futures cannot outlive invocations** — every `Future` spawned during an invocation must complete (be `.await`ed or driven to completion) before the invocation returns; do not store unresolved futures in agent state to poll them from a later invocation
+- `golem_rust::agentic::spawn_local` starts `'static` background work that may outlive the method's result. It retains the invocation that spawned it; host calls from that work keep the same invocation context
 
 ## Durability & Automatic Retries
 
@@ -334,10 +334,10 @@ The SDK is schema-driven: method inputs and return values are described with [St
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**: the agent type and its `id` record values (the constructor parameters). There is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID.
 - Agents are **durable by default** — state persists across invocations, failures, and restarts.
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no locks needed.
+- Invocations overlap by default and interleave at waits, without CPU-thread parallelism. Use `serial: true` on `defineAgent` for whole-agent exclusion, or `navigator.locks.request(name, async () => { ... })` to protect state across awaits.
 - Agents can **spawn / call other agents** via **RPC** (see Calling Other Agents).
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed.
-- **Futures cannot outlive invocations** — every `Promise` started during an invocation must be `await`ed before the handler returns; do not store unresolved promises in state to poll them from a later invocation.
+- Background work can continue after the result with its invocation's caller and cancellation signal. Await work when the result must include its effects; schedule a later invocation for long-lived work that must survive snapshots.
 
 ## Durability & Automatic Retries
 
