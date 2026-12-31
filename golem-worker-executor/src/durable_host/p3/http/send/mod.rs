@@ -16,7 +16,6 @@ use super::rebuild::AbortOnDropIoTask;
 use super::rebuild::P3HttpSendRebuild;
 use super::serialization::{serialize_error_code, serialize_request, serialize_response_headers};
 use super::*;
-use crate::durable_host::authorization::targets::http_target;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallSpanObserver, Cancellable,
     DeferredCallReplayOutcome, DropPolicy, DurableCallSession, InvocationIdSource,
@@ -27,6 +26,7 @@ use crate::durable_host::durability::{
     InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry, is_write_side_effect,
     semantic_trap_retry_override_error, try_trigger_host_trap_retry, wait_retry_backoff,
 };
+use crate::durable_host::http::egress::http_target;
 use crate::durable_host::http::policy::{
     apply_managed_http_headers, classify_serializable_http_error_code, golem_managed_http_headers,
     http_worker_state_allows_retry,
@@ -43,7 +43,7 @@ use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
-    SerializableP3HttpScheme, SerializableResponseHeaders,
+    SerializableResponseHeaders,
 };
 use golem_common::model::oplog::{
     AttributeMap, DeniablePair, DurableFunctionType, HostRequestP3HttpClientSend,
@@ -266,7 +266,7 @@ where
     };
     // Initiation evaluates these targets only for a new claim; historical calls use
     // their recorded permission decision, including when today's target is invalid.
-    let targets = http_target(&outgoing_http_request_uri(&serialized_request))
+    let targets = http_target(&serialized_request)
         .map(|target| vec![target.permission])
         .map_err(|error| error.to_string());
     let (permission_check, permission_decision) = AccessPermissionCheck::new(targets);
@@ -533,7 +533,7 @@ where
                             OpenP3HttpResponseState {
                                 span: span.clone(),
                                 method: serialized_request.method.to_string(),
-                                uri: outgoing_http_request_uri(&serialized_request),
+                                uri: outgoing_http_observation_uri(&serialized_request),
                                 resend: Some(P3HttpSendRebuild {
                                     request: serialized_request,
                                     injected_headers,
@@ -793,7 +793,7 @@ where
             .map_err(HttpError::trap)?;
         (
             request_head.method.to_string(),
-            outgoing_http_request_uri(&request_head),
+            outgoing_http_observation_uri(&request_head),
         )
     };
 

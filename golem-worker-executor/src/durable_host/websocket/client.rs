@@ -1267,7 +1267,7 @@ async fn open_connection<U: Send + 'static, Ctx: WorkerCtx>(
             }
         }
     };
-    let values = match decision {
+    let mut values = match decision {
         Ok(values) => values,
         Err(refused) => return Ok(Err(refused)),
     };

@@ -12,6 +12,8 @@ import {
 import type { PromiseId } from 'golem:api/host@1.5.0';
 import { getConfigValue } from 'golem:agent/host@2.0.0';
 import { reveal } from 'golem:secrets/reveal@0.1.0';
+import { disguise } from 'golem:secrets/disguise@0.1.0';
+import { get } from 'node:http';
 import type { SecretError } from 'golem:secrets/types@0.1.0';
 import {
   compileSchema,
@@ -324,6 +326,10 @@ export const LocalCasingSharedConfigAgent = defineAgent({
   },
   methods: {
     echoLocalConfig: method({ input: {}, returns: z.string() }),
+    sendUrlCredentials: method({
+      input: { authority: z.string(), username: z.boolean() },
+      returns: z.string(),
+    }),
   },
 });
 
@@ -335,6 +341,32 @@ export const LocalCasingSharedConfigAgentImpl = LocalCasingSharedConfigAgent.imp
       return JSON.stringify({
         secretPath: await config.secretPath.get(),
       });
+    },
+    async sendUrlCredentials({ authority, username }) {
+      const tree = getConfigValue(
+        ['secretPath'],
+        schemaGraphToWit(compileSchema(s.secret(z.string())).graph),
+      );
+      const node = tree.valueNodes[tree.root];
+      if (node?.tag !== 'secret-value') throw new Error('expected a secret handle');
+      const handle = node.val;
+      try {
+        const standIn = await disguise(handle);
+        const credentials = username ? `${standIn}:password` : `user:${standIn}`;
+        const status = await new Promise<number>((resolve, reject) => {
+          const request = get(`http://${credentials}@${authority}/node-http`, (response) => {
+            response.on('end', () => resolve(response.statusCode ?? 0));
+            response.on('error', reject);
+            response.resume();
+          });
+          request.on('error', reject);
+        });
+        return String(status);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      } finally {
+        (handle as typeof handle & { [Symbol.dispose](): void })[Symbol.dispose]();
+      }
     },
   },
 });
