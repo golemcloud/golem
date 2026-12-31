@@ -246,15 +246,23 @@ A revert stops and retires the generation, also when it then rejects the cut, an
 invocation loop runs durable pending work. So after the retirement the revert starts the
 generation that replaces it when the status after the revert leaves work for it
 (`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, a promise
-value sent or a cancel request recorded after the `Suspend` of a suspended agent, or an invocation
-that is running or retrying at the cut. A failed or exited agent does not start for a webhook
-delivery alone (`has_pending_work_to_recover`). Assignment recovery uses the same rule and
-also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
-`Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
-agent only when the revert stopped execution that was active or starting, or when a cancel request
-was recorded after the agent's `Suspend` (`has_undelivered_cancel_request`), because the retiring
-generation can have refused the start that the request asked for. Any other unloaded agent stays
-unloaded. A revert refused before it stops the agent starts nothing.
+value sent or a cancel request recorded after the `Suspend` of a suspended agent, an invocation
+that is running or retrying at the cut, or for an `Idle` agent a durable-stream cancellation intent
+without its application. A failed or exited agent does not start for a webhook delivery alone
+(`has_pending_work_to_recover`). Assignment recovery uses the same rule and also restarts an `Idle`
+agent without due work. The start builds the replacing generation, and its stream maintenance
+applies a pending intent. A live agent in another status that has a pending intent, such as a
+`Suspended` or `Interrupted` one, is loaded when `needs_start` is false for it, as assignment
+recovery acquires it: the acquisition of the replacing generation starts its stream maintenance, and
+the revert does not start the agent for the intent (`start_for_pending_work`). The application of a
+local intent calls the stream input wake (`durable_stream_input_wake`), also for a stream that is
+already terminal, as the first application of the intent did, and that wake can start or resume the
+agent. A revert does not start an ephemeral agent, an `Interrupted` agent, or a never-live agent
+without a pending update. A rejected cut starts or loads the agent only when the revert stopped
+execution that was active or starting, or when a cancel request was recorded after the agent's
+`Suspend` (`has_undelivered_cancel_request`), because the retiring generation can have refused the
+start that the request asked for. Any other unloaded agent stays unloaded. A revert refused before
+it stops the agent starts nothing.
 
 A retired generation refuses to reserve or cancel an awaited call and to cancel an invocation,
 because nothing starts it. An external cancel moves to the generation that replaces it

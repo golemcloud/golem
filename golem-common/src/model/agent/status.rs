@@ -2159,16 +2159,23 @@ impl AgentStatusRecord {
     }
 
     /// Whether an unloaded agent has work that only a start runs: pending work that a recovery
-    /// starts it for (`has_pending_work_to_recover`), a pending update, or an invocation that is
-    /// running or retrying. An `Interrupted` agent waits for a resume, and a never-live agent
-    /// starts only for a pending update.
+    /// starts it for (`has_pending_work_to_recover`), a pending update, an invocation that is
+    /// running or retrying, or for an `Idle` agent a durable-stream cancellation intent without
+    /// its application. The start builds the agent's stream maintenance, which applies the
+    /// intent. When this method is false for a live agent in another status with such an intent,
+    /// the agent needs only that maintenance: assignment recovery and a revert load it and do not
+    /// start it for the intent. The application of a local intent calls the stream input wake,
+    /// which can start or resume the agent. An `Interrupted` agent waits for a resume, and a
+    /// never-live agent starts only for a pending update.
     pub fn needs_start(&self, now: Timestamp) -> bool {
         if self.never_live {
             return !self.pending_updates.is_empty();
         }
         self.status != AgentStatus::Interrupted
             && (matches!(self.status, AgentStatus::Running | AgentStatus::Retrying)
-                || self.has_pending_work_to_recover(now))
+                || self.has_pending_work_to_recover(now)
+                || (self.status == AgentStatus::Idle
+                    && !self.pending_durable_stream_cancellations.is_empty()))
     }
 }
 

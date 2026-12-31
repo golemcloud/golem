@@ -572,14 +572,21 @@ stops and retires the generation, and keeps pending the invocations that its dro
 start (`calculate_pending_invocations`). After the retirement the revert starts the replacing
 generation when that work is due (`AgentStatusRecord::needs_start`, shared with assignment
 recovery: a due pending invocation, a pending update, a promise value sent after the `Suspend` of
-a suspended agent, or a retained running or retrying invocation, but not a webhook delivery alone
-for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
-update). A rejected cut starts it only when the revert stopped active execution, or when a cancel
-request was recorded after its `Suspend` (`has_undelivered_cancel_request`). The start runs in
-the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
-starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
-so they never resume an agent that was interrupted after the revert. A revert refused before it
-stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+a suspended agent, a retained running or retrying invocation, or an unapplied durable-stream
+cancellation intent of an `Idle` agent, but not a webhook delivery alone for a failed or exited
+agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live
+agent only for a pending update). A live agent in another status with an unapplied cancellation
+intent, such as a `Suspended` one, is loaded when `needs_start` is false for it, as assignment
+recovery acquires it: the acquisition starts the stream maintenance that applies the intent, and the
+revert does not start the agent for the intent. The application of a local intent calls the stream
+input wake (`durable_stream_input_wake`), also for a stream that is already terminal, and that wake
+can start or resume the agent. A rejected cut starts or loads it only when the revert stopped active
+execution, or when a cancel request was recorded after its `Suspend`
+(`has_undelivered_cancel_request`). The start runs in the background behind a scheduled
+`StartPendingWork` that retries a failed start request. Both starts check `needs_start` again under
+the startup instance lock (`Worker::start_for_pending_work`), so they never resume an agent that was
+interrupted after the revert. A revert refused before it stops the agent starts nothing. Test:
+`revert_runs_the_invocations_it_leaves_pending`.
 Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:

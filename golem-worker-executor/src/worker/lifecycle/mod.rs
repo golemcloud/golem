@@ -698,8 +698,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Called by a revert after it retired this generation, when the status after the revert
-    /// leaves work that only a start runs (`AgentStatusRecord::needs_start`). Only the invocation
-    /// loop runs durable pending work, so the generation that replaces this one must start.
+    /// leaves work that only a start runs (`AgentStatusRecord::needs_start`), or a pending
+    /// durable-stream cancellation of a live agent. Only the invocation loop runs durable pending
+    /// work, so the generation that replaces this one must start. The acquisition of that
+    /// generation starts its stream maintenance, which applies a pending cancellation; when
+    /// `needs_start` does not hold, the revert does not start the agent for the intent. The
+    /// application of a local intent calls the stream input wake (`durable_stream_input_wake`),
+    /// also for a stream that is already terminal, and that wake can start or resume the agent.
     ///
     /// A `ScheduledAction::StartPendingWork` of this incarnation is committed first. It retries
     /// the start when the start request fails, for example when the successor cannot be loaded,
@@ -1893,13 +1898,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .append_revert(last_oplog_index, number_of_invocations, requester)
                 .await;
             drop(instance_guard);
-            let needs_start = worker.agent_mode() == AgentMode::Durable
+            // The retirement also stopped the stream maintenance. A live agent with a pending
+            // stream cancellation is loaded again, as shard recovery does, also when it needs no
+            // start: the acquisition of the successor applies the intent, and the revert does
+            // not start the agent for it.
+            let loads_successor = worker.agent_mode() == AgentMode::Durable
                 && match worker.state_actor.try_status().await {
                     Ok(status) => {
                         (result.is_ok()
                             || stopped_execution
                             || status.has_undelivered_cancel_request())
-                            && status.needs_start(Timestamp::now_utc())
+                            && (status.needs_start(Timestamp::now_utc())
+                                || (!status.never_live
+                                    && !status.pending_durable_stream_cancellations.is_empty()))
                     }
                     Err(error) => {
                         debug!(%error, "No status to decide the start after the revert");
@@ -1915,7 +1926,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             *cleanup = OwnerCleanupState::Retired;
             let result = result.map(|reverted| revert_hold.delete_snapshots(reverted));
             drop(cleanup);
-            if needs_start {
+            if loads_successor {
                 worker.start_after_revert().await;
             }
             result
