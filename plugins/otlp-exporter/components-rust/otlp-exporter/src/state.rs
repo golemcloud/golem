@@ -6,10 +6,8 @@ pub(crate) struct WorkerState {
     pub(crate) trace_id: String,
     pub(crate) trace_states: Vec<String>,
     pub(crate) pending_spans: HashMap<String, PendingSpan>,
-    pub(crate) implicit_spans: Vec<PendingSpan>,
+    pub(crate) invocations: HashMap<(u64, u64), InvocationState>,
     pub(crate) terminal_error: Option<(String, u128)>,
-    /// Timestamp (nanos) when the current invocation started, for duration metrics.
-    pub(crate) invocation_start_ns: Option<u128>,
     /// Total linear memory and GC heap bytes, reset by reconciliation and increased by growth.
     pub(crate) total_memory_bytes: u64,
     /// Running count of active resources (created - dropped).
@@ -20,13 +18,21 @@ pub(crate) struct WorkerState {
 impl WorkerState {
     pub(crate) fn is_empty(&self) -> bool {
         self.pending_spans.is_empty()
-            && self.implicit_spans.is_empty()
+            && self.invocations.is_empty()
             && self.terminal_error.is_none()
-            && self.invocation_start_ns.is_none()
             && self.total_memory_bytes == 0
             && self.active_resources == 0
             && self.resource_identity.is_none()
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct InvocationState {
+    pub(crate) trace_id: String,
+    pub(crate) implicit_spans: Vec<PendingSpan>,
+    pub(crate) terminal_error: Option<(String, u128)>,
+    pub(crate) start_ns: u128,
+    pub(crate) opening_index: u64,
 }
 
 #[derive(Clone)]
