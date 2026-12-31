@@ -254,6 +254,7 @@ mod execution;
 mod host;
 mod invocation;
 mod invoke_and_await;
+pub(crate) mod recipe;
 mod remote_call;
 mod schedule;
 mod spans;

@@ -36,6 +36,7 @@ mod grants;
 mod handles;
 mod inspect;
 mod operation;
+pub(crate) mod recipe;
 mod revoke;
 mod transfer;
 mod wallet;

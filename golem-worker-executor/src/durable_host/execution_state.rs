@@ -1103,6 +1103,34 @@ impl Invocations {
         }
     }
 
+    /// The span that a guest resource owns, with the trace that it started in.
+    pub fn resource_span(
+        &self,
+        span_id: &SpanId,
+    ) -> Option<(&Arc<InvocationContextSpan>, &TraceId, &[String])> {
+        self.resource_spans
+            .get(span_id)
+            .map(|kept| (&kept.span, &kept.trace_id, kept.trace_states.as_slice()))
+    }
+
+    /// Keeps `span` as the span of a guest resource that an image restore recreated, as
+    /// [`Self::keep_resource_span`] kept it when the resource was created.
+    pub fn keep_restored_resource_span(
+        &mut self,
+        span: Arc<InvocationContextSpan>,
+        trace_id: TraceId,
+        trace_states: Vec<String>,
+    ) {
+        self.resource_spans.insert(
+            span.span_id().clone(),
+            ResourceSpan {
+                span,
+                trace_id,
+                trace_states,
+            },
+        );
+    }
+
     /// The span `span_id` for the work of `attributed`: from its context, or the span of a guest
     /// resource that another invocation created. The lookup does not add the span to the context,
     /// so parked invocations do not collect the spans that they used.
