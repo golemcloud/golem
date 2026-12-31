@@ -1094,6 +1094,111 @@ mod rows {
         Ok(())
     }
 
+    #[test]
+    #[timeout("8 minutes")]
+    async fn durable_stream_sequence_survives_executor_kill(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        let context =
+            HttpTestContext::builder("golem_it_agent_sdk_rust_release", "golem-it:agent-sdk-rust")
+                .agents(["DurableStreamAgent"])
+                .build(deps)
+                .await?;
+        let base = format!(
+            "/durable-stream-agents/sequence-{}/echo/invocations/{}",
+            next_run(),
+            uuid::Uuid::new_v4()
+        );
+        let input = format!("{base}/streams/input");
+        let output = format!("{base}/streams/output");
+        let offset = accept_before_sequence_restart(&context, &input).await?;
+        let before = kill_executors(deps).await?;
+        let effect = restart_executors(deps, before).await?;
+        verify_after_sequence_restart(&context, &input, &output, &offset).await?;
+        effect.ensure_happened()?;
+        Ok(())
+    }
+
+    async fn accept_before_sequence_restart(
+        context: &HttpTestContext,
+        input: &str,
+    ) -> anyhow::Result<String> {
+        let accepted = context
+            .post(input)
+            .header("stream-seq", "5")
+            .json("before")
+            .send()
+            .await?;
+        ensure!(
+            accepted.status() == StatusCode::NO_CONTENT,
+            "initial append: {}",
+            accepted.status()
+        );
+        Ok(accepted.headers()["stream-next-offset"]
+            .to_str()?
+            .to_owned())
+    }
+
+    async fn verify_after_sequence_restart(
+        context: &HttpTestContext,
+        input: &str,
+        output: &str,
+        offset: &str,
+    ) -> anyhow::Result<()> {
+        let rejected = context
+            .post(input)
+            .header("stream-seq", "5")
+            .json("rejected")
+            .send()
+            .await?;
+        ensure!(
+            rejected.status() == StatusCode::CONFLICT,
+            "duplicate sequence: {}",
+            rejected.status()
+        );
+        let head = context.head(input).send().await?;
+        ensure!(
+            head.headers()["stream-next-offset"] == offset,
+            "rejected append advanced the offset"
+        );
+        let accepted = context
+            .post(input)
+            .header("stream-seq", "6")
+            .header("stream-closed", "true")
+            .json("after")
+            .send()
+            .await?;
+        ensure!(
+            accepted.status() == StatusCode::NO_CONTENT,
+            "higher sequence: {}",
+            accepted.status()
+        );
+        within(PHASE, "recovered echo output", async {
+            loop {
+                let response = context.get(output).send().await?;
+                ensure!(
+                    response.status() == StatusCode::OK,
+                    "output read: {}",
+                    response.status()
+                );
+                let closed = response
+                    .headers()
+                    .get("stream-closed")
+                    .is_some_and(|value| value == "true");
+                let values = response.json::<serde_json::Value>().await?;
+                if closed {
+                    ensure!(
+                        values == serde_json::json!(["before", "after"]),
+                        "unexpected recovered values: {values}"
+                    );
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(DURABLE_READ_POLL).await;
+            }
+        })
+        .await??;
+        Ok(())
+    }
+
     /// Creates the session `location` and returns its invocation ID.
     async fn create_session(
         context: &HttpTestContext,

@@ -94,6 +94,7 @@ impl ProducerStreamIndex {
             consumer_journals: Default::default(),
             external_producer_heads: Default::default(),
             external_producer_offsets: Default::default(),
+            slot_sequences: Default::default(),
             open_streams: Default::default(),
             deleting: Default::default(),
             consumer_deleting: Default::default(),
@@ -105,10 +106,19 @@ impl ProducerStreamIndex {
         &mut self,
         record: &StreamExternalProducerStateRecord,
     ) {
+        if let Some(sequence) = &record.stream_sequence {
+            self.slot_sequences.insert(
+                (record.session_key.clone(), record.stream_id),
+                sequence.clone(),
+            );
+        }
+        let Some(producer_id) = &record.producer_id else {
+            return;
+        };
         let base = (
             record.session_key.clone(),
             record.stream_id,
-            record.producer_id.clone(),
+            producer_id.clone(),
         );
         self.external_producer_heads.insert(
             base.clone(),

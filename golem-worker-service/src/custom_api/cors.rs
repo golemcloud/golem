@@ -545,12 +545,12 @@ mod tests {
         for (mode, headers, expected_status) in [
             (
                 AgentRouteMode::DurableStreams,
-                "Producer-Id, Producer-Epoch, Producer-Seq, Stream-Closed, Stream-Ttl",
+                "Producer-Id, Producer-Epoch, Producer-Seq, Stream-Closed, Stream-Ttl, Stream-Seq",
                 StatusCode::NO_CONTENT,
             ),
             (
                 AgentRouteMode::DurableStreams,
-                "If-None-Match, Stream-Expires-At, Stream-Forked-From, Content-Type",
+                "If-None-Match, Stream-Expires-At, Stream-Forked-From, Stream-Fork-Offset, Stream-Fork-Sub-Offset, Content-Type",
                 StatusCode::NO_CONTENT,
             ),
             (
@@ -579,6 +579,17 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (AgentRouteMode::Plain, "Producer-Id", StatusCode::FORBIDDEN),
+            (AgentRouteMode::Plain, "Stream-Seq", StatusCode::FORBIDDEN),
+            (
+                AgentRouteMode::Plain,
+                "Stream-Fork-Offset",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                AgentRouteMode::Plain,
+                "Stream-Fork-Sub-Offset",
+                StatusCode::FORBIDDEN,
+            ),
             (
                 AgentRouteMode::DurableStreams,
                 "X-Unexpected",

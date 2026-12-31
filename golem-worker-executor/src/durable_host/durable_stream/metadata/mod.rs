@@ -65,6 +65,7 @@ pub enum ProducerMetadataKey {
     ExternalProducerHead(StreamSessionKey, StreamId, ExternalProducerId),
     ExternalProducerSequence(StreamSessionKey, StreamId, ExternalProducerId, u64, u64),
     Result(StreamSessionKey),
+    SlotSequence(StreamSessionKey, StreamId),
 }
 
 impl ProducerMetadataKey {
@@ -178,18 +179,26 @@ impl ProducerMetadataKey {
             keys.push(Self::ConsumerHead(session, reader));
         }
         if let StreamSessionRecord::ExternalProducerState(record) = record {
-            keys.push(Self::ExternalProducerHead(
-                record.session_key.clone(),
-                record.stream_id,
-                record.producer_id.clone(),
-            ));
-            keys.push(Self::ExternalProducerSequence(
-                record.session_key.clone(),
-                record.stream_id,
-                record.producer_id.clone(),
-                record.epoch,
-                record.sequence,
-            ));
+            if let Some(producer_id) = &record.producer_id {
+                keys.push(Self::ExternalProducerHead(
+                    record.session_key.clone(),
+                    record.stream_id,
+                    producer_id.clone(),
+                ));
+                keys.push(Self::ExternalProducerSequence(
+                    record.session_key.clone(),
+                    record.stream_id,
+                    producer_id.clone(),
+                    record.epoch,
+                    record.sequence,
+                ));
+            }
+            if record.stream_sequence.is_some() {
+                keys.push(Self::SlotSequence(
+                    record.session_key.clone(),
+                    record.stream_id,
+                ));
+            }
         }
         keys
     }
@@ -247,6 +256,7 @@ pub enum ProducerMetadataRow {
     ExternalProducer(IndexedExternalProducer),
     ExternalProducerOffset(StreamOffset),
     Result(OplogIndex, Box<ResultEvidence>),
+    SlotSequence(String),
 }
 
 #[cfg(test)]

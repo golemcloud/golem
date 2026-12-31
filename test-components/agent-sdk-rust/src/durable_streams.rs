@@ -64,6 +64,10 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/sink")]
     async fn sink(&self, input: AgentStream<String>) -> String;
 
+    #[endpoint(put = "/sink-pair")]
+    async fn sink_pair(&self, left: AgentStream<String>, right: AgentStream<String>)
+    -> Vec<String>;
+
     #[endpoint(put = "/echo-bytes")]
     fn echo_bytes(&self, input: AgentStream<u8>) -> AgentStream<u8>;
 
@@ -109,6 +113,7 @@ pub trait DurableStreamAgent {
     fn echo_records(&self, input: AgentStream<FramedRecord>) -> AgentStream<FramedRecord>;
 
     #[endpoint(put = "/prefixed")]
+    #[endpoint(put = "/prefixed-query?prefix={prefix}")]
     fn prefixed(&self, input: AgentStream<String>, prefix: String) -> AgentStream<String>;
 
     #[endpoint(put = "/cancellation-output/{count}?delay_ms={delay_ms}")]
@@ -267,6 +272,21 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             values.push(value.expect("sink input failed"));
         }
         values.join("|")
+    }
+
+    async fn sink_pair(
+        &self,
+        mut left: AgentStream<String>,
+        mut right: AgentStream<String>,
+    ) -> Vec<String> {
+        let mut values = Vec::new();
+        while let Some(value) = left.next().await {
+            values.push(value.expect("left input failed"));
+        }
+        while let Some(value) = right.next().await {
+            values.push(value.expect("right input failed"));
+        }
+        values
     }
 
     fn echo_bytes(&self, input: AgentStream<u8>) -> AgentStream<u8> {

@@ -885,6 +885,112 @@ async fn incomplete_result_evidence_cannot_authorize_a_second_append() {
 
 #[test]
 #[timeout("60s")]
+async fn slot_sequences_are_ordered_independently_and_survive_cold_load() {
+    async fn append(
+        store: &Arc<DurableStreamStore>,
+        session: &StreamSessionKey,
+        stream: StreamId,
+        sequence: Option<&str>,
+    ) -> ExternalAppendOutcome {
+        let session = session.clone();
+        let sequence = sequence.map(str::to_owned);
+        store
+            .run_admitted(None, 1024, false, move |owner, admission| async move {
+                owner
+                    .append_external_input_admitted(
+                        &admission,
+                        &session,
+                        stream,
+                        Some(StreamItemsPayload::PackedU8(vec![7])),
+                        None,
+                        None,
+                        None,
+                        sequence,
+                    )
+                    .await
+            })
+            .await
+            .unwrap()
+    }
+
+    let fixture = Fixture::new().await;
+    let producer = fixture.producer().await;
+    let first = producer
+        .register(None, fixture.input_registration(0))
+        .await
+        .unwrap()
+        .value;
+    let second = producer
+        .register(None, fixture.input_registration(1))
+        .await
+        .unwrap()
+        .value;
+    let session = &fixture.identity.invocation;
+    assert!(matches!(
+        append(&producer, session, first.stream_id, Some("2")).await,
+        ExternalAppendOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        append(&producer, session, second.stream_id, Some("10")).await,
+        ExternalAppendOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        append(&producer, session, first.stream_id, None).await,
+        ExternalAppendOutcome::Accepted(_)
+    ));
+    fixture.persist().await;
+    drop(producer);
+
+    let cold = fixture.producer().await;
+    let before = fixture.oplog.current_oplog_index().await;
+    for sequence in ["2", "10"] {
+        assert_eq!(
+            append(&cold, session, first.stream_id, Some(sequence)).await,
+            ExternalAppendOutcome::StreamSequenceConflict
+        );
+        assert_eq!(
+            fixture.oplog.current_oplog_index().await,
+            before,
+            "a rejected sequence must not write"
+        );
+    }
+    assert!(matches!(
+        append(&cold, session, second.stream_id, Some("11")).await,
+        ExternalAppendOutcome::Accepted(_)
+    ));
+    drop(cold);
+
+    let rebuilt = DurableStreamStore::load(
+        fixture.oplog.clone(),
+        fixture.identity.environment_id,
+        fixture.identity.agent_id,
+        fixture.identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        append(&rebuilt, session, first.stream_id, Some("2")).await,
+        ExternalAppendOutcome::StreamSequenceConflict
+    );
+    let (left, right) = tokio::join!(
+        append(&rebuilt, session, first.stream_id, Some("3")),
+        append(&rebuilt, session, first.stream_id, Some("3")),
+    );
+    assert!(matches!(
+        (&left, &right),
+        (
+            ExternalAppendOutcome::Accepted(_),
+            ExternalAppendOutcome::StreamSequenceConflict
+        ) | (
+            ExternalAppendOutcome::StreamSequenceConflict,
+            ExternalAppendOutcome::Accepted(_)
+        )
+    ));
+}
+
+#[test]
+#[timeout("60s")]
 async fn external_producer_offsets_survive_indexed_cold_load() {
     let fixture = Fixture::new().await;
     let producer = fixture.producer().await;

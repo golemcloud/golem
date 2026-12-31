@@ -1045,8 +1045,9 @@ message ReadStreamSlotRequest {
   StreamSlotReadAdmission admission = 11;
   // The session's invocation. A touching read and a continuation require it, and a touching
   // read of a session whose invocation is another one finds nothing and touches nothing, so it
-  // reads only the invocation that the route decided on. An invocation read requires it and reads
-  // that invocation's stream session. A HEAD and a wait-ready read must omit it.
+  // reads only the invocation that the route decided on. A wait-ready read may pin it too,
+  // rejecting a different invocation before expiry effects. An invocation read requires it and
+  // reads that invocation's stream session. A HEAD must omit it.
   optional golem.common.UUID invocation_key = 12;
   // The route scope of the session. An invocation read must leave it empty.
   string route_scope = 13;
@@ -1203,6 +1204,9 @@ message AppendToStreamSlotRequest {
   optional ExternalStreamProducer producer = 9;
   string expected_method = 10;
   string route_scope = 11;
+  optional string stream_sequence = 12;
+  golem.common.UUID expected_invocation_key = 13;
+  golem.common.UUID expected_agent_fingerprint = 14;
 }
 
 message TypedStreamSlotItems {
@@ -1229,6 +1233,7 @@ message AppendToStreamSlotResponse {
     golem.worker.v1.WorkerExecutionError failure = 7;
     golem.common.Empty gone = 8;
     golem.common.Empty read_only = 9;
+    golem.common.Empty stream_sequence_conflict = 15;
   }
   golem.common.UUID invocation_key = 10;
   StreamSessionExpiryPolicy expiry_policy = 11;

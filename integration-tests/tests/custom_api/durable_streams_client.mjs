@@ -91,6 +91,25 @@ async function echoAndSink() {
   assert.equal(response.streamClosed, true);
 }
 
+async function lazyAppendAndStreamSequence() {
+  const s = session();
+  const input = handle(s.slot("input"));
+  await input.append(JSON.stringify("first"), { seq: "5" });
+  const offset = (await input.head()).offset;
+  for (const seq of ["5", "4", "10"]) {
+    await assert.rejects(
+      input.append(JSON.stringify("rejected"), { seq }),
+      (error) => error instanceof FetchError && error.status === 409,
+    );
+    assert.equal((await input.head()).offset, offset);
+  }
+  await input.append(JSON.stringify("higher"), { seq: "6" });
+  await input.close({ body: JSON.stringify("last") });
+  const output = handle(s.slot("output"));
+  await closed(output);
+  assert.deepEqual(await readJson(output), ["first", "higher", "last"]);
+}
+
 async function idempotentProducer() {
   const s = session();
   const input = await create(s.slot("input"));
@@ -524,6 +543,7 @@ async function readerCapAndRelease() {
 
 for (const scenario of [
   echoAndSink,
+  lazyAppendAndStreamSequence,
   idempotentProducer,
   jsonFork,
   bytesForkSuboffset,

@@ -560,6 +560,12 @@ it never retries a plain append transparently. `append_external_input_owned` che
 epoch/sequence and commits `ExternalProducerState`, items and optional terminal in the same oplog
 batch before publishing to the existing live bus. WebSocket input shares that history.
 
+HTTP `Stream-Seq` is a separate opaque, byte-wise lexicographic position per slot. An equal or
+lower value conflicts without writing; a missing value leaves the last accepted position intact.
+`ExternalProducerState.stream_sequence` records it in the item batch, with no producer ID for a
+sequence-only append. Both the metadata projection and a full oplog fold restore the position.
+Producer retries resolve their original offset before checking `Stream-Seq` and never advance it.
+
 JSON batches emit one `StreamItems` record per value in a single atomic commit. The
 `ExternalProducerId` identity distinguishes HTTP `Client(String)` from `Attached`, so a client
 cannot claim the WebSocket's producer identity. Attached sequences count only WebSocket items

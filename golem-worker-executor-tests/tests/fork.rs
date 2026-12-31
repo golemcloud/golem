@@ -712,6 +712,7 @@ impl SlotSession {
                 epoch: 0,
                 sequence,
             }),
+            ..Default::default()
         })
     }
 
@@ -3000,6 +3001,7 @@ async fn expired_queued_session_is_cancelled_without_starting(
             payload: None,
             close: true,
             producer: None,
+            ..Default::default()
         })
         .await?
         .into_inner();

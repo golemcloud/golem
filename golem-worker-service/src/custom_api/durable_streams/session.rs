@@ -51,7 +51,7 @@ impl DurableStreamsHandler {
     /// Starts (or idempotently re-attaches to) the invocation session identified
     /// by `session`. Stream-typed input fields are bound to host endpoints in
     /// declaration order; the remaining arguments come from the request. The start is decided
-    /// first; the inner error is the answer of a denial.
+    /// first; the success includes its fingerprint pin and the inner error is a denial.
     pub(super) async fn create(
         &self,
         request: &mut RichRequest,
@@ -60,7 +60,16 @@ impl DurableStreamsHandler {
         target: &RoutedTarget,
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
-    ) -> Result<Result<CreateStreamSessionSuccess, RouteExecutionResult>, RequestHandlerError> {
+    ) -> Result<
+        Result<
+            (
+                CreateStreamSessionSuccess,
+                Option<golem_schema::proto::golem::common::Uuid>,
+            ),
+            RouteExecutionResult,
+        >,
+        RequestHandlerError,
+    > {
         let mut start = self
             .invocation_start(request, route, behaviour, target, session)
             .await?;
@@ -77,9 +86,10 @@ impl DurableStreamsHandler {
         {
             return Ok(Err(denied));
         }
+        let expected_fingerprint = start.expected_callee_fingerprint;
         self.create_started(request, route, target, session, expiry_policy, start)
             .await
-            .map(Ok)
+            .map(|created| Ok((created, expected_fingerprint)))
     }
 
     /// The invocation that a creating request starts, from its URL and body.
@@ -224,7 +234,7 @@ impl DurableStreamsHandler {
             .create(request, route, behaviour, target, session, expiry_policy)
             .await?
         {
-            Ok(created) => created,
+            Ok((created, _)) => created,
             Err(denied) => return Ok(denied),
         };
         let mut result = response(created_status(created.replayed));
@@ -352,7 +362,7 @@ impl DurableStreamsHandler {
             .create(request, route, behaviour, target, session, expiry_policy)
             .await?
         {
-            Ok(created) => created,
+            Ok((created, _)) => created,
             Err(denied) => return Ok(denied),
         };
         match slot {
