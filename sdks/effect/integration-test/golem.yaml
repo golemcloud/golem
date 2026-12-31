@@ -31,6 +31,7 @@ componentTemplates:
     guestLanguage: effect
     presets:
       debug:
+        fast: true
         default: true
         build:
           - command: npx tsc --project "{{ componentDir }}" --noEmit false --emitDeclarationOnly --declaration --outFile "{{ golemTempDir }}/ts-check/{{ component_name | to_kebab_case }}/main.d.ts"
@@ -87,6 +88,7 @@ componentTemplates:
     guestLanguage: effect
     presets:
       debug:
+        fast: true
         build:
           - command: npx tsc --project "{{ componentDir }}" --noEmit false --emitDeclarationOnly --declaration --outFile "{{ golemTempDir }}/ts-check/{{ component_name | to_kebab_case }}/main.d.ts"
           - command: npx --no rollup -- -c "{{ appRootDir }}/rollup.config.component.mjs"
@@ -116,6 +118,7 @@ componentTemplates:
     guestLanguage: effect
     presets:
       debug:
+        fast: true
         build:
           - command: npx tsc --project "{{ componentDir }}" --noEmit false --emitDeclarationOnly --declaration --outFile "{{ golemTempDir }}/ts-check/{{ component_name | to_kebab_case }}/main.d.ts"
           - command: npx --no rollup -- -c "{{ appRootDir }}/rollup.config.component.mjs"

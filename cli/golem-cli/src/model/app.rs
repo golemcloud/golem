@@ -2338,10 +2338,11 @@ struct PartitionedPresets<T> {
 impl PartitionedPresets<ComponentLayerInput> {
     fn for_component(presets: IndexMap<String, app_raw::ComponentPreset>) -> Self {
         Self::new(presets, |preset| {
-            (
-                preset.default,
-                preset.into_component_layer_properties().into(),
-            )
+            let default = preset.default;
+            let fast = preset.fast.is_some();
+            let mut input: ComponentLayerInput = preset.into_component_layer_properties().into();
+            input.fast = fast;
+            (default, input)
         })
     }
 }
@@ -2783,6 +2784,11 @@ impl Layer for ComponentLayer {
         }
 
         for (input, preset) in property_layers_to_apply {
+            if input.fast
+                && let Some(preset) = &preset
+            {
+                value.fast_presets.insert(preset.clone());
+            }
             let properties = &input.properties;
             let template_env = ctx.template_env();
             let template_ctx = self.id.is_template().then(|| ctx.template_context());
@@ -3121,6 +3127,10 @@ impl<'a> Component<'a> {
         self.layer_properties().applied_layers.as_slice()
     }
 
+    pub fn fast_presets(&self) -> &BTreeSet<String> {
+        &self.layer_properties().fast_presets
+    }
+
     // The manifest component dir property
     pub fn dir(&self) -> Option<&Path> {
         self.properties().dir.as_deref()
@@ -3256,6 +3266,8 @@ pub struct ComponentLayerProperties {
     )]
     pub applied_layers: Vec<(ComponentLayerId, Option<String>)>,
 
+    #[serde(skip)]
+    fast_presets: BTreeSet<String>,
     pub guest_language: OptionalProperty<ComponentLayer, GuestLanguage>,
     pub component_wasm: OptionalProperty<ComponentLayer, String>,
     pub dependency_agents: VecProperty<ComponentLayer, app_raw::ComponentDependencyReference>,
@@ -3285,6 +3297,7 @@ pub struct ComponentLayerProperties {
 struct ComponentLayerInput {
     properties: ComponentLayerProperties,
     tool_bindings_layer: Option<Vec<String>>,
+    fast: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -3301,6 +3314,7 @@ impl From<app_raw::ComponentLayerProperties> for ComponentLayerInput {
         let tool_bindings_layer = value.agent_properties.tools;
         let properties = ComponentLayerProperties {
             applied_layers: vec![],
+            fast_presets: BTreeSet::new(),
             guest_language: value.guest_language.into(),
             component_wasm: value.component_wasm.into(),
             dependency_agents: value.dependencies.agents.into(),
@@ -3323,6 +3337,7 @@ impl From<app_raw::ComponentLayerProperties> for ComponentLayerInput {
         Self {
             properties,
             tool_bindings_layer,
+            fast: false,
         }
     }
 }

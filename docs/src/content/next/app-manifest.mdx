@@ -1070,6 +1070,14 @@ For registry-backed functions, the generator reads only the release's safe funct
   </Field>
 
   <Field meta={{
+    path: "components.<component-name>.presets.<preset-name>.fast"
+  }}>
+    ***Optional marker***, accepted only as `fast: true`, for a fast build preset. Component templates accept the same marker. It does not change preset selection or build commands. Extending a marked template preset preserves the marker for that preset.
+
+    The CLI records the preset that built each artifact under `golem-temp/build-presets/`. Deploying a recorded fast build to any server other than built-in `local` prints a warning naming the component and preset. A custom server URL counts as non-local even if it points at localhost. The warning uses the build record when a deploy skips rebuilding or selects a different preset, and never rejects deployment. An artifact without a current build record has no fast-preset warning.
+  </Field>
+
+  <Field meta={{
     path: "components.<component-name>.dir",
     since: Release.R_1_5_0
   }}>
@@ -1908,6 +1916,8 @@ For registry-backed functions, the generator reads only the release's safe funct
       since: Release.R_1_4_0,
     }}
   ></Field>
+
+  <Field meta={{ path: "componentTemplates.<template-name>.presets.<preset-name>.fast" }}></Field>
 
   <Field meta={{
     path: "agents",

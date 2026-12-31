@@ -26,6 +26,7 @@ componentTemplates:
     guestLanguage: moonbit
     presets:
       debug:
+        fast: true
         default: true
         build:
           - command: moon run cmd -- reexports "{{ appRootDir }}/../golem_sdk" "{{ componentDir }}"

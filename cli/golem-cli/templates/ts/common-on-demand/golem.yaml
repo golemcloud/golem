@@ -26,6 +26,7 @@ componentTemplates:
           into: "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.preinitialized.wasm"
         componentWasm: "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.preinitialized.wasm"
       quick:
+        fast: true
         build:
         - command: npx --no rollup -- -c "{{ componentBuildRootDir }}/golem-temp/common/ts/rollup.config.component.mjs"
           dir: "{{ componentDir }}"

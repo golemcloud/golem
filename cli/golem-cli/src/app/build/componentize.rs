@@ -51,5 +51,12 @@ pub async fn build_component(ctx: &BuildContext<'_>, stage: &BuildStage) -> anyh
         wasm.display()
     );
 
+    if let Err(error) = super::presets::record(ctx.application(), &component).await {
+        log_warn_action(
+            "Recording",
+            format!("build preset for {component_name}: {error:#}"),
+        );
+    }
+
     Ok(())
 }

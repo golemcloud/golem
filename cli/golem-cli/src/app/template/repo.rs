@@ -546,6 +546,36 @@ mod tests {
     }
 
     #[test]
+    fn builtin_templates_mark_only_their_fast_presets() {
+        for (language, fast) in [
+            ("rust", vec!["debug"]),
+            ("go", vec!["debug"]),
+            ("moonbit", vec!["debug", "debug-gc"]),
+            ("ts", vec!["quick"]),
+            ("effect", vec!["quick"]),
+            ("scala", vec!["quick"]),
+        ] {
+            let source = TEMPLATES_DIR
+                .get_file(format!("{language}/common-on-demand/golem.yaml"))
+                .unwrap()
+                .contents_utf8()
+                .unwrap();
+            let application = Application::from_yaml_str(source).unwrap();
+            let presets = &application.component_templates[language].presets;
+            for name in &fast {
+                assert!(presets.contains_key(*name), "{language}.{name}");
+            }
+            for (name, preset) in presets {
+                assert_eq!(
+                    preset.fast.is_some(),
+                    fast.contains(&name.as_str()),
+                    "{language}.{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn moonbit_embed_commands_use_the_component_build_root() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("common");

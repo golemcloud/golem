@@ -8,6 +8,7 @@ componentTemplates:
       # Dependency resolution (go mod tidy) is NOT a build step: the CLI runs it
       # automatically before the build, like `npm install`.
       debug:
+        fast: true
         default: true
         build:
         - command: go tool componentize-go build -o "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.wasm"
