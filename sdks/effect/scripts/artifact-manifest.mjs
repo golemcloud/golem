@@ -13,6 +13,7 @@ const bundleFiles = [
   "dist/effect.mjs",
   "dist/effect-http.mjs",
   "dist/effect-httpapi.mjs",
+  "dist/effect-workflow.mjs",
   "dist/sqlite.mjs",
   "dist/postgres.mjs",
   "dist/mysql.mjs",

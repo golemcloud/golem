@@ -3170,9 +3170,13 @@ while the invocation has a task group or attributed host work, such as a store t
 (`InvocationAttribution::working_invocations`). The folded copy in the `AgentLevel` entry stays: it
 is the loop's state until the next invocation begins, and that one starts from it.
 
-A guest resource such as an RPC client can outlive the invocation that created it, and another
-invocation can use it. Its span is therefore kept for the Store (`resource_spans`) until the
-resource is dropped. The record of a settled invocation leaves these spans out, except those that its
+A guest resource such as an RPC client or a guest span handle can outlive the invocation that
+created it, and another invocation can use it. Its span is therefore kept for the Store
+(`resource_spans`) until the resource is dropped. On an agent that is not serial, the code of
+another invocation can set attributes on a guest span handle, read its start and finish it: the
+attribute calls and `started-at` find the span through `Invocations::span`, and `finish` and the
+drop end it through `Invocations::end_span`. The host call keeps the attribution of the calling
+code. The record of a settled invocation leaves these spans out, except those that its
 current span descends from, so the records of many parked invocations do not each hold all of them;
 a use of the resource looks its span up without a copy (`Invocations::span`).
 The task that ends such a span can belong to another invocation than its creator, so the end reaches every open and settled invocation (`Invocations::end_span`): one whose
@@ -3185,7 +3189,8 @@ Tests: `non_serial.rs::{a_call_of_a_settled_invocations_task_has_a_key_of_that_i
 a_repaired_call_of_a_settled_invocations_task_keeps_the_key_of_that_invocation,
 a_request_of_a_settled_invocations_task_does_not_use_the_wakers_call_limit,
 a_task_that_turns_trace_headers_off_leaves_them_on_for_the_running_invocation,
-a_task_of_a_settled_invocation_reads_the_id_of_that_invocation}`,
+a_task_of_a_settled_invocation_reads_the_id_of_that_invocation,
+another_invocation_sets_attributes_of_a_held_span}`,
 `scope_cards.rs::{a_task_of_a_settled_invocation_derives_and_installs_cards_under_its_own_invocation,
 a_task_of_a_settled_invocation_cannot_lend_as_the_invocation_that_wakes_it}` and
 `tool_streaming::live_cancellation_open_calls::a_tool_call_of_a_settled_invocations_task_beside_a_running_invocation`.
