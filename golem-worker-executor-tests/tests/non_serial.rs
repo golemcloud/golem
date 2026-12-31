@@ -15500,6 +15500,7 @@ impl LateProbeCall {
         assert_eq!(
             call_tree
                 .on(&self.agent_id.agent_id)
+                .iter()
                 .copied()
                 .collect::<Vec<_>>(),
             vec![AncestorInvocation::Invocation(alice)],

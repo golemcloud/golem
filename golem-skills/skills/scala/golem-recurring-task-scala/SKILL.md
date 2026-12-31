@@ -24,11 +24,10 @@ The actor schedules its own method to run again after a delay:
 import golem.Datetime
 import golem.BaseAgent
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import scala.concurrent.{ExecutionContext, Future}
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
-given ExecutionContext = ExecutionContext.parasitic
-
-@agentDefinition()
+@agentDefinition(serial = true)
 trait PollerAgent extends BaseAgent {
   class Id(val name: String)
   def start(): Future[Unit]
@@ -213,8 +212,8 @@ private def scheduleNext(delaySecs: Int): Future[Unit] = {
 ## Key Points
 
 - The actor is durable — if it crashes, the pending scheduled invocation still fires and the actor recovers
-- Use schedule, not `.trigger`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
-- Invocations are sequential — no concurrent executions of `poll` on the same actor
+- Use schedule, not `.trigger`, for a self-loop, even to run the next step at once: a trigger chain stays in the call tree of the call that started it, so a serial actor above the loop refuses an awaited call from any step with `reentrant-call`, while a scheduled invocation starts a new call tree
+- Invocations overlap by default. This poller sets `serial = true` so a second `poll` waits while the first runs.
 - Return or compose each `.scheduleAt` future so the current invocation waits for the target's acceptance, not for the future tick's result
 - Use a state flag to stop the loop gracefully
 - Keep the scheduled method idempotent — it may be retried on recovery

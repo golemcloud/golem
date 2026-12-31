@@ -34,7 +34,7 @@ use golem_test_framework::dsl::{TestDsl, spin_until};
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor_test_utils::agent_deployments_service::DisabledEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    HeldCancels, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    HeldCancels, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, is_abandoned_checkpoint,
     remove_cached_status_and_result_index, start, start_with_overrides,
     take_agent_oplog_over_at_epoch,
@@ -87,6 +87,80 @@ const OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
 /// The cause the host records when a method ends `cancelled` without a recorded request.
 const UNREQUESTED_CANCEL: &str =
     "The agent returned `cancelled`, but no cancel request was recorded for the invocation";
+
+#[test]
+#[timeout("4m")]
+async fn effect_cancellation_is_isolated_between_default_concurrent_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("custom_durability_effect")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let key = agent_key!("EffectCustomDurability", "overlapping-cancellation");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    let mut invocations = Vec::new();
+    for _ in 0..2 {
+        let request = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &key,
+                &request,
+                "waitForCancellation",
+                data_value!(false),
+            )
+            .await?;
+        let invocation = executor
+            .external_invocation_key(&worker.agent_id, &request, "waitForCancellation")
+            .await?;
+        wait_until_started(&executor, &worker, &invocation).await?;
+        invocations.push(invocation);
+    }
+    let [a, b] = invocations.as_slice() else {
+        unreachable!()
+    };
+    assert!(executor.cancel_invocation(&worker, a).await?);
+    assert_eq!(
+        wait_for_outcome(&executor, &worker, *a).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    wait_for_terminal_work(&executor, &worker, a).await?;
+    let sibling = executor
+        .get_invocation(&worker.agent_id, worker.environment_id, *b)
+        .await?
+        .map_err(|error| anyhow!("{error:?}"))?
+        .expect("running sibling");
+    assert_eq!(
+        InvocationLifecycleState::try_from(sibling.state)?,
+        InvocationLifecycleState::Running
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<f64>(&component, &key, "finalizerCount", data_value!())
+            .await?,
+        1.0
+    );
+    assert!(executor.cancel_invocation(&worker, b).await?);
+    assert_eq!(
+        wait_for_outcome(&executor, &worker, *b).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    wait_for_terminal_work(&executor, &worker, b).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<f64>(&component, &key, "finalizerCount", data_value!())
+            .await?,
+        2.0
+    );
+    OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]
@@ -952,11 +1026,7 @@ async fn sdk_cancellation_is_isolated_and_settles_with_a_sibling_running(
     let executor = start(deps, &context).await?;
     for (fixture, probe, serial_control) in [
         (ts_component, "TsCancellationProbe", "TsBlockingAgent"),
-        (
-            scala_component,
-            "ScalaCancellationProbe",
-            "ScalaCustomDurability",
-        ),
+        (scala_component, "ScalaCancellationProbe", "ScalaIdleProbe"),
     ] {
         let component = executor
             .component_dep(&context.default_environment_id, fixture)

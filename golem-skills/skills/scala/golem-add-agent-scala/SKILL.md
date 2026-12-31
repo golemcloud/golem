@@ -178,5 +178,5 @@ trait ApiAgent extends BaseAgent {
 - The `class Id(...)` inner class in the actor trait defines the constructor parameter schema
 - The implementation takes identity fields as separate constructor parameters in declaration order
 - A keyed actor is created implicitly on first use through `upsert`; `create` makes a new actor with a new actor ID and no key (see `golem-multi-instance-agent-scala`)
-- Invocations are processed sequentially; asynchronous I/O and Futures can overlap within one invocation. This does not imply CPU-thread parallelism.
+- Invocations overlap by default and interleave at Future boundaries, without CPU-thread parallelism. Set `@agentDefinition(serial = true)` for whole-actor exclusion, or use `new golem.concurrent.Mutex` and `mutex.withLock { ... }` for a critical section across waits. Use `golem.concurrent.Implicits.global` for continuations.
 - The `scalacOptions += "-experimental"` flag is required for macro annotations

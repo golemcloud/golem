@@ -14,6 +14,11 @@
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::filesystem::sandbox) enum NativeFileIdentity {
+    /// A directory that a tool view puts at a place, whether or not it is on disk.
+    View {
+        view: u64,
+        place: crate::filesystem::sandbox::host_adapter::Place,
+    },
     #[cfg(test)]
     Scripted(String),
 }

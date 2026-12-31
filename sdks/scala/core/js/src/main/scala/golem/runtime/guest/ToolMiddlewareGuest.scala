@@ -148,10 +148,6 @@ object ToolMiddlewareGuest {
                       )
                     )
                 }
-                .transform { result =>
-                  decoded.context.end(result.toOption.exists(Guest.invocationResultHoldsStream))
-                  result
-                }
             )
         }
     }

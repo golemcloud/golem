@@ -132,7 +132,7 @@ impl DurableStreamsHandler {
     }
 
     /// The invocation that a creating request starts, from its URL and body.
-    async fn invocation_start(
+    pub(super) async fn invocation_start(
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
@@ -186,7 +186,7 @@ impl DurableStreamsHandler {
         Ok(start)
     }
 
-    async fn create_started(
+    pub(super) async fn create_started(
         &self,
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,

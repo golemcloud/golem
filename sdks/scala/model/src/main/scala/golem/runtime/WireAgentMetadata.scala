@@ -59,7 +59,8 @@ final case class WireAgentMetadata(
   config: List[WireConfigDeclaration],
   snapshotting: Snapshotting,
   schema: WitSchemaGraph,
-  a2a: Option[A2aDetails] = None
+  a2a: Option[A2aDetails] = None,
+  serial: Boolean = false
 ) {
   def reflectedInput(parameters: List[WireParameterMetadata]): InputMetadata =
     InputMetadata(parameters.map(p => ParameterMetadata(p.name, p.source, graph(p.schema), p.metadata)))
@@ -98,7 +99,8 @@ final case class WireAgentMetadata(
       httpMount,
       config.map(c => AgentConfigDeclaration(c.source, c.path, graph(c.schema), c.defaultValue)),
       snapshotting,
-      a2a
+      a2a,
+      serial
     )
 
   private def graph(root: Int): SchemaGraph = SchemaWire.schemaGraphFromWit(schema.copy(root = root))
@@ -146,7 +148,8 @@ object WireAgentMetadata {
       config,
       metadata.snapshotting,
       encoder.finish(),
-      metadata.a2a
+      metadata.a2a,
+      metadata.serial
     )
   }
 }

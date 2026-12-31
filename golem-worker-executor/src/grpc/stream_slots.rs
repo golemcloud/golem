@@ -150,6 +150,7 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
             wait_millis: request.wait_millis,
             expected_method: request.expected_method,
             admission,
+            await_outcome: request.await_outcome,
         })
     }
 }
@@ -212,6 +213,11 @@ impl TryFrom<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
                         Err(error) => Outcome::Failed(error.into()),
                     }),
                 }),
+            value_parts: value
+                .value_parts
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(WorkerExecutorError::runtime)?,
         })
     }
 }
@@ -508,6 +514,7 @@ mod tests {
             )),
             terminal: Some(golem_common::model::durable_stream::StreamTerminal::Finished),
             outcome: Some(Err(WorkerExecutorError::InvocationCancelled)),
+            value_parts: None,
         })
         .unwrap();
         assert_eq!(

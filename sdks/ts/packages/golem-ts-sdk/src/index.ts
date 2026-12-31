@@ -30,6 +30,7 @@ import { decodeSnapshotDatabases, SnapshotDatabases } from './internal/databaseS
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { ToolRegistry } from './internal/registry/toolRegistry';
 import { currentInvocationContext, type InvocationContext } from './caller';
+import { cancelPendingLocks, installWebLocks } from './internal/webLocks';
 import { validateLegacySnapshotPrincipal } from './internal/legacySnapshotPrincipal';
 import {
   encodeDeclaredToolErrorPayload,
@@ -44,6 +45,8 @@ import './schema/zod';
 import './schema/valibot';
 import './schema/arktype';
 import './schema/effect';
+
+installWebLocks();
 
 export { Uuid } from './uuid';
 export { InvocationId } from './invocationId';
@@ -427,12 +430,17 @@ async function invokeAgent(
   if (!initializedAgent) {
     throw createCustomError(`Failed to invoke method ${methodName}: agent is not initialized`);
   }
-  const result = await initializedAgent.agent.invoke(methodName, input, currentInvocationContext());
-
-  if (result.tag === 'ok') {
-    return result.val;
-  } else {
+  try {
+    const result = await initializedAgent.agent.invoke(
+      methodName,
+      input,
+      currentInvocationContext(),
+    );
+    if (result.tag === 'ok') return result.val;
     throw result.val;
+  } catch (error) {
+    cancelPendingLocks(error);
+    throw error;
   }
 }
 

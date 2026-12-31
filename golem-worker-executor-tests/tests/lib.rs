@@ -101,6 +101,7 @@ pub mod scheduled_ephemeral;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+pub mod sdk_concurrency;
 mod snapshot_save_logs;
 pub mod socket_replay;
 pub mod stale_writer;

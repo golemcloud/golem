@@ -45,6 +45,10 @@ const golemAliases = [
     replacement: resolve(mockDir, "wasm-rquickjs-import-abort.ts"),
   },
   {
+    find: "wasm-rquickjs:task-context",
+    replacement: resolve(mockDir, "wasm-rquickjs-task-context.ts"),
+  },
+  {
     find: "golem:durability/durability@1.6.0",
     replacement: resolve(mockDir, "golem-durability.ts"),
   },

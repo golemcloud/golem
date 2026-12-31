@@ -47,17 +47,16 @@ use crate::services::agent_filesystem::{
 use crate::wasi_filesystem::route_agent_write;
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
-    advance_write_placement, agent_descriptor_guest_path, calculate_metadata_hash_parts,
-    delete_agent_descriptor, filesystem_permission_targets, flush_level, get_agent_descriptor,
-    observe_filesystem_operation, permission_check_request, push_agent_descriptor,
-    resize_attribute_changes, route_agent_flush, route_agent_namespace_edit, route_agent_open,
-    route_agent_set_attributes, run_agent_filesystem_call,
+    advance_write_placement, agent_descriptor_guest_path, agent_filesystem_trap,
+    calculate_metadata_hash_parts, delete_agent_descriptor, filesystem_permission_targets,
+    flush_level, get_agent_descriptor, observe_filesystem_operation, permission_check_request,
+    push_agent_descriptor, resize_attribute_changes, route_agent_flush, route_agent_namespace_edit,
+    route_agent_open, route_agent_set_attributes, run_agent_filesystem_call,
 };
 use crate::workerctx::WorkerCtx;
 use bytes::{Bytes, BytesMut};
 use golem_common::model::InterruptKind;
 use golem_common::model::card::{FilesystemVerb, PermissionTarget};
-use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::oplog::host_functions::{
     FilesystemPermissionCheck, P3FilesystemTypesDescriptorAppendViaStream,
     P3FilesystemTypesDescriptorStat, P3FilesystemTypesDescriptorStatAt,
@@ -122,7 +121,7 @@ impl<Ctx: WorkerCtx> preopens::Host for DurableP3View<'_, Ctx> {
     fn get_directories(&mut self) -> wasmtime::Result<Vec<(Resource<Descriptor>, String)>> {
         observe_function_call(&*self.0, "filesystem::preopens", "get-directories");
         let ctx = self.0.durable_ctx_mut();
-        if ctx.filesystem_capability() == FilesystemCapability::Incapable {
+        if !ctx.has_filesystem() {
             return Ok(Vec::new());
         }
         let preopen = ctx.filesystem_preopen();
@@ -1110,11 +1109,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
             store.with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &other))?;
         let call = AgentDescriptor::with_nodes(&left, &right, |left, right| {
             agent_filesystem::is_same_object(&generation_handle, left, right)
-        })?;
-        observe_filesystem_operation(filesystem_interrupt::<Ctx, U>(store), call)
-            .await
-            .map_err(wasmtime::Error::from)?
-            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+        });
+        observe_filesystem_operation(
+            filesystem_interrupt::<Ctx, U>(store),
+            run_agent_filesystem_call(call),
+        )
+        .await
+        .map_err(wasmtime::Error::from)?
+        .map_err(agent_filesystem_trap)
     }
 
     async fn metadata_hash(

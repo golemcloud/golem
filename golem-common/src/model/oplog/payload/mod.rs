@@ -346,6 +346,8 @@ oplog_payload! {
             headers: Option<Vec<(String, String)>>,
             reconstruction_policy: SerializableWebsocketReconstructionPolicy,
             substitutions: Vec<SecretSubstitution>,
+            /// The error of a connect that was refused when it started. It never connects.
+            refused: Option<SerializableWebsocketError>,
         },
         WebsocketSend {
             message: SerializableWebsocketMessage,

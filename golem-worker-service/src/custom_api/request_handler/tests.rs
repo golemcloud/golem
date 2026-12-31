@@ -1870,6 +1870,17 @@ fn durable_stream_routes() -> CompiledRoutes {
     let cors = CorsOptions {
         allowed_patterns: vec![OriginPattern("https://client.example".to_string())],
     };
+    let route = |route_id, method: HttpMethod, path, body, mut behaviour: CallAgentBehaviour| {
+        behaviour.body = body;
+        CompiledRoute {
+            route_id,
+            route_match: method.into(),
+            path,
+            behavior: RouteBehaviour::CallAgent(behaviour),
+            security: security.clone(),
+            cors: cors.clone(),
+        }
+    };
     let route_family = |prefix: &str, route_id_offset: i32, mut behaviour: CallAgentBehaviour| {
         behaviour.durable_streams.as_mut().unwrap().family_id = route_id_offset + 1;
         let session_path = vec![
@@ -1915,18 +1926,6 @@ fn durable_stream_routes() -> CompiledRoutes {
                 display_name: "slot".into(),
             },
         ];
-        let route =
-            |route_id, method: HttpMethod, path, body, mut behaviour: CallAgentBehaviour| {
-                behaviour.body = body;
-                CompiledRoute {
-                    route_id,
-                    route_match: method.into(),
-                    path,
-                    behavior: RouteBehaviour::CallAgent(behaviour),
-                    security: security.clone(),
-                    cors: cors.clone(),
-                }
-            };
         vec![
             route(
                 route_id_offset + 1,
@@ -2044,6 +2043,18 @@ fn durable_stream_routes() -> CompiledRoutes {
             ),
         ]
     };
+    let sse_behaviour = CallAgentBehaviour {
+        route_mode: AgentRouteMode::Sse,
+        durable_streams: None,
+        method_input: compiled_input(InputSchema::parameters([])),
+        expected_agent_response: CompiledOutputSchema {
+            graph: SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::string()))),
+            output_schema: OutputSchema::Single(Box::new(SchemaType::stream(Some(
+                SchemaType::string(),
+            )))),
+        },
+        ..behaviour.clone()
+    };
     let mut permissive_behaviour = behaviour.clone();
     let policy = permissive_behaviour.durable_streams.as_mut().unwrap();
     policy.allow_external_writes = true;
@@ -2051,6 +2062,15 @@ fn durable_stream_routes() -> CompiledRoutes {
     policy.allow_invocation_delete = true;
     let mut routes = route_family("stream", 0, behaviour);
     routes.extend(route_family("writable", 20, permissive_behaviour));
+    for (id, name) in [(40, "events"), (41, "other-events")] {
+        routes.push(route(
+            id,
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())),
+            vec![PathSegment::Literal { value: name.into() }],
+            RequestBodySchema::Unused,
+            sse_behaviour.clone(),
+        ));
+    }
 
     CompiledRoutes {
         account_id: AccountId::new(),
@@ -2192,6 +2212,7 @@ fn request_handler_with_authority(
             Arc::new(CallAgentHandler::new(worker_service.clone())),
             &crate::config::DurableStreamsConfig::default(),
             route_authority.clone(),
+            crate::invocation_session_token::test_keyring(),
         )),
         Arc::new(OidcHandler::new(
             Arc::new(UnusedSessionStore),
@@ -2359,7 +2380,11 @@ fn json_input_handler_and_harness(element: SchemaType) -> (RequestHandler, Invoc
                     SchemaType::stream(Some(element.clone())),
                 ),
             ]));
-            for slot in &mut call.durable_streams.as_mut().unwrap().slots {
+            for slot in call
+                .durable_streams
+                .iter_mut()
+                .flat_map(|policy| &mut policy.slots)
+            {
                 if slot.public_name == "requests" {
                     slot.content_type = "application/json".into();
                     slot.representation = DurableStreamRepresentation::Json;
@@ -4024,6 +4049,417 @@ async fn an_allowed_durable_stream_read_touches_only_the_decided_invocation() {
             ],
             "{path}"
         );
+    }
+}
+
+/// The read after the last item of an invocation that an `sse` route started.
+fn sse_batch() -> golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        StreamSlotInvocationOutcome, stream_slot_invocation_outcome::Outcome,
+    };
+    golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+        closed: true,
+        up_to_date: true,
+        next_offset: vec![9; 24],
+        element_schema: Some(SchemaGraph::anonymous(SchemaType::string()).into()),
+        terminal: Some(
+            golem_common::model::durable_stream::StreamTerminal::Finished
+                .try_into()
+                .unwrap(),
+        ),
+        outcome: Some(StreamSlotInvocationOutcome {
+            outcome: Some(Outcome::Completed(Default::default())),
+        }),
+        ..resolved_session(Some(uuid::Uuid::from_u128(0x5)))
+    }
+}
+
+/// Starts an invocation on the `sse` route at `url` and returns the IDs of its start event, its one
+/// item and its end event.
+async fn sse_event_ids(
+    handler: &RequestHandler,
+    harness: &InvocationHarness,
+    url: &str,
+) -> [String; 3] {
+    let (ids, body) = sse_start_ending_with(handler, harness, url, sse_batch()).await;
+    assert!(body.contains("event: end\n"), "{body}");
+    ids
+}
+
+/// Like [`sse_event_ids`], with `last` as the read after the item. Also returns the body.
+async fn sse_start_ending_with(
+    handler: &RequestHandler,
+    harness: &InvocationHarness,
+    url: &str,
+    last: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess,
+) -> ([String; 3], String) {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{StreamSlotItem, stream_slot_item};
+    use prost::Message;
+    harness.durable_stream_creations.lock().unwrap().push_back(
+        golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
+            invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
+            ..Default::default()
+        },
+    );
+    let item = golem_common::schema::schema_value_to_proto_with_streams(
+        golem_common::schema::SchemaValue::String("item".into()),
+        |stream| stream.take_host_endpoint::<u64>(),
+    )
+    .unwrap();
+    let items = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+        items: vec![StreamSlotItem {
+            offset: vec![8; 24],
+            content: Some(stream_slot_item::Content::Value(item.encode_to_vec())),
+        }],
+        next_offset: vec![8; 24],
+        terminal: None,
+        outcome: None,
+        ..sse_batch()
+    };
+    harness.script_durable_stream_reads(vec![Some(items), Some(last)]);
+    let response = handler
+        .handle_request(durable_stream_request(http::Method::GET, url).finish())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key("golem-invocation-id"));
+    let (_, headers, body) = answer(response).await;
+    assert!(headers.contains(&(
+        "access-control-expose-headers".into(),
+        "Golem-Invocation-Id, Golem-Environment-Id, Retry-After".into()
+    )));
+    assert!(headers.contains(&("content-type".into(), "text/event-stream".into())));
+    let body = String::from_utf8(body).unwrap();
+    let ids = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("id: "))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert!(body.starts_with(&format!("id: {}\n\n", ids[0])), "{body}");
+    harness.durable_stream_read_requests.lock().unwrap().clear();
+    harness.native_sessions.lock().unwrap().starts.clear();
+    (ids.try_into().unwrap(), body)
+}
+
+fn sse_resume(path: &str, event_id: &str) -> Request {
+    durable_stream_request(http::Method::GET, path)
+        .header("last-event-id", event_id)
+        .finish()
+}
+
+#[test]
+async fn a_denied_sse_request_answers_as_an_unknown_invocation() {
+    use golem_common::model::authority::CatalogOperation;
+
+    let (starter, harness) = request_handler_and_harness();
+    let [start_id, _, end_id] = sse_event_ids(&starter, &harness, "/events").await;
+
+    // The executor does not know the invocation of a valid ID.
+    harness.script_durable_stream_reads(vec![None]);
+    let unknown = answer(
+        starter
+            .handle_request(sse_resume("/events", &start_id))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert!(unknown.2.is_empty());
+
+    // A denied start starts nothing.
+    let (denied, denied_harness, denier, sink) = denying_request_handler();
+    let started = denied
+        .handle_request(durable_stream_request(http::Method::GET, "/events").finish())
+        .await
+        .unwrap();
+    assert_eq!(answer(started).await, unknown);
+    assert!(
+        denied_harness
+            .native_sessions
+            .lock()
+            .unwrap()
+            .starts
+            .is_empty()
+    );
+
+    // A caller without the read grant cannot tell a real ID from an unknown one, also after the
+    // stream ended.
+    for id in [&start_id, &end_id] {
+        denied_harness.script_durable_stream_reads(vec![Some(resolved_session(Some(
+            uuid::Uuid::from_u128(0x5),
+        )))]);
+        let resumed = denied
+            .handle_request(sse_resume("/events", id))
+            .await
+            .unwrap();
+        assert_eq!(answer(resumed).await, unknown);
+    }
+    assert_eq!(
+        denier
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.operation.name())
+            .collect::<Vec<_>>(),
+        [
+            CatalogOperation::InvokeAgent,
+            CatalogOperation::ReadInvocation,
+            CatalogOperation::ReadInvocation
+        ]
+    );
+    assert_eq!(sink.records().len(), 3);
+
+    // The caller that started the invocation resumes it, and is told when it ended.
+    harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
+    let resumed = starter
+        .handle_request(sse_resume("/events", &start_id))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert!(resumed.headers().contains_key("golem-invocation-id"));
+    let (_, _, body) = answer(resumed).await;
+    assert!(String::from_utf8(body).unwrap().contains("event: end\n"));
+    harness.script_durable_stream_reads(vec![Some(sse_batch())]);
+    let ended = starter
+        .handle_request(sse_resume("/events", &end_id))
+        .await
+        .unwrap();
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+/// A deployment whose `sse` routes take the argument `count` as `parameter`, on their path followed
+/// by `suffix`.
+fn deployed_sse_routes(
+    suffix: Option<PathSegment>,
+    parameter: golem_service_base::custom_api::MethodParameter,
+) -> (RequestHandler, InvocationHarness) {
+    let mut routes = durable_stream_routes().routes;
+    for route in &mut routes {
+        if let RouteBehaviour::CallAgent(call) = &mut route.behavior
+            && call.route_mode == AgentRouteMode::Sse
+        {
+            route.path.extend(suffix.clone());
+            call.method_input = compiled_input(InputSchema::parameters([
+                golem_common::schema::NamedField::user_supplied("count", SchemaType::u32()),
+            ]));
+            call.method_parameters = vec![parameter.clone()];
+        }
+    }
+    request_handler_of_routes(routes)
+}
+
+fn request_handler_of_routes(
+    routes: Vec<golem_service_base::custom_api::CompiledRoute>,
+) -> (RequestHandler, InvocationHarness) {
+    let harness = invocation_harness();
+    let handler = request_handler_with_worker(
+        crate::custom_api::route_resolver::tests::test_resolver(routes),
+        Arc::new(InitialAgentFilesService::new(Arc::new(
+            golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
+        ))),
+        harness.worker_service.clone(),
+    );
+    (handler, harness)
+}
+
+/// Starts a stream at `url` on `first`, and resumes it at the same URL on `second`.
+async fn assert_sse_resumes_after_redeploy(
+    url: &str,
+    first: (RequestHandler, InvocationHarness),
+    second: &(RequestHandler, InvocationHarness),
+) {
+    let [start_id, ..] = sse_event_ids(&first.0, &first.1, url).await;
+    let (handler, harness) = second;
+    harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
+    let resumed = handler
+        .handle_request(sse_resume(url, &start_id))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let (_, _, body) = answer(resumed).await;
+    assert!(String::from_utf8(body).unwrap().contains("event: end\n"));
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_resume_ignores_a_renamed_query_binding() {
+    use crate::custom_api::poem_endpoint::CustomApiPoemEndpoint;
+    use golem_service_base::custom_api::{MethodParameter, PathSegmentType, QueryOrHeaderType};
+    let deployed = |name: &str| {
+        deployed_sse_routes(
+            None,
+            MethodParameter::Query {
+                query_parameter_name: name.into(),
+                parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::U32),
+            },
+        )
+    };
+    let url = "/events?count=3";
+    let second = deployed("limit");
+    assert_sse_resumes_after_redeploy(url, deployed("count"), &second).await;
+
+    // The same URL without an event ID is a start, which reads the arguments.
+    let (handler, harness) = second;
+    let started = CustomApiPoemEndpoint::new(Arc::new(handler))
+        .execute(durable_stream_request(http::Method::GET, url).finish())
+        .await;
+    assert_eq!(started.status(), StatusCode::BAD_REQUEST);
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_resume_ignores_a_renamed_path_variable() {
+    use golem_service_base::custom_api::{MethodParameter, PathSegmentType};
+    let deployed = |name: &str| {
+        deployed_sse_routes(
+            Some(PathSegment::Variable {
+                display_name: name.into(),
+            }),
+            MethodParameter::Path {
+                path_segment_index: 0.into(),
+                parameter_type: PathSegmentType::U32,
+            },
+        )
+    };
+    assert_sse_resumes_after_redeploy("/events/3", deployed("count"), &deployed("limit")).await;
+}
+
+#[test]
+async fn an_sse_event_id_resumes_only_its_own_invocation() {
+    let (handler, harness) = request_handler_and_harness();
+    let [start_id, ..] = sse_event_ids(&handler, &harness, "/events").await;
+    harness.script_durable_stream_reads(vec![None]);
+    let unknown = answer(
+        handler
+            .handle_request(sse_resume("/events", &start_id))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // The session belongs to another invocation than the ID names.
+    let mut other = resolved_session(Some(uuid::Uuid::from_u128(0x5)));
+    other.invocation_key = Some(uuid::Uuid::from_u128(0x1b).into());
+    harness.script_durable_stream_reads(vec![Some(other)]);
+    let answered = handler
+        .handle_request(sse_resume("/events", &start_id))
+        .await
+        .unwrap();
+    assert_eq!(answer(answered).await, unknown);
+
+    // These IDs do not reach the executor.
+    harness.durable_stream_read_requests.lock().unwrap().clear();
+    let mut altered = start_id.clone();
+    let changed = if altered.pop() == Some('A') { 'E' } else { 'A' };
+    altered.push(changed);
+    for (path, id) in [
+        ("/events", altered.as_str()),
+        ("/events", ""),
+        ("/events", "0000000000000001_0000000000000000"),
+        ("/other-events", start_id.as_str()),
+    ] {
+        let answered = handler.handle_request(sse_resume(path, id)).await.unwrap();
+        assert_eq!(answer(answered).await, unknown, "{path} {id}");
+    }
+    let repeated = durable_stream_request(http::Method::GET, "/events")
+        .header("last-event-id", &start_id)
+        .header("last-event-id", &start_id)
+        .finish();
+    assert_eq!(
+        answer(handler.handle_request(repeated).await.unwrap()).await,
+        unknown
+    );
+    assert!(
+        harness
+            .durable_stream_read_requests
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn an_sse_stream_resumes_on_a_route_with_any_path() {
+    // The encoded text of the second path is longer than an event ID may be.
+    for literal in [None, Some("é".repeat(1100))] {
+        let mut routes = durable_stream_routes().routes;
+        let route = routes
+            .iter_mut()
+            .find(|route| route.route_id == 40)
+            .unwrap();
+        route.path = literal
+            .iter()
+            .map(|value| PathSegment::Literal {
+                value: value.clone(),
+            })
+            .collect();
+        let url = format!(
+            "/{}",
+            urlencoding::encode(literal.as_deref().unwrap_or_default())
+        );
+        let (handler, harness) = request_handler_of_routes(routes);
+        let ids = sse_event_ids(&handler, &harness, &url).await;
+        for id in &ids[..2] {
+            harness.script_durable_stream_reads(vec![Some(sse_batch()), Some(sse_batch())]);
+            let resumed = handler.handle_request(sse_resume(&url, id)).await.unwrap();
+            assert_eq!(resumed.status(), StatusCode::OK, "{url}");
+            let (_, _, body) = answer(resumed).await;
+            assert!(String::from_utf8(body).unwrap().contains(&ids[2]), "{url}");
+        }
+        harness.script_durable_stream_reads(vec![Some(sse_batch())]);
+        let ended = handler
+            .handle_request(sse_resume(&url, &ids[2]))
+            .await
+            .unwrap();
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{url}");
+        assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+    }
+}
+
+#[test]
+async fn an_sse_stream_ends_when_its_failure_exceeds_the_public_json_limit() {
+    use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+    use golem_common::model::invocation_session_public::MAX_COLLECTION_SIZE;
+    use golem_common::schema::{BinaryValuePayload, SchemaValue, TypedSchemaValue};
+    for (size, kind) in [
+        (MAX_COLLECTION_SIZE, "failed"),
+        (MAX_COLLECTION_SIZE + 1, "resource-exhausted"),
+    ] {
+        let declared = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::binary(Default::default())),
+            SchemaValue::Binary(BinaryValuePayload {
+                bytes: vec![7; size],
+                mime_type: None,
+            }),
+        );
+        let failed = golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess {
+            terminal: Some(
+                StreamTerminal::Failed(StreamError::Failed(Box::new(declared)))
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..sse_batch()
+        };
+        let (handler, harness) = request_handler_and_harness();
+        let ([.., last_id], body) =
+            sse_start_ending_with(&handler, &harness, "/events", failed.clone()).await;
+        let (_, failure) = body.split_once("event: failure\n").unwrap();
+        let data = failure
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["kind"], kind, "{size}");
+
+        harness.script_durable_stream_reads(vec![Some(failed)]);
+        let ended = handler
+            .handle_request(sse_resume("/events", &last_id))
+            .await
+            .unwrap();
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{size}");
     }
 }
 

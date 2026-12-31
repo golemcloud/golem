@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::services::domain_registration::DomainRegistrationConfig;
+use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::{AccountRole, TokenSecret};
 use golem_common::model::golem_issuer::GolemIssuer;
@@ -44,12 +45,37 @@ pub struct BuiltinArtifactSource {
     pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuiltinArtifactsConfig {
     pub cache_dir: Option<PathBuf>,
     /// Per-artifact source overrides. Defaults use the release manifest or local inventory.
     pub source_overrides: BTreeMap<String, BuiltinArtifactSource>,
+    /// Backoff for downloads that fail with a connection, request or body error, or with an
+    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt, `multiplier` must be a
+    /// whole number, and a zero `max_jitter_factor` disables jitter.
+    pub retries: RetryConfig,
+    /// Total time one artifact download may take, across all attempts and the backoff between
+    /// them. Each attempt and each backoff is cut to the time that remains.
+    #[serde(with = "humantime_serde")]
+    pub max_download_time: Duration,
+}
+
+impl Default for BuiltinArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: None,
+            source_overrides: BTreeMap::new(),
+            retries: RetryConfig {
+                max_attempts: 10,
+                min_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(30),
+                multiplier: 2.0,
+                max_jitter_factor: Some(0.15),
+            },
+            max_download_time: Duration::from_secs(15 * 60),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +86,36 @@ pub(crate) enum ResolvedBuiltinArtifact {
 }
 
 impl BuiltinArtifactsConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        let retries = &self.retries;
+        anyhow::ensure!(
+            retries.max_attempts > 0,
+            "builtin_artifacts.retries.max_attempts must be positive"
+        );
+        anyhow::ensure!(
+            retries.min_delay <= retries.max_delay,
+            "builtin_artifacts.retries.min_delay must be no greater than max_delay"
+        );
+        // `get_delay` truncates the multiplier to a whole number.
+        anyhow::ensure!(
+            retries.multiplier.is_finite()
+                && retries.multiplier >= 1.0
+                && retries.multiplier.fract() == 0.0,
+            "builtin_artifacts.retries.multiplier must be a whole number of at least 1"
+        );
+        anyhow::ensure!(
+            retries
+                .max_jitter_factor
+                .is_none_or(|factor| factor.is_finite() && factor >= 0.0),
+            "builtin_artifacts.retries.max_jitter_factor must be a finite, non-negative number"
+        );
+        anyhow::ensure!(
+            !self.max_download_time.is_zero(),
+            "builtin_artifacts.max_download_time must be positive"
+        );
+        Ok(())
+    }
+
     pub(crate) fn resolved_artifacts(
         &self,
     ) -> anyhow::Result<BTreeMap<String, ResolvedBuiltinArtifact>> {
@@ -349,6 +405,7 @@ impl RegistryServiceConfig {
         self.mcp_import.validate()?;
         self.http_server.validate().map_err(anyhow::Error::msg)?;
         self.durable_stream_routes.validate()?;
+        self.builtin_artifacts.validate()?;
         Ok(())
     }
 }
@@ -424,13 +481,15 @@ impl SafeDisplay for RegistryServiceConfig {
         );
         let _ = writeln!(
             &mut result,
-            "builtin artifacts: cache_dir={}, source_overrides={}",
+            "builtin artifacts: cache_dir={}, source_overrides={}, max_attempts={}, max_download_time={:?}",
             self.builtin_artifacts
                 .cache_dir
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "<next to executable>".to_string()),
             self.builtin_artifacts.source_overrides.len(),
+            self.builtin_artifacts.retries.max_attempts,
+            self.builtin_artifacts.max_download_time,
         );
 
         let _ = writeln!(&mut result, "deployment events:");
@@ -1018,6 +1077,7 @@ pub fn make_config_loader() -> ConfigLoader<RegistryServiceConfig> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use test_r::test;
 
@@ -1194,6 +1254,40 @@ mod tests {
             .unwrap();
         for id in ["git_tool", "typescript_tools", "web_fetch"] {
             assert_eq!(artifacts[id], defaults[id]);
+        }
+    }
+
+    #[test]
+    pub fn builtin_artifact_retry_policy_is_validated() {
+        let valid = BuiltinArtifactsConfig {
+            max_download_time: Duration::MAX,
+            ..Default::default()
+        };
+        valid.validate().unwrap();
+        let mut whole = valid.clone();
+        whole.retries.multiplier = 3.0;
+        whole.validate().unwrap();
+
+        let mut fractional = valid.clone();
+        fractional.retries.multiplier = 1.5;
+        let mut negative_jitter = valid.clone();
+        negative_jitter.retries.max_jitter_factor = Some(-0.1);
+        let mut inverted_delays = valid.clone();
+        inverted_delays.retries.min_delay = Duration::from_secs(60);
+        let mut no_attempts = valid.clone();
+        no_attempts.retries.max_attempts = 0;
+        let no_time = BuiltinArtifactsConfig {
+            max_download_time: Duration::ZERO,
+            ..valid
+        };
+        for invalid in [
+            fractional,
+            negative_jitter,
+            inverted_delays,
+            no_attempts,
+            no_time,
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
         }
     }
 

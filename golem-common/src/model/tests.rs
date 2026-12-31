@@ -2189,7 +2189,8 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             operation: None,
             caller_waits: true,
             creation_record: None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
 

@@ -158,6 +158,6 @@ represent normal business outcomes.
 - Use `Snapshot.ref<Saved>()` when a snapshotted `Ref` contains the saved schema value.
 - Keep snapshot values schema-serializable; do not put JavaScript `Map`, functions, or services in
   snapshot state.
-- Actors are created on first invocation and process invocations sequentially.
+- Actors are created on first invocation and admit overlapping invocations by default. They interleave at waits, without CPU-thread parallelism. Set `serial: true` on `defineAgent` for whole-actor exclusion, or use an Effect semaphore for a critical section across waits.
 - Import every implementation module from `src/main.ts` for side-effect registration.
 - Do not edit files under `golem-temp/`.
