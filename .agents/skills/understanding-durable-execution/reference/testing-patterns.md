@@ -299,7 +299,8 @@ index, and (c) the owner oplog has one entity terminal per `Start`.
 Copy: `tests/rpc.rs::{durable_streaming_output_recovers_after_executor_restart,
 callee_recovery_continues_output_after_committed_item,
 caller_recovery_restarts_input_drain_after_rpc_result_commit}`,
-`tests/tool_streaming.rs::{deterministic_stream_crash_checkpoint_matrix,
+`tests/rpc/timed_input.rs::a_sender_that_crashes_between_two_items_sends_the_rest` (a guest that makes
+host calls between stream items), `tests/tool_streaming.rs::{deterministic_stream_crash_checkpoint_matrix,
 active_stream_crash_replays_pinned_activation_with_fresh_attachments,
 concurrent_tool_attempt_identity_survives_reordered_admission_and_replay,
 incomplete_custom_durability_waits_for_completed_reconstruction}`.

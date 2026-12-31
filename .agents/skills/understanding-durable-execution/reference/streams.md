@@ -66,6 +66,10 @@ both handle ownership and the RPC session key; forwarded foreign inputs are not 
 An existing terminal is preserved. This lets input producer tasks settle even when the remote
 invocation was never accepted, so best-effort remote withdrawal cannot leave local tail work
 waiting on an orphaned input (`durable_host/rpc/invoke_and_await.rs`, `PendingWithdrawal`).
+The withdrawal is armed before the call maps its inputs. Binding goes on when the call is dropped,
+so `cancel_unbound_rpc_inputs` waits for `StreamSession::input_binding` before it reads the
+mappings. `input_binding` is taken before producer admission and the session lock, and the withdrawal
+releases it before it asks for admission. A replayed drop withdraws the inputs that the call bound again in the same way.
 
 An exact-prefix fork retains the remote invocation key and the original logical streaming origin.
 The original caller and fork therefore join one target invocation, keeping the first accepted
@@ -354,6 +358,53 @@ of validation; a Source terminal must still be reproduced exactly. Cancellation 
 an already accepted in-flight write. A fresh write after the cancellation barrier takes nothing and
 returns reader-dropped, while the producer invocation can continue.
 
+### Replay of a caller's RPC inputs
+
+A guest writes an RPC input between its other host calls, and a write ends only when the input takes
+the item. The history after the call's `Start` can therefore hold completions, such as the timer
+before the next item, that the guest consumes only after such a write. Unless the call has an `End`
+with a recorded delivery marker, which replay reads ahead of the cursor, the wait for its recorded
+result (`RpcCall::replay_deferred`) does not end before the cursor passes them. So a replaying call
+binds its inputs before that wait (`invoke_and_await.rs::bind_recorded_input`):
+
+- **Only a recorded binding is bound early.** Every root input must have its explicit mapping
+  (`has_recorded_agent_input`). Before that no input took an item, so the call binds after the wait.
+  For an ephemeral target, `RpcCall::recorded_fingerprint` reads the recorded preparation without
+  claiming it. The dispatch and the replay of a recorded result open their own sessions, with the
+  authority of that point. The drain of an input that was bound early keeps the session that bound
+  it.
+- **A replayed input opens where the recorded one did.** `wait_for_input_admission` waits until the
+  cursor passes the first visible `AttachmentActivated` of the stream, or the terminal of a stream
+  without items, if that comes first (`ReplayState::await_stream_opened`). A fork finds the activation that its source
+  recorded through the position of the stream's registration, because the stream IDs differ.
+- **A recorded item replays without an active attachment.** The item proves that the target attached.
+  A fork, a revert or the deletion of the target removes the attachment, and a completed or dropped
+  call has no dispatch that restores it. An item that the history lacks is still appended.
+- **The drain ends with its source.** It is a producer task and outlives the Store. A drain that
+  waits for the attachment stops when its source is aborted, so it cannot replace the registration
+  of the rebuilt Store's drain.
+- **A registration keeps its component revision** when an updated caller binds it again.
+
+`StreamItems` records an item, but not when the guest's write of it ended. Replay can therefore end
+a write earlier than the recorded run did. Known limits:
+
+- A guest that makes other host calls while it streams can replay them in another order. The replay
+  usually fails with a divergence. If the two swapped calls are of the same host function, each takes
+  the other's ordinal and can get its result without an error, because a claim does not compare
+  arguments.
+- A crash after `AttachmentActivated` and before the writer's next recorded call has the same effect
+  if another guest task makes host calls.
+- A cut that keeps the completion of a later timer but not the first item stalls: no recorded item
+  shows that the target attached, and the attachment is gone.
+- A call that is dropped after the target returned, but before the caller recorded the `End`, leaves
+  its inputs open live and withdraws them on replay. A crash after `Cancelled` and before the
+  withdrawal's terminal can also refuse a write early. Both can make the replay diverge.
+- A revert that leaves a call with a committed `AwaitedRpcRecord::Bound` and a local input open fails
+  at the dispatch with "awaited RPC dispatch differs from its committed binding". A revert starts a
+  new `producer_generation`, which is part of the input handles that the dispatch compares with the
+  binding. A fork cannot reach this state, because a fork cut that leaves an awaited RPC incomplete
+  is refused.
+
 ### Exactly-once item delivery
 
 Delivery works by offsets, not by connection state. During reconstruction a consumer reads only
@@ -393,7 +444,8 @@ the guest only at a blocked wait, at most one event per block, live and replay a
 reads share this gate with timers and accessor completions. A non-blocking poll or a yield
 cannot consume an async input; a busy guest must ask through recorded synchronous host calls.
 Host-side `consume_host` takes do not gate. Native guest write completions are not instrumented
-by this gate. These records remain hints and satisfy no claim.
+by this gate. Those of RPC inputs are not recorded either; see "Replay of a caller's RPC inputs".
+These records remain hints and satisfy no claim.
 
 `ConsumerOutcome` reserves a separate guest boundary from the item stream's `ConsumerTerminal`. It identifies the same reader, terminal source offset and read ordinal, but advances no item progress and introduces no readers. The consumer head accepts one outcome observation only after the terminal observation. An outcome re-observation must reference an original `ConsumerOutcome`, not EOF; it preserves logical content while allowing a new guest owner after a cut. Consuming EOF does not acknowledge the outcome's replay boundary.
 
@@ -724,3 +776,9 @@ callee_recovery_continues_output_after_committed_item,
 malformed_request_after_streaming_result_terminalizes_open_streams}`. These mostly assert the
 recovered *values*; offset- and terminal-shape assertions are proposed additions (see
 `testing-patterns.md`), not existing coverage.
+
+`tests/rpc/timed_input.rs` covers a caller that waits for a timer before each input item: suspension
+and crashes around the mapping, the attachment, the items, the result and the drop of the call, with
+durable and ephemeral targets, forks, reverts, updates and a deleted target. Most tests check that the
+caller records each item once. Those whose durable target reads the whole `u32` input alone also check
+that it read each item once.
