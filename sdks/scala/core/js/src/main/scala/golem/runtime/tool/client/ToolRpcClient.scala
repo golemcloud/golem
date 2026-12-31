@@ -280,24 +280,10 @@ object ToolRpcClient {
     }
   }
 
-  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsSchemaValueTree] = {
-    val result = output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
-    if (output.tag != "tool") {
-      result.foreach { value =>
-        AgentStreamOwnership.cleanup {
-          SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value)))
-          Future.successful(())
-        }
-      }
-      throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
-    }
-    result
-  }
-
   private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
     Invocation.fromHostDecoded(raw)(
       output => {
-        val result  = toolOutput(output)
+        val result  = Invocation.ownedOutput(output, "tool", "a tool")
         var payload = Option.empty[SchemaValue]
         Future.successful(ownedTerminal(payload.foreach(SchemaWire.releaseOwned(_))) {
           payload =
@@ -312,7 +298,7 @@ object ToolRpcClient {
     decode: WireToolInvokeResult => Either[ToolError[E], A]
   ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw)(
     output => {
-      val result  = toolOutput(output)
+      val result  = Invocation.ownedOutput(output, "tool", "a tool")
       var payload = Option.empty[WitSchemaValueTree]
       Future.successful(
         ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(value)))) {

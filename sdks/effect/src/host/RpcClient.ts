@@ -4,6 +4,7 @@ import type * as AgentHost from "golem:agent/host@2.0.0"
 import { Invocation, WasmRpc } from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import { withSignal } from "wasm-rquickjs:import-abort"
+import { discardSchemaValueTree } from "../internal/tool/discardRejectedPayload.js"
 
 export class RpcHostError {
   readonly _tag = "RpcHostError"
@@ -97,6 +98,7 @@ const wrapInvocation = (invocation: AgentHost.Invocation): RpcInvocation => ({
   await: async (signal) => {
     const output = await withSignal(signal, () => invocation.await_())
     if (output.tag !== "agent") {
+      if (output.val) await discardSchemaValueTree(output.val)
       throw {
         tag: "protocol-error",
         val: `expected an agent invocation output, got ${output.tag}`,
