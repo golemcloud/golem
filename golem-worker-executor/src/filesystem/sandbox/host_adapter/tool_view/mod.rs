@@ -30,6 +30,7 @@ use super::super::object_identity::{
 use super::path_resolution::native_name_comparison_mode;
 use super::{NativeNameModeProbe, NativeNameModeSource, NativeRootHandles, admit_root};
 use cap_fs_ext::DirExt as _;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{Error, ErrorKind, Result};
@@ -763,7 +764,7 @@ impl ViewDirectory {
         if let Some(directory) = &self.directory {
             let listed = directory.entries()?.collect::<Result<Vec<_>>>()?;
             let names: Vec<_> = listed.iter().map(|entry| entry.file_name()).collect();
-            let mut hidden = Vec::new();
+            let mut hidden = HashSet::new();
             for shown in &shown {
                 hidden.extend(hidden_names(directory, &names, shown)?);
             }
