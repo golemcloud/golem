@@ -243,8 +243,8 @@ func TestAToolResultThatDoesNotDecodeReleasesItsCards(t *testing.T) {
 		}
 	}
 	ce := &commandEntry{node: cmd.ce.node, outType: reflect.TypeFor[KeysResult]()}
-	_, err := ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.Some(witOf(result)), nil
+	_, err := ce.finish("keys", toolCall{wait: func() (toolResult, *types.RpcError) {
+		return toolResult{value: witTypes.Some(witOf(result).Value)}, nil
 	}})
 	if err == nil {
 		t.Fatal("a mismatched result decoded")
@@ -314,8 +314,8 @@ func TestAnInputIsHandedOnOnce(t *testing.T) {
 	starts := 0
 	inv := &middlewareInvocation{toolName: "keys", input: witOf(input), under: underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		starts++
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-			return witTypes.None[types.TypedSchemaValue](), nil
+		return toolCall{wait: func() (toolResult, *types.RpcError) {
+			return toolResult{}, nil
 		}, cancel: func() {}}, nil
 	}}}
 	ctx := &UniversalMiddlewareContext[golem.Unit]{inv: inv}
@@ -425,17 +425,17 @@ func TestAMissingStandardInputIsRefusedBeforeTheDecode(t *testing.T) {
 	}
 }
 
-// A value returned by a command that declares no result is an invalid
-// result, and its cards go back to the host.
+// A value returned by a command that declares no result is a protocol error,
+// and its cards go back to the host.
 func TestAValueForAUnitCommandReleasesItsCards(t *testing.T) {
 	released := recordReleases(t)
 	cmd, _, _ := declareKeys(t)
 	result, live := liveCardValue(t)
-	_, err := cmd.ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.Some(result), nil
+	_, err := cmd.ce.finish("keys", toolCall{wait: func() (toolResult, *types.RpcError) {
+		return toolResult{value: witTypes.Some(result.Value)}, nil
 	}})
 	var ce *CallError
-	if !errors.As(err, &ce) || ce.Kind != CallInvalidResult {
+	if !errors.As(err, &ce) || ce.Kind != CallProtocolError {
 		t.Fatalf("a value for a Unit command gave %v", err)
 	}
 	if len(*released) != 1 || (*released)[0] != live {

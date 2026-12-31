@@ -4,7 +4,7 @@
 import { Invocation as HostInvocation, WasmRpc } from 'golem:agent/host@2.0.0';
 import * as wasiEnv from 'wasi:cli/environment@0.3.0';
 import { withSignal } from 'wasm-rquickjs:import-abort';
-import type { RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { InvocationOutput, RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { Datetime } from 'golem:agent/host@2.0.0';
 import { awaitAbortable, throwIfAborted } from '../internal/pollableUtils';
 import {
@@ -29,7 +29,7 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
-import { withWireValueOwnership } from '../tool';
+import { withWireTreeOwnership, withWireValueOwnership } from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-input'; readonly details: string }
@@ -133,9 +133,7 @@ export interface InvocationAwaitOptions {
 }
 
 type DecodeInvocationOutput<T> = (output: SchemaValueTree | undefined) => T;
-type DecodeTerminal<T> = (
-  output: import('golem:core/types@2.0.0').InvocationOutput,
-) => T | Promise<T>;
+type DecodeTerminal<T> = (output: InvocationOutput) => T | Promise<T>;
 
 /** The host handle and release state that every view of one invocation handle shares. */
 interface InvocationResource {
@@ -220,16 +218,20 @@ export class Invocation<T> {
   static fromTool<T>(
     raw: HostInvocation,
     decode: (
-      result: import('golem:core/types@2.0.0').Result<
-        import('golem:core/types@2.0.0').TypedSchemaValue | undefined,
-        import('golem:core/types@2.0.0').RpcError
-      >,
+      result: import('golem:core/types@2.0.0').Result<SchemaValueTree | undefined, RpcError>,
     ) => T | Promise<T>,
   ): Invocation<T> {
     return new Invocation(
       { raw, disposed: false, released: false, pending: 0 },
       (output) => {
-        if (output.tag !== 'tool') throw new Error('Expected a tool invocation output');
+        if (output.tag !== 'tool')
+          return decode({
+            tag: 'err',
+            val: {
+              tag: 'protocol-error',
+              val: `expected a tool invocation output, got ${output.tag}`,
+            },
+          });
         return decode({ tag: 'ok', val: output.val });
       },
       invocationIdFromHost(raw.id()),
@@ -276,7 +278,7 @@ export class Invocation<T> {
   async awaitResult(options: InvocationAwaitOptions = {}): Promise<T> {
     const { signal } = options;
     throwIfAborted(signal);
-    let output;
+    let output: InvocationOutput;
     try {
       output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
@@ -293,10 +295,10 @@ export class Invocation<T> {
       }
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
-    if (output.tag === 'tool') {
-      const payload = output.val;
-      if (payload) return withWireValueOwnership(payload, () => this.#decode(output));
-    }
+    // Only the handle of a tool invocation has a failure decoder. It also releases the value of an
+    // agent output, which it refuses.
+    if (output.val && (output.tag === 'tool' || this.decodeFailure))
+      return withWireTreeOwnership(output.val, () => this.#decode(output));
     return this.#decode(output);
   }
 

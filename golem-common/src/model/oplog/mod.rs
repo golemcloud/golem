@@ -85,6 +85,17 @@ impl OplogEntry {
         }
     }
 
+    /// The `ToolResultContract` entry with the schema of the tool result that this entry holds.
+    pub fn tool_contract(&self) -> Option<OplogIndex> {
+        match self {
+            OplogEntry::Start { tool_contract, .. } => tool_contract.as_deref().copied(),
+            OplogEntry::End { tool_contract, .. }
+            | OplogEntry::AgentInvocationFinished { tool_contract, .. }
+            | OplogEntry::StreamSession { tool_contract, .. } => *tool_contract,
+            _ => None,
+        }
+    }
+
     pub fn entity_parent_start_index(&self) -> Option<OplogIndex> {
         match self.entity_attribution() {
             EntityAttribution::EntityBody(start) => Some(start),
@@ -198,6 +209,7 @@ impl OplogEntry {
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
@@ -338,6 +350,7 @@ impl OplogEntry {
             | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
@@ -419,6 +432,7 @@ impl OplogScopeProjection {
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
             | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. } => None,

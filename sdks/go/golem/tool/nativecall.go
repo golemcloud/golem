@@ -5,7 +5,6 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // nativeCall owns execution independently of the result observer. Detaching
@@ -46,7 +45,7 @@ func nativeCallExecution(run func() toolOutcome, cancel func(), stdout, stderr *
 	}()
 	return toolCall{
 		stdout: stdout, stderr: stderr,
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+		wait: func() (toolResult, *types.RpcError) {
 			<-done
 			mu.Lock()
 			defer mu.Unlock()

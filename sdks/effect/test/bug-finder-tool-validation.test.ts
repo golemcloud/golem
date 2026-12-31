@@ -15,16 +15,6 @@ import {
 import { byteItems } from "./tool-middleware-test-support.js"
 import { withCaller } from "./mocks/golem-agent-invocation-context.js"
 
-const reverseObjectKeys = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(reverseObjectKeys)
-  if (value === null || typeof value !== "object") return value
-  return Object.fromEntries(
-    Object.entries(value)
-      .reverse()
-      .map(([key, child]) => [key, reverseObjectKeys(child)]),
-  )
-}
-
 describe("tool metadata WIT validation", () => {
   const emptyParameters = () => {
     const codec = Effect.runSync(compile(Schema.Struct({})))
@@ -203,7 +193,7 @@ describe("tool metadata WIT validation", () => {
     const invoke = vi.fn(async (_path, _value, input) => {
       expect(input).toBe(source)
       await finished
-      return {}
+      return undefined
     })
     const host = ToolClient.of({
       getAllTools: async () => [],
@@ -245,7 +235,7 @@ describe("tool metadata WIT validation", () => {
           result: Effect.promise(
             () =>
               new Promise((resolve) => {
-                const poll = () => (released ? resolve({ result: undefined }) : setTimeout(poll, 0))
+                const poll = () => (released ? resolve(undefined) : setTimeout(poll, 0))
                 poll()
               }),
           ),
@@ -292,7 +282,7 @@ describe("tool metadata WIT validation", () => {
           stdout: (async function* () {
             yield { tag: "ok", val: Uint8Array.of(1) } as const
           })(),
-          result: Effect.succeed({ result: undefined }),
+          result: Effect.succeed(undefined),
           cancel: Effect.void,
           detach: Effect.void,
         }),
@@ -325,7 +315,7 @@ describe("tool metadata WIT validation", () => {
               stderrSettled = true
             }
           })(),
-          result: Effect.succeed({ result: undefined }),
+          result: Effect.succeed(undefined),
           cancel: Effect.void,
           detach: Effect.void,
         }),
@@ -361,7 +351,7 @@ describe("tool metadata WIT validation", () => {
           stderr: (async function* () {
             yield { tag: "ok", val: Uint8Array.of(2) } as const
           })(),
-          result: Effect.succeed({ result: undefined }),
+          result: Effect.succeed(undefined),
           cancel: Effect.void,
           detach: Effect.void,
         }),
@@ -394,7 +384,7 @@ describe("tool metadata WIT validation", () => {
           result: Effect.promise(
             () =>
               new Promise((resolve) => {
-                const poll = () => (released ? resolve({ result: undefined }) : setTimeout(poll, 0))
+                const poll = () => (released ? resolve(undefined) : setTimeout(poll, 0))
                 poll()
               }),
           ),
@@ -429,7 +419,7 @@ describe("tool metadata WIT validation", () => {
           result: Effect.promise(
             () =>
               new Promise((resolve) => {
-                const poll = () => (released ? resolve({ result: undefined }) : setTimeout(poll, 0))
+                const poll = () => (released ? resolve(undefined) : setTimeout(poll, 0))
                 poll()
               }),
           ),
@@ -463,15 +453,7 @@ describe("tool metadata WIT validation", () => {
   it("gives missing and malformed structured results precedence over stdout failure", async () => {
     const output = Schema.String
     const wrong = Effect.runSync(compile(Schema.Number))
-    const terminals = [
-      {},
-      {
-        result: {
-          graph: wrong.schemaGraph,
-          value: Effect.runSync(wrong.encode(1)),
-        },
-      },
-    ]
+    const terminals = [undefined, Effect.runSync(wrong.encode(1))]
     for (const terminal of terminals) {
       const transport: ToolTransport = {
         start: () =>
@@ -493,60 +475,7 @@ describe("tool metadata WIT validation", () => {
     }
   })
 
-  it("accepts a typed result with a structurally equivalent named graph", async () => {
-    const declared = Schema.String
-    const encoded = Effect.runSync(compile(declared))
-    const remoteGraph = schemaGraphToWit({
-      defs: new Map([["remote-string", { body: t.string() }]]),
-      root: t.ref("remote-string"),
-    })
-    const transport: ToolTransport = {
-      start: () =>
-        Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: remoteGraph,
-              value: Effect.runSync(encoded.encode("accepted despite the graph mismatch")),
-            },
-          }),
-          cancel: Effect.void,
-          detach: Effect.void,
-        }),
-    }
-    const definition = toolDefinition("mismatched-result-graph").body((body) =>
-      body.returns(declared),
-    )
-
-    await expect(Effect.runPromise(client(definition, { transport })({}))).resolves.toBe(
-      "accepted despite the graph mismatch",
-    )
-  })
-
-  it("accepts a typed result whose graph object keys are reordered", async () => {
-    const encoded = Effect.runSync(compile(Schema.Struct({ value: Schema.String })))
-    const transport: ToolTransport = {
-      start: () =>
-        Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: reverseObjectKeys(encoded.schemaGraph) as typeof encoded.schemaGraph,
-              value: Effect.runSync(encoded.encode({ value: "ok" })),
-            },
-          }),
-          cancel: Effect.void,
-          detach: Effect.void,
-        }),
-    }
-    const definition = toolDefinition("reordered-result-graph").body((body) =>
-      body.returns(Schema.Struct({ value: Schema.String })),
-    )
-
-    await expect(Effect.runPromise(client(definition, { transport })({}))).resolves.toEqual({
-      value: "ok",
-    })
-  })
-
-  it("reports stdout failure when a valid result graph has reordered object keys", async () => {
+  it("reports stdout failure when the result is valid", async () => {
     const resultSchema = Schema.Struct({ value: Schema.String })
     const encoded = Effect.runSync(compile(resultSchema))
     const transport: ToolTransport = {
@@ -555,17 +484,12 @@ describe("tool metadata WIT validation", () => {
           stdout: (async function* () {
             yield { tag: "err", val: { tag: "failed", val: "stdout failed" } } as const
           })(),
-          result: Effect.succeed({
-            result: {
-              graph: reverseObjectKeys(encoded.schemaGraph) as typeof encoded.schemaGraph,
-              value: Effect.runSync(encoded.encode({ value: "ok" })),
-            },
-          }),
+          result: Effect.succeed(Effect.runSync(encoded.encode({ value: "ok" }))),
           cancel: Effect.void,
           detach: Effect.void,
         }),
     }
-    const definition = toolDefinition("reordered-result-graph-with-failed-stdout").body((body) =>
+    const definition = toolDefinition("valid-result-with-failed-stdout").body((body) =>
       body.output().returns(resultSchema),
     )
 
@@ -579,7 +503,7 @@ describe("tool metadata WIT validation", () => {
   it("forwards an explicit discovery lookup name to the transport", async () => {
     const start = vi.fn(() =>
       Effect.succeed({
-        result: Effect.succeed({ result: undefined }),
+        result: Effect.succeed(undefined),
         cancel: Effect.void,
         detach: Effect.void,
       }),

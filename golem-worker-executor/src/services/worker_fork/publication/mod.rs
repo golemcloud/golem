@@ -274,6 +274,7 @@ pub(crate) async fn write_guest_result(
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             },
             Box::new(move |start_index| OplogEntry::End {
                 timestamp: now,
@@ -282,6 +283,7 @@ pub(crate) async fn write_guest_result(
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             }),
         )
         .await?;

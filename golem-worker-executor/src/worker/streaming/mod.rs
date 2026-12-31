@@ -1138,6 +1138,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             None,
                             OplogPayload::Inline(Box::new(record)),
                             summary,
+                            None,
                         )
                     }),
                 )

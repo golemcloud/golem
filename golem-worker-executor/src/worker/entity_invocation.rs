@@ -352,16 +352,13 @@ struct ComponentEntityRunner<Ctx: WorkerCtx, F> {
 
 pub(crate) fn is_trapped_tool_response<R: 'static>(response: &R) -> bool {
     use golem_common::model::oplog::HostResponseEntityInvocation;
-    use golem_common::model::oplog::payload::types::{
-        SerializableEntityBodyExecution, SerializableToolOperationTerminal,
-    };
-    use golem_common::schema::FromSchema;
+    use golem_common::model::oplog::payload::types::SerializableEntityBodyExecution;
 
     (response as &dyn std::any::Any)
         .downcast_ref::<HostResponseEntityInvocation>()
-        .and_then(|response| response.result.as_ref().ok())
-        .and_then(|value| SerializableToolOperationTerminal::from_value(value.value()).ok())
-        .is_some_and(|terminal| terminal.body_execution == SerializableEntityBodyExecution::Trapped)
+        .is_some_and(|response| {
+            response.terminal.body_execution == SerializableEntityBodyExecution::Trapped
+        })
 }
 
 impl<Ctx, R, F> EntityInvocationRunner<R> for ComponentEntityRunner<Ctx, F>
@@ -1327,13 +1324,12 @@ mod tests {
     }
 
     #[test]
-    fn only_encoded_trapped_tool_terminal_requests_physical_disposal() {
+    fn only_a_trapped_tool_terminal_requests_physical_disposal() {
         use golem_common::model::oplog::HostResponseEntityInvocation;
         use golem_common::model::oplog::payload::types::{
             SerializableEntityBodyExecution, SerializableToolOperationTerminal,
             SerializableToolRpcError,
         };
-        use golem_common::schema::IntoTypedSchemaValue;
 
         for execution in [
             SerializableEntityBodyExecution::Executed,
@@ -1341,22 +1337,16 @@ mod tests {
             SerializableEntityBodyExecution::Trapped,
         ] {
             let response = HostResponseEntityInvocation {
-                result: Ok(SerializableToolOperationTerminal {
-                    body_execution: execution,
-                    result: Err(SerializableToolRpcError::Denied("denied".into())).into(),
-                    admission_refusal: None,
-                }
-                .into_typed_schema_value()
-                .unwrap()),
+                terminal: SerializableToolOperationTerminal::failed(
+                    execution,
+                    SerializableToolRpcError::Denied("denied".into()),
+                ),
             };
             assert_eq!(
                 is_trapped_tool_response(&response),
                 execution == SerializableEntityBodyExecution::Trapped
             );
         }
-        assert!(!is_trapped_tool_response(&HostResponseEntityInvocation {
-            result: Err("owner failure".into()),
-        }));
         assert!(!is_trapped_tool_response(&17_u8));
     }
 

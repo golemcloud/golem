@@ -230,6 +230,7 @@ async fn record_completed_write(
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await?;
     oplog
@@ -242,6 +243,7 @@ async fn record_completed_write(
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         })
         .await?;
     Ok(start_index)

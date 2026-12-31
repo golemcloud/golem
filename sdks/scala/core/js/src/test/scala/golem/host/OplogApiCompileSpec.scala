@@ -153,6 +153,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.SecretStandInCreated(ts, secret)    => s"secret-stand-in-created($ts,$secret)"
     case OplogEntry.WebhookCreated(p)                   => s"webhook-created(${p.number},${p.kind})"
     case OplogEntry.PromiseCreated(p)                   => s"promise-created(${p.number},${p.creatingInvocationId})"
+    case OplogEntry.ToolResultContract(ts, result)      => s"tool-result-contract($ts,${result.isDefined})"
     case OplogEntry.WebhookClosed(p)                    => s"webhook-closed(${p.number})"
     case OplogEntry.PromiseCompleted(p)                 => s"promise-completed(${p.number})"
     case OplogEntry.WebhookGate(p)                      => s"webhook-gate(${p.number},${p.open})"
@@ -216,6 +217,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         )
       ),
       OplogEntry.PromiseCreated(PromiseCreatedParameters(ts, BigInt(4), sampleTyped.graph, invocationUuid, None)),
+      OplogEntry.ToolResultContract(ts, Some(sampleTyped.graph)),
       OplogEntry.WebhookClosed(WebhookClosedParameters(ts, BigInt(3))),
       OplogEntry.PromiseCompleted(PromiseCompletedParameters(ts, BigInt(4), sampleTyped)),
       OplogEntry.WebhookGate(WebhookGateParameters(ts, BigInt(3), open = false)),
@@ -323,7 +325,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 55)
+      assertTrue(distinctTags.size == 56)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

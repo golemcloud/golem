@@ -191,10 +191,7 @@ impl RustPeer for RustPeerImpl {
         .await;
         match result {
             Ok((Some(SchemaValue::String(native)), Some(json), invalid, dynamic)) => {
-                format!(
-                    "{native}|{json}|{invalid}|{:?}",
-                    dynamic.result.map(|value| value.into_parts().1)
-                )
+                format!("{native}|{json}|{invalid}|{:?}", dynamic.result)
             }
             Ok(_) => "unexpected tool output".to_string(),
             Err(error) => format!("error:{error}"),

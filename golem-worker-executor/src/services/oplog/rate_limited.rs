@@ -1090,6 +1090,7 @@ mod tests {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             }
         };
 

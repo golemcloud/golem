@@ -121,7 +121,9 @@ declare module 'golem:agent/host@2.0.0' {
     /**
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
      * An agent result is `none` for a `unit` output and `some(value)` for a `single`
-     * output. A tool result retains its schema and any declared error payload.
+     * output. A tool result is `none` for a command that declares no result. The host does not
+     * compare the declared result with the one that the caller expects. A declared tool error
+     * keeps the schema of its payload.
      * Fails with `cancelled` when the invocation was withdrawn before it started, or ended
      * early because a cancel request reached it.
      * @throws RpcError

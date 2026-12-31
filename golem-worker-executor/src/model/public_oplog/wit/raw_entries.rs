@@ -103,6 +103,7 @@ before (value) {}
         span_started: params.span_started.map(|span| raw_span_started_from_wit(span).map(Box::new)).transpose()?,
         denial: params.denial,
         creation_record: params.creation_record.map(|record| golem_common::serialization::deserialize(&record).map(Box::new)).transpose()?,
+        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64).map(Box::new),
     } }
     End { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -111,6 +112,7 @@ before (value) {}
         forced_commit: params.forced_commit,
         span_finished: params.span_finished.map(raw_span_finished_from_wit).transpose()?,
         span_attributes: params.span_attributes.map(raw_span_attributes_from_wit).transpose()?,
+        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     Cancelled { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -161,6 +163,7 @@ before (value) {}
         .try_into()
         .map_err(|e: String| e)?,
         awaits_settlement: params.awaits_settlement,
+        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     AgentInvocationFailed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -552,6 +555,7 @@ before (value) {}
         entity_parent_start_index: None,
         record: oplog_payload_from_wit(params.record),
         summary: params.summary.map(durable_stream_summary_from_wit),
+        tool_contract: params.tool_contract.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     CompletionDiscarded { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -660,6 +664,11 @@ before (value) {}
         number: params.number,
         open: params.open,
     } }
+    ToolResultContract { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        digest: params.digest.try_into().map_err(|_| "Invalid tool result contract digest".to_string())?,
+        contract: oplog_payload_from_wit(params.contract),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -758,6 +767,7 @@ before (value) {}
         span_started: span_started.map(|span| raw_span_started_to_wit(*span)),
         denial: denial,
         creation_record: creation_record.map(|record| golem_common::serialization::serialize(&*record)).transpose()?,
+        tool_contract: tool_contract.map(|index| (*index).into()),
     } }
     End { record () => RawEndParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -766,6 +776,7 @@ before (value) {}
         forced_commit: forced_commit,
         span_finished: span_finished.map(raw_span_finished_to_wit),
         span_attributes: span_attributes.map(raw_span_attributes_to_wit),
+        tool_contract: tool_contract.map(Into::into),
     } }
     Cancelled { record () => RawCancelledParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -803,6 +814,7 @@ before (value) {}
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
         awaits_settlement: awaits_settlement,
+        tool_contract: tool_contract.map(Into::into),
     } }
     AgentInvocationFailed { record (entity_parent_start_index) => RawAgentInvocationFailedParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -1111,10 +1123,11 @@ before (value) {}
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
-    StreamSession { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
+    StreamSession { record (entity_parent_start_index) => RawStreamSessionParameters {
         timestamp: timestamp_to_instant(timestamp),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
+        tool_contract: tool_contract.map(Into::into),
     } }
     CompletionDiscarded { record () => RawCompletionDiscardedParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -1214,5 +1227,10 @@ before (value) {}
         timestamp: timestamp_to_instant(timestamp),
         number: number,
         open: open,
+    } }
+    ToolResultContract { record () => RawToolResultContractParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        digest: digest.to_vec(),
+        contract: oplog_payload_to_wit(contract)?,
     } }
 });

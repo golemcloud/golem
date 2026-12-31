@@ -158,7 +158,7 @@ func metadataOf(t *testing.T, r *toolRegistry, d *definitions, name string) Meta
 
 // RecordToolCalls routes tool calls to a scripted outcome and records their
 // command paths.
-func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError)) *[][]string {
+func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[types.SchemaValueTree], *types.RpcError)) *[][]string {
 	t.Helper()
 	var calls [][]string
 	prev := startToolCall
@@ -169,8 +169,9 @@ func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[
 			t.Errorf("the input graph is not rooted at a record")
 		}
 		calls = append(calls, path)
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-			return outcome(path)
+		return toolCall{wait: func() (toolResult, *types.RpcError) {
+			result, err := outcome(path)
+			return toolResult{value: result}, err
 		}, cancel: func() {}}, nil
 	}
 	return &calls
@@ -185,8 +186,8 @@ func RecordToolInputs(t *testing.T) *[]types.TypedSchemaValue {
 	t.Cleanup(func() { startToolCall = prev })
 	startToolCall = func(_ string, _ []string, input types.TypedSchemaValue, _ io.Reader, _ Streams) (toolCall, error) {
 		inputs = append(inputs, input)
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-			return witTypes.None[types.TypedSchemaValue](), nil
+		return toolCall{wait: func() (toolResult, *types.RpcError) {
+			return toolResult{}, nil
 		}, cancel: func() {}}, nil
 	}
 	return &inputs

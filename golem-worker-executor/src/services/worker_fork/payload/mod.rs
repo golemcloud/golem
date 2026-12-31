@@ -64,6 +64,9 @@ where
             copy_payload(payload, &mut copy).await?
         }
         OplogEntry::PromiseCreated { schema, .. } => copy_payload(schema, &mut copy).await?,
+        OplogEntry::ToolResultContract { contract, .. } => {
+            copy_payload(contract, &mut copy).await?
+        }
         OplogEntry::PromiseCompleted { value, .. } => copy_payload(value, &mut copy).await?,
         OplogEntry::AgentInvocationReturned { result, .. } => {
             copy_payload(result, &mut copy).await?

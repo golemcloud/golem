@@ -36,7 +36,7 @@ impl SendEgress {
         let destination = if occurrences.is_empty() {
             None
         } else {
-            http_target(&outgoing_http_request_uri(head)).ok()
+            http_target(head).ok()
         };
         Self {
             occurrences,
@@ -110,13 +110,13 @@ impl PhysicalSecrets {
     pub async fn values<Ctx: WorkerCtx, U: Send + 'static>(
         self,
         store: &impl HttpResendAccess<Ctx, U>,
-    ) -> Result<Result<Option<Arc<SubstitutionValues>>, ErrorCode>, WorkerExecutorError> {
+    ) -> Result<Result<Option<SubstitutionValues>, ErrorCode>, WorkerExecutorError> {
         match self {
             Self::None => Ok(Ok(None)),
-            Self::Resolved(values) => Ok(Ok(Some(Arc::new(values)))),
+            Self::Resolved(values) => Ok(Ok(Some(values))),
             Self::Recorded(head) => recheck_recorded_values::<Ctx, U>(store, &head)
                 .await
-                .map(|values| values.map(|values| Some(Arc::new(values)))),
+                .map(|values| values.map(Some)),
         }
     }
 }
@@ -126,8 +126,7 @@ pub async fn recheck_recorded_values<Ctx: WorkerCtx, U: Send + 'static>(
     store: &impl HttpResendAccess<Ctx, U>,
     head: &SerializableP3HttpClientSend,
 ) -> Result<Result<SubstitutionValues, ErrorCode>, WorkerExecutorError> {
-    let destination =
-        http_target(&outgoing_http_request_uri(head)).map_err(|error| error.to_string());
+    let destination = http_target(head).map_err(|error| error.to_string());
     Ok(
         recheck_recorded_request(store, durable_worker_ctx::<Ctx, U>, head, destination)
             .await?

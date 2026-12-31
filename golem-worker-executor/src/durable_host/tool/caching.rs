@@ -223,7 +223,7 @@ impl ToolCallCaching {
         let Some(call) = &self.reusable else {
             return;
         };
-        let RecordedToolResult::Inline(Ok(result)) = &terminal.result else {
+        let RecordedToolResult::Success(result) = &terminal.result else {
             return;
         };
         if terminal.body_execution != SerializableEntityBodyExecution::Executed

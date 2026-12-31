@@ -35,7 +35,7 @@ final case class PreparedToolCall[In, E, A](
   input: Either[ToolInvokeError[Nothing], TypedSchemaValue],
   stdin: Option[In],
   errors: ToolDeclaredErrorDecoder[E],
-  decodeValue: Option[TypedSchemaValue] => Either[String, A]
+  decodeValue: Option[SchemaValue] => Either[String, A]
 )
 
 /**
@@ -76,43 +76,26 @@ object ToolCallPreparation {
         }
     }
 
-  def decodeUnit(value: Option[TypedSchemaValue]): Either[String, Unit] =
+  def decodeUnit(value: Option[SchemaValue]): Either[String, Unit] =
     value match {
       case None    => Right(())
       case Some(_) => Left("tool result unexpectedly contained a value")
     }
 
-  def decodeValue[A](
-    value: Option[TypedSchemaValue],
-    from: FromSchema[A],
-    expected: golem.schema.SchemaGraph
-  ): Either[String, A] =
-    value match {
-      case None                                                                  => Left("tool result did not contain a value")
-      case Some(result) if !ToolGraphs.schemaShapesMatch(result.graph, expected) =>
-        Left("tool result schema does not match the generated client's expected result schema")
-      case Some(result) => from.fromValue(result.value).left.map(_.message)
-    }
+  def decodeValue[A](value: Option[SchemaValue], from: FromSchema[A]): Either[String, A] =
+    value.toRight("tool result did not contain a value").flatMap(from.fromValue(_).left.map(_.message))
 
-  def decodeConcreteValue[A](
-    value: Option[TypedSchemaValue],
-    codec: ConcreteCodec[A]
-  ): Either[String, A] =
+  def decodeConcreteValue[A](value: Option[SchemaValue], codec: ConcreteCodec[A]): Either[String, A] =
     value match {
       case None         => Left("tool result did not contain a value")
       case Some(result) =>
-        val expected = SchemaWire.schemaGraphFromWit(codec.graph)
-        if (!ToolGraphs.schemaShapesMatch(result.graph, expected)) {
-          SchemaWire.releaseOwned(result.value, includeCardOwned = true)
-          Left("tool result schema does not match the generated client's expected result schema")
-        } else
-          try Right(codec.decode(SchemaWire.schemaValueToWit(result.value)))
-          catch {
-            case NonFatal(error) =>
-              // The decode was discarded, so cards it created own nothing.
-              SchemaWire.releaseOwned(result.value, includeCardOwned = true)
-              Left(Option(error.getMessage).getOrElse(error.toString))
-          }
+        try Right(codec.decode(SchemaWire.schemaValueToWit(result)))
+        catch {
+          case NonFatal(error) =>
+            // The decode was discarded, so cards it created own nothing.
+            SchemaWire.releaseOwned(result, includeCardOwned = true)
+            Left(Option(error.getMessage).getOrElse(error.toString))
+        }
     }
 
   private def toolErrorMessage(error: ToolError[Nothing]): String =
@@ -226,8 +209,8 @@ final class AmbientToolCallBackend(val transport: ToolRpcTransport) extends Tool
 
   private def decodeAmbient[E, A](
     call: PreparedToolCall[ToolInputStream, E, A]
-  )(result: ToolInvokeResult): Either[ToolError[E], A] =
-    call.decodeValue(result.result).left.map(message => ToolError.Rpc(RpcError.Protocol(message)))
+  )(result: Option[SchemaValue]): Either[ToolError[E], A] =
+    call.decodeValue(result).left.map(message => ToolError.Rpc(RpcError.Protocol(message)))
 
   private def ambientError(error: ToolInvokeError[Nothing]): ToolError[Nothing] =
     ToolError.Rpc(RpcError.Protocol(error match {
@@ -262,7 +245,7 @@ final class UnderlyingToolCallBackend(
       result =>
         if (result.stdout.isDefined) Left("tool result unexpectedly contained stdout stream")
         else if (result.stderr.isDefined) Left("tool result unexpectedly contained stderr stream")
-        else call.decodeValue(result.result)
+        else call.decodeValue(result.result.map(_.value))
     )
 
   def startStdoutOnly[E](
@@ -272,7 +255,7 @@ final class UnderlyingToolCallBackend(
       start(call),
       result =>
         for {
-          _      <- call.decodeValue(result.result)
+          _      <- call.decodeValue(result.result.map(_.value))
           stdout <- result.stdout.toRight("tool result did not contain declared stdout stream")
         } yield stdout
     )
@@ -284,7 +267,7 @@ final class UnderlyingToolCallBackend(
       start(call),
       result =>
         for {
-          value  <- call.decodeValue(result.result)
+          value  <- call.decodeValue(result.result.map(_.value))
           stdout <- result.stdout.toRight("tool result did not contain declared stdout stream")
         } yield (value, stdout)
     )
@@ -298,7 +281,7 @@ final class UnderlyingToolCallBackend(
       start(call),
       result =>
         for {
-          value <- call.decodeValue(result.result)
+          value <- call.decodeValue(result.result.map(_.value))
           _     <- Either.cond(
                  result.stdout.isDefined == stdout,
                  (),

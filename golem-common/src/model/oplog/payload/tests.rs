@@ -15,10 +15,11 @@
 use test_r::test;
 
 #[test]
-fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
+fn invocation_handle_terminals_roundtrip_in_recorded_and_public_form() {
     use super::types::{
-        SerializableCustomToolError, SerializableInvocationOutput, SerializableRpcError,
-        SerializableToolError, SerializableToolInvocationResult,
+        PublicInvocationAwait, RecordedInvocationOutput, SerializableCustomToolError,
+        SerializableInvocationOutput, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult,
     };
     use crate::schema::{
         FromSchema, IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
@@ -75,19 +76,34 @@ fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
             ))),
         }),
     ] {
-        let response = super::HostResponseGolemRpcInvocationAwait { result };
+        let (recorded, schema) = match result.clone() {
+            Ok(SerializableInvocationOutput::Agent(value)) => {
+                (Ok(RecordedInvocationOutput::Agent(value)), None)
+            }
+            Ok(SerializableInvocationOutput::Tool(output)) => {
+                let (schema, value) = output.result.map(|value| value.into_parts()).unzip();
+                (Ok(RecordedInvocationOutput::Tool(value)), schema)
+            }
+            Err(error) => (Err(error), None),
+        };
+        let response = super::HostResponseGolemRpcInvocationAwait { result: recorded };
         let bytes =
             desert_rust::serialize_to_byte_vec(&super::HostResponse::from(response.clone()))
                 .unwrap();
         let decoded: super::HostResponse = desert_rust::deserialize(&bytes).unwrap();
+        let decoded = super::HostResponseGolemRpcInvocationAwait::try_from(decoded).unwrap();
+        assert_eq!(decoded, response);
+
+        let public = PublicInvocationAwait {
+            result: decoded
+                .result
+                .map(|output| output.into_output(schema).unwrap()),
+        };
+        assert_eq!(public.result, result);
+        let typed = public.clone().into_typed_schema_value().unwrap();
         assert_eq!(
-            super::HostResponseGolemRpcInvocationAwait::try_from(decoded).unwrap(),
-            response
-        );
-        let typed = response.clone().into_typed_schema_value().unwrap();
-        assert_eq!(
-            super::HostResponseGolemRpcInvocationAwait::from_value(typed.value()).unwrap(),
-            response
+            PublicInvocationAwait::from_value(typed.value()).unwrap(),
+            public
         );
     }
 }
@@ -127,7 +143,7 @@ fn assert_public_substitutions(request: super::HostRequest) {
     use crate::schema::SchemaValue;
 
     let http = matches!(&request, super::HostRequest::P3HttpClientSend(_));
-    let public = super::public_egress::host_request_to_public_value(request).unwrap();
+    let public = super::public_egress::host_request_to_public_value(request, None).unwrap();
     let field = |value: &SchemaValue, index: usize| match value {
         SchemaValue::Record { fields } => fields.get(index).cloned().unwrap(),
         _ => panic!("expected a request record, got {value:?}"),
@@ -1423,7 +1439,13 @@ fn entity_invocation_host_payload_pair_roundtrips() {
             )),
         },
         HostResponseEntityInvocation {
-            result: Ok(empty_value()),
+            terminal: SerializableToolOperationTerminal {
+                body_execution: SerializableEntityBodyExecution::Executed,
+                result: super::types::RecordedToolResult::Success(Some(SchemaValue::Tuple {
+                    elements: Vec::new(),
+                })),
+                admission_refusal: None,
+            },
         },
     );
 }
@@ -2326,7 +2348,9 @@ fn tool_response_secret_hold_admission_payload_pair_roundtrips() {
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolResponseSecretHoldAdmission>(
-        HostRequestGolemToolResponseSecretHoldAdmission { value },
+        HostRequestGolemToolResponseSecretHoldAdmission {
+            value: super::types::RecordedSecretHoldValue::CustomError(Box::new(value)),
+        },
         HostResponseGolemToolResponseSecretHoldAdmission { admitted: false },
     );
 }
@@ -2927,7 +2951,7 @@ fn tool_predispatch_rejection_payload_roundtrips_with_selected_error() {
     ));
     let terminal = SerializableToolOperationTerminal {
         body_execution: SerializableEntityBodyExecution::Skipped,
-        result: Err(error.clone()).into(),
+        result: super::types::RecordedToolResult::Failure(error.clone()),
         admission_refusal: None,
     };
     let request = HostRequestGolemToolInvocationRejected {
@@ -2942,9 +2966,7 @@ fn tool_predispatch_rejection_payload_roundtrips_with_selected_error() {
         call_mode: EntityCallMode::Asynchronous,
         error,
     };
-    let response = HostResponseEntityInvocation {
-        result: Ok(terminal.into_typed_schema_value().unwrap()),
-    };
+    let response = HostResponseEntityInvocation { terminal };
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolInvocationRejected>(
         request.clone(),
         response.clone(),
@@ -2976,13 +2998,11 @@ fn named_custom_tool_error_payload_roundtrips() {
         error: error.clone(),
     };
     let response = HostResponseEntityInvocation {
-        result: Ok(SerializableToolOperationTerminal {
+        terminal: SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Executed,
-            result: Err(error).into(),
+            result: super::types::RecordedToolResult::Failure(error),
             admission_refusal: None,
-        }
-        .into_typed_schema_value()
-        .unwrap()),
+        },
     };
 
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolInvocationRejected>(
@@ -3005,10 +3025,9 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
     let terminal = SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: SerializableEntityBodyExecution::Skipped,
-        result: Err(SerializableToolRpcError::ResourceExhausted(
-            "max_tool_attachment_bytes".to_string(),
-        ))
-        .into(),
+        result: super::types::RecordedToolResult::Failure(
+            SerializableToolRpcError::ResourceExhausted("max_tool_attachment_bytes".to_string()),
+        ),
     };
     let typed = terminal.clone().into_typed_schema_value().unwrap();
     let decoded = SerializableToolOperationTerminal::from_value(typed.value()).unwrap();
@@ -3017,7 +3036,7 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
     let success = SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: SerializableEntityBodyExecution::Executed,
-        result: Ok(SerializableToolStructuredResult { result: None }).into(),
+        result: super::types::RecordedToolResult::Success(None),
     };
     assert_eq!(
         SerializableToolOperationTerminal::from_value(
@@ -3087,16 +3106,16 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
     let success = SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: SerializableEntityBodyExecution::Executed,
-        result: Ok(SerializableToolStructuredResult {
+        result: super::types::RecordedToolResult::inline(Ok(SerializableToolStructuredResult {
             result: Some(SerializableToolResultValue::from_typed(&structured).unwrap()),
-        })
-        .into(),
+        })),
     };
     let typed = success.into_typed_schema_value().unwrap();
     let decoded = SerializableToolOperationTerminal::from_value(typed.value()).unwrap();
+    assert!(decoded.result.clone().into_inline(None).is_err());
     let decoded = decoded
         .result
-        .into_inline()
+        .into_inline(Some(structured.graph()))
         .unwrap()
         .unwrap()
         .result
@@ -3320,30 +3339,32 @@ fn referring_rpc_and_tool_results_roundtrip_without_an_inline_value() {
             result
         );
     }
-    for custom_error in [None, Some("partial".to_string())] {
+    let graph = SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u32())));
+    for result in [
+        RecordedToolResult::RemoteSuccess(reference.clone()),
+        RecordedToolResult::RemoteCustomError {
+            reference: reference.clone(),
+            name: "partial".to_string(),
+            graph: Box::new(graph.clone()),
+        },
+    ] {
         let terminal = SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Executed,
-            result: RecordedToolResult::Remote {
-                reference: reference.clone(),
-                graph: SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u32()))),
-                custom_error,
-            },
+            result,
             admission_refusal: None,
         };
         let response = super::HostResponseEntityInvocation {
-            result: Ok(terminal.clone().into_typed_schema_value().unwrap()),
+            terminal: terminal.clone(),
         };
         let bytes = desert_rust::serialize_to_byte_vec(&HostResponse::from(response)).unwrap();
         let decoded: HostResponse = desert_rust::deserialize(&bytes).unwrap();
-        let value = super::HostResponseEntityInvocation::try_from(decoded)
-            .unwrap()
-            .result
-            .unwrap();
         assert_eq!(
-            SerializableToolOperationTerminal::from_value(value.value()).unwrap(),
+            super::HostResponseEntityInvocation::try_from(decoded)
+                .unwrap()
+                .terminal,
             terminal
         );
-        assert!(terminal.result.into_inline().is_err());
+        assert!(terminal.result.into_inline(Some(&graph)).is_err());
     }
     let public_rpc = super::types::PublicRpcResponse {
         result: Ok(SchemaValue::String("public scalar".into())),

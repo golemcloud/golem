@@ -798,6 +798,12 @@ sealed trait JsPromiseCreatedParameters extends js.Object {
 }
 
 @js.native
+sealed trait JsToolResultContractParameters extends js.Object {
+  def timestamp: JsDatetime             = js.native
+  def result: js.UndefOr[JsSchemaGraph] = js.native
+}
+
+@js.native
 sealed trait JsWebhookClosedParameters extends js.Object {
   def timestamp: JsDatetime = js.native
   def number: js.BigInt     = js.native

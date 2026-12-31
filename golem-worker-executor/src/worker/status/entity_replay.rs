@@ -267,6 +267,7 @@ mod tests {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         }
     }
 
@@ -278,6 +279,7 @@ mod tests {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         }
     }
 
@@ -422,6 +424,7 @@ mod tests {
                     entity_parent_start_index: None,
                     record: payload,
                     summary: None,
+                    tool_contract: None,
                 },
                 end(1),
             ]);

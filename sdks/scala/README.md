@@ -55,8 +55,10 @@ validate inputs before opening RPC and check declared results after invocation.
 drains both outputs concurrently while awaiting the result. `triggerValue` and `triggerJson`
 reject commands with required stdout or stderr.
 `DynamicToolClient` accepts a caller-packed `TypedSchemaValue` and a command path when no
-descriptor is available; it does not infer or validate a deployed schema. Reflected and dynamic
-calls return recoverable `ToolError` values, including malformed remote output.
+descriptor is available; it does not infer or validate a deployed schema. Its result is the bare
+`SchemaValue`, or `None` for a command that declares no result; discover the tool type to interpret
+it with `ToolCommand.result`. Reflected and dynamic calls return recoverable `ToolError` values,
+including malformed remote output.
 
 ## Quick Start
 

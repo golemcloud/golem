@@ -141,9 +141,9 @@ final class ToolStreamingCallerImpl(name: String) extends ToolStreamingCaller {
       zio.blocks.async.Async.succeed(bytes)
     }.toFuture
     val report = read.zip(invocation.result).map { case (stdoutResult, toolResult) =>
-      val value = toolResult.fold(error => throw new IllegalStateException(s"tool result: $error"), identity).result.get
+      val value = toolResult.fold(error => throw new IllegalStateException(s"tool result: $error"), identity).get
       stdoutResult.fold(error => throw new IllegalStateException(s"tool stdout: $error"), identity)
-      val summary = FromSchema[ToolSummary].fromValue(value.value).fold(error => throw new IllegalStateException(s"tool summary: $error"), identity)
+      val summary = FromSchema[ToolSummary].fromValue(value).fold(error => throw new IllegalStateException(s"tool summary: $error"), identity)
       require(bytes == chunk_count.value * chunk_size.value && summary.chunks_read == chunk_count &&
         summary.bytes_read.value == BigInt(bytes) && !summary.output_closed, "incorrect tool summary")
       StreamReport(ULong(BigInt(first)), ULong(BigInt(System.nanoTime() - started)), chunk_count)

@@ -1344,6 +1344,17 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.creating_invocation_id)
                 ));
             }
+            PublicOplogEntry::ToolResultContract(params) => {
+                logln(format_message_highlight("TOOL RESULT CONTRACT"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}declares result:   {}",
+                    format_id(&params.result.is_some())
+                ));
+            }
             PublicOplogEntry::WebhookClosed(params) => {
                 logln(format_message_highlight("WEBHOOK CLOSED"));
                 logln(format!(

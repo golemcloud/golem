@@ -258,6 +258,7 @@ mod observational_start_proto_tests {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -283,6 +284,7 @@ mod observational_start_proto_tests {
                 ),
                 record: crate::base_model::InvocationCreationRecord(vec![1, 0, 255]),
             })),
+            tool_contract: Some(Box::new(OplogIndex::from_u64(7))),
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -330,6 +332,7 @@ mod observational_start_proto_tests {
             span_started: Some(Box::new(started)),
             denial: None,
             creation_record: None,
+            tool_contract: None,
         }
         .rounded();
         let end = OplogEntry::End {
@@ -349,6 +352,7 @@ mod observational_start_proto_tests {
                     AttributeValue::String("error".into()),
                 )])),
             }),
+            tool_contract: None,
         }
         .rounded();
         let cancelled = OplogEntry::Cancelled {

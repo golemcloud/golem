@@ -255,6 +255,7 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
             entity_parent_start_index: None,
             record,
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();

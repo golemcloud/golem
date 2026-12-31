@@ -31,8 +31,8 @@ pub use resolved_names::{
 pub use invocation::{
     AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationPayload,
     AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, ManualUpdateDrain,
-    PendingBatch, PendingInvocationRef, PendingInvocations, RedactedAgentInvocationResult,
-    StoredAgentInvocationPayload, TimestampedAgentInvocation,
+    PendingBatch, PendingInvocationRef, PendingInvocations, RecordedInvocationResult,
+    RedactedAgentInvocationResult, StoredAgentInvocationPayload, TimestampedAgentInvocation,
 };
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,
@@ -48,7 +48,7 @@ pub use status::{
     PendingInvocationContext, PendingUpdateKind, PendingUpdateRef, PromiseRecord, PromiseState,
     QueuedWebhookDelivery, RecordedError, RpcWaiter, RunningInvocation, RunningInvocations,
     RunningPhase, SnapshotFiles, SnapshotRecord, StderrHistory, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot, WebhookRecord, WebhookState, WorkerHistory,
+    ToolResultContractRef, UsableAutomaticSnapshot, WebhookRecord, WebhookState, WorkerHistory,
 };
 
 #[cfg(test)]

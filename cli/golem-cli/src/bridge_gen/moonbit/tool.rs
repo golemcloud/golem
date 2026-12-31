@@ -566,21 +566,24 @@ impl MoonBitToolBridgeGenerator {
         wire: bool,
     ) -> anyhow::Result<()> {
         if wire {
-            writer.line("let result_value = match result.result {");
+            writer.line("let result_value = match result {");
             writer.indent();
             writer.line("None => None");
-            writer.line("Some(value) => try { Some(@model_host.typed_schema_value_from_wit(value)) } catch {");
+            writer.line(
+                "Some(value) => try { Some(@model_host.schema_value_from_wit(value)) } catch {",
+            );
             writer.indent();
             writer.line("error => return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
             writer.dedent();
             writer.line("}");
             writer.dedent();
             writer.line("}");
-        } else {
-            writer.line("let result_value = result.result");
         }
+        let result_value = if wire { "result_value" } else { "result" };
         if let Some(result) = &body.result {
-            writer.line("let typed = match @tool.expect_value(result_value) {");
+            writer.line(format!(
+                "let value = match @tool.expect_value({result_value}) {{"
+            ));
             writer.indent();
             writer.line("Ok(value) => value");
             writer.line("Err(error) => return Err(error)");
@@ -588,16 +591,21 @@ impl MoonBitToolBridgeGenerator {
             writer.line("}");
             let decoded = guest_codec_source(
                 self.inner
-                    .decode_expr_with_multimodal("typed.value", &result.type_)?,
+                    .decode_expr_with_multimodal("value", &result.type_)?,
             );
-            writer.line(format!("let decoded = try {{ {decoded} }} catch{{"));
+            writer.line(format!("let decoded = try {{ {decoded} }} catch {{"));
             writer.indent();
-            writer.line("error => return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
+            writer.line("error => {");
+            writer.indent();
+            writer.line("value.release_resources(@model_host.resource_drops())");
+            writer.line("return Err(@tool.tool_protocol_error(\"failed to decode tool result: \" + repr(error)))");
+            writer.dedent();
+            writer.line("}");
             writer.dedent();
             writer.line("}");
             writer.line("Ok(decoded)");
         } else {
-            writer.line("match @tool.expect_no_value(result_value) {");
+            writer.line(format!("match @tool.expect_no_value({result_value}) {{"));
             writer.indent();
             writer.line("Err(error) => Err(error)");
             writer.line("Ok(_) => Ok(())");
@@ -1294,9 +1302,18 @@ mod tests {
             "self.client.trigger([\"value-only\"],",
             "self.client.schedule(__golem_scheduled_at, [\"value-only\"],",
             "@model.typed_schema_value_to_wit_async(input)",
+            "Some(value) => try { Some(@model_host.schema_value_from_wit(value)) } catch {",
+            "let value = match @tool.expect_value(result_value) {",
+            "let value = match @tool.expect_value(result) {",
+            "match @tool.expect_no_value(result_value) {",
         ] {
             assert!(source.contains(expected), "missing {expected}:\n{source}");
         }
+        let words = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("error => { value.release_resources(@model_host.resource_drops())"),
+            "a result that does not decode is not released:\n{source}"
+        );
         assert!(source.contains("::trigger_required_pair("));
         assert!(source.contains("::schedule_required_pair("));
         assert!(source.contains("::get_required_pair_invocation("));

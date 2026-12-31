@@ -101,6 +101,8 @@ const (
 	WebhookCreated = oplogwit.PublicOplogEntryWebhookCreated
 	// The owner created a promise
 	PromiseCreated = oplogwit.PublicOplogEntryPromiseCreated
+	// The declared result schema of a tool
+	ToolResultContract = oplogwit.PublicOplogEntryToolResultContract
 	// The owner closed a webhook
 	WebhookClosed = oplogwit.PublicOplogEntryWebhookClosed
 	// A sender completed a promise of the owner

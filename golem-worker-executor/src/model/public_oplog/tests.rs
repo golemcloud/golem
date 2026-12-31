@@ -35,7 +35,7 @@ use golem_common::model::invocation_context::SpanId;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::payload::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{
-    SecretRevealAudit, SerializableDateTime, SerializableEntityBodyExecution,
+    RecordedToolResult, SecretRevealAudit, SerializableDateTime, SerializableEntityBodyExecution,
     SerializableHttpErrorCode, SerializableHttpMethod, SerializableIpAddress,
     SerializableP3HttpBodyChunk, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestOptions,
@@ -394,13 +394,16 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
             consumed_fuel: 19,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
         OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::from(1_000),
             invocation_id,
             result: FinishedResult::Payload(OplogPayload::SerializedInline {
                 bytes: golem_common::serialization::serialize(
-                    &AgentInvocationResult::AgentInitialization,
+                    &golem_common::model::RecordedInvocationResult::Other(
+                        AgentInvocationResult::AgentInitialization,
+                    ),
                 )
                 .unwrap(),
                 cached: None,
@@ -409,6 +412,7 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
             consumed_fuel: 23,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
     ];
     for entry in entries {
@@ -458,6 +462,7 @@ fn invocation_terminals_keep_awaits_settlement_through_raw_wit_roundtrips() {
                 consumed_fuel: 19,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement,
+                tool_contract: None,
             },
             OplogEntry::AgentInvocationFailed {
                 timestamp: Timestamp::from(1_000),
@@ -495,7 +500,7 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
             .map(|origin| (external, origin))
     }) {
         macro_rules! entry {
-            ($variant:ident, $summary:expr) => {
+            ($variant:ident, $summary:expr $(, $field:ident: $value:expr)?) => {
                 OplogEntry::$variant {
                     timestamp: Timestamp::now_utc().rounded(),
                     entity_parent_start_index: None,
@@ -512,6 +517,7 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                             cached: None,
                         }
                     },
+                    $($field: $value,)?
                 }
             };
         }
@@ -543,17 +549,27 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                 StreamSession,
                 Some(Summary::SessionFinished {
                     outcome: Outcome::Error
-                })
+                }),
+                tool_contract: Some(OplogIndex::from_u64(41))
             ),
             entry!(
                 StreamSession,
                 Some(Summary::SessionFinished {
                     outcome: Outcome::Success
-                })
+                }),
+                tool_contract: None
             ),
-            entry!(StreamSession, Some(Summary::SessionCancellation)),
-            entry!(StreamSession, Some(Summary::SessionExpired)),
-            entry!(StreamSession, None),
+            entry!(
+                StreamSession,
+                Some(Summary::SessionCancellation),
+                tool_contract: None
+            ),
+            entry!(
+                StreamSession,
+                Some(Summary::SessionExpired),
+                tool_contract: None
+            ),
+            entry!(StreamSession, None, tool_contract: None),
         ];
         for entry in entries {
             let bytes = golem_common::serialization::serialize(&entry).unwrap();
@@ -566,6 +582,64 @@ fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
                 golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap();
             assert_eq!(restored, entry.into());
         }
+    }
+}
+
+#[test]
+fn tool_result_contracts_and_references_survive_wit_roundtrip() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::oplog::{FinishedResult, ToolResultContract};
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let tool_contract = Some(OplogIndex::from_u64(41));
+    let contract = ToolResultContract { result: None };
+    for entry in [
+        OplogEntry::ToolResultContract {
+            timestamp,
+            digest: contract.digest().unwrap(),
+            contract: OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(&contract).unwrap(),
+                cached: None,
+            },
+        },
+        OplogEntry::Start {
+            timestamp,
+            parent_start_index: None,
+            function_name: HostFunctionName::Custom("admission".into()),
+            invocation_id: None,
+            observational_owner: None,
+            request: None,
+            durable_function_type: DurableFunctionType::ReadLocal,
+            span_started: None,
+            denial: None,
+            tool_contract: tool_contract.map(Box::new),
+            creation_record: None,
+        },
+        OplogEntry::End {
+            timestamp,
+            start_index: OplogIndex::from_u64(42),
+            response: None,
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+            tool_contract,
+        },
+        OplogEntry::AgentInvocationFinished {
+            timestamp,
+            invocation_id: golem_common::model::InvocationId::new(),
+            result: FinishedResult::Returned(OplogIndex::from_u64(43)),
+            method_name: None,
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
+            tool_contract,
+        },
+    ] {
+        let wire: oplog::OplogEntry = entry.clone().try_into().unwrap();
+        assert_eq!(
+            golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap(),
+            entry.into()
+        );
     }
 }
 
@@ -1446,7 +1520,9 @@ async fn public_invocation_terminals_tell_whether_they_await_a_settlement() {
         invocation_id: InvocationId::new(),
         result: FinishedResult::Payload(OplogPayload::SerializedInline {
             bytes: golem_common::serialization::serialize(
-                &AgentInvocationResult::AgentInitialization,
+                &golem_common::model::RecordedInvocationResult::Other(
+                    AgentInvocationResult::AgentInitialization,
+                ),
             )
             .unwrap(),
             cached: None,
@@ -1455,6 +1531,7 @@ async fn public_invocation_terminals_tell_whether_they_await_a_settlement() {
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement,
+        tool_contract: None,
     };
     let failed = |awaits_settlement| {
         OplogEntry::agent_invocation_failed(
@@ -1573,6 +1650,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1602,6 +1680,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1630,6 +1709,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1695,6 +1775,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             })),
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1796,6 +1877,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1818,6 +1900,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             false,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -1834,6 +1917,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -1853,22 +1937,26 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         .await
         .unwrap();
     let transaction_end = oplog
-        .add(OplogEntry::end(transaction_start, None, false, None, None))
+        .add(OplogEntry::end(
+            transaction_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let child_end = oplog
-        .add(OplogEntry::end(child_start, None, false, None, None))
+        .add(OplogEntry::end(child_start, None, false, None, None, None))
         .await
         .unwrap();
-    let tool_terminal = SerializableToolOperationTerminal {
-        body_execution: SerializableEntityBodyExecution::Executed,
-        result: Ok(SerializableToolStructuredResult { result: None }).into(),
-        admission_refusal: None,
-    }
-    .into_typed_schema_value()
-    .unwrap();
     let tool_response: HostResponse = HostResponseEntityInvocation {
-        result: Ok(tool_terminal.clone()),
+        terminal: SerializableToolOperationTerminal {
+            body_execution: SerializableEntityBodyExecution::Executed,
+            result: RecordedToolResult::Success(None),
+            admission_refusal: None,
+        },
     }
     .into();
     let tool_end = oplog
@@ -1876,6 +1964,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             tool_start,
             Some(OplogPayload::Inline(Box::new(tool_response))),
             false,
+            None,
             None,
             None,
         ))
@@ -1911,15 +2000,30 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
     let rejected_end = oplog
-        .add(OplogEntry::end(rejected_start, None, false, None, None))
+        .add(OplogEntry::end(
+            rejected_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let middleware_end = oplog
-        .add(OplogEntry::end(middleware_start, None, false, None, None))
+        .add(OplogEntry::end(
+            middleware_start,
+            None,
+            false,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
     let final_log = oplog
@@ -2439,6 +2543,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let middleware_start = oplog
         .add(entity_start(
@@ -2559,6 +2664,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2582,6 +2688,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2967,6 +3074,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         let expected_request =
             golem_common::model::oplog::payload::public_egress::host_request_to_public_value(
                 request.clone(),
+                None,
             )
             .unwrap();
         let egress = matches!(
@@ -3030,13 +3138,6 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .to_string()
         .into_typed_schema_value()
         .unwrap();
-    let entity_terminal = SerializableToolOperationTerminal {
-        body_execution: SerializableEntityBodyExecution::Executed,
-        result: Ok(SerializableToolStructuredResult { result: None }).into(),
-        admission_refusal: None,
-    }
-    .into_typed_schema_value()
-    .unwrap();
     let entity_request: HostRequest = HostRequestEntityInvocation {
         metadata: vec![1, 2, 3],
         input: entity_input.clone(),
@@ -3046,7 +3147,11 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
     }
     .into();
     let entity_response: HostResponse = HostResponseEntityInvocation {
-        result: Ok(entity_terminal.clone()),
+        terminal: SerializableToolOperationTerminal {
+            body_execution: SerializableEntityBodyExecution::Executed,
+            result: RecordedToolResult::Success(None),
+            admission_refusal: None,
+        },
     }
     .into();
     let (entity_start_idx, entity_end_idx) = oplog
@@ -3132,6 +3237,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3401,7 +3507,7 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
             let public_entry = PublicOplogEntry::End(EndParams {
                 timestamp: Timestamp::now_utc(),
                 start_index: OplogIndex::INITIAL,
-                response: Some(host_response_to_public_value(response).unwrap()),
+                response: Some(host_response_to_public_value(response, None).unwrap()),
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
@@ -3428,7 +3534,9 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
 #[test]
 fn invocation_handle_public_result_retains_tool_values_and_errors() {
     use golem_common::model::oplog::payload::HostResponseGolemRpcInvocationAwait;
-    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::payload::types::{
+        PublicInvocationAwait, RecordedInvocationOutput, SerializableInvocationOutput,
+    };
     use golem_common::model::oplog::types::{
         SerializableCustomToolError, SerializableRpcError, SerializableToolError,
         SerializableToolInvocationResult,
@@ -3456,9 +3564,20 @@ fn invocation_handle_public_result_retains_tool_values_and_errors() {
             ))),
         }),
     ] {
-        let expected = HostResponseGolemRpcInvocationAwait { result };
-        let public = host_response_to_public_value(expected.clone().into()).unwrap();
-        let restored = HostResponseGolemRpcInvocationAwait::from_value(public.value()).unwrap();
+        let expected = PublicInvocationAwait { result };
+        let (recorded, schema) = match expected.result.clone() {
+            Ok(SerializableInvocationOutput::Agent(value)) => {
+                (Ok(RecordedInvocationOutput::Agent(value)), None)
+            }
+            Ok(SerializableInvocationOutput::Tool(output)) => {
+                let (schema, value) = output.result.map(|value| value.into_parts()).unzip();
+                (Ok(RecordedInvocationOutput::Tool(value)), schema)
+            }
+            Err(error) => (Err(error), None),
+        };
+        let response = HostResponseGolemRpcInvocationAwait { result: recorded };
+        let public = host_response_to_public_value(response.into(), schema).unwrap();
+        let restored = PublicInvocationAwait::from_value(public.value()).unwrap();
         assert_eq!(restored, expected);
         let entry = PublicOplogEntry::End(EndParams {
             timestamp: Timestamp::now_utc(),
@@ -3491,7 +3610,8 @@ fn secret_verify_mac_public_result_shows_the_key_revision_and_verdict() {
 
     let project = |result| {
         let public =
-            host_response_to_public_value(HostResponseSecretMacVerified { result }.into()).unwrap();
+            host_response_to_public_value(HostResponseSecretMacVerified { result }.into(), None)
+                .unwrap();
         PublicSecretMacVerified::from_value(public.value())
             .unwrap()
             .result
@@ -3543,7 +3663,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let public = PublicOplogEntry::End(EndParams {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(3),
-        response: Some(host_response_to_public_value(response.into()).unwrap()),
+        response: Some(host_response_to_public_value(response.into(), None).unwrap()),
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
@@ -3650,6 +3770,224 @@ async fn open_test_oplog(
     (oplog_service, owned_agent_id, oplog)
 }
 
+async fn add_tool_contract(oplog: &Arc<dyn Oplog>, result: Option<SchemaGraph>) -> OplogIndex {
+    let contract = golem_common::model::oplog::ToolResultContract { result };
+    oplog
+        .add(OplogEntry::ToolResultContract {
+            timestamp: Timestamp::now_utc(),
+            digest: contract.digest().unwrap(),
+            contract: oplog.upload_payload(&contract).await.unwrap(),
+        })
+        .await
+        .unwrap()
+}
+
+#[test]
+async fn a_tool_success_shows_the_schema_of_the_contract_its_end_names() {
+    let (service, owner, oplog) = open_test_oplog("tool-result-contract").await;
+    let field = |name: &str| NamedFieldType {
+        name: name.into(),
+        body: SchemaType::string(),
+        metadata: Default::default(),
+    };
+    let route = SchemaGraph::anonymous(SchemaType::record(vec![
+        field("source"),
+        field("destination"),
+    ]));
+    let swapped = SchemaGraph::anonymous(SchemaType::record(vec![
+        field("destination"),
+        field("source"),
+    ]));
+    let named = add_tool_contract(&oplog, Some(route.clone())).await;
+    add_tool_contract(&oplog, Some(swapped.clone())).await;
+    let mislabelled = {
+        let contract = golem_common::model::oplog::ToolResultContract {
+            result: Some(swapped),
+        };
+        oplog
+            .add(OplogEntry::ToolResultContract {
+                timestamp: Timestamp::now_utc(),
+                digest: [7; 32],
+                contract: oplog.upload_payload(&contract).await.unwrap(),
+            })
+            .await
+            .unwrap()
+    };
+    let start = oplog
+        .add(OplogEntry::Suspend {
+            timestamp: Timestamp::now_utc(),
+        })
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let terminal = start.next();
+    let value = SchemaValue::Record {
+        fields: vec![
+            SchemaValue::String("Oslo".into()),
+            SchemaValue::String("Bergen".into()),
+        ],
+    };
+    let response: HostResponse = HostResponseEntityInvocation {
+        terminal: SerializableToolOperationTerminal {
+            body_execution: SerializableEntityBodyExecution::Executed,
+            result: RecordedToolResult::Success(Some(value.clone())),
+            admission_refusal: None,
+        },
+    }
+    .into();
+    let public = async |tool_contract| {
+        PublicOplogEntry::from_oplog_entry(
+            terminal,
+            OplogEntry::end(
+                start,
+                Some(oplog.upload_payload(&response).await.unwrap()),
+                false,
+                None,
+                None,
+                tool_contract,
+            ),
+            service.clone(),
+            Arc::new(PanicComponentService),
+            &owner,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            ClaimVisibility::Hidden,
+            None,
+            None,
+            &mut UnrestrictedOwnerStarts,
+        )
+        .await
+    };
+
+    let PublicOplogEntry::End(end) = public(Some(named)).await.unwrap() else {
+        panic!("expected End")
+    };
+    assert_eq!(
+        end.response.unwrap(),
+        golem_common::model::oplog::types::PublicToolOperationTerminal {
+            body_execution: SerializableEntityBodyExecution::Executed,
+            result: Ok(SerializableToolStructuredResult {
+                result: Some(
+                    golem_common::model::oplog::payload::types::SerializableToolResultValue::from_typed(
+                        &TypedSchemaValue::new(route, value),
+                    )
+                    .unwrap()
+                ),
+            }),
+            admission_refusal: None,
+        }
+        .into_typed_schema_value()
+        .unwrap()
+    );
+
+    for (tool_contract, reason) in [
+        (None, "names no contract"),
+        (Some(mislabelled), "does not match its digest"),
+        (Some(start), "is not ToolResultContract"),
+        (Some(terminal), "does not precede its user"),
+    ] {
+        let Err(super::conversion::PublicEntryError::Unreadable(unreadable)) =
+            public(tool_contract).await
+        else {
+            panic!("{reason}: expected an unreadable entry");
+        };
+        let crate::services::oplog::OplogReadError::Corruption { detail, .. } = &unreadable.error
+        else {
+            panic!("{reason}: expected corrupt history, got {unreadable:?}");
+        };
+        assert!(detail.contains(reason), "{detail}");
+        assert!(!detail.contains("Oslo"), "{detail}");
+    }
+}
+
+/// The session of an external tool records a success without its schema. The public oplog shows the
+/// typed output, and a stream keeps its handle.
+#[test]
+async fn the_session_result_of_an_external_tool_is_shown_typed() {
+    use golem_common::model::durable_stream::{
+        DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, SessionStreamRole, StreamBindingRecord,
+        StreamRecordReference, StreamRegistrationInvocation, StreamSessionRecord,
+        StreamSessionRemoteResultRecord,
+    };
+    use golem_common::model::tool::{
+        RecordedToolInvocationOutput, SerializableToolInvocationResult, ToolInvocationOutput,
+    };
+    use golem_common::schema::stream::SchemaValueStream;
+    use golem_common::schema::{IntoSchema, streaming::encode_recursive_stream_value};
+
+    let (service, owner, oplog) = open_test_oplog("external-tool-session").await;
+    let schema = SchemaGraph::anonymous(SchemaType::u64());
+    let output = ToolInvocationOutput {
+        outcome: Ok(SerializableToolInvocationResult {
+            result: Some(Box::new(TypedSchemaValue::new(
+                schema.clone(),
+                SchemaValue::U64(917),
+            ))),
+        }),
+        stdout: None,
+        stderr: Some(SchemaValueStream::from_host_endpoint(())),
+    };
+    let encode = |value: SchemaValue| {
+        encode_recursive_stream_value(&value, |_, _| Ok(0))
+            .unwrap()
+            .encode_to_vec()
+    };
+    let record = |result: Vec<u8>| {
+        StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+            format_version: DURABLE_STREAM_FORMAT_VERSION,
+            session_key: StreamRegistrationInvocation::Local(Uuid::from_u128(0x917).into()),
+            result,
+            stream_mappings: vec![StreamBindingRecord {
+                transport_stream_id: 47,
+                source: StreamRecordReference::Local(LocalStreamId(OplogIndex::INITIAL)),
+                role: SessionStreamRole::ToolStderr,
+            }],
+        })
+    };
+    let typed = encode(output.to_value());
+    let (recorded, declared) = RecordedToolInvocationOutput::from_output(output);
+    let recorded = encode(recorded.to_value());
+    assert_ne!(recorded, typed);
+    assert_eq!(declared, Some(schema.clone()));
+
+    let contract = add_tool_contract(&oplog, Some(schema)).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let entry = PublicOplogEntry::from_oplog_entry(
+        contract.next(),
+        OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: oplog.upload_payload(&record(recorded)).await.unwrap(),
+            summary: None,
+            tool_contract: Some(contract),
+        },
+        service,
+        Arc::new(PanicComponentService),
+        &owner,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        None,
+        None,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    let PublicOplogEntry::StreamSession(session) = entry else {
+        panic!("expected StreamSession")
+    };
+    assert_eq!(
+        session.record,
+        record(typed).into_typed_schema_value().unwrap()
+    );
+}
+
 #[test]
 async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape() {
     use golem_common::model::durable_stream::{
@@ -3658,9 +3996,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
         StreamSessionRemoteResultRecord,
     };
     use golem_common::model::oplog::HostResponseGolemRpcInvokeAndAwait;
-    use golem_common::model::oplog::payload::types::{
-        RecordedRpcResult, RecordedToolResult, RemoteResultReference,
-    };
+    use golem_common::model::oplog::payload::types::{RecordedRpcResult, RemoteResultReference};
     use golem_common::schema::FromSchema;
 
     #[derive(golem_common::schema::FromSchema)]
@@ -3693,6 +4029,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3734,6 +4071,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 entity_parent_start_index: entity.then_some(start),
                 record: oplog.upload_payload(&record).await.unwrap(),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3761,6 +4099,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                     .await
                     .unwrap(),
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -3785,6 +4124,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 metadata: Default::default(),
             },
         ]));
+        let contract = add_tool_contract(&oplog, Some(graph)).await;
         for case in ["valid", "another session", "malformed"] {
             let invalid = case != "valid";
             let mut reference = reference.clone();
@@ -3798,17 +4138,11 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
             }
             let response: HostResponse = if entity {
                 HostResponseEntityInvocation {
-                    result: Ok(SerializableToolOperationTerminal {
+                    terminal: SerializableToolOperationTerminal {
                         body_execution: SerializableEntityBodyExecution::Executed,
-                        result: RecordedToolResult::Remote {
-                            reference,
-                            graph: graph.clone(),
-                            custom_error: None,
-                        },
+                        result: RecordedToolResult::RemoteSuccess(reference),
                         admission_refusal: None,
-                    }
-                    .into_typed_schema_value()
-                    .unwrap()),
+                    },
                 }
                 .into()
             } else {
@@ -3825,9 +4159,10 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: entity.then_some(contract),
             };
             oplog.commit(CommitLevel::Always).await.unwrap();
-            let terminal = malformed_journal.next();
+            let terminal = contract.next();
             let public = PublicOplogEntry::from_oplog_entry(
                 terminal,
                 entry,
@@ -3920,7 +4255,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
     };
     use golem_common::model::oplog::HostResponseGolemRpcInvokeAndAwait;
     use golem_common::model::oplog::payload::types::{
-        RecordedRpcResult, RecordedToolResult, RemoteResultReference, SerializableCustomToolError,
+        RecordedRpcResult, RemoteResultReference, SerializableCustomToolError,
         SerializableToolError,
     };
     for tool in [false, true] {
@@ -3943,6 +4278,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     span_started: None,
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -3986,6 +4322,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -4005,37 +4342,40 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     ).unwrap()),
                 }),
             };
-            let inline: HostResponse = if tool {
-                HostResponseEntityInvocation {
-                    result: Ok(SerializableToolOperationTerminal {
-                        body_execution: SerializableEntityBodyExecution::Executed,
-                        result: RecordedToolResult::Inline(inline_result),
-                        admission_refusal: None,
-                    }
-                    .into_typed_schema_value()
-                    .unwrap()),
+            let expected = if tool {
+                golem_common::model::oplog::types::PublicToolOperationTerminal {
+                    body_execution: SerializableEntityBodyExecution::Executed,
+                    result: inline_result,
+                    admission_refusal: None,
                 }
-                .into()
+                .into_typed_schema_value()
+                .unwrap()
             } else {
-                HostResponseGolemRpcInvokeAndAwait {
-                    result: RecordedRpcResult::Inline(Ok(stripped)),
-                }
-                .into()
+                super::conversion::host_response_to_public_value(
+                    HostResponseGolemRpcInvokeAndAwait {
+                        result: RecordedRpcResult::Inline(Ok(stripped)),
+                    }
+                    .into(),
+                    None,
+                )
+                .unwrap()
             };
-            let expected = super::conversion::host_response_to_public_value(inline).unwrap();
+            let contract = add_tool_contract(&oplog, Some(graph.clone())).await;
+            let tool_contract = (tool && custom_error.is_none()).then_some(contract);
             let remote: HostResponse = if tool {
                 HostResponseEntityInvocation {
-                    result: Ok(SerializableToolOperationTerminal {
+                    terminal: SerializableToolOperationTerminal {
                         body_execution: SerializableEntityBodyExecution::Executed,
-                        result: RecordedToolResult::Remote {
-                            reference,
-                            graph,
-                            custom_error,
+                        result: match custom_error {
+                            Some(name) => RecordedToolResult::RemoteCustomError {
+                                reference,
+                                name,
+                                graph: Box::new(graph),
+                            },
+                            None => RecordedToolResult::RemoteSuccess(reference),
                         },
                         admission_refusal: None,
-                    }
-                    .into_typed_schema_value()
-                    .unwrap()),
+                    },
                 }
                 .into()
             } else {
@@ -4047,8 +4387,8 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
             let response = oplog.upload_payload(&remote).await.unwrap();
             oplog.commit(CommitLevel::Always).await.unwrap();
             let public = PublicOplogEntry::from_oplog_entry(
-                journal.next(),
-                OplogEntry::end(start, Some(response), false, None, None),
+                contract.next(),
+                OplogEntry::end(start, Some(response), false, None, None, tool_contract),
                 service,
                 Arc::new(PanicComponentService),
                 &owner,
@@ -6208,6 +6548,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -7363,6 +7704,7 @@ impl RetainedAttribution {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap()
@@ -8178,6 +8520,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -8796,7 +9139,7 @@ enum ReferredResult {
 
 /// An oplog whose last entry is a terminal of `kind` that refers to an entry before it, with the
 /// search query that matches the terminal, the index of the terminal, and the indexes outside the
-/// terminal that a guest batch of the terminal alone reads, in their order.
+/// terminal that a guest batch of the terminal alone checks and reads, in their order.
 async fn referred_result_oplog(
     kind: ReferredResult,
 ) -> (
@@ -8813,7 +9156,8 @@ async fn referred_result_oplog(
 
 /// Adds a terminal of `kind` and the entries that it refers to to `oplog` of `owner`, and commits
 /// them. Returns the index of the terminal, the indexes outside the terminal that a guest batch of
-/// the terminal alone reads, in their order, and the search query that matches the terminal.
+/// the terminal alone checks and reads, in their order, and the search query that matches the
+/// terminal.
 async fn add_referred_result(
     oplog: &Arc<dyn crate::services::oplog::Oplog>,
     owner: &OwnedAgentId,
@@ -8823,9 +9167,7 @@ async fn add_referred_result(
         DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
         StreamSessionRemoteResultRecord,
     };
-    use golem_common::model::oplog::payload::types::{
-        RecordedRpcResult, RecordedToolResult, RemoteResultReference,
-    };
+    use golem_common::model::oplog::payload::types::{RecordedRpcResult, RemoteResultReference};
     use golem_common::model::oplog::{
         FinishedResult, HostResponseGolemRpcInvokeAndAwait, ReturnedValue,
     };
@@ -8864,6 +9206,7 @@ async fn add_referred_result(
                     consumed_fuel: 0,
                     component_revision: ComponentRevision::INITIAL,
                     awaits_settlement: false,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8896,6 +9239,7 @@ async fn add_referred_result(
                     span_started: None,
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8916,6 +9260,7 @@ async fn add_referred_result(
                         .await
                         .unwrap(),
                     summary: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -8925,17 +9270,11 @@ async fn add_referred_result(
             };
             let response: HostResponse = if tool {
                 HostResponseEntityInvocation {
-                    result: Ok(SerializableToolOperationTerminal {
+                    terminal: SerializableToolOperationTerminal {
                         body_execution: SerializableEntityBodyExecution::Executed,
-                        result: RecordedToolResult::Remote {
-                            reference,
-                            graph: SchemaGraph::anonymous(SchemaType::string()),
-                            custom_error: None,
-                        },
+                        result: RecordedToolResult::RemoteSuccess(reference),
                         admission_refusal: None,
-                    }
-                    .into_typed_schema_value()
-                    .unwrap()),
+                    },
                 }
                 .into()
             } else {
@@ -8944,6 +9283,12 @@ async fn add_referred_result(
                 }
                 .into()
             };
+            let contract = if tool {
+                let schema = SchemaGraph::anonymous(SchemaType::string());
+                Some(add_tool_contract(oplog, Some(schema)).await)
+            } else {
+                None
+            };
             let end = oplog
                 .add(OplogEntry::end(
                     start,
@@ -8951,6 +9296,7 @@ async fn add_referred_result(
                     false,
                     None,
                     None,
+                    contract,
                 ))
                 .await
                 .unwrap();
@@ -8967,8 +9313,9 @@ async fn add_referred_result(
 /// only after its access allows it, and fails without reading it when the access refuses it. The
 /// attribution of the `End` checks the `Start` of the call first. The public form of an RPC `End`
 /// reads that `Start` too, and checks it again, because the attribution reads the retention
-/// separately. With an access that allows every entry, the batch gives the same entry as a remote
-/// read.
+/// separately. The contract of a tool `End` holds only the schema of its result, so the batch reads
+/// it without a check. With an access that allows every entry, the batch gives the same entry as a
+/// remote read.
 #[test]
 async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_allows_it() {
     for kind in [
@@ -9077,74 +9424,93 @@ async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_
     }
 }
 
-/// A guest batch neither checks nor reads a referred result below the retained start: the oplog
-/// no longer keeps it, so the batch fails as expired. This holds also at index 1, which the oplog
-/// lets a reader read alone below the retained start.
+/// A guest batch neither checks nor reads a referred result, or the contract of a tool result,
+/// below the retained start: the oplog no longer keeps it, so the batch fails as expired. This
+/// holds also at index 1, which the oplog lets a reader read alone below the retained start.
 #[test]
 async fn a_guest_batch_checks_and_reads_no_referred_result_below_the_retained_start() {
     use golem_common::model::oplog::{FinishedResult, ReturnedValue};
 
-    let retained = RetainedAttribution::new().await;
-    let invocation_id = Uuid::from_u128(0x2246).into();
-    let returned = retained
-        .oplog
-        .add(OplogEntry::AgentInvocationReturned {
-            timestamp: Timestamp::now_utc(),
-            invocation_id,
-            result: retained
+    for contract in [false, true] {
+        let retained = RetainedAttribution::new().await;
+        let invocation_id = Uuid::from_u128(0x2246).into();
+        let (referred, result) = if contract {
+            let referred = add_tool_contract(
+                &retained.oplog,
+                Some(SchemaGraph::anonymous(SchemaType::string())),
+            )
+            .await;
+            let result = golem_common::model::RecordedInvocationResult::ExternalTool(Ok(Some(
+                SchemaValue::String("tool result".into()),
+            )));
+            (
+                referred,
+                FinishedResult::Payload(OplogPayload::Inline(Box::new(result))),
+            )
+        } else {
+            let returned = retained
                 .oplog
-                .upload_payload(&ReturnedValue {
-                    value: vec![],
-                    stream_bindings: vec![],
+                .add(OplogEntry::AgentInvocationReturned {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id,
+                    result: retained
+                        .oplog
+                        .upload_payload(&ReturnedValue {
+                            value: vec![],
+                            stream_bindings: vec![],
+                        })
+                        .await
+                        .unwrap(),
+                    method_name: None,
+                    component_revision: ComponentRevision::INITIAL,
                 })
                 .await
-                .unwrap(),
-            method_name: None,
-            component_revision: ComponentRevision::INITIAL,
-        })
-        .await
-        .unwrap();
-    let finished = retained
-        .oplog
-        .add(OplogEntry::AgentInvocationFinished {
-            timestamp: Timestamp::now_utc(),
-            invocation_id,
-            result: FinishedResult::Returned(returned),
-            method_name: None,
-            consumed_fuel: 0,
-            component_revision: ComponentRevision::INITIAL,
-            awaits_settlement: false,
-        })
-        .await
-        .unwrap();
-    assert_eq!(returned, OplogIndex::INITIAL);
-    retained.oplog.commit(CommitLevel::Always).await.unwrap();
-    retained.advance(finished).await;
+                .unwrap();
+            (returned, FinishedResult::Returned(returned))
+        };
+        let finished = retained
+            .oplog
+            .add(OplogEntry::AgentInvocationFinished {
+                timestamp: Timestamp::now_utc(),
+                invocation_id,
+                result,
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: ComponentRevision::INITIAL,
+                awaits_settlement: false,
+                tool_contract: contract.then_some(referred),
+            })
+            .await
+            .unwrap();
+        assert_eq!(referred, OplogIndex::INITIAL);
+        retained.oplog.commit(CommitLevel::Always).await.unwrap();
+        retained.advance(finished).await;
 
-    let mut access = RecordingOwnerStarts::default();
-    let error = get_guest_oplog_chunk(
-        Arc::new(PanicComponentService),
-        retained.oplog_service.clone(),
-        &retained.owned_agent_id,
-        AgentMode::Durable,
-        test_component_id(),
-        OwnerKind::ComponentAgent,
-        None,
-        finished,
-        Some(ComponentRevision::INITIAL),
-        |_| async { Ok(ComponentRevision::INITIAL) },
-        1,
-        ClaimVisibility::Hidden,
-        &mut access,
-    )
-    .await
-    .err()
-    .expect("the referred result is expired");
-    assert!(
-        error.contains(&format!("expired: it starts at index {finished}")),
-        "{error}"
-    );
-    assert_eq!(access.checked, vec![]);
+        let mut access = RecordingOwnerStarts::default();
+        let error = get_guest_oplog_chunk(
+            Arc::new(PanicComponentService),
+            retained.oplog_service.clone(),
+            &retained.owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            finished,
+            Some(ComponentRevision::INITIAL),
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            1,
+            ClaimVisibility::Hidden,
+            &mut access,
+        )
+        .await
+        .err()
+        .expect("the referred result is expired");
+        assert!(
+            error.contains(&format!("expired: it starts at index {finished}")),
+            "{error}"
+        );
+        assert_eq!(access.checked, vec![]);
+    }
 }
 
 /// The public form of an RPC `End` reads the `Start` of the call. The attribution of the `End`

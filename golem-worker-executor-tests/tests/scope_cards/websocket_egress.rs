@@ -18,13 +18,15 @@
 //! refusal is checked at the peer as well as in the guest's error.
 
 use super::secret_egress::{
-    EgressFixture, MarkedValue, Received, marked_value, network_grant, substitution_marker,
+    EgressFixture, MarkedValue, Received, basic_authorization, marked_value, network_grant,
+    substitution_marker,
 };
 use super::*;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use futures::{SinkExt, StreamExt};
 use golem_common::model::agent_secret::SecretDestination;
 use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
+use golem_common::model::oplog::payload::types::SecretSubstitutionLocation;
 use golem_test_framework::local_http::read_request_headers;
 use std::sync::Mutex;
 use test_r::{test, timeout};
@@ -436,6 +438,136 @@ async fn a_handshake_carries_the_value_and_a_message_keeps_the_stand_in(
         starts[0]
     );
     assert!(starts[0].contains(&stand_in));
+    fixture.assert_marker_absent(&id).await
+}
+
+#[test]
+#[timeout("4m")]
+async fn basic_credentials_reconnect_with_the_current_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = HandshakePeer::start(Answer::Accept).await?;
+    let first = marked_value();
+    let second = marked_value();
+    let first_header = basic_authorization("literal-user", &format!("{}:suffix", first.value));
+    let second_header = basic_authorization("literal-user", &format!("{}:suffix", second.value));
+    let mut fixture =
+        EgressFixture::start_for(&peer, &first.value, deps, last_unique_id, wasm).await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+    let original_header = basic_authorization("literal-user", &format!("{stand_in}:suffix"));
+    let headers = authorization(&original_header);
+    let url = peer.url("/basic?literal=1");
+
+    let connected = fixture
+        .connect(url.clone(), headers.clone(), AfterRestart::Reconnect)
+        .await?;
+
+    assert_eq!(connected, Ok(()));
+    assert_eq!(peer.credentials(), vec![first_header.clone()]);
+    let first_starts = fixture.connect_starts().await?;
+    assert_eq!(first_starts.len(), 1);
+    let mut recorded = Vec::new();
+    for entry in fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await
+    {
+        if let OplogEntry::Start {
+            function_name,
+            request: Some(request),
+            ..
+        } = entry
+            && function_name.to_string() == WEBSOCKET_CONNECT
+        {
+            let HostRequest::WebsocketConnect(connect) = fixture
+                .executor
+                .stored_payload(&fixture.worker.agent_id, request)
+                .await?
+            else {
+                panic!("a connect must retain its typed request");
+            };
+            recorded.push(connect);
+        }
+    }
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].url, url);
+    assert_eq!(recorded[0].headers.as_ref(), Some(&headers));
+    assert_eq!(recorded[0].substitutions.len(), 1);
+    let substitution = &recorded[0].substitutions[0];
+    assert_eq!(
+        substitution.location,
+        SecretSubstitutionLocation::BasicHeader
+    );
+    assert_eq!(substitution.revision, AgentSecretRevision::INITIAL);
+    assert_eq!(substitution.secret_id, fixture.secret.id.0);
+    assert_eq!(substitution.environment_id, fixture.secret.environment_id);
+    assert_eq!(substitution.owner, SecretOwner::Environment);
+    assert_eq!(substitution.path, vec!["secretPath"]);
+
+    fixture.rotate(&second.value)?;
+    let fixture = fixture.restart().await?;
+    let echoed = fixture.echo("after the Basic reconnect").await?;
+
+    assert_eq!(echoed, Ok("after the Basic reconnect".to_string()));
+    assert_eq!(peer.connections(), 2);
+    assert_eq!(
+        peer.credentials(),
+        vec![first_header.clone(), second_header.clone()]
+    );
+    for handshake in peer.handshakes() {
+        assert_eq!(handshake.header("host"), Some(peer.authority.as_str()));
+        assert_eq!(handshake.path_with_query, "/basic?literal=1");
+    }
+    assert_eq!(
+        fixture.connect_starts().await?,
+        first_starts,
+        "the reconnect must not change the original connect's recorded revision"
+    );
+    fixture.assert_settled_history().await?;
+    for needle in [&first.id, &second.id, &first_header, &second_header] {
+        fixture
+            .assert_marker_absent(needle.strip_prefix("Basic ").unwrap_or(needle))
+            .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn basic_credentials_outside_the_destinations_open_no_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let peer = HandshakePeer::start(Answer::Accept).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        vec!["ws://allowed.example.com".parse()?],
+        vec![network_grant(&peer.authority)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+
+    let connected = fixture
+        .connect(
+            peer.url("/basic"),
+            authorization(&basic_authorization("literal-user", &stand_in)),
+            AfterRestart::Reconnect,
+        )
+        .await?;
+
+    assert_eq!(connected, refused(EgressAuthKind::Destination));
+    assert_eq!(peer.connections(), 0);
+    assert!(peer.handshakes().is_empty());
+    fixture.assert_settled_history().await?;
     fixture.assert_marker_absent(&id).await
 }
 

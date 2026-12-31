@@ -1021,10 +1021,9 @@ mod finalization_tests {
             let terminal = Arc::new(SerializableToolOperationTerminal {
                 admission_refusal: None,
                 body_execution: SerializableEntityBodyExecution::Executed,
-                result: Err(SerializableToolRpcError::RemoteInternalError(
-                    "chosen result".into(),
-                ))
-                .into(),
+                result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(
+                    SerializableToolRpcError::RemoteInternalError("chosen result".into()),
+                ),
             });
             if cancelled {
                 assert!(operation.begin_cancel());
@@ -1133,7 +1132,7 @@ mod finalization_tests {
                         Arc::new(SerializableToolOperationTerminal {
                             admission_refusal: None,
                             body_execution: SerializableEntityBodyExecution::Executed,
-                            result: Err(SerializableToolRpcError::Cancelled).into(),
+                            result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(SerializableToolRpcError::Cancelled),
                         }),
                         operation::TerminalResolution::Committed,
                     )

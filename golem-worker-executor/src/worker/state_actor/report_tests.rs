@@ -402,6 +402,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                             entity_parent_start_index: None,
                             record: OplogPayload::Inline(Box::new(record)),
                             summary: None,
+                            tool_contract: None,
                         })
                         .await
                         .unwrap();
@@ -534,7 +535,10 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                         request: Some(OplogPayload::External { payload_id, md5_hash, cached: None }),
                         durable_function_type: golem_common::model::oplog::DurableFunctionType::ReadRemote,
                         span_started: None,
-                        denial: None, creation_record: None, })
+                        denial: None,
+                        creation_record: None,
+                        tool_contract: None,
+                    })
                     .await
                     .unwrap();
                 assert!(actor.status().await.oplog_idx < lookup_index);
@@ -737,14 +741,18 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         timestamp: Timestamp::now_utc(),
                         invocation_id,
                         result: golem_common::model::oplog::FinishedResult::Payload(
-                            OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                                output: SchemaValue::U32(output),
-                            })),
+                            OplogPayload::Inline(Box::new(
+                                AgentInvocationResult::AgentMethod {
+                                    output: SchemaValue::U32(output),
+                                }
+                                .into(),
+                            )),
                         ),
                         method_name: Some("count".into()),
                         consumed_fuel: 17,
                         component_revision: ComponentRevision::INITIAL,
                         awaits_settlement: false,
+                        tool_contract: None,
                     })
                     .await
                     .unwrap();

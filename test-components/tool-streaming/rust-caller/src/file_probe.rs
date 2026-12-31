@@ -1,11 +1,10 @@
 //! An agent that runs file steps itself and in calls of the tool `file-probe`.
 
-use super::{NestedRpc, ToolRpc, wait_at_promise_checkpoint};
+use super::{NestedRpc, ToolRpc, decode_tool_value, wait_at_promise_checkpoint};
 use futures_concurrency::prelude::*;
 use golem_rust::schema::wit::wire::RpcError;
 use golem_rust::{
     FromSchema, IntoSchema, IntoTypedSchemaValue, agent_definition, agent_implementation,
-    decode_typed_schema_value_owned,
 };
 use std::rc::Rc;
 
@@ -92,11 +91,9 @@ async fn finish(call: super::NestedCall) -> String {
     match call.observe().await {
         Ok(result) => {
             drop(call);
-            let result = Rc::into_inner(result)
-                .and_then(|result| result.result)
-                .expect("the file probe returns a result");
-            let value = decode_typed_schema_value_owned(result).expect("decode the result");
-            String::from_value(value.value()).expect("the file probe result is a string")
+            let result = Rc::into_inner(result).expect("the call has one observer");
+            String::from_value(&decode_tool_value(result))
+                .expect("the file probe result is a string")
         }
         Err(error) => match &*error {
             RpcError::Cancelled(_) => "cancelled".to_string(),

@@ -148,26 +148,26 @@ async fn invoke_discovered_tool_dynamically() -> String {
     Err(error) => return "invoke:\{describe_dynamic_tool_error(error)}"
   }
 
-  match (command.result(), raw.result) {
+  match (command.result(), raw) {
     (None, None) => "ok"
     (Some(schema), Some(output)) => {
-      schema.validate_value(output.value) catch {
+      schema.validate_value(output) catch {
         error => {
-          @model.drop_owned_capabilities(output.value)
+          @model.drop_owned_capabilities(output)
           return "output:\{Repr(error)}"
         }
       }
-      let json = schema.unpack_json(output.value) catch {
+      let json = schema.unpack_json(output) catch {
         error => {
-          @model.drop_owned_capabilities(output.value)
+          @model.drop_owned_capabilities(output)
           return "decode:\{Repr(error)}"
         }
       }
-      @model.drop_owned_capabilities(output.value)
+      @model.drop_owned_capabilities(output)
       json.stringify()
     }
     (_, Some(output)) => {
-      @model.drop_owned_capabilities(output.value)
+      @model.drop_owned_capabilities(output)
       "output:unexpected"
     }
     _ => "output:missing"
@@ -256,21 +256,21 @@ pub async fn MoonBitToolReflectionCaller::round_trip(self : Self) -> String {
   }
   let dynamic_text = match dynamic {
     Ok(result) =>
-      match (command.result(), result.result) {
+      match (command.result(), result) {
         (Some(schema), Some(value)) => {
-          schema.validate_value(value.value) catch {
+          schema.validate_value(value) catch {
             _ => {
-              @model.drop_owned_capabilities(value.value)
+              @model.drop_owned_capabilities(value)
               return "dynamic-validation-error"
             }
           }
-          let decoded = schema.unpack_json(value.value) catch {
+          let decoded = schema.unpack_json(value) catch {
             _ => {
-              @model.drop_owned_capabilities(value.value)
+              @model.drop_owned_capabilities(value)
               return "dynamic-decode-error"
             }
           }
-          @model.drop_owned_capabilities(value.value)
+          @model.drop_owned_capabilities(value)
           match decoded {
             Json::String(text) => text
             _ => "dynamic-value-error"
@@ -278,7 +278,7 @@ pub async fn MoonBitToolReflectionCaller::round_trip(self : Self) -> String {
         }
         (None, None) => "dynamic-unit"
         (_, Some(value)) => {
-          @model.drop_owned_capabilities(value.value)
+          @model.drop_owned_capabilities(value)
           "dynamic-unexpected"
         }
         _ => "dynamic-empty"

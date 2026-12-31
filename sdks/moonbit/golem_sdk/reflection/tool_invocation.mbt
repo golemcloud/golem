@@ -138,7 +138,7 @@ pub async fn DynamicToolClient::schedule_value(
   input : @model.TypedSchemaValue,
 ) -> Result[
   @rpc.Invocation[
-    Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]],
+    Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]],
   ],
   @tool.ToolError[ReflectedToolCustomError],
 ] {
@@ -160,7 +160,7 @@ pub fn DynamicToolClient::get_invocation(
   _self : DynamicToolClient,
   id : @rpc.InvocationId,
 ) -> @rpc.Invocation[
-  Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]],
+  Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]],
 ] {
   @tool.get_invocation(
     id,

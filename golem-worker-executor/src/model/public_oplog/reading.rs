@@ -148,6 +148,14 @@ impl<A: OwnerStartAccess> OwnerStartAccess for GuestChunk<'_, A> {
             self.access.check(index).await
         }
     }
+
+    /// The batch read the entry that names the contract itself, and the contract holds only the
+    /// schema of the result in that entry. So the grant for the entry covers the contract.
+    async fn check_contract(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())
+    }
 }
 
 impl<A: OwnerStartAccess> ChunkBuilder for GuestChunk<'_, A> {
@@ -1730,6 +1738,7 @@ mod read_error_tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

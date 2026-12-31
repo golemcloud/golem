@@ -604,6 +604,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 span_started,
                 denial,
                 creation_record,
+                tool_contract,
                 ..
             } => Entry::Start(RawStartParameters {
                 parent_start_index: parent_start_index.map(|id| id.as_u64()),
@@ -617,6 +618,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 creation_record: creation_record
                     .map(|record| crate::serialization::serialize(&*record))
                     .transpose()?,
+                tool_contract: tool_contract.map(|index| (*index).into()),
             }),
             OplogEntry::End {
                 start_index,
@@ -624,6 +626,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 forced_commit,
                 span_finished,
                 span_attributes,
+                tool_contract,
                 ..
             } => Entry::End(RawEndParameters {
                 start_index: start_index.as_u64(),
@@ -631,6 +634,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 forced_commit,
                 span_finished: span_finished.map(raw_span_finished_to_proto),
                 span_attributes: span_attributes.map(raw_span_attributes_to_proto),
+                tool_contract: tool_contract.map(Into::into),
             }),
             OplogEntry::Cancelled {
                 start_index,
@@ -700,6 +704,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 consumed_fuel,
                 component_revision,
                 awaits_settlement,
+                tool_contract,
                 ..
             } => Entry::AgentInvocationFinished(RawAgentInvocationFinishedParameters {
                 invocation_id: Some(invocation_id.into()),
@@ -713,6 +718,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 consumed_fuel,
                 component_revision: component_revision.into(),
                 awaits_settlement,
+                tool_contract: tool_contract.map(Into::into),
             }),
             OplogEntry::AgentInvocationFailed {
                 invocation_id,
@@ -1166,6 +1172,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                         .transpose()?,
                 },
             ),
+            OplogEntry::ToolResultContract {
+                digest, contract, ..
+            } => Entry::ToolResultContract(
+                golem_api_grpc::proto::golem::worker::RawToolResultContractParameters {
+                    digest: digest.to_vec(),
+                    contract: Some(oplog_payload_to_proto(contract)?),
+                },
+            ),
             OplogEntry::WebhookClosed { number, .. } => Entry::WebhookClosed(
                 golem_api_grpc::proto::golem::worker::RawWebhookNumberParameters { number },
             ),
@@ -1340,10 +1354,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 summary: summary.map(Into::into),
             }),
             OplogEntry::StreamSession {
-                record, summary, ..
-            } => Entry::StreamSession(RawDurableStreamRecordParameters {
+                record,
+                summary,
+                tool_contract,
+                ..
+            } => Entry::StreamSession(golem_api_grpc::proto::golem::worker::RawStreamSessionParameters {
                 record: Some(oplog_payload_to_proto(record)?),
                 summary: summary.map(Into::into),
+                tool_contract: tool_contract.map(Into::into),
             }),
             OplogEntry::AwaitedRpc { record, .. } => Entry::AwaitedRpc(
                 golem_api_grpc::proto::golem::worker::RawAwaitedRpcParameters {
@@ -1471,6 +1489,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .creation_record
                         .map(|record| crate::serialization::deserialize(&record).map(Box::new))
                         .transpose()?,
+                    tool_contract: p.tool_contract.map(OplogIndex::from_u64).map(Box::new),
                 })
             }
             Entry::End(p) => {
@@ -1488,6 +1507,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .span_attributes
                         .map(raw_span_attributes_from_proto)
                         .transpose()?,
+                    tool_contract: p.tool_contract.map(OplogIndex::from_u64),
                 })
             }
             Entry::Cancelled(p) => {
@@ -1574,6 +1594,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     consumed_fuel: p.consumed_fuel,
                     component_revision,
                     awaits_settlement: p.awaits_settlement,
+                    tool_contract: p.tool_contract.map(OplogIndex::from_u64),
                 })
             }
             Entry::AgentInvocationFailed(p) => Ok(OplogEntry::AgentInvocationFailed {
@@ -2047,6 +2068,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     })
                     .transpose()?,
             }),
+            Entry::ToolResultContract(p) => Ok(OplogEntry::ToolResultContract {
+                timestamp,
+                digest: p
+                    .digest
+                    .try_into()
+                    .map_err(|_| "Invalid tool result contract digest".to_string())?,
+                contract: oplog_payload_from_proto(p.contract.ok_or("Missing contract")?)?,
+            }),
             Entry::WebhookClosed(p) => Ok(OplogEntry::WebhookClosed {
                 timestamp,
                 number: p.number,
@@ -2196,6 +2225,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
             Entry::StreamSession(p) => Ok(OplogEntry::StreamSession {
                 timestamp,
                 entity_parent_start_index,
+                tool_contract: p.tool_contract.map(OplogIndex::from_u64),
                 summary: p.summary.map(TryInto::try_into).transpose()?,
                 record: oplog_payload_from_proto(p.record.ok_or("Missing record")?)?,
             }),

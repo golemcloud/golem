@@ -3368,7 +3368,7 @@ def start(
       _root_.scala.None,
       _root_.scala.None,
       _root_.scala.concurrent.Future.successful(
-        _root_.scala.Right(_root_.golem.tool.ToolInvokeResult(_root_.scala.None))
+        _root_.scala.Right(_root_.scala.None)
       ),
       () => ()
     )

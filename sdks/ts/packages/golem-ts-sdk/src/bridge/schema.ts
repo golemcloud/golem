@@ -16,7 +16,7 @@ import {
   adoptGuestSecretHandle,
   releaseGuestSecretHandle,
 } from '../internal/schema-model/secretHandle';
-import { schemaValueConforms } from '../internal/tool/validation';
+import { schemaValueConforms as valueConformsToType } from '../internal/tool/validation';
 import {
   quotaTokenFromSchemaValueInternal,
   quotaTokenToSchemaValueInternal,
@@ -91,12 +91,17 @@ export function polymorphicPermissionCardFromSchemaValue(
   return polymorphicPermissionCardFromSchemaHandleInternal(PERMISSION_CARD_INTERNAL, value.handle);
 }
 
+/** Whether a value without a schema fits the root type of `expectedGraph`. */
+export function schemaValueConforms(expectedGraph: SchemaGraph, value: SchemaValue): boolean {
+  return valueConformsToType(expectedGraph, expectedGraph.root, value);
+}
+
 export function typedSchemaValueConforms(
   expectedGraph: SchemaGraph,
   typed: TypedSchemaValue,
 ): boolean {
   return (
     schemaGraphsEquivalent(typed.graph, expectedGraph) &&
-    schemaValueConforms(expectedGraph, expectedGraph.root, typed.value)
+    schemaValueConforms(expectedGraph, typed.value)
   );
 }

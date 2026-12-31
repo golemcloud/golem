@@ -113,6 +113,7 @@ fn replaying_call(
         drop_sink: None,
         cleanup_sink: None,
         _phantom: PhantomData,
+        tool_contract: None,
     }
 }
 

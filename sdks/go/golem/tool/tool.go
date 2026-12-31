@@ -15,6 +15,7 @@
 package tool
 
 import (
+	core "github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	toolExports "github.com/golemcloud/golem/sdks/go/golem/internal/exports/export_golem_tool_guest"
@@ -23,7 +24,6 @@ import (
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
 	underlying "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_underlying"
-	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
 	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 	"io"
 )
@@ -105,7 +105,7 @@ func init() {
 	}
 	link.StartToolCall = func(
 		name string, path []string, input types.TypedSchemaValue, stdin io.Reader, streams any, dynamic bool,
-		finish func(witTypes.Option[types.TypedSchemaValue]) (any, error),
+		finish func(witTypes.Option[types.SchemaValueTree]) (any, error),
 	) (any, error) {
 		call, err := startToolCall(name, path, input, stdin, streams.(Streams))
 		if err != nil {
@@ -116,20 +116,15 @@ func init() {
 			if rpcErr != nil {
 				return nil, toolCallErrorFromWit(name, path, *rpcErr)
 			}
-			if res.IsNone() {
-				return finish(res)
-			}
-			return witschema.DecodeOwned(res.Some().Value, func() (any, error) {
-				return finish(res)
-			})
+			return finish(res.value)
 		}
 		if dynamic {
-			return newInvocation(call, func(c toolCall) (golem.Option[golem.TypedValue], error) {
+			return newInvocation(call, func(c toolCall) (golem.Option[core.SchemaValue], error) {
 				out, err := done(c)
 				if err != nil {
-					return golem.None[golem.TypedValue](), err
+					return golem.None[core.SchemaValue](), err
 				}
-				return out.(golem.Option[golem.TypedValue]), nil
+				return out.(golem.Option[core.SchemaValue]), nil
 			}), nil
 		}
 		return newInvocation(call, done), nil

@@ -30,7 +30,7 @@ use crate::model::oplog::{OplogEntry, OplogIndex, RawSnapshotData};
 use crate::model::tool::{ToolActivationSnapshot, ToolName};
 use crate::model::webhook::WebhookRequest;
 use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
-use crate::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
+use crate::schema::{ResultValuePayload, SchemaGraph, SchemaValue, TypedSchemaValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentInvocationKind {
@@ -798,6 +798,58 @@ pub enum AgentInvocationResult {
     },
 }
 
+/// An [`AgentInvocationResult`] as `AgentInvocationFinished` holds it. The `ToolResultContract`
+/// entry that `AgentInvocationFinished` names holds the schema of a tool value.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub enum RecordedInvocationResult {
+    Other(AgentInvocationResult),
+    /// The value is `None` when the command declares no result.
+    ExternalTool(Result<Option<SchemaValue>, SerializableToolRpcError>),
+}
+
+impl From<AgentInvocationResult> for RecordedInvocationResult {
+    fn from(result: AgentInvocationResult) -> Self {
+        match result {
+            AgentInvocationResult::ExternalTool { result } => Self::ExternalTool(
+                result.map(|result| result.result.map(|value| value.into_parts().1)),
+            ),
+            result => Self::Other(result),
+        }
+    }
+}
+
+impl RecordedInvocationResult {
+    /// Whether the result is a tool value whose schema the record leaves out.
+    pub fn has_declared_schema(&self) -> bool {
+        matches!(self, Self::ExternalTool(Ok(Some(_))))
+    }
+
+    /// The typed result, with `declared` as the schema of a tool value.
+    pub fn into_result(
+        self,
+        declared: Option<SchemaGraph>,
+    ) -> Result<AgentInvocationResult, String> {
+        Ok(match self {
+            Self::Other(result) => result,
+            Self::ExternalTool(result) => AgentInvocationResult::ExternalTool {
+                result: match result {
+                    Ok(value) => Ok(SerializableToolInvocationResult {
+                        result: match value {
+                            Some(value) => Some(Box::new(TypedSchemaValue::new(
+                                declared.ok_or("recorded tool result has no declared schema")?,
+                                value,
+                            ))),
+                            None => None,
+                        },
+                    }),
+                    Err(error) => Err(error),
+                },
+            },
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AgentInvocationOutput {
     pub result: AgentInvocationResult,
@@ -946,6 +998,16 @@ impl AgentInvocationResult {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// The schema of a tool value.
+    pub fn tool_schema(&self) -> Option<&SchemaGraph> {
+        match self {
+            Self::ExternalTool { result: Ok(result) } => {
+                result.result.as_ref().map(|value| value.graph())
+            }
+            _ => None,
         }
     }
 

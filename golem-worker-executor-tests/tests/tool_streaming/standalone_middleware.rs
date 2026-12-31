@@ -2066,14 +2066,7 @@ async fn standalone_nested_call_pins_the_current_callee_declaration_independentl
     let golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(handle) = handle else {
         anyhow::bail!("nested tool handle failed: {handle:?}");
     };
-    let Some(
-        golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::Output(
-            output,
-        ),
-    ) = handle.result
-    else {
-        anyhow::bail!("nested tool handle returned no output");
-    };
+    let output = crate::invocation_reads::awaited_result(handle.result)?;
     assert_eq!(output.result, result.result);
     assert_eq!(
         output.component_revision,

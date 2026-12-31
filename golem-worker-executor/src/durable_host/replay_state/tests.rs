@@ -338,6 +338,7 @@ fn start_now() -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -381,6 +382,7 @@ fn rejected_tool_reconstruction_start(parent_start_index: OplogIndex) -> OplogEn
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -538,6 +540,7 @@ fn custom_start_with_request(
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -564,6 +567,7 @@ fn custom_end(start_index: u64, value: i32) -> OplogEntry {
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 
@@ -1219,6 +1223,7 @@ pub fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 
@@ -1237,6 +1242,7 @@ fn fork_start() -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -3932,6 +3938,7 @@ async fn dropped_scan_ahead_claim_leaves_no_residue_once_cursor_passes() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         }
     }
 
@@ -4139,6 +4146,7 @@ fn start_with_parent(parent_start_index: u64) -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -4151,12 +4159,13 @@ fn invocation_finished_for(invocation_id: golem_common::model::InvocationId) -> 
         timestamp: Timestamp::now_utc(),
         invocation_id,
         result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-            Box::new(AgentInvocationResult::AgentInitialization),
+            Box::new(AgentInvocationResult::AgentInitialization.into()),
         )),
         method_name: None,
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement: false,
+        tool_contract: None,
     }
 }
 
@@ -4430,6 +4439,7 @@ async fn invocation_result_replay_keeps_the_return_reference_without_reading_the
         0,
         ComponentRevision::INITIAL,
         false,
+        None,
     );
     *oplog.entries.lock().unwrap() = vec![
         OplogEntry::recovery_succeeded(),
@@ -4489,6 +4499,7 @@ async fn invocation_result_replay_rejects_a_reference_to_another_invocation_or_k
             0,
             ComponentRevision::INITIAL,
             false,
+            None,
         );
         let rs = replay_state_over(vec![
             OplogEntry::recovery_succeeded(),
@@ -5011,6 +5022,7 @@ async fn invocation_boundary_rejects_unclaimed_fork_pair() {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         },
         invocation_finished(),
     ])
@@ -5172,6 +5184,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         },
         OplogEntry::Start {
             timestamp: Timestamp::now_utc(),
@@ -5186,6 +5199,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         },
         OplogEntry::End {
             timestamp: Timestamp::now_utc(),
@@ -5200,6 +5214,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         },
         discarded_for(3),
         OplogEntry::End {
@@ -5215,6 +5230,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         },
         invocation_finished(),
     ])
@@ -5853,7 +5869,7 @@ fn consumer_observation_with_parent(
         })
     };
     let summary = golem_common::model::oplog::DurableStreamEventSummary::session(&record);
-    OplogEntry::stream_session(None, OplogPayload::Inline(Box::new(record)), summary)
+    OplogEntry::stream_session(None, OplogPayload::Inline(Box::new(record)), summary, None)
 }
 
 fn reobserved_item(original: OplogIndex, slot: u32) -> OplogEntry {
@@ -11711,6 +11727,7 @@ fn transaction_scope_start(parent: Option<u64>) -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -11729,6 +11746,7 @@ fn transaction_terminal(
         forced_commit: true,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 
@@ -11908,6 +11926,7 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         },
     ])
     .await;
@@ -12812,6 +12831,7 @@ fn batched_scope_start() -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -12841,6 +12861,7 @@ fn batched_scope_end(start_index: u64) -> OplogEntry {
         forced_commit: true,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 
@@ -12861,6 +12882,7 @@ fn batched_child_start(parent: u64) -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -13703,6 +13725,7 @@ async fn custom_claim_rejects_invocation_id_collision() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let rs = replay_state_over(vec![
         remove_retry_policy(),
@@ -13754,6 +13777,7 @@ async fn entity_owned_scope_claim_requires_the_recorded_parent() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -13808,6 +13832,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
 
     assert!(
@@ -13834,6 +13859,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     assert!(
         StartClaim::unowned(
@@ -15731,6 +15757,7 @@ fn wait_for_start(duration_in_nanos: u64, invocation_id: Option<u64>) -> OplogEn
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -16132,6 +16159,7 @@ fn scope_claim_requires_the_recorded_invocation_id() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let claim = |invocation_id: Option<u64>| {
         StartClaim::scope(&scope_name, &DurableFunctionType::WriteRemote, None)
@@ -20147,6 +20175,7 @@ fn fork_end(start_index: u64) -> OplogEntry {
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 
@@ -20779,6 +20808,7 @@ fn transaction_scope_start_inside_custom_invocation(observer: Option<u64>) -> Op
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -21297,6 +21327,7 @@ async fn quota_credit_follows_retained_end_order_before_and_after_materializatio
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         };
         let end = |start_index, credit_after, seconds| OplogEntry::End {
             timestamp: Timestamp::now_utc(),
@@ -21312,6 +21343,7 @@ async fn quota_credit_follows_retained_end_order_before_and_after_materializatio
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         };
         let rs = replay_state_over(vec![
             OplogEntry::RecoverySucceeded {

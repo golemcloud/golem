@@ -1687,6 +1687,7 @@ async fn a_failed_settlement_proof_is_not_replaced_by_its_pending_suspend(
                 },
             ))),
             None,
+            None,
         ))
         .await?;
     worker

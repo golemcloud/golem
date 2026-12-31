@@ -18,8 +18,8 @@ package golem.runtime.tool.host
 
 import golem.host.{ToolWireInterop, SchemaWireInterop}
 import golem.host.js.JsComponentId
-import golem.host.js.schema.JsTypedSchemaValue
-import golem.host.js.tool.{JsInvocationResult, JsTool}
+import golem.host.js.schema.{JsSchemaValueTree, JsTypedSchemaValue}
+import golem.host.js.tool.JsTool
 import golem.runtime.tool.ToolImplementationRuntime
 import golem.runtime.rpc.host.{JsRpcErrorString, JsRpcErrorRemoteTool}
 import golem.tool.{
@@ -176,7 +176,7 @@ private[golem] object ToolHostApi {
       stdin: js.UndefOr[RawToolStdin],
       stdout: js.UndefOr[RawToolOutput],
       stderr: js.UndefOr[RawToolOutput]
-    ): js.Promise[JsInvocationResult] = js.native
+    ): js.Promise[js.UndefOr[JsSchemaValueTree]] = js.native
 
     def invoke(
       commandPath: js.Array[String],

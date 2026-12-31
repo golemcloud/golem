@@ -239,14 +239,10 @@ export function conformanceTransport(
     start(path, input, stdin, stdout, stderr) {
       observations.push({ path: [...path], input, stdin, stdout, stderr });
       if (path.join('/') === 'render/status') {
-        const result = {
-          ...wire(z.enum(['queued', 'ready', 'failed']), 'ready'),
-          value: { valueNodes: [{ tag: 'enum-value' as const, val: 1 }], root: 0 },
-        };
         return {
           settledResult: Promise.resolve({
             status: 'fulfilled',
-            value: { result },
+            value: { valueNodes: [{ tag: 'enum-value' as const, val: 1 }], root: 0 },
           }),
           cancel() {},
         };
@@ -274,17 +270,15 @@ export function conformanceTransport(
             })
           : Promise.resolve({
               status: 'fulfilled' as const,
-              value: {
-                result: wire(ArtifactReport, {
-                  artifactId: 18446744073709551614n,
-                  digest: 'deadbeef',
-                  labels: new Map([
-                    ['tier', 'gold'],
-                    ['team', 'runtime'],
-                  ]),
-                  warnings: ['unsigned metadata'],
-                }),
-              },
+              value: wire(ArtifactReport, {
+                artifactId: 18446744073709551614n,
+                digest: 'deadbeef',
+                labels: new Map([
+                  ['tier', 'gold'],
+                  ['team', 'runtime'],
+                ]),
+                warnings: ['unsigned metadata'],
+              }).value,
             }),
         stdout: (async function* () {
           yield { tag: 'ok' as const, val: new TextEncoder().encode('compiled 2 inputs\n') };

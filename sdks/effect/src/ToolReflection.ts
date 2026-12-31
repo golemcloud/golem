@@ -96,21 +96,14 @@ export interface StartedToolInvocation<A, E = never> {
   >
 }
 
-const resultFromCollected = <A, ResultError, OutputError>(
-  collected: CollectedToolInvocation<A, ResultError, OutputError>,
-  payload: (value: A) => Common.TypedSchemaValue | undefined,
-): Effect.Effect<A, ResultError | OutputError> => {
+const resultFromCollected = <ResultError, OutputError>(
+  collected: CollectedToolInvocation<Core.SchemaValueTree | undefined, ResultError, OutputError>,
+): Effect.Effect<Core.SchemaValueTree | undefined, ResultError | OutputError> => {
   if (Result.isFailure(collected.result)) return Effect.fail(collected.result.failure)
   if (Result.isFailure(collected.stdout))
-    return discardRejectedPayload(
-      payload(collected.result.success),
-      Effect.fail(collected.stdout.failure),
-    )
+    return discardRejectedPayload(collected.result.success, Effect.fail(collected.stdout.failure))
   if (Result.isFailure(collected.stderr))
-    return discardRejectedPayload(
-      payload(collected.result.success),
-      Effect.fail(collected.stderr.failure),
-    )
+    return discardRejectedPayload(collected.result.success, Effect.fail(collected.stderr.failure))
   return Effect.succeed(collected.result.success)
 }
 
@@ -354,7 +347,7 @@ export class ToolCommand {
       stdin: this.stdin,
       stdout: this.stdout,
       stderr: this.stderr,
-      result: this.result,
+      checkOutput: (value: Core.SchemaValueTree | undefined) => this.checkOutput(value),
       toolName: this.toolName,
       path: this.path,
       validateConstraints: (value: Core.SchemaValueTree) => this.validateConstraints(value),
@@ -388,43 +381,14 @@ export class ToolCommand {
             error.tag === "rpc" &&
             error.error.tag === "remote-tool-error" &&
             error.error.val.tag === "custom-error"
-              ? error.error.val.val.payload
+              ? error.error.val.val.payload.value
               : undefined
           return discardRejectedPayload(
             mapped instanceof ToolReflectionError ? payload : undefined,
             Effect.fail(mapped),
           )
         }),
-        Effect.flatMap((terminal) => {
-          return discardRejectedPayload(
-            terminal.result,
-            Effect.suspend(() => {
-              if (!command.result) {
-                return terminal.result === undefined
-                  ? Effect.succeed(undefined)
-                  : Effect.fail(new ToolReflectionError("output", "unexpected remote result"))
-              }
-              if (!terminal.result)
-                return Effect.fail(
-                  new ToolReflectionError("output", "missing or malformed remote result"),
-                )
-              return Effect.try({
-                try: () =>
-                  schemaShapesMatch(
-                    command.result!.graph,
-                    schemaGraphFromWit(terminal.result!.graph),
-                  ) && command.result!.validateValue(terminal.result!.value).success,
-                catch: (cause) => new ToolReflectionError("output", cause),
-              }).pipe(
-                Effect.flatMap((valid) =>
-                  valid
-                    ? Effect.succeed(terminal.result!.value)
-                    : Effect.fail(new ToolReflectionError("output", "malformed remote result")),
-                ),
-              )
-            }),
-          )
-        }),
+        Effect.flatMap((terminal) => command.checkOutput(terminal.result)),
       )
       const collect = collectToolInvocation(result, stdout, stderr)
       return { stdout, stderr, result, cancel: started.cancel, detach: started.detach, collect }
@@ -451,7 +415,7 @@ export class ToolCommand {
             value === undefined
               ? Effect.succeed(undefined)
               : discardRejectedPayload(
-                  { graph: schemaGraphToWit(this.result!.graph), value },
+                  value,
                   Effect.try({
                     try: () => this.result!.unpackJson(value),
                     catch: (cause) => new ToolReflectionError("output", cause),
@@ -480,13 +444,7 @@ export class ToolCommand {
       )
     return Effect.scoped(
       wholeToolCall(this.startValue(input, stdin), (started) => started.collect).pipe(
-        Effect.flatMap((collected) =>
-          resultFromCollected(collected, (value) =>
-            value === undefined
-              ? undefined
-              : { graph: schemaGraphToWit(this.result!.graph), value },
-          ),
-        ),
+        Effect.flatMap((collected) => resultFromCollected(collected)),
       ),
     )
   }
@@ -502,7 +460,7 @@ export class ToolCommand {
         value === undefined
           ? Effect.succeed(undefined)
           : discardRejectedPayload(
-              { graph: schemaGraphToWit(this.result!.graph), value },
+              value,
               Effect.try({
                 try: () => this.result!.unpackJson(value),
                 catch: (cause) => new ToolReflectionError("output", cause),
@@ -618,7 +576,7 @@ export class ToolCommand {
       value === undefined
         ? Effect.succeed(undefined)
         : discardRejectedPayload(
-            { graph: schemaGraphToWit(this.result!.graph), value },
+            value,
             Effect.try({
               try: () => this.result!.unpackJson(value),
               catch: (cause) => new ToolReflectionError("output", cause),
@@ -648,30 +606,36 @@ export class ToolCommand {
   }
 
   private wrapInvocation(raw: import("golem:agent/host@2.0.0").Invocation) {
-    return toolInvocation(Effect.succeed(raw), (terminal) => {
-      if (terminal.tag === "err")
-        return Effect.fail(this.mapFailure({ tag: "rpc", error: terminal.val }))
-      const payload = terminal.val
-      return discardRejectedPayload(
-        payload,
-        Effect.try({
-          try: () => {
-            if (!this.result) {
-              if (payload) throw new Error("unexpected remote result")
-              return undefined
-            }
-            if (
-              !payload ||
-              !schemaShapesMatch(this.result.graph, schemaGraphFromWit(payload.graph)) ||
-              !this.result.validateValue(payload.value).success
+    return toolInvocation(Effect.succeed(raw), (terminal) =>
+      terminal.tag === "err"
+        ? Effect.fail(this.mapFailure({ tag: "rpc", error: terminal.val }))
+        : this.checkOutput(terminal.val),
+    )
+  }
+
+  private checkOutput(
+    value: Core.SchemaValueTree | undefined,
+  ): Effect.Effect<Core.SchemaValueTree | undefined, ToolReflectionError> {
+    const command = [this.toolName, ...this.path].join(" ")
+    return discardRejectedPayload(
+      value,
+      Effect.try({
+        try: () => {
+          if (!this.result) {
+            if (value !== undefined) throw new Error(`${command}: expected no result`)
+            return undefined
+          }
+          if (value === undefined) throw new Error(`${command}: expected a result value`)
+          const checked = this.result.validateValue(value)
+          if (!checked.success)
+            throw new Error(
+              `${command}: ${checked.issues.map((issue) => issue.message).join("; ")}`,
             )
-              throw new Error("missing or malformed remote result")
-            return payload.value
-          },
-          catch: (cause) => new ToolReflectionError("output", cause),
-        }),
-      )
-    })
+          return value
+        },
+        catch: (cause) => new ToolReflectionError("output", cause),
+      }),
+    )
   }
 
   private mapFailure(
@@ -804,7 +768,13 @@ const immutableSnapshot = <T>(value: T): T => {
   return value
 }
 
-/** A fully dynamic client bound only to an ambient tool name. @since 1.6.0 @category models */
+/**
+ * A fully dynamic client bound only to an ambient tool name. It has no schema of the tool, so a
+ * result is the bare schema value. Discover the tool type with {@link getToolType} to interpret it.
+ *
+ * @since 1.6.0
+ * @category models
+ */
 export class DynamicToolClient {
   constructor(readonly name: string) {}
 
@@ -816,7 +786,7 @@ export class DynamicToolClient {
     withStdout = false,
     withStderr = false,
   ): Effect.Effect<
-    StartedToolInvocation<Core.TypedSchemaValue | undefined>,
+    StartedToolInvocation<Core.SchemaValueTree | undefined>,
     ToolReflectionError | ToolRuntimeError<never>,
     ToolClient | Scope.Scope
   > {
@@ -844,7 +814,7 @@ export class DynamicToolClient {
     })
   }
 
-  /** Await a packed result and drain stdout. @since 1.6.0 @category invocation */
+  /** Await a bare result value and drain stdout. @since 1.6.0 @category invocation */
   invoke(
     path: ReadonlyArray<string>,
     input: Core.TypedSchemaValue,
@@ -852,7 +822,7 @@ export class DynamicToolClient {
   ) {
     return Effect.scoped(
       wholeToolCall(this.start(path, input, stdin), (started) => started.collect).pipe(
-        Effect.flatMap((collected) => resultFromCollected(collected, (value) => value)),
+        Effect.flatMap((collected) => resultFromCollected(collected)),
       ),
     )
   }
@@ -919,7 +889,7 @@ export class DynamicToolClient {
     })
   }
 
-  /** Rebuild a packed result observer. @since 1.6.0 @category invocation */
+  /** Rebuild an observer of a bare result value. @since 1.6.0 @category invocation */
   getInvocation(id: InvocationId) {
     return Effect.gen(function* () {
       const host = yield* ToolClient

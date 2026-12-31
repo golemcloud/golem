@@ -31,7 +31,7 @@ use crate::services::golem_config::ReadOnlyCacheConfig;
 use crate::worker::owner_wallet::{AuthorityScopeInputs, OwnerWallet, WalletSnapshot};
 use crate::worker::read_only_cache::ResultCacheKey;
 use crate::worker::*;
-use golem_common::model::oplog::payload::types::SerializableToolStructuredResult;
+use golem_common::schema::schema_value::SchemaValue;
 use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use std::sync::OnceLock;
 use tokio::time::Instant;
@@ -55,7 +55,8 @@ pub(crate) struct ToolResultCacheKey {
 
 #[derive(Debug)]
 pub(crate) struct ToolResultCacheEntry {
-    pub result: SerializableToolStructuredResult,
+    /// The recorded value. The key names the declaration, which has its schema.
+    pub result: Option<SchemaValue>,
     /// `None` when the TTL is longer than the clock can count.
     pub expires_at: Option<Instant>,
 }

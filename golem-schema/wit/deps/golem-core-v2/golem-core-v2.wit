@@ -741,10 +741,13 @@ interface types {
     }
 
     /// The successful structured output of an accepted invocation, independent
-    /// of its attachments. Failures are returned through rpc-error.
+    /// of its attachments. Failures are returned through rpc-error. A value has
+    /// no schema: its reader knows the declared result of the agent method or
+    /// the tool command, or discovers it.
     variant invocation-output {
         agent(option<schema-value-tree>),
-        tool(option<typed-schema-value>),
+        /// `none` when the command declares no result.
+        tool(option<schema-value-tree>),
     }
 
 }

@@ -21,10 +21,9 @@ use super::{
     ToolBodyStdin, ToolOutputContract, ToolOutputWriterEntry, ToolSidecarBody,
     ToolSidecarInvocation, UnderlyingToolEntry, UnderlyingToolRevocationGuard, WitTool, WorkerCtx,
     WorkerExecutorError, decode_guest_tool_error, decode_typed_tool_value, durability,
-    encode_tool_operation_terminal, encode_tool_terminal, encode_typed_tool_value,
-    finish_invocation_and_get_fuel_consumption, first_output_limit_error,
-    guest_body_accepts_admission_rejection, guest_trap_output_failure, input, operation,
-    permanent_tool_guest_trap, prepare_guest_call, prepare_tool_parent_end,
+    encode_typed_tool_value, executed_tool_response, finish_invocation_and_get_fuel_consumption,
+    first_output_limit_error, guest_body_accepts_admission_rejection, guest_trap_output_failure,
+    input, operation, permanent_tool_guest_trap, prepare_guest_call, prepare_tool_parent_end,
     rollback_live_attachment_admission_rejection, streams, tool_guest_exports,
     tool_middleware_guest_exports, validate_declared_tool_error, validate_declared_tool_result,
 };
@@ -212,8 +211,7 @@ async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
                         .transpose()
                         .expect("a validated non-stream tool result is serializable"),
                 });
-                let response = encode_tool_operation_terminal(response)
-                    .await.map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+                let response = executed_tool_response(response);
                 scope.finish_recording().await;
                 Ok(response)
             };
@@ -739,20 +737,14 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             .data_mut()
             .durable_ctx_mut()
             .settle_schema_producers(Err(details.clone()));
-        // A successful encoded body terminal requests Store destruction in the entity runner.
+        // A successful body terminal requests Store destruction in the entity runner.
         // Its original host context, not the poisoned guest scheduler, drains admitted work.
-        let response = encode_tool_terminal(
-            SerializableToolOperationTerminal {
-                body_execution: SerializableEntityBodyExecution::Trapped,
-                admission_refusal: None,
-                result: Err(SerializableToolRpcError::RemoteInternalError(
-                    details.clone(),
-                ))
-                .into(),
-            },
-            "failed to encode trapped tool terminal",
-        )
-        .await?;
+        let response = HostResponseEntityInvocation {
+            terminal: SerializableToolOperationTerminal::failed(
+                SerializableEntityBodyExecution::Trapped,
+                SerializableToolRpcError::RemoteInternalError(details.clone()),
+            ),
+        };
         store
             .data()
             .durable_ctx()
@@ -876,9 +868,9 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             if let Some(error) =
                 first_output_limit_error(stdout_observer.as_ref(), stderr_observer.as_ref())
             {
-                return encode_tool_operation_terminal(Err(error))
-                    .await
-                    .map(EntityBodyOutcome::Completed);
+                return Ok(EntityBodyOutcome::Completed(executed_tool_response(Err(
+                    error,
+                ))));
             }
             Ok(EntityBodyOutcome::Completed(result))
         }

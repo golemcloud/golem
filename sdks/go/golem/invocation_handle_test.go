@@ -94,7 +94,7 @@ func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
 		t.Fatalf("a missing result gave %v", err)
 	}
-	script.await = witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.None[types.TypedSchemaValue]()))
+	script.await = witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(witTypes.None[types.SchemaValueTree]()))
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
 		t.Fatalf("a tool result gave %v", err)
 	}

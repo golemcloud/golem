@@ -1149,6 +1149,15 @@ impl Default for FinishedTargets {
     }
 }
 
+/// A `ToolResultContract` entry and the last entry that names it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ToolResultContractRef {
+    pub digest: [u8; 32],
+    /// `None` while no entry names the contract.
+    pub last_use: Option<OplogIndex>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct InvocationPayloadRef {
     pub invocation_id: InvocationId,
@@ -1294,6 +1303,9 @@ pub struct AgentStatusRecord {
     pub received_card_transfers: ReceivedCardTransferIndex,
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
+    /// The `ToolResultContract` entries by index. Like `component_revision_switches`, it keeps the
+    /// contracts and the uses in deleted regions, because a read returns these entries too.
+    pub tool_result_contracts: BTreeMap<OplogIndex, ToolResultContractRef>,
     pub entity_replay_progress: EntityReplayProgress,
     /// The creation records of the agent's tool invocations, by their `Start` entry. A record
     /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
@@ -1426,6 +1438,7 @@ impl Default for AgentStatusRecord {
             received_card_transfers: ReceivedCardTransferIndex::default(),
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
+            tool_result_contracts: BTreeMap::new(),
             entity_replay_progress: EntityReplayProgress::default(),
             tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),

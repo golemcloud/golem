@@ -197,6 +197,10 @@ pub trait Rpc: Send + Sync {
     /// applicable management permission; any other caller is denied before anything about the
     /// owner or invocation is answered. Never creates, starts or resumes the owner and never
     /// admits work.
+    ///
+    /// `known_contracts` holds the digests of tool result contracts that the oplog of the awaiting
+    /// owner has. An await answers with a contract unless its digest is one of them. The hint
+    /// grants no authority.
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -204,6 +208,7 @@ pub trait Rpc: Send + Sync {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contracts: &[[u8; 32]],
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError>;
 
     /// Wakes `waiter`, which registered to wait on an invocation whose completion was just

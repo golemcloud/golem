@@ -432,12 +432,13 @@ fn invocation_pair(
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
             result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                Box::new(AgentInvocationResult::AgentInitialization),
+                Box::new(AgentInvocationResult::AgentInitialization.into()),
             )),
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         },
     );
 }

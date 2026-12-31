@@ -188,6 +188,81 @@ async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
     }
 }
 
+fn tool_result_contract_entry() -> (OplogEntry, [u8; 32]) {
+    let contract = golem_common::model::oplog::ToolResultContract { result: None };
+    let digest = contract.digest().unwrap();
+    (
+        OplogEntry::tool_result_contract(digest, OplogPayload::Inline(Box::new(contract))),
+        digest,
+    )
+}
+
+/// An entry that names `contract`; the fold must not need its payload.
+fn contract_use(contract: OplogIndex) -> OplogEntry {
+    OplogEntry::Start {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index: None,
+        function_name: HostFunctionName::Custom("admission".into()),
+        invocation_id: None,
+        observational_owner: None,
+        request: Some(OplogPayload::External {
+            payload_id: golem_common::model::oplog::PayloadId::new(),
+            md5_hash: vec![7; 16],
+            cached: None,
+        }),
+        durable_function_type: DurableFunctionType::ReadLocal,
+        span_started: None,
+        denial: None,
+        tool_contract: Some(Box::new(contract)),
+        creation_record: None,
+    }
+}
+
+#[test]
+async fn tool_result_contracts_and_their_uses_survive_a_revert() {
+    let (entry, digest) = tool_result_contract_entry();
+    let contract_index = OplogIndex::from_u64(2);
+    let used_at = |last_use: Option<u64>| golem_common::model::ToolResultContractRef {
+        digest,
+        last_use: last_use.map(OplogIndex::from_u64),
+    };
+    let (unused, first, second) = (used_at(None), used_at(Some(3)), used_at(Some(5)));
+    let test_case = TestCase::builder(0)
+        .add(entry, move |mut status| {
+            status.tool_result_contracts.insert(contract_index, unused);
+            status
+        })
+        .add(contract_use(contract_index), move |mut status| {
+            status.tool_result_contracts.insert(contract_index, first);
+            status.status = AgentStatus::Running;
+            status
+        })
+        .revert(OplogIndex::from_u64(1))
+        .add(contract_use(contract_index), move |mut status| {
+            status.tool_result_contracts.insert(contract_index, second);
+            status.status = AgentStatus::Running;
+            status
+        })
+        .build();
+    run_test_case(test_case).await;
+}
+
+#[test]
+fn a_name_without_an_earlier_tool_result_contract_is_refused() {
+    let (entry, _) = tool_result_contract_entry();
+    let folded = super::calculate_tool_result_contracts(
+        BTreeMap::new(),
+        &BTreeMap::from([
+            (
+                OplogIndex::from_u64(2),
+                contract_use(OplogIndex::from_u64(3)),
+            ),
+            (OplogIndex::from_u64(3), entry),
+        ]),
+    );
+    assert!(folded.is_err());
+}
+
 fn stream_session_payloads(record: StreamSessionRecord) -> Vec<OplogPayload<StreamSessionRecord>> {
     let cached = Arc::new(record.clone());
     vec![
@@ -222,6 +297,7 @@ fn a_start_or_cancellation_consumes_pending_attachment_evidence_at_every_split()
         entity_parent_start_index: None,
         record: OplogPayload::Inline(Box::new(record)),
         summary: None,
+        tool_contract: None,
     };
     let idx = OplogIndex::from_u64;
     for consumed in [
@@ -324,6 +400,7 @@ fn invalid_initial_pending_evidence_rejects_attachment() {
                 entity_parent_start_index: None,
                 record: OplogPayload::Inline(Box::new(attached)),
                 summary: None,
+                tool_contract: None,
             },
         )]);
         let mut entries = entries;
@@ -1234,6 +1311,7 @@ fn cancellation_obligations_survive_status_checkpoint_without_local_prepared() {
             entity_parent_start_index: None,
             record: stream_session_payloads(record).swap_remove(representation),
             summary: None,
+            tool_contract: None,
         };
         let fold = |status, index, record| {
             update_status_with_new_entries(
@@ -1318,6 +1396,7 @@ fn stream_status_discards_reverted_sessions_and_cancellation_receipts() {
         entity_parent_start_index: None,
         record: OplogPayload::Inline(Box::new(record)),
         summary: None,
+        tool_contract: None,
     };
     {
         let mut entries: BTreeMap<_, _> = [
@@ -2237,6 +2316,7 @@ fn export_fork_admission(target: AgentId, session: &str, updated_millis: u64) ->
             },
         ))),
         summary: None,
+        tool_contract: None,
     }
 }
 
@@ -2313,6 +2393,7 @@ fn export_fork_admission_fold_accepts_serialized_inline_payload() {
                 cached: None,
             },
             summary: None,
+            tool_contract: None,
         },
     )]);
 
@@ -2364,7 +2445,7 @@ fn export_fork_admission_fold_accepts_cached_payloads_and_rejects_missing_extern
             export_admission_baseline(),
             BTreeMap::from([(
                 OplogIndex::from_u64(2),
-                OplogEntry::stream_session(None, payload, None),
+                OplogEntry::stream_session(None, payload, None, None),
             )]),
             &RetryConfig::default(),
         )
@@ -2389,6 +2470,7 @@ fn export_fork_admission_fold_accepts_cached_payloads_and_rejects_missing_extern
                     md5_hash: vec![0; 16],
                     cached: None,
                 },
+                None,
                 None,
             ),
         )]),
@@ -2444,6 +2526,7 @@ fn export_fork_admission_fold_distinguishes_retained_reverted_and_new_owner() {
                 entity_parent_start_index: None,
                 record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
                 summary: None,
+                tool_contract: None,
             },
         )]),
     )
@@ -2482,6 +2565,7 @@ fn export_fork_admission_fold_ignores_ancestor_after_reverting_before_fork_cut()
             OplogEntry::stream_session(
                 None,
                 OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
+                None,
                 None,
             ),
         ),
@@ -2546,6 +2630,7 @@ fn export_fork_admission_retry_before_publication_recovers_cut_and_budgets() {
         OplogEntry::stream_session(
             None,
             OplogPayload::Inline(Box::new(StreamSessionRecord::ExportForkAdmitted(accepted))),
+            None,
             None,
         ),
     )]);
@@ -2621,6 +2706,7 @@ fn export_fork_admission_retry_before_publication_recovers_cut_and_budgets() {
                 OplogPayload::Inline(Box::new(StreamSessionRecord::ExportForkAdmitted(
                     second_record,
                 ))),
+                None,
                 None,
             ),
         )]),
@@ -2979,12 +3065,13 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(AgentInvocationResult::AgentInitialization),
+                    Box::new(AgentInvocationResult::AgentInitialization.into()),
                 )),
                 method_name: None,
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement: false,
+                tool_contract: None,
             },
             {
                 move |mut status, timestamp| {
@@ -3179,6 +3266,7 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let retry_error = |call, retry_at| {
         OplogEntry::error(
@@ -3252,6 +3340,7 @@ fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_ow
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     };
     let end = |start_index| OplogEntry::End {
         timestamp: Timestamp::now_utc(),
@@ -3260,6 +3349,7 @@ fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_ow
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     };
     let fold = |entries: &BTreeMap<OplogIndex, OplogEntry>| {
         calculate_latest_worker_status(
@@ -3554,6 +3644,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             },
             |mut status| {
                 assert_eq!(status.oplog_idx, background_start);
@@ -3569,6 +3660,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             },
             |mut status| {
                 status.status = AgentStatus::Running;
@@ -3882,12 +3974,13 @@ fn finished_invocation(key: &InvocationId) -> OplogEntry {
         timestamp: Timestamp::now_utc(),
         invocation_id: *key,
         result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-            Box::new(AgentInvocationResult::AgentInitialization),
+            Box::new(AgentInvocationResult::AgentInitialization.into()),
         )),
         method_name: None,
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement: false,
+        tool_contract: None,
     }
 }
 
@@ -5288,6 +5381,7 @@ fn creation_records_stay_with_their_invocations() {
             span_started: None,
             denial: None,
             creation_record: Some(Box::new(tool_record.clone())),
+            tool_contract: None,
         },
         OplogEntry::cancel_pending_invocation(withdrawn, None, None),
         finished_invocation(&run),
@@ -7223,6 +7317,7 @@ async fn committed_mixed_receipt_preserves_cached_external_session_without_blob_
             entity_parent_start_index: None,
             record: payload,
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -7258,6 +7353,7 @@ async fn committed_mixed_receipt_preserves_cached_external_session_without_blob_
             entity_parent_start_index: None,
             record: payload,
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -7441,6 +7537,7 @@ async fn committed_stream_session_records_match_stored_reconstruction_without_pa
                 entity_parent_start_index: None,
                 record: payload,
                 summary: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -7552,6 +7649,7 @@ async fn committed_fold_does_not_reconstruct_for_a_reverted_uncached_session() {
                     cached: None,
                 },
                 summary: None,
+                tool_contract: None,
             },
         ),
         (
@@ -7641,6 +7739,7 @@ async fn committed_acceptance_retains_attachment_authority_before_and_after_prep
                             entity_parent_start_index: None,
                             record: stream_session_payloads(record).swap_remove(representation),
                             summary: None,
+                            tool_contract: None,
                         })
                         .await
                         .unwrap();
@@ -8382,12 +8481,13 @@ impl TestCaseBuilder {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(result),
+                    Box::new(result.into()),
                 )),
                 method_name: None,
                 consumed_fuel: 0,
                 component_revision,
                 awaits_settlement,
+                tool_contract: None,
             },
             move |mut status, timestamp| {
                 expect_ended(
@@ -8433,6 +8533,7 @@ impl TestCaseBuilder {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             },
             |status| status,
         )
@@ -8444,6 +8545,7 @@ impl TestCaseBuilder {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             },
             |status| status,
         )
@@ -9543,6 +9645,7 @@ async fn cold_recompute_classifies_external_stream_session_payload_failures_and_
                 cached: None,
             },
             summary: None,
+            tool_contract: None,
         },
         expected_status: AgentStatusRecord::default(),
     });
@@ -9681,6 +9784,7 @@ async fn incremental_fold_does_not_download_payload_reverted_in_later_chunk() {
             cached: None,
         },
         summary: None,
+        tool_contract: None,
     };
     test_case.entries.push(TestEntry {
         oplog_entry: missing_payload(),
@@ -9750,7 +9854,10 @@ async fn inline_dns_decode_failure_names_the_agent_and_entry_without_panicking()
                 invocation_id: None,
                 observational_owner: None,
                 span_started: None,
-                denial: None, creation_record: None, };
+                denial: None,
+                creation_record: None,
+                tool_contract: None,
+            };
             if bad_request {
                 let OplogEntry::Start { request, .. } = &mut start else {
                     unreachable!()
@@ -9776,6 +9883,7 @@ async fn inline_dns_decode_failure_names_the_agent_and_entry_without_panicking()
                         forced_commit: false,
                         span_finished: None,
                         span_attributes: None,
+                        tool_contract: None,
                     },
                     expected_status: AgentStatusRecord::default(),
                 });
@@ -14569,6 +14677,7 @@ mod status_baseline {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(record)),
             summary: None,
+            tool_contract: None,
         }
     }
 
@@ -14588,6 +14697,7 @@ mod status_baseline {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         }
     }
 
@@ -14909,6 +15019,7 @@ mod status_baseline {
                     forced_commit: false,
                     span_finished: None,
                     span_attributes: None,
+                    tool_contract: None,
                 },
                 None => OplogEntry::Interrupted { timestamp },
             },
@@ -15009,6 +15120,7 @@ mod status_baseline {
                     span_started: None,
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 }
             }
             Generated::NameLookupEnd(choice) => match select(&state.lookups, *choice) {
@@ -15025,6 +15137,7 @@ mod status_baseline {
                     forced_commit: false,
                     span_finished: None,
                     span_attributes: None,
+                    tool_contract: None,
                 },
                 None => OplogEntry::Interrupted { timestamp },
             },
@@ -15177,6 +15290,7 @@ mod status_baseline {
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         };
         let mut entries = oplog(0, &[]);
         entries.extend(
@@ -15287,6 +15401,7 @@ mod status_baseline {
                             forced_commit: false,
                             span_finished: None,
                             span_attributes: None,
+                            tool_contract: None,
                         },
                     ),
                 ]);

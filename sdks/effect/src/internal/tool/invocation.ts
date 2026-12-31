@@ -35,10 +35,11 @@ export const withUnsentToolInput = <A, E, R, E2, R2>(
     }),
   )
 
+/** The handle of an accepted tool invocation. */
 export const toolInvocation = <A, E, E2, R>(
   acquire: Effect.Effect<Host.Invocation, E>,
   decode: (
-    output: Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>,
+    output: Core.Result<Core.SchemaValueTree | undefined, Core.RpcError>,
   ) => Effect.Effect<A, E2, R>,
 ) =>
   Effect.acquireRelease(acquire, (raw) =>
@@ -51,11 +52,16 @@ export const toolInvocation = <A, E, E2, R>(
           status: () => raw.status(),
           await: async (
             signal,
-          ): Promise<Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>> => {
+          ): Promise<Core.Result<Core.SchemaValueTree | undefined, Core.RpcError>> => {
             try {
               const output = await withSignal(signal, () => raw.await_())
-              if (output.tag !== "tool")
-                throw { tag: "protocol-error", val: "expected a tool invocation output" }
+              if (output.tag !== "tool") {
+                if (output.val) await discardSchemaValueTree(output.val)
+                throw {
+                  tag: "protocol-error",
+                  val: `expected a tool invocation output, got ${output.tag}`,
+                }
+              }
               return { tag: "ok", val: output.val }
             } catch (cause) {
               return { tag: "err", val: cause as Core.RpcError }
@@ -69,7 +75,7 @@ export const toolInvocation = <A, E, E2, R>(
             output.tag === "ok"
               ? output.val
               : output.val?.tag === "remote-tool-error" && output.val.val.tag === "custom-error"
-                ? output.val.val.val.payload
+                ? output.val.val.val.payload.value
                 : undefined,
             Effect.suspend(() => decode(output)),
           ),

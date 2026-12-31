@@ -610,6 +610,15 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.creating_invocation_id
             );
         }
+        PublicOplogEntry::ToolResultContract(params) => {
+            let _ = writeln!(result, "TOOL RESULT CONTRACT");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(
+                result,
+                "{pad}declares result:   {}",
+                params.result.is_some()
+            );
+        }
         PublicOplogEntry::WebhookClosed(params) => {
             let _ = writeln!(result, "WEBHOOK CLOSED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

@@ -458,8 +458,10 @@ require caller-readable stdout or stderr.
 
 `@reflection.DynamicToolClient::new(name)` accepts a caller-packed `TypedSchemaValue` and a
 command path when no descriptor is available. It cannot validate the input or output against a
-deployed schema. Reflected and dynamic calls return `Result` errors, including malformed remote
-output; generated `WeatherClient` methods keep their ordinary typed call behavior.
+deployed schema. Its result is the bare `SchemaValue`, or `None` for a command that declares no
+result; discover the tool type to interpret it with `ToolCommand::result`. Reflected and dynamic
+calls return `Result` errors, including malformed remote output; generated `WeatherClient` methods
+keep their ordinary typed call behavior.
 
 ### 5. Define a tool middleware component
 

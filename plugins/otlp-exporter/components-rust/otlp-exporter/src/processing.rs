@@ -242,8 +242,12 @@ pub(crate) fn process_entries_from(
             }
             OplogEntry::StreamRegistered(params)
             | OplogEntry::StreamItems(params)
-            | OplogEntry::StreamTerminal(params)
-            | OplogEntry::StreamSession(params) => {
+            | OplogEntry::StreamTerminal(params) => {
+                if let Some(summary) = params.summary {
+                    handle_stream_summary(&params.timestamp, summary, &mut metrics);
+                }
+            }
+            OplogEntry::StreamSession(params) => {
                 if let Some(summary) = params.summary {
                     handle_stream_summary(&params.timestamp, summary, &mut metrics);
                 }
@@ -1261,12 +1265,13 @@ mod tests {
         let output = process_entries(
             &mut state,
             vec![OplogEntry::StreamSession(
-                golem_rust::bindings::golem::api::oplog::RawDurableStreamRecordParameters {
+                golem_rust::bindings::golem::api::oplog::RawStreamSessionParameters {
                     timestamp: instant(12, 0),
                     record: OplogPayload::Inline(Vec::new()),
                     summary: Some(DurableStreamEventSummary::SessionFinished(
                         DurableStreamOutcome::Error,
                     )),
+                    tool_contract: None,
                 },
             )],
         );
@@ -1352,6 +1357,7 @@ mod tests {
             span_started: span,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
     }
 
@@ -1497,6 +1503,7 @@ mod tests {
             trace_id: trace_id.to_string(),
             trace_states: Vec::new(),
             invocation_context: context,
+            ancestors: Vec::new(),
             wallet_pin: RawInvocationWalletPin {
                 wallet_token: WalletVersionToken {
                     wallet_id_hash: Vec::new(),
@@ -1519,26 +1526,29 @@ mod tests {
             consumed_fuel: 0,
             component_revision: 0,
             awaits_settlement: false,
+            tool_contract: None,
         })
     }
 
     #[test]
     fn caller_remote_results_count_once_each_but_scalar_results_do_not() {
-        use golem_rust::bindings::golem::api::oplog::RawDurableStreamRecordParameters;
+        use golem_rust::bindings::golem::api::oplog::RawStreamSessionParameters;
         let mut state = state();
         let output = process_entries(
             &mut state,
             vec![
-                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                OplogEntry::StreamSession(RawStreamSessionParameters {
                     timestamp: instant(12, 0),
                     record: OplogPayload::Inline(vec![17, 29]),
                     summary: Some(DurableStreamEventSummary::SessionResult),
+                    tool_contract: None,
                 }),
                 invocation_finished(),
-                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                OplogEntry::StreamSession(RawStreamSessionParameters {
                     timestamp: instant(14, 0),
                     record: OplogPayload::Inline(vec![31, 43]),
                     summary: Some(DurableStreamEventSummary::SessionResult),
+                    tool_contract: None,
                 }),
             ],
         );
@@ -1682,6 +1692,7 @@ mod tests {
                     span_id: "span".to_string(),
                     attributes: vec![attribute("final", "yes")],
                 }),
+                tool_contract: None,
             },
             &mut completed,
         );
@@ -1991,6 +2002,7 @@ mod tests {
                     span_id: "split".to_string(),
                     attributes: vec![attribute("finish", "yes")],
                 }),
+                tool_contract: None,
             })],
         );
         assert_eq!(second.spans.len(), 1);
@@ -2120,6 +2132,7 @@ mod tests {
                     span_started: Some(opening("reverted")),
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 }),
                 OplogEntry::Revert(RawRevertParameters {
                     timestamp: instant(12, 0),
@@ -2183,6 +2196,7 @@ mod tests {
                     span_started: Some(opening("explicit-a")),
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 }),
                 invocation_started(
                     "trace-b",
@@ -2199,6 +2213,7 @@ mod tests {
                     forced_commit: false,
                     span_finished: Some(close("explicit-a", SpanOutcome::Completed)),
                     span_attributes: None,
+                    tool_contract: None,
                 }),
             ],
         );
@@ -2282,6 +2297,7 @@ mod tests {
                 forced_commit: false,
                 span_finished: Some(close("explicit", SpanOutcome::Completed)),
                 span_attributes: None,
+                tool_contract: None,
             })],
         );
         assert_eq!(later.spans.len(), 1);
@@ -2342,6 +2358,7 @@ mod tests {
                         forced_commit: false,
                         span_finished: Some(close("explicit", SpanOutcome::Completed)),
                         span_attributes: None,
+                        tool_contract: None,
                     }),
                 ],
             );

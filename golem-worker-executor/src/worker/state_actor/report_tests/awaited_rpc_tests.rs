@@ -261,6 +261,7 @@ impl Fixture {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -286,6 +287,7 @@ impl Fixture {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -459,14 +461,18 @@ impl Fixture {
                 timestamp: Timestamp::now_utc(),
                 invocation_id,
                 result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(AgentInvocationResult::AgentMethod {
-                        output: SchemaValue::U32(value),
-                    }),
+                    Box::new(
+                        AgentInvocationResult::AgentMethod {
+                            output: SchemaValue::U32(value),
+                        }
+                        .into(),
+                    ),
                 )),
                 method_name: Some("read".into()),
                 consumed_fuel: 17,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement,
+                tool_contract: None,
             })
             .await
             .unwrap();

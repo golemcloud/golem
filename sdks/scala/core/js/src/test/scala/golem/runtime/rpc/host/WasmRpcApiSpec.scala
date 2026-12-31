@@ -18,12 +18,16 @@ package golem.runtime.rpc.host
 
 import golem.Datetime
 import golem.InvocationId
+import golem.host.SchemaWireInterop
 import golem.host.js.{JsDatetime, JsUuid}
 import golem.host.js.schema.JsSchemaValueTree
 import golem.runtime.rpc.{AgentRpcError, AgentRpcException, Invocation, InvocationStatus}
-import zio.ZIO
+import golem.schema.{AgentStream, IntoSchema}
+import golem.schema.wire.SchemaWire
+import zio._
 import zio.test._
 
+import scala.concurrent.Future
 import scala.scalajs.js
 
 object WasmRpcApiSpec extends ZIOSpecDefault {
@@ -147,19 +151,28 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
       )
       ZIO.fromFuture(_ => invocation.awaitResult()).map(result => assertTrue(result.contains(tree)))
     },
-    test("a handle rejects a tool output with a typed protocol error") {
-      val invocation = handle(
-        rawInvocation(awaitResult =
-          () =>
-            js.Promise.resolve[js.Any](
-              js.Dynamic.literal(tag = "tool", `val` = js.Dynamic.literal(tag = "ok", `val` = js.undefined))
-            )
-        )
+    test("a handle releases a tool output and fails with a typed protocol error") {
+      var releases = 0
+      val released = scala.concurrent.Promise[Unit]()
+      val stream   = AgentStream.fromPull[String](
+        () => Future.successful(None),
+        () => { releases += 1; released.trySuccess(()); Future.successful(()) }
       )
-      failure(invocation.awaitResult()).map(result =>
-        assertTrue(result.contains(AgentRpcError.Protocol("expected an agent invocation output, got tool")))
+      val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
+      for {
+        encoded   <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
+        invocation = handle(
+                       rawInvocation(awaitResult =
+                         () => js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "tool", `val` = encoded.value))
+                       )
+                     )
+        result <- failure(invocation.awaitResult())
+        _      <- ZIO.fromFuture(_ => released.future).timeoutFail(new Exception("the stream was not released"))(5.seconds)
+      } yield assertTrue(
+        result.contains(AgentRpcError.Protocol("expected an agent invocation output, got tool")),
+        releases == 1
       )
-    },
+    } @@ TestAspect.withLiveClock,
     test("handle operations fail with typed rpc-errors") {
       val invocation = handle(
         rawInvocation(

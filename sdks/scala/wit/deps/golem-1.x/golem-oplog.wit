@@ -1151,6 +1151,8 @@ interface oplog {
         denial: option<string>,
         /// The creation record of a tool invocation, in the encoding of the host.
         creation-record: option<list<u8>>,
+        /// The `tool-result-contract` entry with the schema of the tool result in this entry
+        tool-contract: option<oplog-index>,
     }
 
     record raw-end-parameters {
@@ -1160,6 +1162,8 @@ interface oplog {
         forced-commit: bool,
         span-finished: option<span-finished>,
         span-attributes: option<span-attributes>,
+        /// The `tool-result-contract` entry with the schema of the tool result in this entry
+        tool-contract: option<oplog-index>,
     }
 
     record raw-cancelled-parameters {
@@ -1235,6 +1239,15 @@ interface oplog {
         timestamp: datetime,
         %record: oplog-payload,
         summary: option<durable-stream-event-summary>,
+    }
+
+    /// A raw durable stream session record, stored inline or in external payload storage.
+    record raw-stream-session-parameters {
+        timestamp: datetime,
+        %record: oplog-payload,
+        summary: option<durable-stream-event-summary>,
+        /// The `tool-result-contract` entry with the schema of the tool result in this entry
+        tool-contract: option<oplog-index>,
     }
 
     enum durable-stream-outcome {
@@ -1345,6 +1358,8 @@ interface oplog {
         /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
         /// When false, this entry closes the invocation.
         awaits-settlement: bool,
+        /// The `tool-result-contract` entry with the schema of the tool result in this entry
+        tool-contract: option<oplog-index>,
     }
 
     record raw-agent-invocation-failed-parameters {
@@ -1617,6 +1632,19 @@ interface oplog {
         creation-card-id: option<card-id>,
     }
 
+    record raw-tool-result-contract-parameters {
+        timestamp: datetime,
+        /// The SHA-256 of the serialized contract
+        digest: list<u8>,
+        contract: oplog-payload,
+    }
+
+    record tool-result-contract-parameters {
+        timestamp: datetime,
+        /// `none` when the tool declares no result
+        %result: option<schema-graph>,
+    }
+
     record webhook-closed-parameters {
         timestamp: datetime,
         number: u64,
@@ -1738,7 +1766,7 @@ interface oplog {
         /// Records the unique outcome or consumer cancellation of a durable stream
         stream-terminal(raw-durable-stream-record-parameters),
         /// Records durable Stream Session state and consumer-journal facts
-        stream-session(raw-durable-stream-record-parameters),
+        stream-session(raw-stream-session-parameters),
         /// The successful completion of the durable host call started by the matching `start`
         /// was persisted, but its response was never delivered to the agent (the agent dropped
         /// the completion future after the `end` was recorded)
@@ -1776,7 +1804,9 @@ interface oplog {
         invocation-cancel-requested(invocation-cancel-requested-parameters),
         /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
         invocation-cancel-delivered(raw-invocation-cancel-delivered-parameters),
-        awaited-rpc(raw-awaited-rpc-parameters)
+        awaited-rpc(raw-awaited-rpc-parameters),
+        /// The declared result schema of a tool, which later entries name instead of repeating it
+        tool-result-contract(raw-tool-result-contract-parameters),
     }
 
     variant public-oplog-entry {
@@ -1915,7 +1945,9 @@ interface oplog {
         invocation-cancel-requested(invocation-cancel-requested-parameters),
         /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
         invocation-cancel-delivered(invocation-cancel-delivered-parameters),
-        awaited-rpc(awaited-rpc-parameters)
+        awaited-rpc(awaited-rpc-parameters),
+        /// The declared result schema of a tool
+        tool-result-contract(tool-result-contract-parameters),
     }
 
     /// The kind of an entity that runs inside an agent

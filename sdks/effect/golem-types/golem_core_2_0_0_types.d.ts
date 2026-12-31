@@ -1051,16 +1051,19 @@ declare module 'golem:core/types@2.0.0' {
   };
   /**
    * The successful structured output of an accepted invocation, independent
-   * of its attachments. Failures are returned through rpc-error.
+   * of its attachments. Failures are returned through rpc-error. A value has
+   * no schema: its reader knows the declared result of the agent method or
+   * the tool command, or discovers it.
    */
   export type InvocationOutput =
   {
     tag: 'agent'
     val: SchemaValueTree | undefined
   } |
+  /** `none` when the command declares no result. */
   {
     tag: 'tool'
-    val: TypedSchemaValue | undefined
+    val: SchemaValueTree | undefined
   };
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
 }

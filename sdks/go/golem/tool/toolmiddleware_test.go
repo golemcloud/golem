@@ -416,8 +416,8 @@ func TestUniversalMiddlewarePassesOutputsThrough(t *testing.T) {
 	under := underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		return toolCall{
 			stderr: &byteReader{src: &fakeSource{items: []streamItem{chunk("warn"), failure(OutputResourceExhausted())}}},
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-				return witTypes.None[types.TypedSchemaValue](), nil
+			wait: func() (toolResult, *types.RpcError) {
+				return toolResult{}, nil
 			},
 			cancel: func() {},
 		}, nil
@@ -497,9 +497,9 @@ func TestMiddlewareRejectsAndPassesOnFailures(t *testing.T) {
 	})
 	denied := underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		return toolCall{
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+			wait: func() (toolResult, *types.RpcError) {
 				e := types.MakeRpcErrorDenied("no grant for vcs")
-				return witTypes.None[types.TypedSchemaValue](), &e
+				return toolResult{}, &e
 			},
 			cancel: func() {},
 		}, nil

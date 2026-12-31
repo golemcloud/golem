@@ -205,7 +205,7 @@ async fn rust_tool_middleware_forwards_refined_arguments() {
                     SchemaValue::Record {{ fields: vec![argument] }},
                 );
                 match DynamicToolClient::new("slug").invoke(&path, &input).await {{
-                    Ok(result) => match result.result.map(|value| value.into_parts().1) {{
+                    Ok(result) => match result.result {{
                         Some(SchemaValue::String(value)) => format!("ok:{{value}}"),
                         Some(SchemaValue::U32(value)) => format!("ok:{{value}}"),
                         other => format!("unexpected:{{other:?}}"),

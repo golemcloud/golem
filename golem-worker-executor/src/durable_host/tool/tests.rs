@@ -71,8 +71,7 @@ use golem_common::schema::tool::{
     Repetition, Tool, ToolMiddleware, ToolMiddlewareScope,
 };
 use golem_common::schema::{
-    IntoTypedSchemaValue, MetadataEnvelope, SchemaGraph, SchemaType, SchemaTypeDef, SchemaValue,
-    TypeId, TypedSchemaValue,
+    MetadataEnvelope, SchemaGraph, SchemaType, SchemaTypeDef, SchemaValue, TypeId, TypedSchemaValue,
 };
 use golem_schema::schema::SchemaValueStream;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -850,18 +849,14 @@ async fn partial_dispatch_cleanup_rejects_both_real_output_endpoints() {
 #[test]
 fn completed_skipped_terminal_selects_no_body_replay() {
     let response = HostResponseEntityInvocation {
-        result: Ok(SerializableToolOperationTerminal {
-            admission_refusal: None,
-            body_execution: SerializableEntityBodyExecution::Skipped,
-            result: Err(SerializableToolRpcError::ResourceExhausted(
-                "recorded limit".to_string(),
-            ))
-            .into(),
-        }
-        .into_typed_schema_value()
-        .unwrap()),
+        terminal: SerializableToolOperationTerminal::failed(
+            SerializableEntityBodyExecution::Skipped,
+            SerializableToolRpcError::ResourceExhausted("recorded limit".to_string()),
+        ),
     };
-    assert!(recorded_tool_body_is_skipped(&RecordedEntityTerminal::Completed(response)).unwrap());
+    assert!(recorded_tool_body_is_skipped(
+        &RecordedEntityTerminal::Completed(response)
+    ));
 }
 
 #[test]
@@ -1977,20 +1972,30 @@ fn ordinary_payloadless_tool_result_remains_valid() {
 }
 
 #[test]
-fn native_output_validation_accepts_a_typed_declared_result() {
-    let schema = SchemaGraph::anonymous(SchemaType::u64());
-    let value = TypedSchemaValue::new(schema.clone(), SchemaValue::U64(42));
-    let result = SerializableToolStructuredResult {
-        result: Some(SerializableToolResultValue::from_typed(&value).unwrap()),
+fn native_output_validation_returns_the_value_with_the_declared_schema() {
+    let documented = |doc: &str| {
+        SchemaGraph::anonymous(SchemaType::u64().with_metadata(MetadataEnvelope {
+            doc: Some(doc.to_string()),
+            ..Default::default()
+        }))
+    };
+    let result = |schema: SchemaGraph| SerializableToolStructuredResult {
+        result: Some(
+            SerializableToolResultValue::from_typed(&TypedSchemaValue::new(
+                schema,
+                SchemaValue::U64(42),
+            ))
+            .unwrap(),
+        ),
     };
     let contract = ToolOutputContract {
-        result: Some(schema),
+        result: Some(documented("declared")),
         errors: Vec::new(),
     };
 
     assert_eq!(
-        validate_native_tool_output(Ok(result.clone()), &contract),
-        Ok(result)
+        validate_native_tool_output(Ok(result(documented("provider"))), &contract),
+        Ok(result(documented("declared")))
     );
 }
 
@@ -2241,10 +2246,8 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         .unwrap();
         let first = producer.publish_item(SchemaValue::U8(23));
         let second = producer.publish_item(SchemaValue::U8(91));
-        let payload = TypedSchemaValue::new(
-            SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8()))),
-            SchemaValue::Stream(stream),
-        );
+        let graph = SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8())));
+        let payload = TypedSchemaValue::new(graph.clone(), SchemaValue::Stream(stream));
         let response = if custom_error {
             Err(SerializableToolRpcError::RemoteToolError(Box::new(
                 SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
@@ -2265,20 +2268,21 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         )
         .await
         .unwrap();
-        let golem_common::model::oplog::payload::types::RecordedToolResult::Remote {
-            reference,
-            custom_error: recorded_error,
-            ..
-        } = &response
-        else {
-            panic!("a materialized result must refer to its one journal record");
+        use golem_common::model::oplog::payload::types::RecordedToolResult;
+        let (reference, recorded_error) = match &response {
+            RecordedToolResult::RemoteSuccess(reference) => (reference, None),
+            RecordedToolResult::RemoteCustomError {
+                reference, name, ..
+            } => (reference, Some(name.as_str())),
+            _ => panic!("a materialized result must refer to its one journal record"),
         };
-        assert_eq!(recorded_error.as_deref(), custom_error.then_some("partial"));
+        assert_eq!(recorded_error, custom_error.then_some("partial"));
         assert_eq!(
             Some(reference.clone()),
             streams.remote_result_reference().await.unwrap()
         );
-        let restored = super::streams::restore_response(&streams, response)
+        let declared = (!custom_error).then_some(&graph);
+        let restored = super::streams::restore_response(&streams, response, declared)
             .await
             .unwrap();
         assert_eq!(restored.is_err(), custom_error);

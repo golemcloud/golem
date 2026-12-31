@@ -183,15 +183,8 @@ test "reflected accepted calls allow required outputs and retain structured resu
           ),
         )
         restored.drop()
-        let payload = @model.typed_schema_value_to_wit(
-          @schema.try_into_typed_schema_value("done"),
-        )
         assert_true(
-          selected.decode_result({
-            result: Some(payload),
-            stdout: None,
-            stderr: None,
-          })
+          selected.decode_result(Some(@schema.into_wire("done")))
           is Ok(Some(String("done"))),
         )
       }
@@ -513,10 +506,24 @@ test "repeated reflected convenience calls settle native operations on every exi
 ///|
 test "reflected tool reports malformed remote result" {
   let command = sample_tool().command(["run"])
-  match command.decode_result({ result: None, stdout: None, stderr: None, }) {
+  match command.decode_result(None) {
     Err(@tool.ToolError::Rpc(@tool.RpcError::Protocol(_))) => ()
     _ => fail("expected missing tool result to be malformed")
   }
+  @test_support.reset_resource_drop_counts()
+  let raw = @types.PermissionCard::PermissionCard(873)
+  match
+    command.decode_result(
+      Some({ root: 0, value_nodes: [@types.PermissionCardHandle(raw)], }),
+    ) {
+    Err(@tool.ToolError::Rpc(@tool.RpcError::Protocol(_))) => ()
+    _ => fail("expected a value of another type to be malformed")
+  }
+  assert_false(@card.is_held(raw))
+  assert_eq(
+    @test_support.resource_drop_count(@test_support.PERMISSION_CARD_DROPS),
+    1,
+  )
 }
 
 ///|
