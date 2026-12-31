@@ -1306,6 +1306,19 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                     &TrapType::Interrupt(kind),
                                                 )
                                                 .await;
+                                        } else if matches!(kind, InterruptKind::Interrupt(_)) {
+                                            // No invocation runs: the retry follows a failure
+                                            // before `Started`, such as a failed hydration of the
+                                            // taken invocation, which leaves the agent `Retrying`
+                                            // with the invocation pending. The agent is now
+                                            // `Interrupted`, so the waiters of the pending
+                                            // invocations are told, as for a running agent.
+                                            self.parent
+                                                .store_queued_invocation_failures(
+                                                    None,
+                                                    &TrapType::Interrupt(kind),
+                                                )
+                                                .await;
                                         }
                                     }
                                     match decision {

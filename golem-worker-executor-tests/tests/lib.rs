@@ -43,6 +43,7 @@ mod control_records;
 mod creation_records;
 pub mod custom_durability_scala;
 mod custom_durability_support;
+mod delayed_retry_waits;
 pub mod durability;
 pub mod durability_effect;
 pub mod effect_permissions;
@@ -259,6 +260,7 @@ fn test_observer_layers()
         invocation_waits::layer(),
         scheduler_waits::layer(),
         entity_fence_waits::layer(),
+        delayed_retry_waits::layer(),
         scope_cards::secret_egress::layer(),
     ]
 }
