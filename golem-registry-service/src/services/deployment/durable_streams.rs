@@ -195,6 +195,13 @@ pub(super) fn validate_mode(
                 ) {
                     return Err("sse requires GET; use durableStreams".into());
                 }
+                if endpoint
+                    .header_vars
+                    .iter()
+                    .any(|header| header.header_name.eq_ignore_ascii_case("last-event-id"))
+                {
+                    return Err("sse resumes with Last-Event-ID, so no input can bind it".into());
+                }
                 if !inputs.is_empty() {
                     return Err("sse accepts no input stream; use durableStreams".into());
                 }
@@ -212,10 +219,39 @@ pub(super) fn validate_mode(
                     mode.as_str()
                 ));
             }
+            if mode == HttpRouteMode::Sse {
+                return validate_sse_output(&agent.schema, &method.output_schema);
+            }
             Err(format!("{} mode not served yet", mode.as_str()))
         }
         _ => Ok(()),
     }
+}
+
+/// The one output stream of an `sse` route is the result or a field of the result record. The
+/// other fields are public JSON, because the event that ends the stream carries them.
+fn validate_sse_output(graph: &SchemaGraph, output: &OutputSchema) -> Result<(), String> {
+    let OutputSchema::Single(output) = output else {
+        return Ok(());
+    };
+    let SchemaType::Record { fields, .. } = resolve(graph, output)? else {
+        return Ok(());
+    };
+    for field in fields {
+        if matches!(resolve(graph, &field.body)?, SchemaType::Stream { .. }) {
+            continue;
+        }
+        if contains_stream_in_graph(graph, &field.body) {
+            return Err(format!(
+                "sse output field '{}' contains a nested stream; the stream must be the result \
+                 or a direct field of the result record",
+                field.name
+            ));
+        }
+        validate_public_json(graph, &field.body, &mut HashSet::new())
+            .map_err(|error| format!("sse output field '{}': {error}", field.name))?;
+    }
+    Ok(())
 }
 
 fn collect_stream_representations(
@@ -728,13 +764,6 @@ mod tests {
             ),
             (
                 HttpRouteMode::Sse,
-                vec![],
-                item(),
-                true,
-                "sse mode not served yet",
-            ),
-            (
-                HttpRouteMode::Sse,
                 vec![field("in", item())],
                 SchemaType::string(),
                 true,
@@ -830,15 +859,67 @@ mod tests {
             let (mount, mut endpoint) = route();
             endpoint.http_method =
                 HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}));
-            assert_eq!(
-                validate_mode(&agent, &method, &endpoint, HttpRouteMode::Sse).unwrap_err(),
-                "sse mode not served yet"
-            );
+            assert!(validate_mode(&agent, &method, &endpoint, HttpRouteMode::Sse).is_ok());
             assert!(
                 validate_mode(&agent, &method, &endpoint, HttpRouteMode::DurableStreams).is_ok()
             );
             assert!(validate_route(&agent, &method, &mount, &endpoint).is_ok());
         }
+    }
+
+    #[test]
+    fn sse_output_is_one_direct_stream_with_public_json_fields() {
+        let item = || SchemaType::stream(Some(SchemaType::string()));
+        let secret = || {
+            SchemaType::secret(golem_common::schema::SecretSpec {
+                inner: Box::new(SchemaType::string()),
+                category: None,
+            })
+        };
+        let cases = [
+            (item(), None),
+            (
+                SchemaType::record(vec![
+                    named("events", item()),
+                    named("model", SchemaType::string()),
+                ]),
+                None,
+            ),
+            (
+                SchemaType::record(vec![named(
+                    "nested",
+                    SchemaType::record(vec![named("events", item())]),
+                )]),
+                Some("'nested' contains a nested stream"),
+            ),
+            (
+                SchemaType::record(vec![named("events", item()), named("key", secret())]),
+                Some("'key': type has no public JSON representation"),
+            ),
+        ];
+        for (output, message) in cases {
+            let (agent, method) = fixtures(vec![field("limit", SchemaType::u32())], output);
+            let (_, mut endpoint) = route();
+            endpoint.http_method =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}));
+            let result = validate_mode(&agent, &method, &endpoint, HttpRouteMode::Sse);
+            match message {
+                None => assert_eq!(result, Ok(())),
+                Some(message) => assert!(result.unwrap_err().contains(message)),
+            }
+        }
+
+        let (agent, method) = fixtures(vec![field("limit", SchemaType::string())], item());
+        let (_, mut endpoint) = route();
+        endpoint.http_method = HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}));
+        endpoint.header_vars = vec![golem_schema::http::HeaderVariable {
+            header_name: "last-event-ID".into(),
+            variable_name: "limit".into(),
+        }];
+        assert_eq!(
+            validate_mode(&agent, &method, &endpoint, HttpRouteMode::Sse).unwrap_err(),
+            "sse resumes with Last-Event-ID, so no input can bind it"
+        );
     }
 
     #[test]

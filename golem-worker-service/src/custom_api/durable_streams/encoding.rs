@@ -24,7 +24,7 @@ use golem_common::model::OplogIndex;
 use golem_common::model::durable_stream::StreamOffset;
 use golem_common::schema::SchemaValue;
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
-use golem_schema::schema::render::to_json_value;
+use golem_schema::schema::render::{RenderError, to_json_value};
 use golem_service_base::custom_api::{DurableStreamRepresentation, DurableStreamSlot};
 use http::{HeaderName, HeaderValue, StatusCode};
 use prost::Message;
@@ -189,6 +189,17 @@ fn render_items(
         }
         return Ok(bytes);
     }
+    let items = json_items(r)?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(anyhow::Error::msg)?;
+    serde_json::to_vec(&items).map_err(|e| anyhow::anyhow!(e).into())
+}
+
+/// The public JSON of each item of a JSON slot. A valid item can have none, such as a NaN.
+pub(super) fn json_items(
+    r: &ReadStreamSlotSuccess,
+) -> Result<Vec<Result<serde_json::Value, RenderError>>, RequestHandlerError> {
     let graph = r
         .element_schema
         .clone()
@@ -202,9 +213,9 @@ fn render_items(
         };
         let proto = ProtoSchemaValue::decode(bytes.as_slice()).map_err(anyhow::Error::from)?;
         let value: SchemaValue = proto.try_into().map_err(anyhow::Error::msg)?;
-        values.push(to_json_value(&graph, &graph.root, &value).map_err(anyhow::Error::msg)?);
+        values.push(to_json_value(&graph, &graph.root, &value));
     }
-    serde_json::to_vec(&values).map_err(|e| anyhow::anyhow!(e).into())
+    Ok(values)
 }
 
 /// Encodes one batch as SSE frames: an optional `data` event followed by a
@@ -276,9 +287,7 @@ pub(super) fn stream_terminal_json(
 pub(super) fn invocation_outcome_json(
     outcome: golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotInvocationOutcome,
 ) -> Result<serde_json::Value, RequestHandlerError> {
-    use crate::service::worker::{WorkerServiceError, recorded_failure};
     use golem_api_grpc::proto::golem::workerexecutor::v1::stream_slot_invocation_outcome::Outcome;
-    use golem_common::SafeDisplay;
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     match outcome
         .outcome
@@ -286,15 +295,21 @@ pub(super) fn invocation_outcome_json(
     {
         Outcome::Completed(_) => Ok(serde_json::json!({"kind": "completed"})),
         Outcome::Failed(error) => {
-            let error = WorkerServiceError::GolemError(
-                WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
-            );
-            let text = recorded_failure(&error)
-                .map(|failure| failure.error)
-                .unwrap_or_else(|| error.to_safe_string());
-            Ok(serde_json::json!({"kind": "failed", "error": text}))
+            let error = WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?;
+            Ok(serde_json::json!({"kind": "failed", "error": invocation_failure_text(error)}))
         }
     }
+}
+
+pub(super) fn invocation_failure_text(
+    error: golem_service_base::error::worker_executor::WorkerExecutorError,
+) -> String {
+    use crate::service::worker::{WorkerServiceError, recorded_failure};
+    use golem_common::SafeDisplay;
+    let error = WorkerServiceError::GolemError(error);
+    recorded_failure(&error)
+        .map(|failure| failure.error)
+        .unwrap_or_else(|| error.to_safe_string())
 }
 
 fn interval_cursor(

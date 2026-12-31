@@ -11,6 +11,7 @@ struct ScopeRecord {
     start: bool,
     observer: Option<OplogIndex>,
     terminal: Option<OplogIndex>,
+    ordering_point: bool,
     hint: bool,
 }
 
@@ -74,6 +75,7 @@ impl ClaimDelta {
                         } => *observational_owner,
                         _ => None,
                     },
+                    ordering_point: matches!(entry, OplogEntry::FilesystemOrderingPoint { .. }),
                     hint: is_auto_skippable_hint(entry),
                 },
             );
@@ -234,14 +236,22 @@ impl CursorState {
         }
     }
 
+    /// The entry at `head` when it belongs to the scope of `root` and nothing can consume it.
+    /// `active` holds the entity bodies that still run, and `held` tells whether the
+    /// reconstruction of an entity is still held: its holder consumes the ordering points that
+    /// follow the entity's terminal.
     pub fn stalled_at(
         &self,
         root: OplogIndex,
         head: OplogIndex,
         active: &HashSet<OplogIndex>,
+        held: impl Fn(OplogIndex) -> bool,
     ) -> Option<OplogIndex> {
         let record = self.facts.scopes.get(&head)?;
         if head < root || (record.hint && !self.facts.observations.contains(&head)) {
+            return None;
+        }
+        if record.ordering_point && record.owner.is_some_and(held) {
             return None;
         }
         if let Some(start) = record.terminal

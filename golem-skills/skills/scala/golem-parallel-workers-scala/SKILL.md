@@ -7,7 +7,7 @@ description: "Fan out work to multiple parallel actors (agents) and collect resu
 
 ## Overview
 
-Golem actors admit invocations **sequentially**. Futures and asynchronous I/O can overlap within one invocation; this is not CPU-thread parallelism. Distribute work across **multiple actor instances** for independently scheduled execution. This skill covers two approaches:
+Golem actors admit overlapping invocations by default. Invocations share state and interleave at Future boundaries, without CPU-thread parallelism. Distribute CPU work across **multiple actor instances** for independently scheduled execution. Set `@agentDefinition(serial = true)` when all calls must wait for exclusive access. This skill covers two approaches:
 
 1. **Child actors via codegen-generated `XClient.upsert(id)`** — spawn separate actor instances, dispatch work, and collect results
 2. **`HostApi.fork()`** — clone the current actor at the current execution point for lightweight parallel execution
@@ -23,7 +23,7 @@ import golem.*
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
 
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentDefinition()
 trait Coordinator extends BaseAgent {

@@ -14,7 +14,7 @@
 
 use super::builtin_tools_and_generated_clients::NativePrimaryDisposalGate;
 use super::standalone_fixture::BaselineOwnerComponentService;
-use super::support::{ToolCallerFixture, native_streaming_definition};
+use super::support::{ENTITY_INVOKE_FN, ToolCallerFixture, native_streaming_definition};
 use super::*;
 use golem_api_grpc::proto::golem::registry::v1::{
     CursorExpiredEvent, RegistryInvalidationEvent as ProtoRegistryInvalidationEvent,
@@ -2294,15 +2294,27 @@ async fn native_filesystem_rights(
         result.result.unwrap().value(),
         &SchemaValue::String(
             if allowed {
-                "descriptor-rights-enforced"
+                "descriptor-rights-enforced;descriptor-rights-enforced"
             } else {
-                "denied"
+                "read-only;descriptor-rights-enforced"
             }
             .into()
         )
     );
     assert_eq!(fixture.owner_loads(), 0);
     let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    let start = history.starts_of(ENTITY_INVOKE_FN)[0].oplog_index;
+    let removals = history.iter().filter(|entry| {
+        matches!(
+            &entry.entry,
+            PublicOplogEntry::FilesystemOrderingPoint(point) if point.anchor == start
+        )
+    });
+    assert_eq!(
+        removals.count(),
+        1,
+        "the private directories are removed once"
+    );
     OplogShape::of(&history).assert_settled();
     Ok(())
 }

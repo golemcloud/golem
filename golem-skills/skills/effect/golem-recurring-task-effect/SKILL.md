@@ -64,6 +64,7 @@ import { defineAgent, method } from "@golemcloud/effect-golem";
 
 const TickerDefinition = defineAgent({
   name: "Ticker",
+  serial: true,
   mode: "durable",
   id: {
     name: Schema.String,
@@ -182,8 +183,7 @@ for an unexpectedly long time.
 
 ## Operational Constraints
 
-- Actor invocations are sequential, so two methods on the same actor do not mutate recurrence
-  state concurrently.
+- Invocations overlap by default. This ticker sets `serial: true` so only one method at a time can update the recurrence state.
 - Keep the scheduled method idempotent because durable recovery can retry an invocation.
 - Use `schedule`, not `trigger`, for a self-loop, even to run the next step at once. A trigger
   chain stays in the call tree of the call that started it, so a serial actor above the loop

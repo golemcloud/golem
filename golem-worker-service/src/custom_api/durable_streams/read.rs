@@ -239,17 +239,25 @@ impl DurableStreamsHandler {
                 expected_method: route_method(route).to_owned(),
                 admission: StreamSlotReadAdmission::Continuation as i32,
                 invocation_key: read.invocation_key,
+                await_outcome: false,
             };
+            let representation = declared_slot.representation;
+            let mut cursor = cursor;
             result.body = ResponseBody::PoemBody {
-                body: sse_body(
+                body: poem::Body::from_bytes_stream(sse_body(
                     self.worker_service.clone(),
                     *agent_id,
                     read_request,
-                    read,
-                    permit,
-                    cursor,
-                    declared_slot.representation,
-                ),
+                    Some(read),
+                    (
+                        permit,
+                        ActiveHttpApiStream::open(HttpApiStreamKind::DurableStreamSse),
+                    ),
+                    move |batch| {
+                        let data = sse_batch(batch, &mut cursor, representation)?;
+                        Ok((data, batch.closed && batch.up_to_date))
+                    },
+                )),
                 content_type: Some("text/event-stream"),
             };
             return Ok(result);
@@ -296,22 +304,23 @@ fn if_none_match_hits(request: &RichRequest, etag: &str) -> bool {
         .any(|v| v.trim() == "*" || v.trim().trim_start_matches("W/") == etag)
 }
 
-/// Streams SSE frames starting with the already fetched `first` batch, then
-/// keeps reading from the executor until the stream is closed and up to date
-/// or disappears. The live reader permit is held for the life of the body.
-fn sse_body(
+/// Streams the SSE frames that `encode` makes of each batch, starting with
+/// `first` when it was already fetched, and keeps reading from the executor
+/// until `encode` reports the last batch or the stream disappears. `held` is
+/// held for the life of the body.
+pub(super) fn sse_body(
     service: Arc<WorkerService>,
     agent_id: AgentId,
     read_request: ReadStreamSlotRequest,
-    first: ReadStreamSlotSuccess,
-    permit: Option<LiveReaderPermit>,
-    cursor: Option<u64>,
-    representation: DurableStreamRepresentation,
-) -> poem::Body {
-    let active = ActiveHttpApiStream::open(HttpApiStreamKind::DurableStreamSse);
-    let stream = futures::stream::try_unfold(
-        (Some(first), read_request, (permit, active), false, cursor),
-        move |(next, mut request, held, done, mut cursor)| {
+    first: Option<ReadStreamSlotSuccess>,
+    held: (Option<LiveReaderPermit>, ActiveHttpApiStream),
+    encode: impl FnMut(&ReadStreamSlotSuccess) -> Result<(Vec<u8>, bool), RequestHandlerError>
+    + Send
+    + 'static,
+) -> impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {
+    futures::stream::try_unfold(
+        (first, read_request, held, false, encode),
+        move |(next, mut request, held, done, mut encode)| {
             let service = service.clone();
             let agent_id = agent_id;
             async move {
@@ -332,16 +341,13 @@ fn sse_body(
                 if batch.tombstoned {
                     return Ok(None);
                 }
-                let closed = batch.closed && batch.up_to_date;
                 request.from_offset = batch.next_offset.clone();
-                let data = sse_batch(&batch, &mut cursor, representation)
-                    .map_err(std::io::Error::other)?;
+                let (data, last) = encode(&batch).map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>(Some((
                     bytes::Bytes::from(data),
-                    (None, request, held, closed, cursor),
+                    (None, request, held, last, encode),
                 )))
             }
         },
-    );
-    poem::Body::from_bytes_stream(stream)
+    )
 }

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem actors process invocations **sequentially**. Async I/O can overlap cooperatively within one invocation, but it does not provide CPU-thread parallelism. Distribute work across **multiple actor instances** for parallel invocation execution. This skill covers two approaches:
+Golem actors admit overlapping invocations by default. Invocations share state and interleave at waits, without CPU-thread parallelism. Distribute CPU work across **multiple actor instances** for independently scheduled execution. Set `serial: true` on `defineAgent` when all calls must wait for exclusive access. This skill covers two approaches:
 
 1. **Child actors via `await AgentDef.client.create(id)`** — create separate actor instances, dispatch work, and collect results
 2. **`fork()`** — clone the current actor at the current execution point for lightweight parallel execution
