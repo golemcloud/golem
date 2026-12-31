@@ -511,6 +511,7 @@ fn streaming_invocation(
             invocation_context: InvocationContextStack::fresh(),
             caller: callers::anonymous(),
             scope_card: None,
+            authority: None,
         },
         acceptance_committed: tokio::sync::oneshot::channel().0,
     }
