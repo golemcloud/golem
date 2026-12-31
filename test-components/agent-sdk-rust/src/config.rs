@@ -1,6 +1,9 @@
 use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
 use golem_rust::secrets::{GuestSecretHandle, MacAlgorithm, MacSignature, verify_mac};
+use golem_rust::websocket::{
+    WebSocketError, WebSocketMessage, WebSocketReconstructionPolicy, WebsocketConnection,
+};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Schema, WireSchema, agent_definition,
     agent_implementation, decode_schema_value, encode_schema_graph, read_only,
@@ -620,6 +623,68 @@ pub trait SecretHandleAgent {
         &self,
         requests: Vec<OutgoingRequest>,
     ) -> Vec<Result<SentResponse, SendFailure>>;
+
+    /// Opens a WebSocket connection and keeps it in agent state. The connection reconnects
+    /// automatically after a restart when `reconnect` is set, and is lost otherwise.
+    async fn connect_websocket(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+        reconnect: bool,
+    ) -> Result<(), WebsocketFailure>;
+
+    /// Sends a text message on the kept WebSocket connection.
+    async fn send_websocket(&self, message: String) -> Result<(), WebsocketFailure>;
+
+    /// Receives the next text message from the kept WebSocket connection.
+    async fn receive_websocket(&self) -> Result<String, WebsocketFailure>;
+}
+
+/// Why a WebSocket call of `SecretHandleAgent` failed.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum WebsocketFailure {
+    /// Golem refused the connection's stand-ins; `kind` is the egress-auth kind.
+    EgressAuth {
+        kind: String,
+    },
+    ConnectionFailure {
+        reason: String,
+    },
+    SessionLost,
+    /// The `other` case of the WebSocket error.
+    Other {
+        reason: String,
+    },
+    /// Any other error, as its debug text.
+    Unexpected {
+        error: String,
+    },
+}
+
+impl From<WebSocketError> for WebsocketFailure {
+    fn from(error: WebSocketError) -> Self {
+        use types::EgressAuthKind;
+        match error {
+            WebSocketError::EgressAuth(kind) => Self::EgressAuth {
+                kind: match kind {
+                    EgressAuthKind::Destination => "destination",
+                    EgressAuthKind::Hold => "hold",
+                    EgressAuthKind::Network => "network",
+                    EgressAuthKind::DeletedRevision => "deleted-revision",
+                    EgressAuthKind::ConsentPending => "consent-pending",
+                    EgressAuthKind::BodyTooLarge => "body-too-large",
+                    EgressAuthKind::TokenEndpoint => "token-endpoint",
+                }
+                .to_string(),
+            },
+            WebSocketError::ConnectionFailure(reason) => Self::ConnectionFailure { reason },
+            WebSocketError::SessionLost => Self::SessionLost,
+            WebSocketError::Other(reason) => Self::Other { reason },
+            error => Self::Unexpected {
+                error: format!("{error:?}"),
+            },
+        }
+    }
 }
 
 /// The final response to one request of `SecretHandleAgent::send_requests`.
@@ -684,6 +749,7 @@ fn unmask(bytes: Vec<u8>) -> Vec<u8> {
 
 struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
+    websocket: Option<WebsocketConnection>,
     stand_in: Option<String>,
     mac_results: Vec<Result<bool, String>>,
     snapshot_disguise: bool,
@@ -700,6 +766,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            websocket: None,
             stand_in: None,
             mac_results: Vec::new(),
             snapshot_disguise: false,
@@ -867,6 +934,32 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         futures::future::join_all(requests.into_iter().map(send_http_request)).await
     }
 
+    async fn connect_websocket(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+        reconnect: bool,
+    ) -> Result<(), WebsocketFailure> {
+        let policy = reconnect.then_some(WebSocketReconstructionPolicy::ReconnectAutomatically);
+        let connection = WebsocketConnection::connect(&url, Some(headers), policy).await?;
+        self.websocket = Some(connection);
+        Ok(())
+    }
+
+    async fn send_websocket(&self, message: String) -> Result<(), WebsocketFailure> {
+        let connection = self.websocket.as_ref().expect("a websocket is connected");
+        connection.send(&WebSocketMessage::Text(message)).await?;
+        Ok(())
+    }
+
+    async fn receive_websocket(&self) -> Result<String, WebsocketFailure> {
+        let connection = self.websocket.as_ref().expect("a websocket is connected");
+        match connection.receive().await? {
+            WebSocketMessage::Text(text) => Ok(text),
+            WebSocketMessage::Binary(_) => panic!("the test peer sends only text"),
+        }
+    }
+
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         if self.snapshot_reveal {
             self.reveal_secret_result().await?;
@@ -933,6 +1026,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            websocket: None,
             stand_in,
             mac_results: Vec::new(),
             snapshot_disguise,
