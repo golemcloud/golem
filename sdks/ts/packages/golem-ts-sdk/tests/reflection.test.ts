@@ -276,6 +276,37 @@ describe('agent reflection', () => {
     ).rejects.toBeInstanceOf(RemoteOutputError);
   });
 
+  it('disposes a secret that the declared output refuses, and hands it to a dynamic caller', async () => {
+    vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
+    const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const secret = { [Symbol.dispose]: vi.fn() };
+    const tree = () =>
+      ({ valueNodes: [{ tag: 'secret-value', val: secret }], root: 0 }) as unknown as Parameters<
+        typeof hostInvocationResult
+      >[0];
+
+    vi.mocked(hostGetAgentTypeByAgentId).mockResolvedValueOnce(registeredType());
+    const dynamic = await DynamicAgentClient.getById(ECHO_AGENT_ID);
+    const dynamicRpc = await vi.mocked(WasmRpc.getById).mock.results.at(-1)!.value;
+    dynamicRpc.invokeAndAwait.mockResolvedValueOnce(hostInvocationResult(tree()));
+    const received = await dynamic.method('echo').invokeValue(v.record([v.string('input')]));
+    expect(received.value?.tag).toBe('secret');
+    expect(secret[Symbol.dispose]).not.toHaveBeenCalled();
+
+    const refused = { [Symbol.dispose]: vi.fn() };
+    rpc.invokeAndAwait.mockResolvedValueOnce(
+      hostInvocationResult({
+        valueNodes: [{ tag: 'secret-value', val: refused }],
+        root: 0,
+      } as never),
+    );
+    await expect(client.method('echo').invokeJson({ message: 'hi' })).rejects.toBeInstanceOf(
+      RemoteOutputError,
+    );
+    expect(refused[Symbol.dispose]).toHaveBeenCalledOnce();
+  });
+
   it('rejects malformed schema-native inputs before opening an RPC call', async () => {
     vi.mocked(hostGetAgentType).mockResolvedValueOnce(registeredType());
     const client = await (await getAgentType('ReflectedEcho'))!.client.upsert({ id: 'one' });

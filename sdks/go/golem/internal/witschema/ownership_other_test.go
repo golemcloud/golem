@@ -178,6 +178,48 @@ func TestSharedErrorsAndWrongInvocationOutputsReleaseRejectedCapabilities(t *tes
 	}
 }
 
+func TestAgentResultsThatDoNotFitTheMethodReleaseTheirCapabilities(t *testing.T) {
+	agent := golem.DefineAgent[struct{ Name string }](golem.Spec{Name: "ResultOwner"})
+	text := agent.Method[golem.Unit, string]("text")
+	unit := agent.Method[golem.Unit, golem.Unit]("unit")
+	previous := link.GetInvocationOps
+	t.Cleanup(func() { link.GetInvocationOps = previous })
+	for name, await := range map[string]func(golem.InvocationID) error{
+		"undecodable": func(id golem.InvocationID) error {
+			_, err := text.Invocation(id).AwaitResult()
+			if err == nil {
+				return errors.New("a record decoded as a string")
+			}
+			return nil
+		},
+		"unit": func(id golem.InvocationID) error {
+			_, err := unit.Invocation(id).AwaitResult()
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			released := witschema.RecordReleasedNodes(t)
+			link.GetInvocationOps = func(id types.InvocationId) link.InvocationOps {
+				return link.InvocationOps{ID: id, Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+					return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(types.SchemaValueTree{
+						ValueNodes: []types.SchemaValueNode{
+							types.MakeSchemaValueNodeRecordValue([]int32{1, 2}),
+							types.MakeSchemaValueNodeSecretValue(new(types.Secret)),
+							types.MakeSchemaValueNodeStreamValue(new(types.SchemaValueStream)),
+						},
+					})))
+				}}
+			}
+			if err := await(golem.InvocationID{}); err != nil {
+				t.Fatal(err)
+			}
+			if len(*released) != 2 || (*released)[0].Tag() != types.SchemaValueNodeSecretValue || (*released)[1].Tag() != types.SchemaValueNodeStreamValue {
+				t.Fatalf("released %v, want the secret and the stream once", *released)
+			}
+		})
+	}
+}
+
 func TestBaseRemoteToolErrorPayloadOwnership(t *testing.T) {
 	previous := link.ToolCallError
 	link.ToolCallError = nil

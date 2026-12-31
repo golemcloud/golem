@@ -1286,6 +1286,57 @@ describe('RPC client', () => {
     await expect(client.ping()).rejects.toBeInstanceOf(RemoteOutputError);
   });
 
+  it.each([
+    { name: 'a unit', returns: z.void() },
+    { name: 'a string', returns: z.string() },
+  ])(
+    'releases the secret and the stream that a method with $name output refuses',
+    async ({ returns }) => {
+      const client = await defineAgentClient({
+        name: 'RefusedOutputAgent',
+        id: {},
+        methods: { ping: method({ input: {}, returns }) },
+      }).client.upsert({});
+      const rpc = await latestRpc();
+      const capabilityTree = () => {
+        const secret = { [Symbol.dispose]: vi.fn() };
+        const close = vi.fn(async () => ({ done: true, value: undefined }));
+        const stream = {
+          reader: { [Symbol.asyncIterator]: () => ({ return: close }) },
+          [Symbol.dispose]: vi.fn(),
+        };
+        const tree = {
+          valueNodes: [
+            { tag: 'record-value', val: [1, 2] },
+            { tag: 'secret-value', val: secret },
+            { tag: 'stream-value', val: stream },
+          ],
+          root: 0,
+        };
+        const expectReleasedOnce = () => {
+          expect(secret[Symbol.dispose]).toHaveBeenCalledOnce();
+          expect(close).toHaveBeenCalledOnce();
+          expect(stream[Symbol.dispose]).toHaveBeenCalledOnce();
+        };
+        return { expectReleasedOnce, tree: tree as never };
+      };
+
+      const awaited = capabilityTree();
+      rpc.invokeAndAwait.mockResolvedValueOnce(hostInvocationResult(awaited.tree));
+      await expect(client.ping()).rejects.toBeInstanceOf(RemoteOutputError);
+      awaited.expectReleasedOnce();
+
+      const accepted = capabilityTree();
+      const raw = fakeHostInvocation();
+      raw.await_.mockResolvedValue({ tag: 'agent', val: accepted.tree });
+      rpc.trigger.mockResolvedValue(raw);
+      await expect((await client.ping.trigger()).awaitResult()).rejects.toBeInstanceOf(
+        RemoteOutputError,
+      );
+      accepted.expectReleasedOnce();
+    },
+  );
+
   it('rejects a wire value whose schema tag does not match the declared output', async () => {
     const def = defineAgent({
       name: 'MismatchedSingleOutputAgent',

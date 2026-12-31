@@ -1015,12 +1015,8 @@ impl ScalaBridgeGenerator {
         }
         let (ret_ty, decode_block) = self.guest_output_return(&method.output_schema)?;
         let uses_streams = method.uses_streams(&self.agent_type.schema);
-        let result_map = if uses_streams { "flatMap" } else { "map" };
-        let decode_block = if uses_streams {
-            format!("{GUEST_CODEC}.decodeResultAsync {{\n{decode_block}\n}}")
-        } else {
-            decode_block
-        };
+        // Even a method without streams can receive a result that does not fit its output type.
+        let await_block = format!("{GUEST_CODEC}.decodeResultAsync {{\n{decode_block}\n}}");
         let ephemeral = self.agent_type.mode == AgentMode::Ephemeral;
         let apply_ret_ty = if ephemeral {
             format!("{FUTURE}[{GUEST_RUNTIME_PKG}.runtime.rpc.InvocationResult[{ret_ty}]]")
@@ -1037,27 +1033,21 @@ impl ScalaBridgeGenerator {
             "{awaited_input}(methodParameters({invoke_args})).flatMap {{ __input =>"
         ));
         writer.line(format!(
-            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard, __cancelSignal), __cancelSignal).{result_map} {{ __invocation =>"
+            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard, __cancelSignal), __cancelSignal).flatMap {{ __invocation =>"
         ));
         writer.indent();
         writer.line("val __result = __invocation.value");
         if ephemeral {
             writer.line("val __decoded = {");
             writer.indent();
-            writer.line(decode_block.clone());
+            writer.line(await_block);
             writer.dedent();
             writer.line("}");
-            if uses_streams {
-                writer.line(format!(
-                    "__decoded.map(value => {GUEST_RUNTIME_PKG}.runtime.rpc.InvocationResult(__invocation.metadata, value))({queue})"
-                ));
-            } else {
-                writer.line(format!(
-                    "{GUEST_RUNTIME_PKG}.runtime.rpc.InvocationResult(__invocation.metadata, __decoded)"
-                ));
-            }
+            writer.line(format!(
+                "__decoded.map(value => {GUEST_RUNTIME_PKG}.runtime.rpc.InvocationResult(__invocation.metadata, value))({queue})"
+            ));
         } else {
-            writer.line(decode_block.clone());
+            writer.line(await_block);
         }
         writer.dedent();
         writer.line(format!("}}({queue})"));
@@ -1390,7 +1380,10 @@ impl ScalaBridgeGenerator {
             return Ok((ret_ty, block));
         }
         match output {
-            OutputSchema::Unit => Ok((UNIT.to_string(), "()".to_string())),
+            OutputSchema::Unit => Ok((
+                UNIT.to_string(),
+                format!("{GUEST_CODEC}.discardResult(__result)"),
+            )),
             OutputSchema::Single(ty) => {
                 let ret_ty = self.type_reference(ty)?;
                 if self.guest_direct_type(ty, &mut Vec::new()) {
@@ -4066,7 +4059,7 @@ mod tests {
         .unwrap();
         assert!(
             client_source.contains("resolved.invokeAndAwait(")
-                && client_source.contains("InvocationResult(__invocation.metadata, __decoded)"),
+                && client_source.contains("InvocationResult(__invocation.metadata, value)"),
             "ephemeral await must pair the result with its metadata:\n{client_source}"
         );
         assert!(

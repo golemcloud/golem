@@ -508,6 +508,25 @@ describe("Client 1.6 durable lifecycle", () => {
     }),
   )
 
+  it.effect("releases an agent result that does not decode as the method output", () =>
+    Effect.gen(function* () {
+      for (const refuse of ["awaited", "handle"] as const) {
+        const resource = { [Symbol.dispose]: vi.fn() }
+        const runtime = makeRuntime({
+          response: { root: 0, valueNodes: [{ tag: "secret-value", val: resource as never }] },
+        })
+        const result = yield* Effect.gen(function* () {
+          const remote = yield* Counter.client.upsert({ initial: 1 })
+          return refuse === "awaited"
+            ? yield* Effect.result(remote.value({}))
+            : yield* Effect.result((yield* remote.value.trigger({})).awaitResult)
+        }).pipe(Effect.scoped, Effect.provide(runtime.layer))
+        expect(result).toMatchObject({ failure: { _tag: "RemoteResponseError" } })
+        expect(resource[Symbol.dispose]).toHaveBeenCalledOnce()
+      }
+    }),
+  )
+
   it.effect("InvocationId.get rebuilds a handle that decodes with the method spec", () =>
     Effect.gen(function* () {
       const result = yield* encode(Schema.Number, 9)

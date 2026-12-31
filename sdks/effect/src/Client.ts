@@ -1,4 +1,5 @@
 /** Typed, schema-native RPC clients for agent definitions. @since 1.6.0 */
+import { discardRejectedPayload } from "./internal/tool/discardRejectedPayload.js"
 import { Effect, Result, Schema, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
@@ -435,15 +436,17 @@ const finishOutput = (mc: WireMethod, value: unknown) => {
     : Effect.fail(result.failure)
 }
 
-/** Decode the wire result of a method: its success value, or its typed error as a failure. */
+/**
+ * Decode the wire result of a method: its success value, or its typed error as a failure. A result
+ * that does not decode releases the resources in it.
+ */
 export const decodeMethodOutput = (
   mc: WireMethod,
   tree: CoreTypes.SchemaValueTree | undefined,
 ): Effect.Effect<any, any> =>
-  decodeOutput(mc, tree).pipe(Effect.flatMap((value) => finishOutput(mc, value))) as Effect.Effect<
-    any,
-    any
-  >
+  discardRejectedPayload(tree, decodeOutput(mc, tree)).pipe(
+    Effect.flatMap((value) => finishOutput(mc, value)),
+  ) as Effect.Effect<any, any>
 
 const buildRemote = (
   rpc: RpcConnection,

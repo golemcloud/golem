@@ -252,6 +252,69 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
         } yield assertTrue(controller.signal.aborted, item.contains("retained response"))
       }
     },
+    test("a result that does not fit the method output closes its stream once") {
+      val wireMethod = "rpcCall"
+      ZIO
+        .foreach(
+          List[(String, RecordingRpcInvoker => Future[Any])](
+            "awaited" -> (i =>
+              resolvedAgent(i).await(
+                findMethod[RpcParityAgent, SampleInput, SampleOutput](rpcAgentType, "rpcCall"),
+                SampleInput("a", 1)
+              )
+            ),
+            "handle" -> (i =>
+              resolvedAgent(i)
+                .trigger(
+                  findMethod[RpcParityAgent, SampleInput, SampleOutput](rpcAgentType, "rpcCall"),
+                  SampleInput("a", 1)
+                )
+                .flatMap(_.awaitResult())
+            ),
+            "awaited unit" -> (i =>
+              resolvedAgent(i).await(findMethod[RpcParityAgent, String, Unit](rpcAgentType, "fireAndForget"), "a")
+            ),
+            "wire awaited unit" -> { i =>
+              val wire = WireResolvedAgent(rpcWireType, RemoteAgentClient("ScopeWireAgent", i))
+              wire.await(wire.methodByName[String, Unit]("fireAndForget"), "a")
+            },
+            "wire handle" -> { i =>
+              val wire = WireResolvedAgent(rpcWireType, RemoteAgentClient("ScopeWireAgent", i))
+              wire
+                .trigger(wire.methodByName[SampleInput, SampleOutput](wireMethod), SampleInput("a", 1))
+                .flatMap(_.awaitResult())
+            },
+            "generated handle" -> { i =>
+              RemoteAgentClient("Generated", i)
+                .trigger("rpcCall", encodeResult(SampleOutput("unused")).get) { result =>
+                  SchemaRpcCodec.decodeValue(result.get)
+                  throw new IllegalArgumentException("refused")
+                }
+                .flatMap(_.awaitResult())
+            }
+          )
+        ) { case (name, call) =>
+          val invoker = new RecordingRpcInvoker
+          val closed  = scala.concurrent.Promise[Unit]()
+          var closes  = 0
+          val stream  = AgentStream.fromPull[String](
+            () => Future.successful(None),
+            () => { closes += 1; closed.trySuccess(()); Future.successful(()) }
+          )
+          for {
+            payload <- ZIO.fromFuture(_ =>
+                         golem.host.SchemaWireInterop.ownedValueTreeToJsAsync(
+                           ConcreteCodec.derived[AgentStream[String]].encodeValue(stream)
+                         )
+                       )
+            _       = invoker.enqueueInvokeResult(Right(Some(payload)))
+            _       = invoker.handleResult = Some(payload)
+            result <- ZIO.fromFuture(_ => call(invoker)).either
+            _      <- ZIO.fromFuture(_ => closed.future).timeoutFail(new Exception(s"$name kept the stream"))(5.seconds)
+          } yield assertTrue(name == "awaited unit" || result.isLeft, closes == 1)
+        }
+        .map(_.reduce(_ && _))
+    } @@ TestAspect.withLiveClock,
     test("a scope card moved while the input is lowered gives the argument card back") {
       val invoker = new RecordingRpcInvoker
       val scope   = scopeCard("moved-during")

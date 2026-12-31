@@ -1177,9 +1177,9 @@ impl TypeScriptBridgeGenerator {
                 "invokeAndAwait"
             };
             let decode_result = if ephemeral {
-                "base.ownSchemaValueStreams(__result.value); return { metadata: __result.metadata, value: __decode(__result.value) };"
+                "return { metadata: __result.metadata, value: await base.decodeOwnedResult(__result.value, __decode) };"
             } else {
-                "base.ownSchemaValueStreams(__result); return __decode(__result);"
+                "return base.decodeOwnedResult(__result, __decode);"
             };
             writer.write_doc(&format!(
                 "{}\n\nNative streams move into this awaited call and cannot be reused. Returned streams are lazy; unread forwarding preserves the endpoint. Use abortable(signal, ...) for cancellation and withScopeCard(scopeCard, ...) to borrow a scope card for one call; null sends no scope card. Trigger and schedule are unavailable for stream methods.",
@@ -1197,7 +1197,7 @@ impl TypeScriptBridgeGenerator {
                     base.throwIfAborted(signal);
                     const __result = await base.withNativeStreamScope(() => __encode(__args),
                       __value => this.resolved.{invoke}({method_name}, __value, signal, scopeCard));
-                    return base.withNativeStreamScope(() => {{ {decode_result} }});
+                    {decode_result}
                   }};
                   return Object.assign((...__args: [{args}]) => __await(undefined, this.scopeCard, ...__args), {{
                     abortable: (signal: AbortSignal, ...__args: [{args}]) => __await(signal, this.scopeCard, ...__args),
@@ -1210,11 +1210,11 @@ impl TypeScriptBridgeGenerator {
         let handle_result = format!("Promise<base.Invocation<{result}>>");
         let await_call = if ephemeral {
             format!(
-                "const __result = await {remote}.invokeAndAwaitWithMetadata({method_name}, __encode(__args), signal, scopeCard); return {{ metadata: __result.metadata, value: __decode(__result.value) }};"
+                "const __result = await {remote}.invokeAndAwaitWithMetadata({method_name}, __encode(__args), signal, scopeCard); return {{ metadata: __result.metadata, value: await base.decodeOwnedResult(__result.value, __decode) }};"
             )
         } else {
             format!(
-                "const __result = await {remote}.invokeAndAwait({method_name}, __encode(__args), signal, scopeCard); return __decode(__result);"
+                "const __result = await {remote}.invokeAndAwait({method_name}, __encode(__args), signal, scopeCard); return base.decodeOwnedResult(__result, __decode);"
             )
         };
         let trigger_call = format!(
@@ -1355,6 +1355,12 @@ impl TypeScriptBridgeGenerator {
     ) -> anyhow::Result<String> {
         let mut decode = TsAnonymousFunctionWriter::new();
         decode.param("value", "base.SchemaValue | undefined");
+        if matches!(self.ts_output(&method.output_schema)?, TsOutput::Unit) {
+            // Refusing the value makes its owner release the resources in it.
+            decode.write_line(
+                "if (value !== undefined) throw new Error('Invalid result value: unexpected result value');",
+            );
+        }
         self.write_decode_output(
             &mut decode,
             &method.output_schema,

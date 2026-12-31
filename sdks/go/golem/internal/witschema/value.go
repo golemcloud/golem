@@ -56,7 +56,8 @@ func ReleaseTree(tree types.SchemaValueTree) {
 
 // DecodeOwned transfers the tree's capabilities only when decode succeeds.
 // On error or panic, the raw pool releases both partially decoded capabilities
-// and capabilities that decoding never reached. decode must not release them.
+// and capabilities that decoding never reached. decode must not release them,
+// except cards that it also takes out of the pool.
 func DecodeOwned[T any](tree types.SchemaValueTree, decode func() (T, error)) (T, error) {
 	transferred := false
 	defer func() {

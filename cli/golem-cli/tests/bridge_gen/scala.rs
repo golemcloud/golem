@@ -1911,7 +1911,7 @@ fn guest_ephemeral_agent_uses_per_invocation_identity() {
     }
     assert!(client_source.contains("Future[EphemeralAgentRemote]"));
     assert!(client_source.contains("_root_.golem.runtime.rpc.InvocationResult[_root_.scala.Unit]"));
-    assert!(client_source.contains("InvocationResult(__invocation.metadata, __decoded)"));
+    assert!(client_source.contains("InvocationResult(__invocation.metadata, value)"));
     assert!(client_source.contains(
         "_root_.scala.concurrent.Future[_root_.golem.runtime.rpc.Invocation[_root_.scala.Unit]]"
     ));

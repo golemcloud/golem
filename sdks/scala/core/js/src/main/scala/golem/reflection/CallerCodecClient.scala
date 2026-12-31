@@ -275,22 +275,24 @@ final class CallerCodecBoundMethod[Input, Output] private[reflection] (
     catch { case NonFatal(error) => Left(GolemReflectError.SchemaEncode(error.getMessage)) }
 
   private def decodeOutput(value: Option[SchemaValue]): Either[GolemReflectError, Output] =
-    definition.output.metadata match {
-      case OutputMetadata.Unit =>
-        Either.cond(
-          value.isEmpty,
-          ().asInstanceOf[Output],
-          GolemReflectError.SchemaDecode("unit method returned a value")
-        )
-      case OutputMetadata.Single(_) =>
-        value
-          .toRight(GolemReflectError.SchemaDecode("single-output method returned no value"))
-          .flatMap(schemaValue =>
-            definition.output.from.get
-              .fromValue(schemaValue)
-              .left
-              .map(error => GolemReflectError.SchemaDecode(error.message))
+    ReflectionInternals.decodeOwned(value) {
+      definition.output.metadata match {
+        case OutputMetadata.Unit =>
+          Either.cond(
+            value.isEmpty,
+            ().asInstanceOf[Output],
+            GolemReflectError.SchemaDecode("unit method returned a value")
           )
+        case OutputMetadata.Single(_) =>
+          value
+            .toRight(GolemReflectError.SchemaDecode("single-output method returned no value"))
+            .flatMap(schemaValue =>
+              definition.output.from.get
+                .fromValue(schemaValue)
+                .left
+                .map(error => GolemReflectError.SchemaDecode(error.message))
+            )
+      }
     }
 
   private def rejectNonAwaitedStreams(operation: String): Either[GolemReflectError, Unit] = {

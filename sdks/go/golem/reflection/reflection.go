@@ -405,29 +405,33 @@ func (c *AgentClient) Call(ctx context.Context, method string, args map[string]a
 	return out, metadata, nil
 }
 
-// decodeResult reads a method's result against the snapshot.
+// decodeResult reads a method's result against the snapshot, and gives the
+// capabilities of a value it refuses back to the host.
 func (c *AgentClient) decodeResult(m Method, method string, res witTypes.Option[types.SchemaValueTree]) (any, error) {
 	out, declared := m.Output().Get()
 	tree, has := optionFromWit(res).Get()
-	switch {
-	case has && !declared:
-		// Cardinality is part of the contract, so an unexpected value is a
-		// remote output error rather than something to quietly drop.
-		return nil, c.protocolError(method, "remote returned a value but the method declares none")
-	case !has && declared:
-		return nil, c.protocolError(method, "remote returned no value but the method declares a result")
-	case !has:
+	if !has {
+		if declared {
+			return nil, c.protocolError(method, "remote returned no value but the method declares a result")
+		}
 		return nil, nil
 	}
-	value, err := witschema.ValueToCore(tree)
-	if err == nil {
-		var unpacked any
-		unpacked, err = out.UnpackJSON(value)
-		if err == nil {
-			return unpacked, nil
+	return witschema.DecodeOwned(tree, func() (any, error) {
+		if !declared {
+			// Cardinality is part of the contract, so an unexpected value is a
+			// remote output error rather than something to quietly drop.
+			return nil, c.protocolError(method, "remote returned a value but the method declares none")
 		}
-	}
-	return nil, c.protocolError(method, "remote returned an undecodable value: "+err.Error())
+		value, err := witschema.ValueToCore(tree)
+		if err == nil {
+			var unpacked any
+			unpacked, err = out.UnpackJSON(value)
+			if err == nil {
+				return unpacked, nil
+			}
+		}
+		return nil, c.protocolError(method, "remote returned an undecodable value: "+err.Error())
+	})
 }
 
 // protocolError is a result the call cannot read, reported as typed calls

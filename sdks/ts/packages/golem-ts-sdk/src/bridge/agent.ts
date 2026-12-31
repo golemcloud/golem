@@ -29,7 +29,12 @@ import { compileSchema } from '../schema/adapter';
 import { borrowScopeCardInternal, type ScopeCard } from '../host/permissions';
 import { PERMISSION_CARD_INTERNAL } from '../internal/schema-model/permissionCardInternal';
 import { restoreGuestPermissionCardHandleFromWire } from '../internal/schema-model/permissionCardHandle';
-import { withWireTreeOwnership, withWireValueOwnership } from '../tool';
+import {
+  retainResultRejection,
+  wireTreeRejection,
+  withWireTreeOwnership,
+  withWireValueOwnership,
+} from '../tool';
 
 export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-input'; readonly details: string }
@@ -295,11 +300,9 @@ export class Invocation<T> {
       }
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
-    // Only the handle of a tool invocation has a failure decoder. It also releases the value of an
-    // agent output, which it refuses.
-    if (output.val && (output.tag === 'tool' || this.decodeFailure))
-      return withWireTreeOwnership(output.val, () => this.#decode(output));
-    return this.#decode(output);
+    return output.val
+      ? withWireTreeOwnership(output.val, () => this.#decode(output))
+      : this.#decode(output);
   }
 
   /**
@@ -865,10 +868,16 @@ function remoteTransport<Value>(
     }
     const metadata = invocationMetadataFromHost(completed.metadata);
     const result = completed.result;
-    return {
-      metadata,
-      value: result === undefined ? undefined : decodeRemoteSchemaValue(context, decode, result),
-    };
+    if (result === undefined) return { metadata, value: undefined };
+    const rejection = wireTreeRejection(result);
+    let value;
+    try {
+      value = decodeRemoteSchemaValue(context, decode, result);
+    } catch (error) {
+      return rejection(error);
+    }
+    retainResultRejection(value as object, rejection);
+    return { metadata, value };
   };
   const start = async (
     method: string,

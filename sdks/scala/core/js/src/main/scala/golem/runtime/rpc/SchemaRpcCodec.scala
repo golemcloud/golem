@@ -68,6 +68,9 @@ private[golem] object SchemaRpcCodec {
   def decodeResultAsync[A](decode: => A): Future[A] =
     SchemaPayload.decodeResultAsync(decode)
 
+  def discardResult(result: Option[JsSchemaValueTree]): Unit =
+    SchemaPayload.discardResult(result)
+
   def encodeUByte(v: UByte): SchemaValue = {
     val x = v.value
     if (x < 0 || x > 255)
@@ -267,7 +270,7 @@ private[golem] object SchemaRpcCodec {
    * and ignored (TS parity), so the only outcome is `()`.
    */
   def decodeUnitResult(result: Option[JsSchemaValueTree]): Either[String, Unit] =
-    Right(())
+    Right(SchemaPayload.discardResult(result))
 
   /**
    * Decode a single-value result; absence is an error for a non-unit method.
