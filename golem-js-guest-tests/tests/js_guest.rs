@@ -4,12 +4,15 @@
 use anyhow::{Context, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use golem_common::model::component::ComponentName;
+use golem_common::schema::agent::AgentTypeSchema;
 use golem_component_host::extraction::extract_agent_type_schemas;
 use golem_component_host::javascript::{
     JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js, template_name_table,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
+use wasm_rquickjs::LazyModule;
 use wasmtime::component::{
     Component, ComponentType, FutureReader, Lift, Linker, Resource, ResourceTable, ResourceType,
     Val,
@@ -229,6 +232,7 @@ async fn smoke_test(
         Utf8Path::from_path(guest).context("Non-UTF-8 guest path")?,
         Utf8Path::from_path(&initialized).context("Non-UTF-8 temporary path")?,
         source,
+        &[],
         None,
         true,
     )
@@ -259,6 +263,7 @@ async fn preinitialization_failure(component: &str, source: &str) -> anyhow::Res
         Utf8Path::from_path(&guest).context("Non-UTF-8 guest path")?,
         Utf8Path::from_path(&initialized).context("Non-UTF-8 temporary path")?,
         source.to_string(),
+        &[],
         None,
         true,
     )
@@ -390,6 +395,7 @@ async fn non_trap_failure_keeps_original_error() -> anyhow::Result<()> {
         &input,
         &output,
         String::new(),
+        &[],
         None,
         true,
     )
@@ -402,11 +408,95 @@ async fn non_trap_failure_keeps_original_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bundle(sdk: &str) -> anyhow::Result<PathBuf> {
+fn bundle_directory(sdk: &str, fixture: &str) -> anyhow::Result<PathBuf> {
     let directory = std::env::var_os("GOLEM_JS_GUEST_BUNDLE_DIR").context(
         "GOLEM_JS_GUEST_BUNDLE_DIR is unset; run cargo make js-guest-tests to prepare and test fresh bundles",
     )?;
-    Ok(PathBuf::from(directory).join(sdk).join("smoke/smoke.mjs"))
+    Ok(PathBuf::from(directory).join(sdk).join(fixture))
+}
+
+fn bundle(sdk: &str) -> anyhow::Result<PathBuf> {
+    Ok(bundle_directory(sdk, "smoke")?.join("smoke.mjs"))
+}
+
+/// The agent types that a split bundle declares with each build preset.
+async fn discover_split_bundle(
+    sdk: &str,
+    fixture: &str,
+    guest: &str,
+) -> anyhow::Result<[Vec<AgentTypeSchema>; 2]> {
+    let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(guest);
+    let guest = Utf8Path::from_path(&guest).context("Non-UTF-8 guest path")?;
+    let bundle = bundle_directory(sdk, fixture)?;
+    let source = std::fs::read_to_string(bundle.join("main.js"))?;
+    let lazy_modules: Vec<_> = serde_json::from_str::<BTreeMap<String, String>>(
+        &std::fs::read_to_string(bundle.join("main.chunks.json"))?,
+    )?
+    .into_iter()
+    .map(|(name, source)| LazyModule { name, source })
+    .collect();
+    let directory = tempfile::tempdir()?;
+    let directory = Utf8Path::from_path(directory.path()).context("Non-UTF-8 temporary path")?;
+    let injected = directory.join("injected.wasm");
+    let initialized = directory.join("initialized.wasm");
+    wasm_rquickjs::inject_js_with_lazy_modules(guest, &injected, &[&source], &lazy_modules)?;
+    preinitialize_js(
+        &ComponentName(format!("js-guest:{sdk}-{fixture}")),
+        guest,
+        &initialized,
+        source,
+        &lazy_modules,
+        None,
+        true,
+    )
+    .await?;
+    Ok([
+        extract_agent_type_schemas(injected.as_std_path(), true, false).await?,
+        extract_agent_type_schemas(initialized.as_std_path(), true, false).await?,
+    ])
+}
+
+/// Dynamic imports of a split bundle work during top-level await: each module evaluates once, at
+/// its `import()`, a nested import returns its namespace, and the failure of an optional module
+/// stays catchable. A module that only a method imports does not evaluate during initialization.
+async fn lazy_modules_test(sdk: &str, guest: &str) -> anyhow::Result<()> {
+    for agents in discover_split_bundle(sdk, "lazy", guest).await? {
+        assert_eq!(agents.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&agents[0].description)?,
+            serde_json::json!({
+                "names": ["b", "c"],
+                "same": true,
+                "optional": "optional dependency is unavailable",
+                "evaluated": ["b", "c", "throws"],
+            }),
+        );
+    }
+    Ok(())
+}
+
+/// `listen()` registers a router after the application awaited a dynamic import.
+#[test]
+#[timeout("120s")]
+async fn typescript_node_http_registration_with_lazy_modules() -> anyhow::Result<()> {
+    let guest = "sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm";
+    for agents in discover_split_bundle("ts", "lazy-node-http", guest).await? {
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].type_name.0, "LazyWeb");
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn typescript_lazy_modules() -> anyhow::Result<()> {
+    lazy_modules_test("ts", "sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm").await
+}
+
+#[test]
+#[timeout("120s")]
+async fn effect_lazy_modules() -> anyhow::Result<()> {
+    lazy_modules_test("effect", "sdks/effect/wasm/agent_guest.wasm").await
 }
 
 #[test]
@@ -457,8 +547,17 @@ async fn template_name_table_decodes_stripped_application() -> anyhow::Result<()
     let (stripped, named) = (dir.join("stripped.wasm"), dir.join("named.wasm"));
 
     let table = template_name_table(&template).await?;
-    preinitialize_js(&component, &template, &stripped, source.clone(), None, true).await?;
-    preinitialize_js(&component, &template, &named, source, None, false).await?;
+    preinitialize_js(
+        &component,
+        &template,
+        &stripped,
+        source.clone(),
+        &[],
+        None,
+        true,
+    )
+    .await?;
+    preinitialize_js(&component, &template, &named, source, &[], None, false).await?;
     let stripped = std::fs::read(&stripped)?;
 
     assert_eq!(
@@ -521,6 +620,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &guest,
         &cold,
         source.clone(),
+        &[],
         Some(cache.as_std_path()),
         true,
     )
@@ -533,6 +633,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &guest,
         &warm,
         source.clone(),
+        &[],
         Some(cache.as_std_path()),
         true,
     )
@@ -542,10 +643,18 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
     assert!(stats.hits > 0);
     assert_eq!(stats.misses, 0);
     assert!(
-        preinitialize_js(&cache_test, &guest, &uncached, source.clone(), None, true)
-            .await?
-            .compilation_cache
-            .is_none()
+        preinitialize_js(
+            &cache_test,
+            &guest,
+            &uncached,
+            source.clone(),
+            &[],
+            None,
+            true
+        )
+        .await?
+        .compilation_cache
+        .is_none()
     );
     assert_eq!(std::fs::read(&cold)?, std::fs::read(&warm)?);
     assert_eq!(std::fs::read(&cold)?, std::fs::read(&uncached)?);
@@ -559,6 +668,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             &guest,
             &fallback,
             source.clone(),
+            &[],
             Some(blocked.as_std_path()),
             true
         )
@@ -573,6 +683,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &guest,
         &edited_cached,
         edited.clone(),
+        &[],
         Some(cache.as_std_path()),
         true,
     )
@@ -589,6 +700,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &guest,
         &edited_uncached,
         edited.clone(),
+        &[],
         None,
         true,
     )
@@ -611,6 +723,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             &guest,
             &parallel_a,
             source.clone(),
+            &[],
             Some(cache.as_std_path()),
             true
         ),
@@ -619,6 +732,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             &guest,
             &parallel_b,
             edited,
+            &[],
             Some(cache.as_std_path()),
             true
         ),
@@ -645,6 +759,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &wasm_rquickjs::OptimizeOptions {
             hostcall_fuel: Some(512 * 1024 * 1024),
             sources: Some(&sources),
+            lazy_modules: &[],
             engine_config: Some(&engine_config),
             cache_config: Some(&cache_config),
             strip_core_names: false,
@@ -668,6 +783,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
         &guest,
         &recovered,
         source,
+        &[],
         Some(cache.as_std_path()),
         true,
     )
@@ -716,6 +832,7 @@ async fn compilation_cache_evicts_cold_entries_together() -> anyhow::Result<()> 
         &guest,
         &output,
         source,
+        &[],
         Some(cache.as_std_path()),
         true,
     )

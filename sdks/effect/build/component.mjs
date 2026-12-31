@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { dirname, join, resolve, sep } from "node:path"
+import { basename, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { sharedEffectRuntime } from "./shared-effect.mjs"
 
@@ -181,6 +181,90 @@ export async function componentConfiguration(rollup, optionsFactory) {
         },
       },
       ...finalPlugins,
+      lazyChunks(),
     ],
   }
+}
+
+/**
+ * Keeps each `import()` of a bundled module deferred. A bundle with such an import is split, and the
+ * chunks other than the entry go into `<entry>.chunks.json`, as `chunk:<file>` names with their
+ * sources. The CLI adds them to the guest, where each evaluates on its first import. A bundle
+ * without one stays a single module, with an empty `<entry>.chunks.json`.
+ *
+ * It applies when the output options leave `inlineDynamicImports` unset. `isEager` tells which
+ * importers' dynamic imports run at load and do not call for splitting.
+ */
+export function lazyChunks(isEager = () => false) {
+  // The guest registers the entry chunk under this name.
+  const entryName = "user"
+  let split = false
+  let active = false
+  return {
+    name: "golem-lazy-chunks",
+    buildEnd() {
+      split = [...this.getModuleIds()].some(
+        (id) =>
+          !isEager(id) &&
+          this.getModuleInfo(id).dynamicallyImportedIds.some(
+            (imported) => !this.getModuleInfo(imported)?.isExternal,
+          ),
+      )
+    },
+    outputOptions(options) {
+      active = options.inlineDynamicImports === undefined
+      if (!active) return null
+      if (!split) return { ...options, inlineDynamicImports: true }
+      const { file, ...rest } = options
+      return {
+        ...rest,
+        ...(file && { dir: dirname(file), entryFileNames: basename(file) }),
+        chunkFileNames: "[name].js",
+      }
+    },
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        if (!active) return
+        const chunks = Object.values(bundle).filter((output) => output.type === "chunk")
+        const names = new Map(
+          chunks.map((chunk) => [
+            `./${chunk.fileName}`,
+            chunk.isEntry ? entryName : `chunk:${chunk.fileName}`,
+          ]),
+        )
+        const lazy = {}
+        for (const chunk of chunks) {
+          if (split) chunk.code = renameImports(chunk.code, this.parse(chunk.code), names)
+          if (chunk.isEntry) continue
+          lazy[names.get(`./${chunk.fileName}`)] = chunk.code
+          delete bundle[chunk.fileName]
+          if (chunk.sourcemapFileName) delete bundle[chunk.sourcemapFileName]
+        }
+        const entry = chunks.find((chunk) => chunk.isEntry)
+        this.emitFile({
+          type: "asset",
+          fileName: entry.fileName.replace(/\.[^.]+$/, "") + ".chunks.json",
+          source: JSON.stringify(lazy),
+        })
+      },
+    },
+  }
+}
+
+function renameImports(code, program, names) {
+  const sources = []
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return
+    if (Array.isArray(node)) return node.forEach(visit)
+    if (/^(Import|Export(Named|All))(Declaration|Expression)$/.test(node.type)) {
+      const name = names.get(node.source?.value)
+      if (name) sources.push({ ...node.source, name })
+    }
+    for (const key in node) visit(node[key])
+  }
+  visit(program)
+  for (const { start, end, name } of sources.sort((a, b) => b.start - a.start))
+    code = code.slice(0, start) + JSON.stringify(name) + code.slice(end)
+  return code
 }

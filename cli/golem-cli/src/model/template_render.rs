@@ -211,6 +211,7 @@ impl<C: Serialize> TemplateRender<C> for app_raw::InjectToPrebuiltQuickJs {
         Ok(app_raw::InjectToPrebuiltQuickJs {
             inject_to_prebuilt_quickjs: self.inject_to_prebuilt_quickjs.render(env, ctx)?,
             module: self.module.render(env, ctx)?,
+            lazy_modules: self.lazy_modules.render(env, ctx)?,
             into: self.into.render(env, ctx)?,
         })
     }
@@ -221,6 +222,7 @@ impl<C: Serialize> TemplateRender<C> for app_raw::PreinitializeJs {
         Ok(app_raw::PreinitializeJs {
             preinitialize_js: self.preinitialize_js.render(env, ctx)?,
             module: self.module.render(env, ctx)?,
+            lazy_modules: self.lazy_modules.render(env, ctx)?,
             into: self.into.render(env, ctx)?,
         })
     }

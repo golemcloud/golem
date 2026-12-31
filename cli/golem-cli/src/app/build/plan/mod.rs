@@ -178,6 +178,12 @@ impl BuildAction {
                     directory.join(&command.inject_to_prebuilt_quickjs),
                     directory.join(&command.module),
                 ];
+                action.inputs.extend(
+                    command
+                        .lazy_modules
+                        .as_ref()
+                        .map(|path| directory.join(path)),
+                );
                 NativeBuildBackend::QuickJsInjection
             }
             BuildCommand::PreinitializeJs(command) => {
@@ -185,6 +191,12 @@ impl BuildAction {
                     directory.join(&command.preinitialize_js),
                     directory.join(&command.module),
                 ];
+                action.inputs.extend(
+                    command
+                        .lazy_modules
+                        .as_ref()
+                        .map(|path| directory.join(path)),
+                );
                 action.effects.insert(BuildEffect::ExecuteUserComponent);
                 NativeBuildBackend::ComponentPreinitialization
             }
@@ -804,12 +816,17 @@ mod tests {
         let command = BuildCommand::PreinitializeJs(crate::model::app_raw::PreinitializeJs {
             preinitialize_js: "template.wasm".into(),
             module: "module.js".into(),
+            lazy_modules: Some("module.chunks.json".into()),
             into: "output.wasm".into(),
         });
         let action = BuildAction::command(directory, &command).unwrap();
         assert_eq!(
             action.inputs,
-            vec![directory.join("template.wasm"), directory.join("module.js")]
+            vec![
+                directory.join("template.wasm"),
+                directory.join("module.js"),
+                directory.join("module.chunks.json"),
+            ]
         );
         for field in ["sources", "targets"] {
             let command = serde_json::from_value(serde_json::json!({

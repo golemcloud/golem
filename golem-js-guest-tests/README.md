@@ -82,6 +82,13 @@ String and `Error` rejections must return declines with their messages. The Effe
 application also checks a defect. A subsequent save must succeed on the same
 instance, so a rejection that traps cannot pass this test.
 
+The lazy-module tests bundle applications that use `import()` during top-level await and
+pass `main.js` and `main.chunks.json` to both presets. The agent description records which
+modules evaluated, what a repeated and a nested import returned, and the caught error of a
+module that throws. A module that only a method imports must not evaluate during
+initialization. The Node HTTP case checks that `listen()` still registers its router after
+an awaited `import()`.
+
 The compilation-cache tests compare cold, warm and uncached snapshots byte for
 byte. A JS edit must report a native compilation cache hit and discover the edited
 description. Parallel applications must match their uncached snapshots. Different

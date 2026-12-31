@@ -92,8 +92,9 @@ compatibility unless application source imports them into the component bundle.
 ## Bundling Behavior
 
 The generated build uses Rollup to resolve npm modules, convert CommonJS dependencies, support JSON
-imports, inline dynamic imports, and emit one ESM module. Ordinary third-party dependencies are
-bundled into that module, including `@golemcloud/effect-golem` and its database adapters. The
+imports, and emit one ESM module. When the application uses a literal `import()` of a bundled module,
+the build also emits `main.chunks.json`, and each module in it evaluates on its first `import()`.
+Ordinary third-party dependencies are bundled, including `@golemcloud/effect-golem` and its database adapters. The
 template externalizes `effect`, `effect/http`, `agent-guest`, `node:sqlite`, and host modules with
 `golem:`, `wasi:`, or `wasm-rquickjs:` prefixes. The SDK component builder resolves other Effect
 subpaths against the embedded runtime while bundling and tree-shaking the SDK source. Do not
@@ -101,7 +102,7 @@ externalize all SDK imports or add a second Effect runtime to the component.
 
 If the build fails, check the package's exports and prefer its ESM or runtime-compatible entry
 point. If the component fails only when invoked, look for a native addon, an unresolved Node
-built-in, an unsupported Web API, or dynamic module loading that Rollup could not inline. Replace
+built-in, an unsupported Web API, or dynamic module loading that Rollup could not resolve. Replace
 the package with a pure-JavaScript, Wasm-compatible alternative when necessary.
 
 ## Already Available Packages

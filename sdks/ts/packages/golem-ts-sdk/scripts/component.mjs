@@ -206,8 +206,10 @@ configureNodeHttpRegistration(${JSON.stringify(nodeHttpRouters)});
 `
 }
 export default (async () => {
+  ${nodeHttpRouters === undefined ? '' : 'try {'}
   await import(${JSON.stringify(main)});
   return { guest, tool, toolMiddlewareGuest, saveSnapshot, loadSnapshot };
+  ${nodeHttpRouters === undefined ? '' : '} finally { if (import.meta.golemSplitBundle) closeNodeHttpRegistration(); }'}
 })();
 `;
 }
@@ -222,13 +224,14 @@ export function componentPlugin(parsedConfig, main, { nodeHttpRouters = {} } = {
   if (automatic) capabilities.agents = true;
   const entry = '\0golem:component-entry';
   let started = false;
+  let split = false;
   const validateBuild = (options, watchMode = false) => {
     if (started) throw new Error('The Golem component plugin is one-shot; create a fresh plugin');
     if (watchMode || options.watch)
       throw new Error('The Golem component plugin does not support watch mode');
     if (options.cache) throw new Error('The Golem component plugin does not support Rollup cache');
   };
-  return {
+  const component = {
     name: 'golem-component',
     options(options) {
       validateBuild(options);
@@ -277,12 +280,18 @@ export function componentPlugin(parsedConfig, main, { nodeHttpRouters = {} } = {
       if (id === entry)
         return componentEntry(main, capabilities, automatic ? nodeHttpRouters : undefined);
     },
+    renderStart(options) {
+      split = !options.inlineDynamicImports;
+    },
+    resolveImportMeta(property) {
+      if (property === 'golemSplitBundle') return String(split);
+    },
     async renderChunk(code, _chunk, options) {
-      if (automatic) {
-        if (options.format !== 'es' || !options.inlineDynamicImports)
-          this.error(
-            'Node HTTP auto-registration requires a single ES module with inlineDynamicImports',
-          );
+      if (automatic && options.format !== 'es')
+        this.error('Node HTTP auto-registration requires ES module output');
+      // In a split bundle, the entry's import() evaluates the application, so its try/finally
+      // brackets that. An inlined application evaluates outside it, so the whole module is wrapped.
+      if (automatic && options.inlineDynamicImports) {
         const statements = this.parse(code).body;
         const exports = statements.filter((node) => node.type === 'ExportNamedDeclaration');
         const specifiers = exports.flatMap((node) => node.specifiers);
@@ -333,4 +342,88 @@ finally { ${lifecycle}?.close(); }
       return { code: result.code, map: null };
     },
   };
+  return [component, lazyChunks((importer) => importer === entry)];
+}
+
+/**
+ * Keeps each `import()` of a bundled module deferred. A bundle with such an import is split, and the
+ * chunks other than the entry go into `<entry>.chunks.json`, as `chunk:<file>` names with their
+ * sources. The CLI adds them to the guest, where each evaluates on its first import. A bundle
+ * without one stays a single module, with an empty `<entry>.chunks.json`.
+ *
+ * It applies when the output options leave `inlineDynamicImports` unset. `isEager` tells which
+ * importers' dynamic imports run at load and do not call for splitting.
+ */
+export function lazyChunks(isEager = () => false) {
+  // The guest registers the entry chunk under this name.
+  const entryName = 'user';
+  let split = false;
+  let active = false;
+  return {
+    name: 'golem-lazy-chunks',
+    buildEnd() {
+      split = [...this.getModuleIds()].some(
+        (id) =>
+          !isEager(id) &&
+          this.getModuleInfo(id).dynamicallyImportedIds.some(
+            (imported) => !this.getModuleInfo(imported)?.isExternal,
+          ),
+      );
+    },
+    outputOptions(options) {
+      active = options.inlineDynamicImports === undefined;
+      if (!active) return null;
+      if (!split) return { ...options, inlineDynamicImports: true };
+      const { file, ...rest } = options;
+      return {
+        ...rest,
+        ...(file && { dir: path.dirname(file), entryFileNames: path.basename(file) }),
+        chunkFileNames: '[name].js',
+      };
+    },
+    generateBundle: {
+      order: 'post',
+      handler(_options, bundle) {
+        if (!active) return;
+        const chunks = Object.values(bundle).filter((output) => output.type === 'chunk');
+        const names = new Map(
+          chunks.map((chunk) => [
+            `./${chunk.fileName}`,
+            chunk.isEntry ? entryName : `chunk:${chunk.fileName}`,
+          ]),
+        );
+        const lazy = {};
+        for (const chunk of chunks) {
+          if (split) chunk.code = renameImports(chunk.code, this.parse(chunk.code), names);
+          if (chunk.isEntry) continue;
+          lazy[names.get(`./${chunk.fileName}`)] = chunk.code;
+          delete bundle[chunk.fileName];
+          if (chunk.sourcemapFileName) delete bundle[chunk.sourcemapFileName];
+        }
+        const entry = chunks.find((chunk) => chunk.isEntry);
+        this.emitFile({
+          type: 'asset',
+          fileName: entry.fileName.replace(/\.[^.]+$/, '') + '.chunks.json',
+          source: JSON.stringify(lazy),
+        });
+      },
+    },
+  };
+}
+
+function renameImports(code, program, names) {
+  const sources = [];
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (/^(Import|Export(Named|All))(Declaration|Expression)$/.test(node.type)) {
+      const name = names.get(node.source?.value);
+      if (name) sources.push({ ...node.source, name });
+    }
+    for (const key in node) visit(node[key]);
+  };
+  visit(program);
+  for (const { start, end, name } of sources.sort((a, b) => b.start - a.start))
+    code = code.slice(0, start) + JSON.stringify(name) + code.slice(end);
+  return code;
 }

@@ -92,7 +92,6 @@ const configuration = () => ({
   output: {
     file: `${golemTemp}/ts-dist/${componentName}/main.js`,
     format: "esm",
-    inlineDynamicImports: true,
     sourcemap: false,
   },
   external: externalPackages,

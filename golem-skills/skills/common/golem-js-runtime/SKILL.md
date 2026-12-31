@@ -133,6 +133,20 @@ An up-to-date build skips `preinitializeJs`, so the snapshot keeps the responses
 
 `golem deploy` discovers the actor types through a synchronous export, which cannot wait for host work. When module code awaits host work every time the module is evaluated, discovery of a `quick` build fails with "Module initialization is pending in a synchronous export", and it sends no request. Deploy with the `optimized` preset instead, or move the host work into the actor's `init` or into a method.
 
+## Dynamic `import()`
+
+In TypeScript and Effect components, a module that the application loads with a literal `import("...")` evaluates on its first `import()`, not when the component starts. Later imports return the same namespace. When the module throws, the `import()` rejects, so an optional dependency can be handled with `catch`:
+
+```typescript
+const native = await import("optional-native-package").catch(() => undefined);
+```
+
+- With the `optimized` preset, `golem build` evaluates the modules that module-level code imports and stores the result in the snapshot. A module that only a method imports evaluates at its first use, once in each actor.
+- The bundler must see the module name. It cannot bundle `import(name)` with a name computed at runtime.
+- The bundler can place modules that several imports share in one file. These modules evaluate together, so do not depend on the order of side effects between separately imported modules.
+
+Applications whose `rollup.config.component.mjs` sets `inlineDynamicImports: true` do not get this behavior: all modules evaluate at load, and an `import()` during top-level `await` can return `undefined`. Remove that setting and set `lazyModules` in the build steps of `golem.yaml`; see the `golem-edit-manifest` skill.
+
 ## File I/O
 
 Use `node:fs` or `node:fs/promises` for filesystem operations. This is the standard way to read/write files in both TypeScript and Scala actors.

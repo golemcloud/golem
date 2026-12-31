@@ -1932,6 +1932,10 @@ pub struct InjectToPrebuiltQuickJs {
     pub inject_to_prebuilt_quickjs: String,
     /// The path to the JS module
     pub module: String,
+    /// The path to a JSON object of lazily evaluated modules: `chunk:<name>` names with their
+    /// sources, which the JS module can `import()`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_modules: Option<String>,
     /// The path to the output WASM component containing the injected JS module
     pub into: String,
 }
@@ -1943,6 +1947,10 @@ pub struct PreinitializeJs {
     pub preinitialize_js: String,
     /// The path to the JS module passed to the template's initializer
     pub module: String,
+    /// The path to a JSON object of lazily evaluated modules: `chunk:<name>` names with their
+    /// sources, which the JS module can `import()`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy_modules: Option<String>,
     /// The path to the pre-initialized output WASM component
     pub into: String,
 }
