@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import MagicString from 'magic-string';
 import ts from 'typescript';
 import { minify } from 'terser';
 import path from 'node:path';
@@ -278,6 +279,7 @@ export function componentPlugin(parsedConfig, main, { nodeHttpRouters = {} } = {
         return componentEntry(main, capabilities, automatic ? nodeHttpRouters : undefined);
     },
     async renderChunk(code, _chunk, options) {
+      let map;
       if (automatic) {
         if (options.format !== 'es' || !options.inlineDynamicImports)
           this.error(
@@ -304,33 +306,40 @@ export function componentPlugin(parsedConfig, main, { nodeHttpRouters = {} } = {
           statements.some((node) => node.type === 'ExportDefaultDeclaration')
         )
           this.error('Unexpected Node HTTP component initialization export shape');
-        const imports = statements
-          .filter((node) => node.type === 'ImportDeclaration')
-          .map((node) => code.slice(node.start, node.end))
-          .join('\n');
-        const body = statements
-          .filter(
-            (node) => node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration',
-          )
-          .map((node) =>
-            node === declaration
-              ? `var${code.slice(node.start + node.kind.length, node.end)}`
-              : code.slice(node.start, node.end),
-          )
-          .join('\n');
         // Inline imports only await a namespace promise. This factory brackets actual evaluation,
         // including application/dependency top-level await and synchronous module failures.
-        code = `${imports}\nexport default (async () => {
-try { ${body}\nreturn await ${result}; }
-finally { ${lifecycle}?.close(); }
-})();`;
+        const source = new MagicString(code);
+        const bodyStart = statements.find((node) => node.type !== 'ImportDeclaration').start;
+        let end = 0;
+        for (const node of statements) {
+          // Comments between statements must not reach the component.
+          source.remove(end, node.start);
+          end = node.end;
+          if (node.type === 'ExportNamedDeclaration') {
+            source.remove(node.start, node.end);
+            continue;
+          }
+          source.appendLeft(node.end, '\n');
+          if (node.type === 'ImportDeclaration' && node.start > bodyStart)
+            source.move(node.start, node.end, bodyStart);
+        }
+        source.remove(end, code.length);
+        source.update(declaration.start, declaration.start + declaration.kind.length, 'var');
+        source.prependRight(bodyStart, 'export default (async () => {\ntry { ');
+        source.append(`return await ${result}; }\nfinally { ${lifecycle}?.close(); }\n})();`);
+        code = source.toString();
+        if (options.sourcemap) {
+          // terser drops the positions of a map whose source has no name.
+          map = source.generateMap({ source: 'chunk', hires: 'boundary' });
+        }
       }
       const result = await minify(code, {
         module: options.format === 'es',
         keep_fnames: true,
         keep_classnames: true,
+        ...(options.sourcemap && { sourceMap: map ? { content: map } : true }),
       });
-      return { code: result.code, map: null };
+      return { code: result.code, map: result.map ?? null };
     },
   };
 }

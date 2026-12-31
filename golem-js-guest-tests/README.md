@@ -95,18 +95,21 @@ eviction. Parallel builds can temporarily exceed the limit. The cache lives at
 `<Golem config directory>/js-compilation-cache`; deleting it only makes the next
 build cold. The output Wasm is standalone and does not need this cache or external JS.
 
-The failure tests preinitialize small JavaScript sources, written inline in the Rust
-tests, in the TypeScript guest. They check the error that `golem build` prints when
-preinitialization fails: a module-level host call names the component and the
-qualified import, also after the guest wrote to stderr; a module-level throw keeps its
-JavaScript message and stack; and a corrupt input keeps the optimizer's original
-error. A top-level `await` of a host call fails with `Host error: WouldBlock` and does
-not name the import yet; its test records that behavior until module evaluation runs
-on the async executor.
+The failure tests check the error that `golem build` prints when preinitialization fails.
+Some preinitialize small JavaScript sources, written inline in the Rust tests, in the
+TypeScript guest: a module-level host call names the component, the qualified import and the
+JavaScript stack, also after the guest wrote to stderr; a module-level throw keeps its
+JavaScript message and stack; an awaited host call names its import; and a corrupt input
+keeps the optimizer's original error.
 
-The tests do not call the agent's `get` method or cover worker execution, awaited
-I/O that completes or source-map diagnostic accuracy. Source maps accompany the build outputs for
-inspection; dependency paths omit pnpm's virtual-store prefix and use forward slashes.
+Others preinitialize the bundled applications in `preinit-failure/` of each SDK's fixtures
+through `preinitialize_js_module`, with the source map next to the bundle. A config read
+and a throw name their source file and line, a failure in an npm package names the package
+file and the application code that called it, and a missing map leaves the bundle positions
+with a note.
+
+The tests do not call the agent's `get` method or cover worker execution or awaited
+I/O that completes. The SDKs' own bundling tests check the accuracy of the source maps.
 The separate CLI and worker-executor suites retain their existing coverage.
 
 ## Add or change an application
@@ -115,6 +118,8 @@ The separate CLI and worker-executor suites retain their existing coverage.
   bundling case: `tests/component-bundle.test.mjs` in that package.
 - Effect source: `sdks/effect/test/fixtures/capabilities/js-guest-smoke.ts`;
   bundling case: `test/component-build.test.ts` in that SDK.
+- Failing applications: `preinit-failure/src/` next to those sources, bundled as `main.js` and
+  `main.js.map` by the same two test files.
 
 Use the real component plugin and keep real host imports external, not Vitest host
 fakes. Call `writeBundleFixture(sdk, fixture, files)` from an SDK bundling case.

@@ -18,33 +18,13 @@
 //! hide the others. Later Scala rows (failed preinitialization, computed and unbundled
 //! `js.import`) add their checks to `scala_app_built_with_sbt_and_mill`.
 
-use super::{TestContext, cmd, flag};
+use super::{Failures, TestContext, cmd, flag};
 use crate::workspace_path;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use test_r::{test, timeout};
 
 const APP_NAME: &str = "scala-sbt-mill";
-
-#[derive(Default)]
-struct Failures(Vec<String>);
-
-impl Failures {
-    fn check(&mut self, ok: bool, message: impl FnOnce() -> String) {
-        if !ok {
-            self.0.push(message());
-        }
-    }
-
-    fn assert_none(self) {
-        assert!(
-            self.0.is_empty(),
-            "S3 failed {} check(s):\n- {}",
-            self.0.len(),
-            self.0.join("\n- ")
-        );
-    }
-}
 
 fn bundle(path: &Path) -> Option<(usize, String)> {
     std::fs::read(path).ok().map(|bytes| {
@@ -71,7 +51,7 @@ async fn scala_app_built_with_sbt_and_mill() {
     ctx.add_env_var("GOLEM_SCALA_SDK_DIR", sdk_dir.to_str().unwrap());
 
     ctx.start_server().await;
-    let mut failures = Failures::default();
+    let mut failures = Failures::new("S3");
 
     let sbt_build = ctx.cli([flag::YES, cmd::BUILD, flag::FORCE_BUILD]).await;
     failures.check(sbt_build.success_or_dump(), || {

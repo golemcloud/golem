@@ -117,7 +117,7 @@ security sandbox. Always provide a positive timeout for untrusted or potentially
 
 Module code, the top-level statements of a module, can `await` host work, such as `const config = await (await fetch(url)).json()`. The component preset decides when that code runs:
 
-- **`optimized` preset (the default):** the `preinitializeJs` build step runs the module code during `golem build`, and the component keeps the result in its snapshot. Only outgoing HTTP (`fetch`) works at this point; any other host import fails the build with "this import is not available during pre-initialization". The whole module initialization must finish within 30 seconds. A failed request fails the build, and the deployed component stays as it was.
+- **`optimized` preset (the default):** the `preinitializeJs` build step runs the module code during `golem build`, and the component keeps the result in its snapshot. Only outgoing HTTP (`fetch`) works at this point; any other host import fails the build with "this import is not available during pre-initialization". For TypeScript and Effect, the error names the source file and line of the call or of the uncaught exception. The whole module initialization must finish within 30 seconds. A failed request fails the build, and the deployed component stays as it was.
 - **`quick` preset:** the module code runs when an actor starts, in the actor's first async export, and the actor's other invocations wait until it finishes. The oplog records the requests, so an actor that recovers after a crash replays the recorded responses and does not send the requests again.
 
 ### Refreshing data fetched at build time

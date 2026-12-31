@@ -247,6 +247,7 @@ function componentRollupConfig() {
         json(),
         typescript({
             noEmitOnError: true,
+            sourceMap: true,
             include,
         }),
         {
@@ -280,7 +281,9 @@ function componentRollupConfig() {
             file: path.join(golemTemp, "ts-dist", componentName, "main.js"),
             format: "esm",
             inlineDynamicImports: true,
-            sourcemap: false,
+            // `golem build` names source files in a failed pre-initialization with main.js.map. The bundle
+            // does not refer to the map, so the component contains neither.
+            sourcemap: "hidden",
         },
         external: externalPackages,
         plugins,

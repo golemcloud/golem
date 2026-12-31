@@ -153,14 +153,13 @@ async fn execute_preinitialize_js(
                 );
                 let _indent = LogIndent::new();
 
-                let source = std::fs::read_to_string(&js_module)
-                    .with_context(|| format!("Failed to read JS module from {js_module}"))?;
                 fs::create_dir_all(fs::parent_or_err(output.as_std_path())?)?;
-                let result = golem_component_host::javascript::preinitialize_js(
+                let result = golem_component_host::javascript::preinitialize_js_module(
                     component_name,
                     &input,
                     &output,
-                    source,
+                    &js_module,
+                    ctx.application().component_build_root(component_name),
                     Some(&ctx.application_context().js_compilation_cache_dir),
                     true,
                 )

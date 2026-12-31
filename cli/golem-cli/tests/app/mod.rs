@@ -86,6 +86,7 @@ mod tool_middleware;
 mod tool_middleware_conformance;
 mod trusted_ingress;
 mod typescript_a2a_handler;
+mod typescript_diagnostics;
 mod typescript_guest_streams;
 mod typescript_http_router;
 mod typescript_native_source;
@@ -246,6 +247,37 @@ use url::Url;
 use uuid::Uuid;
 
 const GOLEM_CLI_TEST_BIN_PROFILE_ENV_VAR: &str = "GOLEM_CLI_TEST_BIN_PROFILE";
+
+/// The failed checks of a scenario that reports all of them at its end.
+struct Failures {
+    scenario: &'static str,
+    messages: Vec<String>,
+}
+
+impl Failures {
+    fn new(scenario: &'static str) -> Self {
+        Self {
+            scenario,
+            messages: Vec::new(),
+        }
+    }
+
+    fn check(&mut self, ok: bool, message: impl FnOnce() -> String) {
+        if !ok {
+            self.messages.push(message());
+        }
+    }
+
+    fn assert_none(self) {
+        assert!(
+            self.messages.is_empty(),
+            "{} failed {} check(s):\n- {}",
+            self.scenario,
+            self.messages.len(),
+            self.messages.join("\n- ")
+        );
+    }
+}
 
 mod cmd {
     pub static NO_ARGS: &[&str] = &[];
