@@ -449,8 +449,9 @@ Dynamic authoring uses `@tool.CommandBodyDef.resource_read` with
 `@tool.ResourcePayload::Stream("stdout")` or `Stream("stderr")`. Reflection preserves the specification in
 `ToolCommand.body.resource_read` and in the tool definition. This metadata does not mark a
 command read-only, export it as a resource, cache its output, add an output or error channel,
-or change generated clients or invocation behavior. Resource export requires explicit
-deployment opt-in through `mcp.resources`.
+or change generated clients or invocation behavior. Resource serving is not available yet.
+GOL-1660 will add explicit deployment opt-in through `mcp.resources`; the current manifest
+does not accept that option.
 
 #### Call a tool discovered at runtime
 

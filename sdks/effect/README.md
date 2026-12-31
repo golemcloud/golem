@@ -715,9 +715,9 @@ output stream. The selected output and optional `notFound` error must be declare
 Other errors remain ordinary command failures. Reflection exposes `command.resourceRead` with
 the original `{ tag: "result" }` or `{ tag: "stream", val: "stdout" }` (or `"stderr"`) payload.
 Without a declaration the property is absent. This metadata does not imply read-only, export a
-command, change invocation, or serve MCP resources. The host validates the metadata; MCP
-eligibility is checked at deployment. Resource export requires explicit opt-in through
-`mcp.resources`.
+command, change invocation, or serve MCP resources. The host validates the metadata;
+resource serving is not available yet. GOL-1660 will add MCP eligibility checks at deployment
+and explicit opt-in through `mcp.resources`; the current manifest does not accept that option.
 
 ```ts
 import { Effect, Schema } from "effect"

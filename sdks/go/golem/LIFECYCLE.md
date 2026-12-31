@@ -102,7 +102,8 @@ authoritative for metadata validation. This declaration does not export a
 resource, imply read-only behavior, enable caching, or change ordinary command
 calls. Calls still return the same structured result and declared errors, and
 stream readers still follow the output lifecycle described above.
-Resource export requires explicit deployment opt-in through `mcp.resources`.
+Resource serving is not available yet. GOL-1660 will add explicit deployment opt-in
+through `mcp.resources`; the current manifest does not accept that option.
 
 `reflection.Command.ResourceRead()` returns the declaration and a presence flag.
 Commands without a declaration, including namespace-only nodes, return false.

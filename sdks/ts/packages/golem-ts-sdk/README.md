@@ -560,8 +560,8 @@ Other errors remain ordinary command failures. Reflection exposes `command.resou
 the wire payload tags `{ tag: 'result' }` or `{ tag: 'stream', val: 'stdout' }` (or `'stderr'`).
 Without `.resource(...)`, that property is absent. This declaration does not imply read-only,
 export the command, change invocation, or serve MCP resources. The host validates the metadata;
-MCP eligibility is checked at deployment. Resource export requires explicit opt-in through
-`mcp.resources`.
+resource serving is not available yet. GOL-1660 will add MCP eligibility checks at deployment
+and explicit opt-in through `mcp.resources`; the current manifest does not accept that option.
 
 Await `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible
 to the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
