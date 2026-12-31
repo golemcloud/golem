@@ -179,17 +179,39 @@ func init() {
 		}
 		return "body: " + string(body)
 	})
-	agent.Handle(httpcall.PostFailingBody, func(_ *golem.Context[state], _ golem.Unit) string {
-		url := "http://localhost:" + os.Getenv("PORT") + "/upload"
-		resp, err := http.Post(url, "text/plain", &failingReader{data: []byte("partial")})
+	agent.Handle(httpcall.InvalidHeader, func(_ *golem.Context[state], _ golem.Unit) string {
+		req, err := http.NewRequest(http.MethodGet, "http://localhost:"+os.Getenv("PORT")+"/invalid-header", nil)
+		if err != nil {
+			return "new request error: " + err.Error()
+		}
+		req.Header["bad header"] = []string{"value"}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return "request error: " + err.Error()
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return "body error: " + err.Error()
-		}
-		return "response: " + string(body)
+		return "response: " + resp.Status
 	})
+	agent.Handle(httpcall.PostFailingBody, func(_ *golem.Context[state], _ golem.Unit) string {
+		return upload(&failingReader{data: []byte("partial")})
+	})
+	agent.Handle(httpcall.PostUnanswered, func(_ *golem.Context[state], _ golem.Unit) string {
+		return upload(strings.NewReader("complete"))
+	})
+}
+
+// upload POSTs body to the PORT upload endpoint and returns the request error, the body
+// error, or the response.
+func upload(body io.Reader) string {
+	url := "http://localhost:" + os.Getenv("PORT") + "/upload"
+	resp, err := http.Post(url, "text/plain", body)
+	if err != nil {
+		return "request error: " + err.Error()
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "body error: " + err.Error()
+	}
+	return "response: " + string(data)
 }

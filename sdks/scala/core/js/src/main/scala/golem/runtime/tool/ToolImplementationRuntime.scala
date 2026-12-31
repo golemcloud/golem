@@ -42,14 +42,20 @@ final class JsToolInputStream(val underlying: ToolHostApi.RawByteStream) extends
         Async.fromFuture(
           FutureInterop
             .fromPromise(iterator.next())
-            .map { next =>
-              if (next.done) None
+            .flatMap { next =>
+              if (next.done) Future.successful(None)
               else {
                 val item = next.value.asInstanceOf[js.Dynamic]
                 item.tag.asInstanceOf[String] match {
                   case "ok" =>
-                    Some(Right(item.`val`.asInstanceOf[js.typedarray.Uint8Array].toArray.map(_.toByte)) -> ())
-                  case "err" => Some(Left(JsToolOutputStream.decodeFailure(item.`val`)) -> ())
+                    Future.successful(
+                      Some(Right(item.`val`.asInstanceOf[js.typedarray.Uint8Array].toArray.map(_.toByte)) -> ())
+                    )
+                  case "err" =>
+                    // A failure item is the stream's terminal. Only end-of-stream drops the
+                    // component readable end, so close the iterator before surfacing the failure.
+                    val failure = JsToolOutputStream.decodeFailure(item.`val`)
+                    close().map(_ => Some(Left(failure) -> ()))(ToolInvokerRuntime.executionContext)
                 }
               }
             }(ToolInvokerRuntime.executionContext)
