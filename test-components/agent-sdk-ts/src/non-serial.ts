@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// A `serial: false` TypeScript agent. Its invocations overlap in one instance, and the timers
+// A default TypeScript agent. Its invocations overlap in one instance, and the timers
 // and promise jobs that an invocation starts run on that invocation's task, also after it
 // returned. Each observation reads the invocation context and the `SCOPE_ENV` variable from the
 // host, so it shows which invocation the host attributed the work to.
@@ -90,7 +90,6 @@ function yieldToHost(): Promise<void> {
 export const TsOverlap = defineAgent({
   name: "TsOverlap",
   id: { name: z.string() },
-  serial: false,
   methods: {
     createRelease: method({ input: {}, returns: PromiseIdSchema }),
     overlapQuota: method({
@@ -114,6 +113,10 @@ export const TsOverlap = defineAgent({
     yieldUntil: method({ input: { target: z.number() }, returns: z.number() }),
     mutate: method({ input: {}, returns: z.number() }),
     log: method({ input: {}, returns: z.array(z.string()) }),
+    lock: method({ input: { label: z.string(), release: PromiseIdSchema }, returns: z.string() }),
+    failWithLock: method({ input: { release: PromiseIdSchema }, returns: z.void() }),
+    lockState: method({ input: {}, returns: z.object({ held: z.number(), pending: z.number() }) }),
+    lockEvents: method({ input: {}, returns: z.array(z.string()) }),
   },
 });
 
@@ -122,8 +125,38 @@ export const TsOverlapImpl = TsOverlap.implement({
     observations: [] as Observation[],
     shared: 0,
     log: [] as string[],
+    lockEvents: [] as string[],
   }),
   methods: {
+    async lock({ label, release }, ctx) {
+      return navigator.locks.request('state', async () => {
+        this.lockEvents.push(`${label}:entered`);
+        const before = currentInvocation();
+        await awaitPromise(release as unknown as PromiseId);
+        if (currentInvocation() !== before) throw new Error('lock continuation changed invocation');
+        this.lockEvents.push(`${label}:left:${callerOf(ctx)}`);
+        return label;
+      });
+    },
+
+    async failWithLock({ release }) {
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => { enter = resolve; });
+      void navigator.locks.request('state', async () => {
+        enter();
+        await awaitPromise(release as unknown as PromiseId);
+      });
+      await entered;
+      throw new Error('failed lock owner');
+    },
+
+    async lockState() {
+      const state = await navigator.locks.query();
+      return { held: state.held?.length ?? 0, pending: state.pending?.length ?? 0 };
+    },
+
+    lockEvents() { return [...this.lockEvents]; },
+
     async createRelease() {
       const release = await createPromise();
       return {

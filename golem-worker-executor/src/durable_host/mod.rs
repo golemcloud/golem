@@ -59,8 +59,8 @@ use authorization::context::{
 pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
-pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+pub(crate) use filesystem::{filesystem_gone, get_file_system_node};
 pub(crate) use invocation::SettlementWalk;
 pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
@@ -713,6 +713,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         generation_handle: FilesystemGenerationHandle,
     ) {
         self.filesystem_generation_handle = generation_handle;
+    }
+
+    /// Whether the code of this Store has a filesystem: that of the agent, or, for a tool without
+    /// access to the files of the agent, its private directories.
+    pub(crate) fn has_filesystem(&self) -> bool {
+        self.filesystem == FilesystemCapability::Capable
+            || self.filesystem_generation_handle.tool_view().is_some()
     }
 
     pub(crate) fn filesystem_preopen(&self) -> AgentDescriptor {

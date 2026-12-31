@@ -88,7 +88,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         filesystem_generation_handle
             .attach_usage_tracker(
                 &linear_memory,
-                filesystem_capability == FilesystemCapability::Capable,
+                filesystem_capability == FilesystemCapability::Capable
+                    || filesystem_generation_handle.tool_view().is_some(),
             )
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 

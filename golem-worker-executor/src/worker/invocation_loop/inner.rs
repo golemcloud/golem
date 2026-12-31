@@ -185,6 +185,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             unloaded_interrupt = Some(interrupt.clone());
                             break self.interrupt(interrupt).await;
                         }
+                        // No work may start on this filesystem. In particular, an update that
+                        // cannot take its snapshot fails for good.
+                        if self.busy.is_empty()
+                            && filesystem_activity(self.filesystem).has_terminal_failure()
+                        {
+                            break CommandOutcome::BreakInnerLoop(RetryDecision::Immediate);
+                        }
 
                         let selected = self.select_next_work().await;
                         // Only the start of an agent invocation stores a deferred settlement

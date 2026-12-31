@@ -835,7 +835,7 @@ function assembleAgentType(
     methods,
     dependencies: resolveDependencies(name, metadata.dependencies ?? []),
     mode: metadata.mode ?? 'durable',
-    serial: metadata.serial ?? true,
+    serial: metadata.serial ?? false,
     httpMount,
     snapshotting: toWitSnapshotting(metadata.snapshotting),
     config: configDeclarations.map((d) => ({

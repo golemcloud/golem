@@ -254,7 +254,8 @@ object AgentDefinitionMacro {
       mount,
       configTypes.flatMap(tpe => config(tpe, Nil, root = true)),
       snapshotting,
-      if (router) None else extractA2a(sym)
+      if (router) None else extractA2a(sym),
+      !router && extractAgentDefinitionBoolArg(sym, "serial", 15).contains(true)
     )
     mount.filter(_.agentIdBinding.isEmpty).foreach { m =>
       HttpValidation
@@ -377,8 +378,9 @@ object AgentDefinitionMacro {
         '{ Snapshotting.Enabled(SnapshottingConfig($triggerExpr, ${ Expr(pause) })) }
     }
 
-    val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
-    val a2aExpr  = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
+    val kindExpr   = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
+    val a2aExpr    = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
+    val serialExpr = Expr(!router && extractAgentDefinitionBoolArg(typeSymbol, "serial", 15).contains(true))
     '{
       HttpAgentValidation.checked(
         AgentMetadata(
@@ -399,7 +401,8 @@ object AgentDefinitionMacro {
           httpMount = $httpMountExpr,
           config = $configExpr,
           snapshotting = $snapshottingExpr,
-          a2a = $a2aExpr
+          a2a = $a2aExpr,
+          serial = $serialExpr
         )
       )
     }
@@ -881,7 +884,7 @@ object AgentDefinitionMacro {
     Snapshotting
       .parse(
         extractAgentDefinitionStringArg(symbol, "snapshotting", positionalIndex = 7).getOrElse("disabled"),
-        extractAgentDefinitionStringArg(symbol, "idleAdmissionPause", positionalIndex = 15)
+        extractAgentDefinitionStringArg(symbol, "idleAdmissionPause", positionalIndex = 16)
       )
       .fold(
         error => report.errorAndAbort(s"Invalid snapshotting on @agentDefinition for ${symbol.fullName}: $error"),
@@ -996,12 +999,20 @@ object AgentDefinitionMacro {
     symbol.annotations.collectFirst {
       case Apply(Select(New(tpt), _), args)
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
-        args.collectFirst { case NamedArg(`argName`, Literal(BooleanConstant(value))) =>
-          value
-        }.orElse {
-          if (positionalIndex >= 0) args.lift(positionalIndex).collect { case Literal(BooleanConstant(v)) => v }
-          else None
-        }
+        args.collectFirst { case NamedArg(`argName`, value) => value }
+          .orElse(args.lift(positionalIndex).filter {
+            case NamedArg(_, _) => false
+            case _              => true
+          })
+          .filterNot(_.symbol.name.contains("$default$"))
+          .flatMap { value =>
+            value.tpe.widenTermRefByName.dealias match {
+              case ConstantType(BooleanConstant(flag)) => Some(flag)
+              case _ if argName == "serial"            =>
+                report.errorAndAbort("serial must be a compile-time Boolean constant", value.pos)
+              case _ => None
+            }
+          }
     }.flatten
   }
 

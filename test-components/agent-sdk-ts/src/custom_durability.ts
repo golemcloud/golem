@@ -19,6 +19,8 @@ import {
   FunctionType,
   method,
 } from "@golemcloud/golem-ts-sdk";
+import { invocationId } from "golem:agent/invocation-context@2.0.0";
+import { currentContext, startSpan } from "golem:api/context@1.5.0";
 
 const generator = {
   iface: "golem-it",
@@ -115,11 +117,26 @@ export const CustomDurabilityTsImpl = CustomDurabilityTs.implement({
     },
 
     async nested({ port }) {
-      const nested = await durableAsync(generatorParent, {}, () =>
-        durableCallback(port, "nested"),
-      );
-      const sibling = await durableCallback(port, "root-sibling");
-      return [nested, sibling];
+      if (currentContext().getAttribute("sdk-concurrency-owner", true) !== undefined)
+        throw new Error("a sibling's span became this invocation's parent");
+      const owner = invocationId()!.id;
+      const span = startSpan("sdk-concurrency");
+      span.setAttribute("sdk-concurrency-owner", { tag: "string", val: `${owner.highBits}:${owner.lowBits}` });
+      const ownSpan = currentContext().spanId();
+      try {
+        const nested = await durableAsync(generatorParent, {}, () =>
+          durableCallback(port, "nested"),
+        );
+        const sibling = await durableCallback(port, "root-sibling");
+        const after = invocationId()!.id;
+        if (after.highBits !== owner.highBits || after.lowBits !== owner.lowBits)
+          throw new Error("the continuation changed invocation identity");
+        if (currentContext().spanId() !== ownSpan)
+          throw new Error("the continuation changed tracing span");
+        return [nested, sibling];
+      } finally {
+        span.finish();
+      }
     },
 
     async concurrentSiblings({ port }) {

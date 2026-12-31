@@ -4,7 +4,7 @@ import golem._
 import golem.runtime.annotations.agentImplementation
 
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class WorkflowAgentImpl(private val workflowId: String) extends WorkflowAgent {

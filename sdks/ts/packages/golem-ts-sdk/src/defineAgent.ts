@@ -362,7 +362,7 @@ interface AgentSpecBase<
   /** Snapshotting policy; defaults to `'disabled'`. Surfaced as `agent-type.snapshotting`. */
   snapshotting?: SnapshottingSpec<StateSchema>;
   /**
-   * Whether the agent starts an invocation only while it is idle; defaults to `true`. With
+   * Whether the agent starts an invocation only while it is idle; defaults to `false`. With
    * `false`, a new invocation can start while others wait, and the overlapping invocations share
    * the agent's state. Surfaced as `agent-type.serial`.
    */
