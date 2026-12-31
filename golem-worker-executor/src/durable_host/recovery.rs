@@ -33,6 +33,26 @@ struct ReplayRecorder {
     outcome: Option<ReturnRecorded>,
 }
 
+impl ReplayRecorder {
+    /// Takes the failure to record the result, such as a result that differs from the recorded
+    /// one.
+    fn take_failure(&mut self) -> Option<WorkerExecutorError> {
+        match self.outcome.take() {
+            Some(
+                ReturnRecorded::Succeeded(Err(error))
+                | ReturnRecorded::MethodFailed(Err(
+                    crate::worker::MethodFailureSettlementError::Invocation(error)
+                    | crate::worker::MethodFailureSettlementError::Recovery(error),
+                )),
+            ) => Some(error),
+            recorded => {
+                self.outcome = recorded;
+                None
+            }
+        }
+    }
+}
+
 impl<Ctx: WorkerCtx> ReturnRecorder<Ctx> for ReplayRecorder {
     fn uses_streams(&self) -> bool {
         self.uses_streams
@@ -469,6 +489,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         };
                         match stepped {
                             Stepped::Waiting(in_flight) => {
+                                // The read of the recorded result can bring the cursor to the
+                                // replay tail, where replay hands over what is in flight. A
+                                // result that diverged from the record must fail the replay
+                                // before that.
+                                if let Some(error) = replay.recorder.take_failure() {
+                                    break Err(error);
+                                }
                                 busy.insert(
                                     index,
                                     ReplayInFlight {
@@ -871,6 +898,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 return ReplayedOutcome::Stop(Err(error));
             }
         }
+        if let Some(error) = replay.recorder.take_failure() {
+            return ReplayedOutcome::Stop(Err(error));
+        }
         let recorded = replay.recorder.outcome.take();
         let BegunReplay {
             oplog_index,
@@ -885,13 +915,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             (*oplog_index, *idempotency_key, *uses_streams);
 
         let recorded_success = match recorded {
-            Some(
-                ReturnRecorded::Succeeded(Err(error))
-                | ReturnRecorded::MethodFailed(Err(
-                    crate::worker::MethodFailureSettlementError::Invocation(error)
-                    | crate::worker::MethodFailureSettlementError::Recovery(error),
-                )),
-            ) => return ReplayedOutcome::Stop(Err(error)),
             Some(ReturnRecorded::Succeeded(Ok(())))
                 if matches!(invoke_result, Ok(InvokeResult::Succeeded { .. })) =>
             {

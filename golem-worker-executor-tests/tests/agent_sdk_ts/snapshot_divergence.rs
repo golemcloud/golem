@@ -19,7 +19,7 @@
 use crate::Tracing;
 use golem_common::model::agent::{AgentMetadataDto, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{OplogErrorKind, OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until};
@@ -121,6 +121,50 @@ async fn add_until_snapshots(
         }
     }
     Ok(len)
+}
+
+/// The executor stops after the last invocation recorded its result and before it settled. The
+/// newest snapshot loads a different sum, so the replay from it diverges at the last entry of the
+/// oplog. Recovery then rejects the snapshot and replays the full oplog, which gives the sum of
+/// the live agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn ts_divergence_of_an_unsettled_last_invocation_rejects_the_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_ts)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotMismatchAgent", "unsettled-tail");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let len = add_until_snapshots(&executor, &component, &agent_id, &worker_id, 0, 1).await?;
+
+    let mut settlement = executor
+        .gate_before_next_append(&worker_id.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationSettled { .. })
+        })
+        .await;
+    let last_len = len + 1;
+    let sum = add(&executor, &component, &agent_id, last_len).await?;
+    assert_eq!(sum, (1..=last_len).sum::<usize>() as f64);
+    settlement.entered().await;
+    let executor = executor.crash_at_gate(settlement).await?;
+
+    assert_eq!(
+        add(&executor, &component, &agent_id, 1).await?,
+        sum + 1.0,
+        "the recovered agent continues from the recorded sum"
+    );
+    Ok(())
 }
 
 /// The agent after its recovery failed.
