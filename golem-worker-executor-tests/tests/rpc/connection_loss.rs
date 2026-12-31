@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The input of a session whose input ends with its connection, after that connection is lost
+//! The streams of a session whose streams end with its connection, after that connection is lost
 //! and no later attachment replaces it.
 
 use super::*;
@@ -115,7 +115,7 @@ impl SchedulerStorageDecorator for LeaseTimer {
         shard_id: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
-        let ScheduledAction::EndDisconnectedSessionInput { epoch, .. } =
+        let ScheduledAction::EndDisconnectedSessionStreams { epoch, .. } =
             deserialize::<ScheduledAction>(action).unwrap()
         else {
             return inner.insert(schedule_id, due_at, shard_id, action).await;
@@ -181,7 +181,7 @@ impl OpenInput {
         last_unique_id: &LastUniqueId,
         fixture: &PrecompiledComponent,
         timer: &Arc<LeaseTimer>,
-        input_ends_with_connection: bool,
+        streams_end_with_connection: bool,
     ) -> anyhow::Result<Self> {
         let mut open = Self::invoke(
             deps,
@@ -189,7 +189,7 @@ impl OpenInput {
             fixture,
             timer,
             "observe_input_terminal",
-            input_ends_with_connection,
+            streams_end_with_connection,
         )
         .await?;
         open.send_item().await?;
@@ -202,7 +202,7 @@ impl OpenInput {
         fixture: &PrecompiledComponent,
         timer: &Arc<LeaseTimer>,
         method: &str,
-        input_ends_with_connection: bool,
+        streams_end_with_connection: bool,
     ) -> anyhow::Result<Self> {
         let ExecutorTest {
             executor,
@@ -239,7 +239,7 @@ impl OpenInput {
                 gate.to_value().try_into().map_err(anyhow::Error::msg)?,
             ])
             .build()?;
-        start.input_ends_with_connection = input_ends_with_connection;
+        start.streams_end_with_connection = streams_end_with_connection;
         let mut session = executor.open_session(start.clone()).await?;
         let accepted = session.accepted().await?;
         Ok(Self {
@@ -470,6 +470,156 @@ async fn a_restarted_executor_interrupts_the_input_of_the_connection_it_lost(
 
     assert_interrupted(open.result().await?);
     Ok(())
+}
+
+/// A guest that writes the output of a session that lost its connection. It panics unless its
+/// next write finds that the reader is gone.
+struct OrphanedOutput {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    worker: OwnedAgentId,
+    gate: PromiseId,
+    session: InvocationSession,
+    epoch: u64,
+}
+
+impl OrphanedOutput {
+    /// Invokes `method`, which goes on when its gate opens.
+    async fn invoke(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        fixture: &PrecompiledComponent,
+        timer: &Arc<LeaseTimer>,
+        method: &str,
+    ) -> anyhow::Result<Self> {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, timer.overrides())
+            .await?;
+        let agent = agent_key!("StreamingRpcTarget", "connection-loss");
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let gate = executor
+            .invoke_and_await_typed::<PromiseId>(
+                &component,
+                &agent,
+                "create_output_gate",
+                data_value!(),
+            )
+            .await?;
+        let mut start = executor
+            .invocation(&component, method)
+            .on_agent(&worker)
+            .idempotency_key(&IdempotencyKey::fresh())
+            .with_request_key()
+            .allow_streams()
+            .fresh_attempt()
+            .input_record(vec![
+                gate.to_value().try_into().map_err(anyhow::Error::msg)?,
+            ])
+            .build()?;
+        start.streams_end_with_connection = true;
+        let mut session = executor.open_session(start).await?;
+        let epoch = session.accepted().await?.epoch;
+        Ok(Self {
+            executor,
+            component,
+            worker,
+            gate,
+            session,
+            epoch,
+        })
+    }
+
+    async fn lose_connection(&mut self, timer: &LeaseTimer) -> anyhow::Result<()> {
+        let epoch = self.epoch;
+        self.session.close_requests();
+        timer
+            .wait_for("the scheduled loss", |loss| loss.epoch == epoch)
+            .await?;
+        timer.let_the_lease_pass();
+        timer
+            .wait_for("the delivered loss", |loss| {
+                loss.epoch == epoch && loss.delivered
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Opens the gate, and checks that the invocation ends without a trap and frees its serial
+    /// agent.
+    async fn assert_write_finds_no_reader(self) -> anyhow::Result<()> {
+        self.executor
+            .complete_promise(&self.worker.environment_id, &self.gate, Vec::new())
+            .await?;
+        let started = within(
+            SETTLE_TIMEOUT,
+            "the next invocation",
+            self.executor.invoke_and_await_typed::<u64>(
+                &self.component,
+                &agent_key!("StreamingRpcTarget", "connection-loss"),
+                "scalar_value",
+                data_value!(),
+            ),
+        )
+        .await??;
+        assert_eq!(started, 1, "the method ran once");
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn a_lost_connection_ends_its_open_output(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timer = LeaseTimer::new();
+    let mut output =
+        OrphanedOutput::invoke(deps, last_unique_id, fixture, &timer, "produce_drop_probe").await?;
+    within(GATE_TIMEOUT, "the first item", async {
+        loop {
+            let response = output
+                .session
+                .next()
+                .await?
+                .context("the session is open")?;
+            if matches!(response, invocation_response::Response::OutputItem(_)) {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+
+    output.lose_connection(&timer).await?;
+
+    output.assert_write_finds_no_reader().await
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn a_lost_connection_ends_the_output_that_is_returned_later(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timer = LeaseTimer::new();
+    let mut output = OrphanedOutput::invoke(
+        deps,
+        last_unique_id,
+        fixture,
+        &timer,
+        "return_drop_probe_after_gate",
+    )
+    .await?;
+
+    output.lose_connection(&timer).await?;
+
+    output.assert_write_finds_no_reader().await
 }
 
 /// Relays one TCP connection to the executor. Once it is silent, it keeps both sockets open and

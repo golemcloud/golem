@@ -106,7 +106,8 @@ pub async fn serve(
             end = read_messages(&mut stream, &input, &inputs) => end,
         }
     };
-    // The loss of the session's owner ends the inputs that are still open as interrupted.
+    // The loss of the session's owner ends the inputs that are still open as interrupted, and
+    // cancels the open outputs.
     drop(events);
     let close = match end {
         End::ClientLost => {

@@ -4391,7 +4391,7 @@ impl WorkerService {
         };
         let component_revision = invocation_component.revision;
         let mut trusted_start = InvocationStart {
-            input_ends_with_connection: false,
+            streams_end_with_connection: false,
             awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
@@ -4745,7 +4745,7 @@ impl WorkerService {
         validate_identity(&identity)?;
         let caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
         let mut trusted_start = InvocationStart {
-            input_ends_with_connection: false,
+            streams_end_with_connection: false,
             awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,

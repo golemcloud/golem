@@ -542,21 +542,25 @@ to be terminal.
 A clean WebSocket close or a dropped connection only detaches the session. Neither records a
 stream terminal nor cancels the invocation; local input EOF requires an explicit `stream-end`.
 
-A start with `input_ends_with_connection` is the exception, because its client cannot come back: a
+A start with `streams_end_with_connection` is the exception, because its client cannot come back: a
 `webSocket` route sets it, and the worker service clears it for other callers. The executor turns
 it into the expiry policy `ConnectionBound`, which the session records keep. When the attachment
-of an epoch is lost, the executor schedules `EndDisconnectedSessionInput` for that epoch, due
+of an epoch is lost, the executor schedules `EndDisconnectedSessionStreams` for that epoch, due
 after `durable_stream.lease_ttl` (`worker/streaming/connection_loss.rs`). A detach schedules it.
 A host that disappears closes no socket, so the executor's gRPC server pings each connection
 (`GRPC_SERVER_KEEP_ALIVE_INTERVAL`) and an unanswered ping detaches. An executor that crashes
 writes no `Detached`, so loading an agent schedules it for each such session that is not finished, and
 `RunningWorkers` keeps the agent of such a session also when it is suspended. The session outlives
 its invocation's result while background work can read the input. Delivery ends the
-open inputs as `Failed(Interrupted)` with cancellation intents, and wakes the agent. It does
+open streams as `Failed(Interrupted)` with cancellation intents, and wakes the agent. It does
 nothing when a later epoch replaced the attachment, or when a transport of this process still
 serves the session, as after a repeated start with the same attempt. It never cancels the
-invocation. While the invocation is queued, its inputs do not exist yet, so the delivery schedules
-the action again. Tests: `golem-worker-executor-tests/tests/rpc/connection_loss.rs`.
+invocation. While the invocation is queued, its streams do not exist yet, so the delivery schedules
+the action again. Delivery also records `CancelRequested`, so the outputs that the invocation returns
+later are cancelled when its result is registered. That record cannot cancel the invocation, because
+`Prepared` commits together with the invocation's start. When only the client goes, the worker service
+does not wait for the lease: it ends the open inputs, cancels the outputs it knows and then
+detaches. Tests: `golem-worker-executor-tests/tests/rpc/connection_loss.rs`.
 
 Until per-slot outcomes replace the legacy edge flags, Durable Streams sets `Stream-Cancelled`
 only for `ConsumerCancelled`, `Failed(Cancelled)` and `Failed(Interrupted)`. Other terminals,

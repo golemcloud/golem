@@ -1102,7 +1102,7 @@ A client that sends faster than the actor reads is slowed down: Golem reads the 
 
 Read the full outcome of the invocation with its ID.
 
-When the client closes the connection, the open input streams finish cleanly. When the connection drops, or Golem closes it, they end with an `interrupted` error. That can take about a minute and a half when the Golem service that held the connection stops or becomes unreachable. Neither cancels the invocation. A new connection starts a new invocation.
+When the client closes the connection, the open input streams finish cleanly. When the connection drops, or Golem closes it, they end with an `interrupted` error. In each case, the open output streams end too: the next write of the actor fails, and no client can read the rest of the output later. The streams can stay open for about a minute and a half when the Golem service that held the connection stops or becomes unreachable. Output streams that the method returns after the connection ended can also stay open for about a minute. None of this cancels the invocation. A new connection starts a new invocation.
 
 The actor can be suspended while it waits for the next message, and the message resumes it. The invocation is still running, so on a serial actor an open connection holds every other call `pending`.
 

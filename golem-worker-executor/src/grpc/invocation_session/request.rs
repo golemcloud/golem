@@ -162,7 +162,7 @@ pub(crate) fn capture_session_acceptance(
 }
 
 fn start_expiry_policy(request: &InvocationStart) -> StreamSessionExpiryPolicy {
-    if request.input_ends_with_connection {
+    if request.streams_end_with_connection {
         StreamSessionExpiryPolicy::ConnectionBound
     } else {
         StreamSessionExpiryPolicy::None

@@ -568,7 +568,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
             .epoch;
         let mut records = metadata
-            .cancellation_records(epoch, &session_reference)
+            .cancellation_records(epoch, &session_reference, "session deleted", |_| true)
             .map_err(WorkerExecutorError::runtime)?
             .unwrap_or_default();
         records.insert(

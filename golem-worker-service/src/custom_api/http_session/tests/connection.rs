@@ -73,6 +73,20 @@ pub async fn sent_end(tail: &mut InvocationRequestStream) -> (u64, u64, StreamTe
     )
 }
 
+/// The epoch of a request that cancels the output of `stream_result`.
+async fn cancelled_output_epoch(tail: &mut InvocationRequestStream) -> u64 {
+    let invocation_request::Request::StreamEnd(end) = request(tail).await else {
+        panic!("expected a stream end")
+    };
+    assert_eq!(end.direction(), StreamDirection::Output);
+    assert_eq!(end.transport_stream_id, 9);
+    assert_eq!(
+        StreamTerminal::try_from(end.outcome.unwrap()).unwrap(),
+        StreamTerminal::ConsumerCancelled { details: None }
+    );
+    end.epoch
+}
+
 async fn assert_detached(h: &mut Harness, tail: &mut InvocationRequestStream) {
     assert!(
         timeout(Duration::from_secs(1), tail.next())
@@ -115,7 +129,7 @@ fn ready(accepted: InvocationResponse) -> InvocationResponse {
 
 #[test]
 #[test_timeout("10s")]
-async fn a_lost_connection_delivers_its_items_then_interrupts_the_input_and_detaches() {
+async fn a_lost_connection_delivers_its_items_then_ends_its_streams_and_detaches() {
     let mut h = harness(1);
     let mut session = connect(&h, start());
     let Call::Start(_, mut tail) = call(&mut h.calls).await else {
@@ -139,6 +153,7 @@ async fn a_lost_connection_delivers_its_items_then_interrupts_the_input_and_deta
     drop(session);
 
     assert_eq!(sent_item(&mut tail).await, (INPUT_STREAM_ID, 0, item(7)));
+    assert_eq!(cancelled_output_epoch(&mut tail).await, 1);
     // Output that nobody receives does not hold back the end of the input.
     for sequence in 0..4 {
         send(&h.response_txs[0], output_bytes(sequence, b"late", 1)).await;
@@ -151,7 +166,46 @@ async fn a_lost_connection_delivers_its_items_then_interrupts_the_input_and_deta
         StreamTerminal::Failed(StreamError::Interrupted(_))
     ));
     send(&h.response_txs[0], ack(1, 1)).await;
+    assert!(
+        timeout(Duration::from_millis(50), tail.next())
+            .await
+            .is_err(),
+        "the session waits for the end of the output"
+    );
+    send(&h.response_txs[0], producer_cancel(4)).await;
     assert_detached(&mut h, &mut tail).await;
+}
+
+#[test]
+#[test_timeout("10s")]
+async fn an_output_returned_after_the_connection_went_is_cancelled_on_each_attachment() {
+    let mut h = harness(2);
+    let mut session = connect(&h, start());
+    let Call::Start(_, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    session
+        .input
+        .send_item(INPUT_STREAM_ID, item(7))
+        .await
+        .unwrap();
+    drop(session);
+    // The item is not acknowledged, so the session is still attached.
+    assert_eq!(sent_item(&mut tail).await, (INPUT_STREAM_ID, 0, item(7)));
+    send(&h.response_txs[0], stream_result()).await;
+    assert_eq!(cancelled_output_epoch(&mut tail).await, 1);
+
+    drop(h.response_txs.remove(0));
+    let Call::Resume(resume, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    let resumed = edit_accepted(resumed_accepted(&resume, Some(0)), |accepted| {
+        accepted.stream_mappings.push(output_mapping());
+    });
+    send(&h.response_txs[0], resumed).await;
+    assert_eq!(cancelled_output_epoch(&mut tail).await, 2);
 }
 
 #[test]

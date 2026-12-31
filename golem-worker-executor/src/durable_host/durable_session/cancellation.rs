@@ -51,8 +51,12 @@ impl StreamSession {
                     return Ok::<_, SessionError>(false);
                 }
                 let epoch = session.authoritative_attachment_state().await?.epoch;
-                let Some(records) =
-                    metadata.cancellation_records(epoch, &session.session_reference)?
+                let Some(records) = metadata.cancellation_records(
+                    epoch,
+                    &session.session_reference,
+                    "session deleted",
+                    |_| true,
+                )?
                 else {
                     return Ok::<_, SessionError>(false);
                 };
@@ -155,9 +159,10 @@ impl StreamSession {
         Ok(true)
     }
 
-    /// Ends every open input of the session as interrupted. The caller holds the session lock and
-    /// has found that the attachment of `epoch` is lost.
-    pub async fn interrupt_inputs_owned(
+    /// Ends every open stream of the session as interrupted, also the output streams that the
+    /// invocation returns later. The caller holds the session lock and has found that the
+    /// attachment of `epoch` is lost.
+    pub async fn interrupt_streams_owned(
         &self,
         admission: &Arc<StreamWriteAdmission>,
         epoch: u64,
@@ -174,15 +179,18 @@ impl StreamSession {
             .filter(|(_, high_water)| high_water.terminal)
             .map(|(transport_stream_id, _)| transport_stream_id)
             .collect::<HashSet<_>>();
-        let records = self.current_control_metadata().await?.interruption_records(
-            epoch,
-            &self.session_reference,
-            "client connection lost",
-            |binding| {
-                binding.role.direction() == SessionStreamRole::Input
-                    && !ended.contains(&binding.transport_stream_id)
-            },
-        );
+        let Some(records) = self
+            .current_control_metadata()
+            .await?
+            .cancellation_records(
+                epoch,
+                &self.session_reference,
+                "client connection lost",
+                |binding| !ended.contains(&binding.transport_stream_id),
+            )?
+        else {
+            return Ok(());
+        };
         if !records.is_empty() {
             let attribution = self.entity_parent_start_index;
             admission

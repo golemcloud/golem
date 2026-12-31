@@ -122,7 +122,7 @@ pub struct HttpSessionInput {
 enum SessionOwner {
     /// One HTTP exchange. Losing it cancels the invocation.
     Exchange,
-    /// A client connection. Losing it ends the open inputs and leaves the invocation running.
+    /// A client connection. Losing it ends the open streams and leaves the invocation running.
     Connection,
 }
 
@@ -373,8 +373,8 @@ impl HttpSession {
     }
 
     /// Starts a session for a client connection. Dropping it does not cancel the invocation: the
-    /// session delivers what it was given, ends each input that is still open as interrupted, and
-    /// detaches. The start can name `agent` by its key.
+    /// session delivers what it was given, ends each input that is still open as interrupted,
+    /// cancels each open output, and detaches. The start can name `agent` by its key.
     pub fn connect(
         agent: AgentId,
         prepared_start: InvocationStart,
@@ -466,7 +466,7 @@ impl HttpSession {
                 );
                 tokio::pin!(session);
                 if owner == SessionOwner::Connection {
-                    // The driver itself ends the inputs and detaches when the connection is gone.
+                    // The driver itself ends the streams and detaches when the connection is gone.
                     session.await;
                     None
                 } else { tokio::select! {

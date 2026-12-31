@@ -554,9 +554,9 @@ pub enum ScheduledAction {
         session_key: InvocationId,
         expected_deadline_millis: u64,
     },
-    /// Ends the open input streams of a session whose input ends with its connection, unless an
+    /// Ends the open streams of a session whose streams end with its connection, unless an
     /// attachment replaced the one of `epoch`.
-    EndDisconnectedSessionInput {
+    EndDisconnectedSessionStreams {
         owned_agent_id: OwnedAgentId,
         target_agent_fingerprint: AgentFingerprint,
         session_key: InvocationId,
@@ -589,7 +589,7 @@ impl ScheduledAction {
             ScheduledAction::WakeInvocation { owned_agent_id, .. }
             | ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. }
             | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. }
-            | ScheduledAction::EndDisconnectedSessionInput { owned_agent_id, .. } => {
+            | ScheduledAction::EndDisconnectedSessionStreams { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
             ScheduledAction::Resume { owned_agent_id, .. }
@@ -618,7 +618,7 @@ impl Display for ScheduledAction {
                 f,
                 "expire-stream-session[{owned_agent_id}/{public_session_id}]"
             ),
-            ScheduledAction::EndDisconnectedSessionInput {
+            ScheduledAction::EndDisconnectedSessionStreams {
                 owned_agent_id,
                 session_key,
                 epoch,

@@ -738,8 +738,8 @@ pub enum StreamSessionExpiryPolicy {
         expires_at_millis: u64,
     },
     /// The session has one client connection, which no later client can replace. It has no
-    /// deadline, but its open input streams end as interrupted when a lost attachment is not
-    /// replaced in time.
+    /// deadline, but its open streams end as interrupted when a lost attachment is not replaced
+    /// in time.
     ConnectionBound,
 }
 

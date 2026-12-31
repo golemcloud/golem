@@ -706,7 +706,7 @@ impl SchedulerServiceDefault {
                     }
                 }
             }
-            ScheduledAction::EndDisconnectedSessionInput {
+            ScheduledAction::EndDisconnectedSessionStreams {
                 owned_agent_id,
                 target_agent_fingerprint,
                 session_key,
@@ -717,7 +717,7 @@ impl SchedulerServiceDefault {
                     .enqueue_exact_existing(
                         &owned_agent_id,
                         target_agent_fingerprint,
-                        ExactExistingDelivery::EndDisconnectedSessionInput { session_key, epoch },
+                        ExactExistingDelivery::EndDisconnectedSessionStreams { session_key, epoch },
                     )
                     .await
                 {

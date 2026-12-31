@@ -379,6 +379,23 @@ impl OutputProgress {
         self.terminals.insert(durable_id)
     }
 
+    /// Whether each output stream that the session knows has ended.
+    pub fn all_ended(&self) -> bool {
+        self.controls.values().all(|id| self.terminals.contains(id))
+    }
+
+    /// Marks each open output stream as disposed, and returns the requests that say so to the
+    /// executor. A later attachment repeats them until the stream ends.
+    pub fn dispose_open(&mut self, epoch: u64) -> Vec<InvocationRequest> {
+        self.controls
+            .iter()
+            .filter(|(stream_id, durable_id)| {
+                !self.terminals.contains(durable_id) && self.pending_disposals.insert(**stream_id)
+            })
+            .map(|(&stream_id, &durable_id)| output_cancel_request(stream_id, durable_id, epoch))
+            .collect()
+    }
+
     pub(super) fn discover_result_streams(
         &mut self,
         mappings: &[DurableStreamMapping],

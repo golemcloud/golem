@@ -423,11 +423,14 @@ impl SessionControlMetadata {
         }
         Ok(true)
     }
-    /// Builds the durable records needed to request cancellation of every open stream.
+    /// Builds the durable records that request cancellation of the session. They interrupt the
+    /// selected streams, and the invocation result registers its streams as cancelled.
     pub fn cancellation_records(
         &self,
         epoch: u64,
         session_reference: &StreamRegistrationInvocation,
+        reason: &str,
+        selected: impl Fn(&StreamBindingRecord) -> bool,
     ) -> Result<Option<Vec<StreamSessionRecord>>, String> {
         if !self.can_request_cancellation()? {
             return Ok(None);
@@ -441,16 +444,11 @@ impl SessionControlMetadata {
                 },
             ));
         }
-        records.extend(self.interruption_records(
-            epoch,
-            session_reference,
-            "session deleted",
-            |_| true,
-        ));
+        records.extend(self.interruption_records(epoch, session_reference, reason, selected));
         Ok(Some(records))
     }
     /// Builds the durable records that interrupt the selected streams without a cancellation yet.
-    pub fn interruption_records(
+    fn interruption_records(
         &self,
         epoch: u64,
         session_reference: &StreamRegistrationInvocation,

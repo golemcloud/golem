@@ -418,24 +418,30 @@ pub(super) async fn run_session(
 
         loop {
             // A connection that is gone has no more items once its queued commands are sent. Its
-            // open inputs then end, and the session detaches when the executor has it all.
-            if owner == SessionOwner::Connection && events.sender.is_closed() && !commands_open {
+            // open streams then end, and the session detaches when the executor has it all. The
+            // executor ends the outputs that the invocation returns after that.
+            let disconnected =
+                owner == SessionOwner::Connection && events.sender.is_closed() && !commands_open;
+            if disconnected {
                 for (_, input) in inputs.iter_mut() {
                     input.disposal_pending = !input.terminal;
                 }
-                if inputs.all_settled() {
+                if inputs.all_settled() && output.all_ended() {
                     return;
                 }
             }
             // The executor may close its request side before delivering its final responses.
             // Keep draining them; only response loss requires another attachment.
-            let disposals = inputs
+            let mut disposals = inputs
                 .iter_mut()
                 .filter(|(_, input)| {
                     input.disposal_pending && !input.terminal && input.retained.is_empty()
                 })
                 .map(|(stream_id, input)| disposal_request(stream_id, input, epoch))
                 .collect::<Vec<_>>();
+            if disconnected {
+                disposals.extend(output.dispose_open(epoch));
+            }
             for request in disposals {
                 if request_tx.is_closed() {
                     break;
@@ -453,7 +459,7 @@ pub(super) async fn run_session(
                 }
                 if request_tx.send(request).await.is_err() {
                     debug!(
-                        reason = "input_disposal_send_closed",
+                        reason = "disposal_send_closed",
                         "HTTP session drains remaining responses"
                     );
                 }

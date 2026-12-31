@@ -603,7 +603,7 @@ impl GrpcWorkerService for WorkerGrpcApi {
                 if !trusted_internal_caller {
                     start.origin_invocation = None;
                     start.awaited_rpc_proof = None;
-                    start.input_ends_with_connection = false;
+                    start.streams_end_with_connection = false;
                 }
                 start.ancestors =
                     trusted_ancestors(start.ancestors.take(), trusted_internal_caller);

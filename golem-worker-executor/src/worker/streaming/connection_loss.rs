@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounds how long the input of a session stays open after its connection is lost.
+//! Bounds how long the streams of a session stay open after its connection is lost.
 //!
-//! A session whose input ends with its connection has one client, such as a WebSocket. The worker
-//! service that holds the client replaces a lost attachment within its retry deadline. When it is
-//! gone itself, nobody ends the input, so the executor does that after the attachment lease.
+//! A session whose streams end with its connection has one client, such as a WebSocket. The worker
+//! service that holds the client replaces a lost attachment within its retry deadline, and ends the
+//! open streams when the client goes. When the worker service is gone itself, or the invocation
+//! returns its output only after the client went, the executor ends them after the attachment
+//! lease.
 //!
 //! The timer is a persisted scheduler action that names the lost attachment epoch. It is scheduled
 //! when the attachment detaches. A crashed executor detaches nothing, so an agent that is loaded
@@ -28,8 +30,8 @@ use crate::worker::*;
 use golem_common::model::ScheduledAction;
 use golem_common::model::durable_stream::{StreamRegistrationInvocation, StreamSessionKey};
 
-/// Schedules the end of the input of `session`, whose transport closed, when its input ends with
-/// its connection and no later attempt took over.
+/// Schedules the end of the streams of `session`, whose transport closed, when they end with its
+/// connection and no later attempt took over.
 pub async fn schedule_detached_connection_loss(
     scheduler: &dyn SchedulerService,
     lease: Duration,
@@ -56,7 +58,7 @@ async fn schedule_connection_loss(
     scheduler
         .schedule(
             jiff::Timestamp::now() + lease,
-            ScheduledAction::EndDisconnectedSessionInput {
+            ScheduledAction::EndDisconnectedSessionStreams {
                 owned_agent_id: OwnedAgentId::new(
                     session_key.callee_environment_id,
                     &session_key.callee,
@@ -70,7 +72,7 @@ async fn schedule_connection_loss(
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    /// Schedules the end of the input of every session whose attachment an earlier executor may
+    /// Schedules the end of the streams of every session whose attachment an earlier executor may
     /// have lost. An action for an attachment that is still live has no effect.
     pub async fn schedule_connection_losses_after_load(&self, status: &AgentStatusRecord) {
         for (key, session) in status.durable_stream_sessions.iter() {
@@ -99,8 +101,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Ends the open inputs of the session as interrupted, unless another attachment replaced the
-    /// one of `epoch` or a transport still holds it.
+    /// Ends the open streams of the session as interrupted, unless another attachment replaced the
+    /// one of `epoch` or a transport still holds it. This never cancels the invocation: a prepared
+    /// session has started it.
     pub async fn deliver_connection_loss(
         self: &Arc<Self>,
         session_key: InvocationId,
@@ -130,14 +133,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
                 streams
-                    .interrupt_inputs_owned(&admission, epoch, guard)
+                    .interrupt_streams_owned(&admission, epoch, guard)
                     .await?;
                 Ok::<_, ConnectionLossError>(false)
             })
             .await
             .map_err(|ConnectionLossError(error)| error)?;
         if queued {
-            // The invocation waits behind another one, so its input streams do not exist yet.
+            // The invocation waits behind another one, so its streams do not exist yet.
             self.schedule_connection_loss(session_key, epoch).await;
         }
         Ok(())
