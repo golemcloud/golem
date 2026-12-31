@@ -4205,6 +4205,7 @@ impl WorkerService {
                 expected_method: read.method,
                 admission: StreamSlotReadAdmission::Invocation as i32,
                 invocation_key: Some(invocation_id.into()),
+                await_outcome: false,
             },
         )
         .await

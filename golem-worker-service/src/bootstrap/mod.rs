@@ -218,6 +218,7 @@ impl Services {
             call_agent_handler.clone(),
             &config.durable_streams,
             route_authority.clone(),
+            invocation_session_token_keyring.clone(),
         ));
 
         let identity_provider = Arc::new(DefaultIdentityProvider);

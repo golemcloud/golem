@@ -4,6 +4,7 @@ use golem_rust::wasip3::{wit_future, wit_stream};
 use golem_rust::{ConfigSchema, agent_definition, agent_implementation, description};
 
 mod overlap_flip;
+mod sse_rename;
 mod wallet_replay;
 
 #[derive(ConfigSchema)]
