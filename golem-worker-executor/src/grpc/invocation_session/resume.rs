@@ -17,11 +17,11 @@ use super::{
     InvocationSessionResult, InvocationSessionState, InvocationStart, PersistedInvocationTarget,
     ResponseLease, ResumeAttach, ResumeIdentity, SessionError, SessionStreamRole, UsesAllDeps,
     WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
-    detach_durable_attachment, durable_stream_mapping_to_proto, end_unless_current_attachment,
-    ends_only_the_attachment, invocation_response, is_attachment_termination,
-    persisted_result_and_finished, resume_preparation_failure, resume_rejection,
-    resumed_input_schema, route_durable_request, send_attachment_revocation, send_protocol_failure,
-    send_resumed_finished, until_response_closed, with_input_server_terminals,
+    durable_stream_mapping_to_proto, end_unless_current_attachment, ends_only_the_attachment,
+    invocation_response, is_attachment_termination, persisted_result_and_finished,
+    resume_preparation_failure, resume_rejection, resumed_input_schema, route_durable_request,
+    send_attachment_revocation, send_protocol_failure, send_resumed_finished,
+    until_response_closed, with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -41,6 +41,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let mut attachment_ended = false;
         let mut queued_resume_failed = false;
         let mut captured_method_input = None;
+        let mut _queued_connection = None;
         let result = async {
             Self::validate_auth_ctx(&resume.auth_ctx)?;
             let attempt = build_resume_attempt(
@@ -108,6 +109,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 })) };
                 protocol_state.validate_response(&pending).map_err(WorkerExecutorError::runtime)?;
                 was_queued = true;
+                _queued_connection = Some(streams.hold_connection());
                 *response_lease.lock().unwrap() = streams.response_lease();
                 let wait = async {
                     outward.send(pending).await.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
@@ -118,7 +120,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     }
                 }.await;
                 if let Err(error) = wait {
-                    detach_durable_attachment(Some(streams)).await;
+                    self.detach_durable_attachment(Some(streams)).await;
                     return Err(error);
                 }
                 if end_unless_current_attachment(
@@ -137,7 +139,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 let result = worker.resume_durable_streaming_invocation_with_projection(attempt, projection).await;
                 if result.is_err() {
                     queued_resume_failed = true;
-                    detach_durable_attachment(Some(streams)).await;
+                    self.detach_durable_attachment(Some(streams)).await;
                 }
                 result
             } else {
@@ -178,6 +180,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             }
         };
         let durable_attachment = acceptance.streams.clone();
+        let _connection = durable_attachment.hold_connection();
         *response_lease.lock().unwrap() = durable_attachment.response_lease();
         let forwarder_stopped = tokio_util::sync::CancellationToken::new();
         until_response_closed(&outward, &forwarder_stopped, async {
@@ -603,7 +606,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let _ = forwarder.await;
         })
         .await;
-        detach_durable_attachment(Some(durable_attachment)).await;
+        self.detach_durable_attachment(Some(durable_attachment))
+            .await;
     }
 }
 

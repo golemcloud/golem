@@ -1592,6 +1592,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 }
 
+mod connection_loss;
+pub use connection_loss::schedule_detached_connection_loss;
 pub(in crate::worker) mod sessions;
 
 /// A queued method that a resume attaches to, with the projection admission its session holds.

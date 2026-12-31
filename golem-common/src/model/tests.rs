@@ -238,6 +238,8 @@ fn durable_stream_fork_status_resets_retained_sessions_and_preserves_results() {
         attachment_epoch: Some(9),
         attachment_attempt_id: Some(AttemptId::fresh()),
         attachment_attached: Some(true),
+        // The connection cannot reach the fork, whose copy of the input then has to end too.
+        expiry_policy: StreamSessionExpiryPolicy::ConnectionBound,
         invocation_result: Some(OplogIndex::from_u64(11)),
         tombstoned_slots: ["output".to_string()].into_iter().collect(),
         ..Default::default()
@@ -781,6 +783,34 @@ fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
             ended,
             "{name}"
         );
+    }
+}
+
+#[test]
+fn a_connection_bound_input_can_outlive_its_invocation_until_the_session_finishes() {
+    let key = invocation_id(17);
+    let at = |index| Some(OplogIndex::from_u64(index));
+    for (name, prepared, ended, finished, expected) in [
+        ("queued", None, false, None, true),
+        ("cancelled while queued", None, true, None, false),
+        ("running", at(2), false, None, true),
+        ("returned with background work", at(2), true, None, true),
+        ("finished", at(2), true, at(4), false),
+    ] {
+        let mut status = AgentStatusRecord::default();
+        status.durable_stream_sessions.insert(
+            key,
+            DurableStreamSessionStatus {
+                session_key: Some(key),
+                attachment_epoch: Some(1),
+                expiry_policy: StreamSessionExpiryPolicy::ConnectionBound,
+                prepared,
+                invocation_ended: ended,
+                finished,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status.has_connection_bound_input(), expected, "{name}");
     }
 }
 

@@ -32,6 +32,7 @@ use super::{
 };
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::caller::Caller;
+use golem_common::model::durable_stream::StreamSessionExpiryPolicy;
 use golem_common::schema::streaming::input_stream_element_schema;
 
 /// The only detached streaming start is executor-produced trigger stdin. Public callers
@@ -148,7 +149,7 @@ pub(crate) fn capture_session_acceptance(
         golem_common::model::durable_stream::StreamSessionAcceptance {
             public_session_id: String::new(),
             route_scope: None,
-            expiry_policy: golem_common::model::durable_stream::StreamSessionExpiryPolicy::None,
+            expiry_policy: start_expiry_policy(request),
             expiry_deadline_millis: None,
             effective_identity: effective_session_identity(&request.auth_ctx, &request.caller)?,
             execution_config: session_execution_config(request)?,
@@ -158,6 +159,14 @@ pub(crate) fn capture_session_acceptance(
             transport_stream_ids,
         },
     )
+}
+
+fn start_expiry_policy(request: &InvocationStart) -> StreamSessionExpiryPolicy {
+    if request.input_ends_with_connection {
+        StreamSessionExpiryPolicy::ConnectionBound
+    } else {
+        StreamSessionExpiryPolicy::None
+    }
 }
 
 fn session_execution_config(request: &InvocationStart) -> Result<Vec<u8>, WorkerExecutorError> {
@@ -665,7 +674,7 @@ pub(crate) fn build_durable_streaming_request<'a>(
     };
     Ok(DurableStreamingInvocationRequest {
         public_session_id: idempotency_key.to_string(),
-        expiry_policy: golem_common::base_model::durable_stream::StreamSessionExpiryPolicy::None,
+        expiry_policy: start_expiry_policy(request),
         expiry_deadline_millis: None,
         attempt,
         registrations,

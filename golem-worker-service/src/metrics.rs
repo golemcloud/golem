@@ -117,13 +117,15 @@ pub enum HttpApiStreamKind {
     Connect,
     InvocationSession,
     DurableStreamSse,
+    WebSocketRoute,
 }
 
 impl HttpApiStreamKind {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::Connect,
         Self::InvocationSession,
         Self::DurableStreamSse,
+        Self::WebSocketRoute,
     ];
 
     fn label(self) -> &'static str {
@@ -131,6 +133,7 @@ impl HttpApiStreamKind {
             Self::Connect => "connect",
             Self::InvocationSession => "invocation_session",
             Self::DurableStreamSse => "durable_stream_sse",
+            Self::WebSocketRoute => "web_socket_route",
         }
     }
 }

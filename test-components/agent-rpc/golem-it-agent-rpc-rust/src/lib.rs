@@ -596,6 +596,11 @@ pub trait StreamingRpcTarget {
     async fn hold_input(&self, input: AgentStream<u32>) -> u64;
     async fn consume_prefix(&mut self, input: AgentStream<u32>, gate: PromiseId) -> Vec<u32>;
     fn consume_in_background(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
+    fn consume_until_failure_in_background(
+        &mut self,
+        input: AgentStream<u32>,
+        gate: PromiseId,
+    ) -> u64;
     fn forward_in_background(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
     fn observed_input(&self) -> Vec<u32>;
     fn retain_input(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
@@ -688,6 +693,22 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
             golem_rust::await_promise(&gate).await;
             while let Some(item) = input.next().await {
                 observed.borrow_mut().push(item.unwrap());
+            }
+        });
+        self.scalar
+    }
+
+    fn consume_until_failure_in_background(
+        &mut self,
+        mut input: AgentStream<u32>,
+        gate: PromiseId,
+    ) -> u64 {
+        self.scalar += 1;
+        let observed = self.observed_input.clone();
+        spawn_local(async move {
+            golem_rust::await_promise(&gate).await;
+            while let Some(Ok(item)) = input.next().await {
+                observed.borrow_mut().push(item);
             }
         });
         self.scalar

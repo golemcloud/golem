@@ -17,15 +17,15 @@ use super::{
     InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationSessionCompletion,
     InvocationSessionResult, InvocationSessionState, ResponseLease, SessionError,
     SessionStreamRole, StreamSession, UsesAllDeps, WorkerCtx, WorkerExecutorError,
-    WorkerExecutorImpl, abort_worker_failure, detach_durable_attachment,
-    durable_stream_mapping_to_proto, end_attachment_on_failure, end_unless_current_attachment,
-    ends_only_the_attachment, invocation_request, invocation_response,
-    invocation_session_completion, invocation_session_result, persisted_invocation_result,
-    pre_acceptance_rejection_reason, proto_agent_id_string, race_invocation_acceptance,
-    request_agent_id, request_idempotency_key, route_durable_request, send_attachment_revocation,
-    send_or_abort, send_protocol_failure, send_rejection, send_rejection_with_worker_error,
-    send_unvalidated_rejection, send_worker_failure, start_preparation_failure,
-    until_response_closed, with_input_server_terminals,
+    WorkerExecutorImpl, abort_worker_failure, durable_stream_mapping_to_proto,
+    end_attachment_on_failure, end_unless_current_attachment, ends_only_the_attachment,
+    invocation_request, invocation_response, invocation_session_completion,
+    invocation_session_result, persisted_invocation_result, pre_acceptance_rejection_reason,
+    proto_agent_id_string, race_invocation_acceptance, request_agent_id, request_idempotency_key,
+    route_durable_request, send_attachment_revocation, send_or_abort, send_protocol_failure,
+    send_rejection, send_rejection_with_worker_error, send_unvalidated_rejection,
+    send_worker_failure, start_preparation_failure, until_response_closed,
+    with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -216,6 +216,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             }
         };
 
+        let _connection = accepted
+            .durable_streams
+            .as_ref()
+            .filter(|_| !accepted.joined_origin_observer)
+            .map(StreamSession::hold_connection);
         let queued = accepted.queued.take();
         let was_queued = queued.is_some();
         if let Some((attached, mut readiness)) = queued {
@@ -259,7 +264,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .await
                 .is_err()
             {
-                detach_durable_attachment(
+                self.detach_durable_attachment(
                     accepted
                         .durable_streams
                         .take()
@@ -274,11 +279,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     ready = &mut readiness => break ready,
                     result = &mut invocation, if early_output.is_none() => early_output = Some(result),
                     _ = outward.closed() => {
-                        detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
+                        self.detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
                         return;
                     },
                     _ = forwarder_stopped.cancelled() => {
-                        detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
+                        self.detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
                         return;
                     },
                     request = inbound.message(), if inbound_open => {
@@ -289,7 +294,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         if let Ok(Some(_)) = request {
                             send_protocol_failure(&responses, "stream controls require execution readiness").await;
                         }
-                        detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
+                        self.detach_durable_attachment(accepted.durable_streams.take().filter(|_| !accepted.joined_origin_observer)).await;
                         return;
                     },
                 }
@@ -1058,6 +1063,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .await;
         })
         .await;
-        detach_durable_attachment(durable_attachment).await;
+        self.detach_durable_attachment(durable_attachment).await;
     }
 }

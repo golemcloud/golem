@@ -90,6 +90,7 @@ mod typescript_guest_streams;
 mod typescript_http_router;
 mod typescript_native_source;
 mod uuid_interop;
+mod websocket_conformance;
 
 fn add_moonbit_local_dependency(ctx: &TestContext, module: &str, path: &str) {
     let manifest_path = ctx.cwd_path_join("moon.mod");
@@ -206,6 +207,7 @@ tag_suite!(quantity_interop, agents_guest_bridge);
 tag_suite!(uuid_interop, agents_guest_bridge);
 tag_suite!(typescript_http_router, deploy);
 tag_suite!(typescript_native_source, agents_guest_bridge);
+tag_suite!(websocket_conformance, websocket_conformance);
 
 use crate::{Tracing, crate_path, workspace_path};
 use anyhow::Context;

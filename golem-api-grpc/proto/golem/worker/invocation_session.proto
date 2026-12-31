@@ -67,6 +67,10 @@ message InvocationStart {
   // The committed source binding of an executor-authored awaited dispatch. A receiver checks
   // the source's shard epoch and its own reservation; the proof grants no invocation authority.
   AwaitedRpcProof awaited_rpc_proof = 28;
+  // The input streams belong to one client connection, which no later client can replace. When
+  // no attachment replaces a lost one within the attachment lease, the executor ends the open
+  // input streams as interrupted. The invocation keeps running.
+  bool input_ends_with_connection = 29;
 }
 
 // The `AwaitedRpcBinding` that the source committed at `binding_index` before it sent the call.

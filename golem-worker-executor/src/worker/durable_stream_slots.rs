@@ -819,7 +819,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None => {
                 let now_millis = Timestamp::now_utc().to_millis();
                 let deadline = match requested_expiry_policy {
-                    StreamSessionExpiryPolicy::None => None,
+                    StreamSessionExpiryPolicy::None
+                    | StreamSessionExpiryPolicy::ConnectionBound => None,
                     StreamSessionExpiryPolicy::Sliding { ttl_seconds } => Some(
                         ttl_seconds
                             .checked_mul(1_000)

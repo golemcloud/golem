@@ -245,6 +245,8 @@ impl Services {
             webhook_callback_handler.clone(),
             worker_service.clone(),
             config.http_session.clone(),
+            config.invocation_session.clone(),
+            route_authority.clone(),
             initial_files,
             openapi_service.clone(),
             config.body_limits.http_api,

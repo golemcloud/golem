@@ -12,13 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Future, HashMap, SessionError, StreamSession, send_protocol_failure};
+use super::{
+    Future, HasAll, HashMap, SessionError, StreamSession, UsesAllDeps, WorkerCtx,
+    WorkerExecutorImpl, send_protocol_failure,
+};
+use crate::worker::schedule_detached_connection_loss;
 
-pub(super) async fn detach_durable_attachment(streams: Option<StreamSession>) {
-    if let Some(streams) = streams
-        && let Err(error) = streams.detach_current().await
-    {
-        tracing::warn!(%error, "failed to persist durable invocation transport detach");
+impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
+    WorkerExecutorImpl<Ctx, Svcs>
+{
+    pub async fn detach_durable_attachment(&self, streams: Option<StreamSession>) {
+        let Some(streams) = streams else {
+            return;
+        };
+        if let Err(error) = streams.detach_current().await {
+            tracing::warn!(%error, "failed to persist durable invocation transport detach");
+        }
+        schedule_detached_connection_loss(
+            self.services.scheduler_service().as_ref(),
+            self.services.config().durable_stream.lease_ttl,
+            &streams,
+        )
+        .await;
     }
 }
 
