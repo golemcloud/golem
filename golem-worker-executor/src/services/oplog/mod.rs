@@ -162,6 +162,7 @@ read_owners!(
     crate::services::stream_session_index::SessionFoldRead,
     crate::durable_host::concurrent::EffectRead,
     crate::durable_host::replay_state::ReplayRead,
+    crate::durable_host::runtime_image::ImageRead,
     crate::durable_host::durable_stream::StreamDataRead,
     crate::durable_host::durable_stream::StreamForkRead,
     crate::durable_host::durable_stream::StreamResultRead,

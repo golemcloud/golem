@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 golem-rust = { path = "../../sdks/rust/golem-rust", features = ["export_golem_agentic"] }
 # Must be the exact wit-bindgen version golem-rust generates the export glue with.
 wit-bindgen = { git = "https://github.com/golemcloud/wit-bindgen", rev = "d3b26c17256b958ef02094ef2a2e90f9fcec46e2", version = "=0.63.0" }

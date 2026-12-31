@@ -11,6 +11,10 @@ package golem-it:gc-probe {
     /// Drops every retained GC array.
     release: func();
     retained-kib: func() -> u32;
+    /// Allocates a GC array of `kib` KiB that nothing keeps reachable.
+    garbage: func(kib: u32);
+    /// Walks the retained GC arrays, checks their contents and returns their total length.
+    retained-bytes: func() -> u32;
     /// Throws `value + 1` as a wasm exception and catches it inside the GC component.
     catch-thrown: func(value: u32) -> u32;
     /// Throws a wasm exception that escapes the GC component.

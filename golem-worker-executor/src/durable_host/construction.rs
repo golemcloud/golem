@@ -425,6 +425,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             linear_memory,
             agent_export_funcs: AgentExportFuncs::default(),
             file_locks: None,
+            runtime_images: None,
             _store_alive_guard: store_alive_guard,
         })
     }
