@@ -19,7 +19,7 @@ pub mod agent;
 pub mod codec;
 pub mod memory;
 pub mod pagemap;
-pub(crate) mod recipes;
+pub mod recipes;
 pub(crate) mod recovery;
 pub mod state;
 

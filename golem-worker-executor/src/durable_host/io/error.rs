@@ -34,7 +34,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
 /// The `Debug` form of an error without its stack backtrace. A backtrace depends on the host
 /// that captured it, so a guest that sees it would see different strings live and on replay.
-fn debug_string_without_backtrace(error: &wasmtime::Error) -> String {
+pub(crate) fn debug_string_without_backtrace(error: &wasmtime::Error) -> String {
     let mut result = error.to_string();
     let causes: Vec<String> = error
         .chain()

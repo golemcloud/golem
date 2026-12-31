@@ -187,6 +187,7 @@ fn populated() -> RuntimeImage {
             rep: 5,
             recipe: "wasi:clocks/monotonic-clock".to_string(),
             payload: vec![1, 2, 3],
+            depends: vec![4],
         }],
         host_state: changed_host_state(),
         ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])
@@ -612,6 +613,28 @@ fn the_bytes_of_an_image_record_what_its_decoded_image_holds() {
     assert_eq!(decoded, stored);
     assert!(bound >= decoded.held_bytes().unwrap() as u64);
     assert!(bound >= (16384 * std::mem::size_of::<Option<FuncRef>>()) as u64);
+}
+
+#[test]
+fn the_decoded_bound_counts_the_dependencies_of_host_resource_records() {
+    let mut stored = image(ImageBase::Full, vec![]);
+    let without = stored.held_bytes().unwrap();
+    stored.host_resources = vec![HostResourceRecord {
+        instance: 0,
+        handle: 1,
+        rep: 5,
+        recipe: String::new(),
+        payload: Vec::new(),
+        depends: (0..4096).collect(),
+    }];
+    let held = stored.held_bytes().unwrap();
+    assert!(held >= without + 4096 * std::mem::size_of::<u32>());
+    let bytes = stored.to_bytes().unwrap();
+    let digest = RuntimeImage::digest(&bytes);
+    let bound = RuntimeImage::decoded_bound(&bytes, &digest).unwrap();
+    let decoded = RuntimeImage::decode(&bytes, &binding()).unwrap();
+    assert_eq!(decoded, stored);
+    assert!(bound >= decoded.held_bytes().unwrap() as u64);
 }
 
 #[test]

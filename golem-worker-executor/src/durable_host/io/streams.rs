@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::io::native_wait::NativeIoWait;
+use crate::durable_host::io::recipe::PollableOrigin;
 use crate::durable_host::io::tcp_streams;
 use crate::durable_host::io::{ManagedStdErr, ManagedStdOut};
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
@@ -45,7 +46,7 @@ impl<Ctx: WorkerCtx> HostInputStream for DurableWorkerCtx<Ctx> {
     ) -> Result<Vec<u8>, StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::input_stream", "read");
-        if self.state.open_tcp_input_streams.contains(&handle) {
+        if self.state.open_tcp_input_streams.contains_key(&handle) {
             tcp_streams::read(self, handle, len).await
         } else if let Some((stream, operation)) = self.file_input_stream(handle) {
             stream
@@ -64,7 +65,7 @@ impl<Ctx: WorkerCtx> HostInputStream for DurableWorkerCtx<Ctx> {
     ) -> Result<Vec<u8>, StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::input_stream", "blocking_read");
-        if self.state.open_tcp_input_streams.contains(&handle) {
+        if self.state.open_tcp_input_streams.contains_key(&handle) {
             tcp_streams::blocking_read(self, handle, len).await
         } else if let Some((stream, operation)) = self.file_input_stream(handle) {
             stream
@@ -79,7 +80,7 @@ impl<Ctx: WorkerCtx> HostInputStream for DurableWorkerCtx<Ctx> {
     async fn skip(&mut self, self_: Resource<InputStream>, len: u64) -> Result<u64, StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::input_stream", "skip");
-        if self.state.open_tcp_input_streams.contains(&handle) {
+        if self.state.open_tcp_input_streams.contains_key(&handle) {
             tcp_streams::skip(self, handle, len).await
         } else if let Some((stream, operation)) = self.file_input_stream(handle) {
             stream.skip(len, operation).await
@@ -95,7 +96,7 @@ impl<Ctx: WorkerCtx> HostInputStream for DurableWorkerCtx<Ctx> {
     ) -> Result<u64, StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::input_stream", "blocking_skip");
-        if self.state.open_tcp_input_streams.contains(&handle) {
+        if self.state.open_tcp_input_streams.contains_key(&handle) {
             tcp_streams::blocking_skip(self, handle, len).await
         } else if let Some((stream, operation)) = self.file_input_stream(handle) {
             stream.skip(len, operation).await
@@ -106,7 +107,12 @@ impl<Ctx: WorkerCtx> HostInputStream for DurableWorkerCtx<Ctx> {
 
     fn subscribe(&mut self, self_: Resource<InputStream>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("io::streams::input_stream", "subscribe");
-        HostInputStream::subscribe(self.table(), self_)
+        let parent = self_.rep();
+        let pollable = HostInputStream::subscribe(self.table(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::InputStream(parent));
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<InputStream>) -> wasmtime::Result<()> {
@@ -126,7 +132,7 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
     async fn check_write(&mut self, self_: Resource<OutputStream>) -> Result<u64, StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::output_stream", "check_write");
-        if self.state.open_tcp_output_streams.contains(&handle) {
+        if self.state.open_tcp_output_streams.contains_key(&handle) {
             tcp_streams::check_write(self, handle).await
         } else if let Some(stream) = self.state.open_filesystem_output_streams.get(&handle) {
             stream.check_write()
@@ -141,7 +147,11 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
         contents: Vec<u8>,
     ) -> Result<(), StreamError> {
         self.observe_function_call("io::streams::output_stream", "write");
-        if self.state.open_tcp_output_streams.contains(&self_.rep()) {
+        if self
+            .state
+            .open_tcp_output_streams
+            .contains_key(&self_.rep())
+        {
             return tcp_streams::write(self, self_.rep(), contents).await;
         }
         if let Some((stream, operation)) = self.file_output_stream(self_.rep()) {
@@ -169,7 +179,11 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
         self_: Resource<OutputStream>,
         contents: Vec<u8>,
     ) -> Result<(), StreamError> {
-        if self.state.open_tcp_output_streams.contains(&self_.rep()) {
+        if self
+            .state
+            .open_tcp_output_streams
+            .contains_key(&self_.rep())
+        {
             self.observe_function_call("io::streams::output_stream", "blocking_write_and_flush");
             return tcp_streams::blocking_write_and_flush(self, self_.rep(), contents).await;
         }
@@ -181,7 +195,7 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
     async fn flush(&mut self, self_: Resource<OutputStream>) -> Result<(), StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::output_stream", "flush");
-        if self.state.open_tcp_output_streams.contains(&handle) {
+        if self.state.open_tcp_output_streams.contains_key(&handle) {
             tcp_streams::flush(self, handle).await
         } else if let Some(stream) = self.state.open_filesystem_output_streams.get(&handle) {
             stream.flush()
@@ -193,7 +207,7 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
     async fn blocking_flush(&mut self, self_: Resource<OutputStream>) -> Result<(), StreamError> {
         let handle = self_.rep();
         self.observe_function_call("io::streams::output_stream", "blocking_flush");
-        if self.state.open_tcp_output_streams.contains(&handle) {
+        if self.state.open_tcp_output_streams.contains_key(&handle) {
             tcp_streams::blocking_flush(self, handle).await
         } else if let Some(stream) = self.state.open_filesystem_output_streams.get(&handle) {
             stream.flush()
@@ -204,7 +218,12 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
 
     fn subscribe(&mut self, self_: Resource<OutputStream>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("io::streams::output_stream", "subscribe");
-        HostOutputStream::subscribe(self.table(), self_)
+        let parent = self_.rep();
+        let pollable = HostOutputStream::subscribe(self.table(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::OutputStream(parent));
+        Ok(pollable)
     }
 
     async fn write_zeroes(
@@ -214,7 +233,7 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
     ) -> Result<(), StreamError> {
         self.observe_function_call("io::streams::output_stream", "write_zeroes");
         let handle = self_.rep();
-        if self.state.open_tcp_output_streams.contains(&handle) {
+        if self.state.open_tcp_output_streams.contains_key(&handle) {
             tcp_streams::write_zeroes(self, handle, len).await
         } else if let Some((stream, operation)) = self.file_output_stream(handle) {
             let len = usize::try_from(len).map_err(|_| {
@@ -231,7 +250,11 @@ impl<Ctx: WorkerCtx> HostOutputStream for DurableWorkerCtx<Ctx> {
         self_: Resource<OutputStream>,
         len: u64,
     ) -> Result<(), StreamError> {
-        if self.state.open_tcp_output_streams.contains(&self_.rep()) {
+        if self
+            .state
+            .open_tcp_output_streams
+            .contains_key(&self_.rep())
+        {
             self.observe_function_call(
                 "io::streams::output_stream",
                 "blocking_write_zeroes_and_flush",
@@ -317,8 +340,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Whether a splice from `src` to `dest` runs as the durable host calls of its parts: when a
     /// side is a TCP stream or a file stream, whose operations the durable host runs.
     fn splices_through_durable_host(&self, dest: u32, src: u32) -> bool {
-        self.state.open_tcp_output_streams.contains(&dest)
-            || self.state.open_tcp_input_streams.contains(&src)
+        self.state.open_tcp_output_streams.contains_key(&dest)
+            || self.state.open_tcp_input_streams.contains_key(&src)
             || self
                 .state
                 .open_filesystem_output_streams

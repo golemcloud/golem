@@ -449,6 +449,9 @@ pub struct HostResourceRecord {
     /// The name of the recipe that recreates the resource.
     pub recipe: String,
     pub payload: Vec<u8>,
+    /// The capture-time representations of the resources this one refers to. They are
+    /// recreated before it.
+    pub depends: Vec<u32>,
 }
 
 /// Whether an image stands alone or applies on top of an earlier image.
@@ -537,7 +540,11 @@ impl RuntimeImage {
         let host_resources: usize = self
             .host_resources
             .iter()
-            .map(|record| record.recipe.capacity() + record.payload.capacity())
+            .map(|record| {
+                record.recipe.capacity()
+                    + record.payload.capacity()
+                    + capacity(record.depends.capacity(), size_of::<u32>())
+            })
             .sum();
         let host_state = retry_policy_mutation_bytes(&self.host_state.retry_policy_mutations)?;
         Ok(memories

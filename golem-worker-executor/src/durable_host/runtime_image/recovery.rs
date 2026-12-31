@@ -284,10 +284,14 @@ async fn restore_with<Ctx: WorkerCtx>(
             "the executor has no memory for the {record_bytes} bytes of the host resource records"
         ))
     })?;
+    let image_handles =
+        super::state::image_host_handles(&mut store.as_context_mut(), instance, &last.handles)
+            .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
     let host_reps = recipes::recreate(
         store.as_context_mut().data_mut().durable_ctx_mut(),
         &recipes,
         &last.host_resources,
+        &image_handles,
     )
     .await
     .map_err(RestoreFailure::Miss)?;
@@ -310,14 +314,7 @@ async fn restore_with<Ctx: WorkerCtx>(
 
     let mut context = store.as_context_mut();
     let ctx = context.data_mut().durable_ctx_mut();
-    for info in restored.dropped {
-        if let Some(recipe) = recipes
-            .iter()
-            .find(|recipe| recipe.resource_type() == info.ty)
-        {
-            recipe.discard(ctx, info.rep);
-        }
-    }
+    recipes::discard_displaced(ctx, &recipes, restored.dropped).map_err(RestoreFailure::Broken)?;
     let images = chain.len();
     // The chain is no longer needed, so its last image gives its host state to the context
     // without a copy, inside the grant of the decoded chain.

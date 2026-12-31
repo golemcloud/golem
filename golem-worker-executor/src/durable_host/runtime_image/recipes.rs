@@ -21,84 +21,152 @@
 //! state a full replay of the oplog up to the image would leave it in, so a restore adds no
 //! behaviour that replay does not have. A held resource whose type has no recipe declines the
 //! capture.
+//!
+//! A resource that refers to another, such as a pollable of a stream or a stream of a socket,
+//! names it in the dependencies of its record by its representation at capture, and never in the
+//! payload. The resources it refers to are recreated first, and the recipe gets their new
+//! representations.
 
 use super::codec::Decline;
 use super::codec::{HostResourceRecord, ImageMiss};
 use crate::durable_host::DurableWorkerCtx;
 use crate::workerctx::WorkerCtx;
+use desert_rust::{BinaryDeserializer, BinarySerializer};
 use futures::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasmtime::component::ResourceType;
 use wasmtime::snapshot::HandleInfo;
 
+/// What a recipe records of one resource.
+pub struct Recorded {
+    /// What the resource's reconstruction needs. It holds no representation: a representation
+    /// at capture names nothing after a restore.
+    pub payload: Vec<u8>,
+    /// The representations of the resources this one refers to.
+    pub depends: Vec<u32>,
+}
+
+impl Recorded {
+    pub fn new<T: BinarySerializer>(value: &T) -> Result<Self, Decline> {
+        Ok(Self {
+            payload: encode(value)?,
+            depends: Vec::new(),
+        })
+    }
+
+    pub fn depending_on<T: BinarySerializer>(
+        value: &T,
+        depends: Vec<u32>,
+    ) -> Result<Self, Decline> {
+        Ok(Self {
+            payload: encode(value)?,
+            depends,
+        })
+    }
+}
+
 /// How one host resource type is recorded and recreated.
-pub(crate) trait Recipe<Ctx: WorkerCtx>: Send + Sync {
+pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
     /// The name that records of this recipe carry.
     fn name(&self) -> &'static str;
 
     /// The resource type this recipe recreates.
     fn resource_type(&self) -> ResourceType;
 
-    /// Records the resource at `rep` of the resource table.
-    fn record(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<Vec<u8>, Decline>;
+    /// Records the resource at `rep` of the resource table. Recording leaves the resource as
+    /// it was.
+    fn record<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>>;
+
+    /// The types of the resources that a record with `payload` depends on, in the order of
+    /// [`Recorded::depends`]. A restore checks them before [`Recipe::recreate`] attaches anything
+    /// to them.
+    fn dependencies(&self, _payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(Vec::new())
+    }
 
     /// Recreates a resource from `payload`, pushes it to the resource table and returns its
-    /// representation. `reps` maps the representations of the resources recreated before this
-    /// one from their values at capture, for a resource that refers to another.
+    /// representation. `depends` holds the new representations of the resources the record
+    /// depends on, in the order of [`Recorded::depends`] and of the types that
+    /// [`Recipe::dependencies`] gives; they are recreated before this one.
     fn recreate<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         payload: &'a [u8],
-        reps: &'a HashMap<u32, u32>,
+        depends: &'a [u32],
     ) -> BoxFuture<'a, Result<u32, String>>;
 
-    /// Deletes the resource at `rep`, which [`Recipe::recreate`] made, after a later recreation
-    /// failed.
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32);
+    /// Deletes the resource at `rep` and the executor state that belongs to it: one that
+    /// [`Recipe::recreate`] made after a later recreation failed, or one that the core initializer
+    /// opened and the restored handle tables no longer hold. The resources that refer to it are
+    /// deleted before it. A failed deletion leaves the resource and its state as they were.
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String>;
 }
 
 /// Every recipe the executor has.
-pub(crate) fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
-    Vec::new()
+pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
+    let mut recipes = Vec::new();
+    crate::durable_host::cli::recipe::add(&mut recipes);
+    crate::durable_host::io::recipe::add(&mut recipes);
+    crate::durable_host::sockets::recipe::add(&mut recipes);
+    crate::durable_host::p3::sockets::recipe::add(&mut recipes);
+    crate::wasi_filesystem::recipe::add(&mut recipes);
+    recipes
 }
 
 /// Records each host resource in `handles`, in the order of `handles`.
-pub(crate) fn record<Ctx: WorkerCtx>(
+pub async fn record<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     recipes: &[Box<dyn Recipe<Ctx>>],
     handles: &[HandleInfo],
 ) -> Result<Vec<HostResourceRecord>, Decline> {
-    handles
-        .iter()
-        .map(|info| {
-            let recipe = recipes
-                .iter()
-                .find(|recipe| recipe.resource_type() == info.ty)
-                .ok_or_else(|| {
-                    Decline(format!(
-                        "handle {} of instance {} holds a host resource without a recipe",
-                        info.index, info.instance
-                    ))
-                })?;
-            Ok(HostResourceRecord {
-                instance: info.instance,
-                handle: info.index,
-                rep: info.rep,
-                recipe: recipe.name().to_string(),
-                payload: recipe.record(ctx, info.rep)?,
-            })
-        })
-        .collect()
+    let mut records = Vec::with_capacity(handles.len());
+    for info in handles {
+        let recipe = recipes
+            .iter()
+            .find(|recipe| recipe.resource_type() == info.ty)
+            .ok_or_else(|| {
+                Decline(format!(
+                    "handle {} of instance {} holds a host resource without a recipe",
+                    info.index, info.instance
+                ))
+            })?;
+        let recorded = recipe.record(ctx, info.rep).await.map_err(|decline| {
+            Decline(format!(
+                "handle {} of instance {} cannot be recorded by {}: {decline}",
+                info.index,
+                info.instance,
+                recipe.name()
+            ))
+        })?;
+        records.push(HostResourceRecord {
+            instance: info.instance,
+            handle: info.index,
+            rep: info.rep,
+            recipe: recipe.name().to_string(),
+            payload: recorded.payload,
+            depends: recorded.depends,
+        });
+    }
+    Ok(records)
 }
 
-/// Recreates the resources of `records`, in their order, and returns the representation of
-/// each by (sub)instance and guest handle index. A record whose recipe is unknown is a miss
-/// found before anything is recreated. When a recreation fails, the resources recreated before
-/// it are deleted.
-pub(crate) async fn recreate<Ctx: WorkerCtx>(
+/// Recreates the resources of `records`, each after the resources it depends on and otherwise in
+/// the order of `records`, and returns the representation of each by (sub)instance and guest
+/// handle index. `handles` are the host handles that the image's handle tables hold. Each record
+/// must name one of them, with its representation and the type of its recipe, and each of them
+/// must have one record. A record whose recipe is unknown, that depends on a resource no record
+/// recreates or on one of another type than its recipe expects, is a miss found before anything
+/// is recreated. When a recreation fails, the resources recreated before it are deleted, the last
+/// first.
+pub async fn recreate<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     recipes: &[Box<dyn Recipe<Ctx>>],
     records: &[HostResourceRecord],
+    handles: &[HandleInfo],
 ) -> Result<HashMap<(u32, u32), u32>, ImageMiss> {
     let chosen = records
         .iter()
@@ -114,22 +182,54 @@ pub(crate) async fn recreate<Ctx: WorkerCtx>(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let types = chosen
+        .iter()
+        .zip(records)
+        .map(|(recipe, record)| {
+            let dependencies = recipe.dependencies(&record.payload).map_err(|error| {
+                ImageMiss::Shape(format!(
+                    "handle {} of instance {} has a malformed record: {error}",
+                    record.handle, record.instance
+                ))
+            })?;
+            Ok(RecordTypes {
+                resource: recipe.resource_type(),
+                dependencies,
+            })
+        })
+        .collect::<Result<Vec<_>, ImageMiss>>()?;
+    check_identities(records, &types, handles)?;
+    let order = dependency_order(records)?;
     let mut reps = HashMap::new();
     let mut by_handle = HashMap::new();
     let mut made = Vec::new();
-    for (record, recipe) in records.iter().zip(chosen) {
-        match recipe.recreate(ctx, &record.payload, &reps).await {
+    for index in order {
+        let (record, recipe) = (&records[index], chosen[index]);
+        let depends = record
+            .depends
+            .iter()
+            .map(|rep| reps[rep])
+            .collect::<Vec<_>>();
+        match recipe.recreate(ctx, &record.payload, &depends).await {
             Ok(rep) => {
                 reps.insert(record.rep, rep);
                 by_handle.insert((record.instance, record.handle), rep);
                 made.push((recipe, rep));
             }
             Err(error) => {
+                let mut leaked = Vec::new();
                 for (recipe, rep) in made.into_iter().rev() {
-                    recipe.discard(ctx, rep);
+                    if let Err(error) = recipe.discard(ctx, rep) {
+                        leaked.push(format!("{} {rep}: {error}", recipe.name()));
+                    }
                 }
+                let leaked = if leaked.is_empty() {
+                    String::new()
+                } else {
+                    format!("; the rollback could not delete {}", leaked.join(", "))
+                };
                 return Err(ImageMiss::Shape(format!(
-                    "handle {} of instance {} cannot be recreated by {}: {error}",
+                    "handle {} of instance {} cannot be recreated by {}: {error}{leaked}",
                     record.handle, record.instance, record.recipe
                 )));
             }
@@ -137,3 +237,267 @@ pub(crate) async fn recreate<Ctx: WorkerCtx>(
     }
     Ok(by_handle)
 }
+
+/// Deletes the host resources at `handles`, which the core initializer opened and the restored
+/// handle tables no longer hold, each after the resources that refer to it. The resource table
+/// refuses to delete a parent before its children, so each pass deletes what it can, the last
+/// handle first, until nothing is left. A pass that deletes nothing fails with the errors of its
+/// deletions, and the resources it could not delete stay with their state.
+pub fn discard_displaced<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    recipes: &[Box<dyn Recipe<Ctx>>],
+    handles: Vec<HandleInfo>,
+) -> Result<(), String> {
+    let mut pending = handles;
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut kept = Vec::new();
+        let mut errors = Vec::new();
+        for info in pending.into_iter().rev() {
+            let recipe = recipes
+                .iter()
+                .find(|recipe| recipe.resource_type() == info.ty)
+                .ok_or_else(|| {
+                    format!(
+                        "handle {} of instance {} holds a host resource without a recipe",
+                        info.index, info.instance
+                    )
+                })?;
+            if let Err(error) = recipe.discard(ctx, info.rep) {
+                errors.push(format!(
+                    "handle {} of instance {} ({}): {error}",
+                    info.index,
+                    info.instance,
+                    recipe.name()
+                ));
+                kept.push(info);
+            }
+        }
+        if kept.len() == before {
+            return Err(format!(
+                "the displaced host resources cannot be deleted: {}",
+                errors.join("; ")
+            ));
+        }
+        kept.reverse();
+        pending = kept;
+    }
+    Ok(())
+}
+
+/// The resource type of a record's recipe, and the types of the resources that it depends on.
+struct RecordTypes {
+    resource: ResourceType,
+    dependencies: Vec<ResourceType>,
+}
+
+/// Checks that `records` and the host `handles` of the image match one to one, by (sub)instance
+/// and handle index, with the same representation and type, and that each record depends on as
+/// many resources as its recipe expects, each of the expected type.
+fn check_identities(
+    records: &[HostResourceRecord],
+    types: &[RecordTypes],
+    handles: &[HandleInfo],
+) -> Result<(), ImageMiss> {
+    let miss = |message: String| Err(ImageMiss::Shape(message));
+    let mut by_slot = HashMap::new();
+    for info in handles {
+        if by_slot.insert((info.instance, info.index), info).is_some() {
+            return miss(format!(
+                "the image holds handle {} of instance {} twice",
+                info.index, info.instance
+            ));
+        }
+    }
+    let mut type_of_rep = HashMap::new();
+    let mut recorded = HashSet::new();
+    for (record, types) in records.iter().zip(types) {
+        let slot = (record.instance, record.handle);
+        let Some(info) = by_slot.get(&slot) else {
+            return miss(format!(
+                "a record names handle {} of instance {}, which holds no host resource in the image",
+                record.handle, record.instance
+            ));
+        };
+        if !recorded.insert(slot) {
+            return miss(format!(
+                "two records name handle {} of instance {}",
+                record.handle, record.instance
+            ));
+        }
+        if info.rep != record.rep {
+            return miss(format!(
+                "handle {} of instance {} holds the resource {} in the image and {} in its record",
+                record.handle, record.instance, info.rep, record.rep
+            ));
+        }
+        if info.ty != types.resource {
+            return miss(format!(
+                "handle {} of instance {} holds another resource type than {} recreates",
+                record.handle, record.instance, record.recipe
+            ));
+        }
+        type_of_rep.insert(record.rep, types.resource);
+    }
+    if recorded.len() != by_slot.len() {
+        return miss(format!(
+            "the image holds {} host handles and records {} of them",
+            by_slot.len(),
+            recorded.len()
+        ));
+    }
+    for (record, types) in records.iter().zip(types) {
+        if record.depends.len() != types.dependencies.len() {
+            return miss(format!(
+                "handle {} of instance {} depends on {} resources, and {} expects {}",
+                record.handle,
+                record.instance,
+                record.depends.len(),
+                record.recipe,
+                types.dependencies.len()
+            ));
+        }
+        for (rep, expected) in record.depends.iter().zip(&types.dependencies) {
+            if type_of_rep
+                .get(rep)
+                .is_some_and(|actual| actual != expected)
+            {
+                return miss(format!(
+                    "handle {} of instance {} depends on the resource {rep}, which is of another \
+                     type than {} expects",
+                    record.handle, record.instance, record.recipe
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The indices of `records` in an order where every record comes after the records of the
+/// resources it depends on, and otherwise in the order of `records`.
+fn dependency_order(records: &[HostResourceRecord]) -> Result<Vec<usize>, ImageMiss> {
+    let held: HashSet<u32> = records.iter().map(|record| record.rep).collect();
+    if held.len() != records.len() {
+        return Err(ImageMiss::Shape(
+            "two handles of the image hold the same host resource".to_string(),
+        ));
+    }
+    if let Some((record, missing)) = records.iter().find_map(|record| {
+        record
+            .depends
+            .iter()
+            .find(|rep| !held.contains(rep))
+            .map(|rep| (record, *rep))
+    }) {
+        return Err(ImageMiss::Shape(format!(
+            "handle {} of instance {} refers to the resource {missing}, which no handle holds",
+            record.handle, record.instance
+        )));
+    }
+    let mut made = HashSet::new();
+    let mut order = Vec::with_capacity(records.len());
+    while order.len() < records.len() {
+        let before = order.len();
+        for (index, record) in records.iter().enumerate() {
+            if !made.contains(&record.rep) && record.depends.iter().all(|rep| made.contains(rep)) {
+                made.insert(record.rep);
+                order.push(index);
+            }
+        }
+        if order.len() == before {
+            return Err(ImageMiss::Shape(
+                "the host resources of the image refer to each other in a cycle".to_string(),
+            ));
+        }
+    }
+    Ok(order)
+}
+
+/// The recipe of a resource type whose resources hold no state: a recreated resource is the one
+/// a new call of the function that gave it to the guest returns.
+pub(crate) struct Stateless<Ctx: WorkerCtx, T: 'static> {
+    pub name: &'static str,
+    pub make: fn(&mut DurableWorkerCtx<Ctx>) -> wasmtime::Result<wasmtime::component::Resource<T>>,
+}
+
+impl<Ctx: WorkerCtx, T: Send + 'static> Recipe<Ctx> for Stateless<Ctx, T> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn resource_type(&self) -> ResourceType {
+        ResourceType::host::<T>()
+    }
+
+    fn record<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>> {
+        Box::pin(async move {
+            ctx.table()
+                .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
+                .map_err(declined)?;
+            Ok(Recorded {
+                payload: Vec::new(),
+                depends: Vec::new(),
+            })
+        })
+    }
+
+    fn recreate<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        _payload: &'a [u8],
+        _depends: &'a [u32],
+    ) -> BoxFuture<'a, Result<u32, String>> {
+        Box::pin(async move {
+            (self.make)(ctx)
+                .map(|resource| resource.rep())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, T>(ctx, rep).map(drop)
+    }
+}
+
+/// Deletes the resource of type `T` at `rep` from the resource table and returns it. A resource
+/// that other resources refer to as their parent stays.
+pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    rep: u32,
+) -> Result<T, String> {
+    ctx.table()
+        .delete(wasmtime::component::Resource::<T>::new_own(rep))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn encode<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, Decline> {
+    desert_rust::serialize_to_byte_vec(value)
+        .map_err(|error| Decline(format!("the record cannot be encoded: {error}")))
+}
+
+pub(crate) fn decode<T: BinaryDeserializer>(payload: &[u8]) -> Result<T, String> {
+    desert_rust::deserialize(payload)
+        .map_err(|error| format!("the record does not decode: {error}"))
+}
+
+/// The one resource that a record depends on.
+pub(crate) fn parent(depends: &[u32]) -> Result<u32, String> {
+    match depends {
+        [parent] => Ok(*parent),
+        other => Err(format!(
+            "the record depends on {} resources, not on one",
+            other.len()
+        )),
+    }
+}
+
+pub(crate) fn declined(error: impl std::fmt::Display) -> Decline {
+    Decline(error.to_string())
+}
+
+#[cfg(test)]
+mod tests;
