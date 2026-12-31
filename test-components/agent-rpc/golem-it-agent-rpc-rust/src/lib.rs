@@ -584,6 +584,8 @@ pub trait StreamingRpcTarget {
         counter_name: String,
     ) -> Result<AgentStream<u32>, String>;
     fn produce_drop_probe(&mut self, gate: PromiseId) -> AgentStream<u32>;
+    /// Returns its stream only when `gate` opens, and expects that the stream has no reader.
+    async fn return_drop_probe_after_gate(&mut self, gate: PromiseId) -> AgentStream<u32>;
     async fn consume_before_timer(&mut self, input: AgentStream<u32>) -> Vec<u32>;
     async fn consume_bytes_before_timer(&mut self, input: AgentStream<u8>) -> Vec<u8>;
     async fn consume_nested_before_timer(
@@ -596,6 +598,11 @@ pub trait StreamingRpcTarget {
     async fn hold_input(&self, input: AgentStream<u32>) -> u64;
     async fn consume_prefix(&mut self, input: AgentStream<u32>, gate: PromiseId) -> Vec<u32>;
     fn consume_in_background(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
+    fn consume_until_failure_in_background(
+        &mut self,
+        input: AgentStream<u32>,
+        gate: PromiseId,
+    ) -> u64;
     fn forward_in_background(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
     fn observed_input(&self) -> Vec<u32>;
     fn retain_input(&mut self, input: AgentStream<u32>, gate: PromiseId) -> u64;
@@ -688,6 +695,22 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
             golem_rust::await_promise(&gate).await;
             while let Some(item) = input.next().await {
                 observed.borrow_mut().push(item.unwrap());
+            }
+        });
+        self.scalar
+    }
+
+    fn consume_until_failure_in_background(
+        &mut self,
+        mut input: AgentStream<u32>,
+        gate: PromiseId,
+    ) -> u64 {
+        self.scalar += 1;
+        let observed = self.observed_input.clone();
+        spawn_local(async move {
+            golem_rust::await_promise(&gate).await;
+            while let Some(Ok(item)) = input.next().await {
+                observed.borrow_mut().push(item);
             }
         });
         self.scalar
@@ -799,6 +822,19 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
         spawn_local(async move {
             writer.write_one(17).await.unwrap();
             golem_rust::await_promise(&gate).await;
+            assert_eq!(
+                writer.write_one(29).await.unwrap_err(),
+                "agent stream reader was dropped"
+            );
+        });
+        output
+    }
+
+    async fn return_drop_probe_after_gate(&mut self, gate: PromiseId) -> AgentStream<u32> {
+        self.scalar += 1;
+        golem_rust::await_promise(&gate).await;
+        let (mut writer, output) = AgentStream::new();
+        spawn_local(async move {
             assert_eq!(
                 writer.write_one(29).await.unwrap_err(),
                 "agent stream reader was dropped"

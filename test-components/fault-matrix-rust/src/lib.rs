@@ -69,6 +69,10 @@ pub trait FaultMatrixFixture {
         get = "/numbered-events/{run}/{count}?delay_ms={delay_ms}",
         mode = "sse"
     )]
+    #[endpoint(
+        get = "/numbered-messages/{run}/{count}?delay_ms={delay_ms}",
+        mode = "webSocket"
+    )]
     fn produce_paced(&self, run: u32, count: u32, delay_ms: u64) -> AgentStream<u32>;
 
     #[endpoint(put = "/failing/{run}/{fail_after}")]

@@ -243,6 +243,10 @@ pub(crate) mod keep_alive {
         ping_interval: Pin<Box<tokio::time::Interval>>,
         // Armed only after the Ping has been flushed.
         pong_timeout: Pin<Box<tokio::time::Sleep>>,
+        // Whether the time between a message and the next poll counts against the Pong timeout.
+        strict_pong_timeout: bool,
+        // When the reader took the last message.
+        reader_left_at: Option<Instant>,
         // Reading sends Pings through the application sink. Either poller can register
         // the sink's readiness waker, so readiness must wake both pollers.
         wakers: Arc<WebSocketWakers>,
@@ -279,8 +283,17 @@ pub(crate) mod keep_alive {
                 ping_interval,
                 max_pong_timeout,
                 pong_timeout: Box::pin(tokio::time::sleep_until(far_future())),
+                strict_pong_timeout: true,
+                reader_left_at: None,
                 wakers: Arc::default(),
             }
+        }
+
+        /// Pauses the Pong timeout while the reader handles a message. Until the reader polls
+        /// again, it cannot see a Pong that has arrived.
+        pub fn pause_pong_timeout_between_reads(mut self) -> Self {
+            self.strict_pong_timeout = false;
+            self
         }
     }
 
@@ -307,6 +320,13 @@ pub(crate) mod keep_alive {
             let waker = waker_ref(&wakers);
             let mut context = Context::from_waker(&waker);
             let cx = &mut context;
+            if let Some(left_at) = self.reader_left_at.take()
+                && !self.strict_pong_timeout
+                && self.ping_state == PingState::WaitingForPong
+            {
+                let deadline = self.pong_timeout.deadline() + left_at.elapsed();
+                self.pong_timeout.as_mut().reset(deadline);
+            }
             if (self.pong_timeout.as_mut().poll(cx).is_ready() || self.pong_timeout.is_elapsed())
                 && self.ping_state == PingState::WaitingForPong
             {
@@ -361,7 +381,11 @@ pub(crate) mod keep_alive {
                 }
             }
 
-            match self.stream.poll_next_unpin(cx) {
+            let polled = self.stream.poll_next_unpin(cx);
+            if polled.is_ready() {
+                self.reader_left_at = Some(Instant::now());
+            }
+            match polled {
                 Poll::Ready(Some(Ok(Message::Pong(pong)))) => {
                     debug!("Received WebSocket confirmation Pong");
                     match self.ping_state {

@@ -26,6 +26,7 @@
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{ResponseBody, RichRequest, RouteExecutionResult};
+use super::access::decide_start;
 use super::load::LiveReaderPermit;
 use super::read::sse_body;
 use super::sse_events::{sse_events, sse_start_event};
@@ -151,9 +152,17 @@ impl SseTarget for CallAgentBehaviour {
         agent_id: &AgentId,
         (_, start): &mut Self::Start,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
-        handler
-            .decide_start(request, route, self, agent_id, false, start)
-            .await
+        decide_start(
+            &handler.worker_service,
+            &handler.route_authority,
+            request,
+            route,
+            self,
+            agent_id,
+            false,
+            start,
+        )
+        .await
     }
 
     async fn accept_start(

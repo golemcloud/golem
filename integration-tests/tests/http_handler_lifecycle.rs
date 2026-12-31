@@ -10,6 +10,8 @@
 mod http_test_context;
 #[path = "custom_api/raw_http_process_loss.rs"]
 mod raw_http_process_loss;
+#[path = "custom_api/websocket_routes.rs"]
+mod websocket_routes;
 
 use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 #[allow(unused_imports)]
@@ -22,6 +24,7 @@ use test_r::test_dep;
 
 test_r::enable!();
 test_r::sequential_suite!(raw_http_process_loss);
+test_r::sequential_suite!(websocket_routes);
 
 // Process-loss tests own one cluster, separate from the ordinary per-database suites.
 #[test_dep(scope = Hosted, worker = both(WorkerExecutorClusterControl))]

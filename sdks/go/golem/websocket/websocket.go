@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/golemcloud/golem/sdks/go/core/values"
 	secrets "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_types"
 	client "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_websocket_client"
 	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
@@ -35,44 +36,28 @@ import (
 
 // ── Messages ──────────────────────────────────────────────────────────────────
 
-// Message is a WebSocket frame — either text or binary. Build one with
+// Message is a WebSocket message — either text or binary. Build one with
 // [TextMessage] or [BinaryMessage].
-type Message struct {
-	binary bool
-	text   string
-	data   []byte
-}
+type Message = values.WebSocketMessage
 
-// TextMessage builds a text frame.
-func TextMessage(s string) Message { return Message{text: s} }
+// TextMessage builds a text message.
+func TextMessage(s string) Message { return values.TextMessage(s) }
 
-// BinaryMessage builds a binary frame.
-func BinaryMessage(b []byte) Message { return Message{binary: true, data: b} }
+// BinaryMessage builds a binary message.
+func BinaryMessage(b []byte) Message { return values.BinaryMessage(b) }
 
-// IsText reports whether the message is a text frame.
-func (m Message) IsText() bool { return !m.binary }
-
-// IsBinary reports whether the message is a binary frame.
-func (m Message) IsBinary() bool { return m.binary }
-
-// Text returns the text payload (empty for a binary frame).
-func (m Message) Text() string { return m.text }
-
-// Bytes returns the binary payload (nil for a text frame).
-func (m Message) Bytes() []byte { return m.data }
-
-func (m Message) toWit() client.Message {
-	if m.binary {
-		return client.MakeMessageBinary(m.data)
+func messageToWit(m Message) client.Message {
+	if m.IsBinary() {
+		return client.MakeMessageBinary(m.Bytes())
 	}
-	return client.MakeMessageText(m.text)
+	return client.MakeMessageText(m.Text())
 }
 
 func messageFromWit(m client.Message) Message {
 	if m.Tag() == client.MessageBinary {
-		return Message{binary: true, data: m.Binary()}
+		return BinaryMessage(m.Binary())
 	}
-	return Message{text: m.Text()}
+	return TextMessage(m.Text())
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -228,7 +213,7 @@ func MustConnect(url string, opts ...ConnectOpt) *Conn {
 
 // Send sends a frame.
 func (c *Conn) Send(m Message) error {
-	if r := c.raw.Send(m.toWit()); r.IsErr() {
+	if r := c.raw.Send(messageToWit(m)); r.IsErr() {
 		return wsError(r.Err())
 	}
 	return nil

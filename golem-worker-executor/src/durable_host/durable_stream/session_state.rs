@@ -423,11 +423,14 @@ impl SessionControlMetadata {
         }
         Ok(true)
     }
-    /// Builds the durable records needed to request cancellation of every open stream.
+    /// Builds the durable records that request cancellation of the session. They interrupt the
+    /// selected streams, and the invocation result registers its streams as cancelled.
     pub fn cancellation_records(
         &self,
         epoch: u64,
         session_reference: &StreamRegistrationInvocation,
+        reason: &str,
+        selected: impl Fn(&StreamBindingRecord) -> bool,
     ) -> Result<Option<Vec<StreamSessionRecord>>, String> {
         if !self.can_request_cancellation()? {
             return Ok(None);
@@ -441,9 +444,21 @@ impl SessionControlMetadata {
                 },
             ));
         }
+        records.extend(self.interruption_records(epoch, session_reference, reason, selected));
+        Ok(Some(records))
+    }
+    /// Builds the durable records that interrupt the selected streams without a cancellation yet.
+    fn interruption_records(
+        &self,
+        epoch: u64,
+        session_reference: &StreamRegistrationInvocation,
+        reason: &str,
+        selected: impl Fn(&StreamBindingRecord) -> bool,
+    ) -> Vec<StreamSessionRecord> {
+        let mut records = Vec::new();
         let mut cancelled = self.cancel_intents.keys().cloned().collect::<HashSet<_>>();
         for binding in &self.persisted_mappings {
-            if cancelled.insert(binding.source.clone()) {
+            if selected(binding) && cancelled.insert(binding.source.clone()) {
                 records.push(StreamSessionRecord::ConsumerCancelIntent(
                     StreamConsumerCancelIntentRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -460,14 +475,14 @@ impl SessionControlMetadata {
                             },
                             authored_by: StreamTerminalAuthor::Host,
                             terminal: StreamTerminal::Failed(StreamError::Interrupted(
-                                "session deleted".into(),
+                                reason.into(),
                             )),
                         },
                     },
                 ));
             }
         }
-        Ok(Some(records))
+        records
     }
     /// Returns the folded facts needed while materializing an invocation result.
     pub fn materialization_state(&self) -> ResultMaterializationState {

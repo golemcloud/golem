@@ -17,6 +17,7 @@
 // send / receive / receive-with-timeout / close methods directly.
 
 import * as WsClient from 'golem:websocket/client@1.5.0';
+import { webSocketMessageMarker } from './schema/markers';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -105,12 +106,20 @@ const wrapAsync = async <A>(operation: string, fn: () => Promise<A>): Promise<A>
 // ---------------------------------------------------------------------------
 
 /**
- * A received WebSocket message — text or binary, mirroring the host
+ * A WebSocket message — text or binary, mirroring the host
  * `golem:websocket/client.message` variant.
  */
 export type WebSocketMessage =
   | { readonly tag: 'text'; readonly val: string }
   | { readonly tag: 'binary'; readonly val: Uint8Array };
+
+/**
+ * The schema of a WebSocket message. On a `webSocket` route, each item of an
+ * `s.stream(WebSocketMessage)` is one text or binary message of the connection
+ * when this is the only item stream in its direction. With several, each message
+ * is the JSON envelope `{"stream": name, "item": value}`.
+ */
+export const WebSocketMessage = webSocketMessageMarker();
 
 /** Options for {@link connectWebsocket}. */
 export interface ConnectOptions {

@@ -650,7 +650,7 @@ async fn stage<Ctx: WorkerCtx>(
 fn admitted_publication_deadline(candidate: &Candidate) -> Option<u64> {
     // Admission::InvalidExpiry rejects unrepresentable TTLs before publication reaches here.
     match candidate.expiry_policy {
-        StreamSessionExpiryPolicy::None => None,
+        StreamSessionExpiryPolicy::None | StreamSessionExpiryPolicy::ConnectionBound => None,
         StreamSessionExpiryPolicy::Sliding { ttl_seconds } => Some(
             Timestamp::now_utc()
                 .to_millis()
@@ -908,7 +908,9 @@ fn effective_expiry_policy(
         None => inherited,
     };
     let deadline = match policy {
-        StreamSessionExpiryPolicy::None | StreamSessionExpiryPolicy::Sliding { .. } => None,
+        StreamSessionExpiryPolicy::None
+        | StreamSessionExpiryPolicy::ConnectionBound
+        | StreamSessionExpiryPolicy::Sliding { .. } => None,
         StreamSessionExpiryPolicy::Absolute { expires_at_millis } => Some(expires_at_millis),
     };
     Ok((policy, deadline))

@@ -155,6 +155,9 @@ test. Backpressure in either direction can delay Pong processing. Enable it only
 when neither endpoint can remain backpressured longer than the timeout; otherwise
 keep `"0s"`.
 
+`webSocket` endpoints use the same settings, but their Pong deadline does not run
+while Golem waits for room in the actor's input streams.
+
 MCP sends SSE comment keep-alives on the open POST response streams of the 2025
 revisions. For `2026-07-28`, see [MCP revisions](/next/invoke/mcp#revisions).
 `sse_keep_alive_interval` must be non-zero. Durable Streams SSE emits a `control`

@@ -706,6 +706,33 @@ impl SchedulerServiceDefault {
                     }
                 }
             }
+            ScheduledAction::EndDisconnectedSessionStreams {
+                owned_agent_id,
+                target_agent_fingerprint,
+                session_key,
+                epoch,
+            } => {
+                match self
+                    .worker_access
+                    .enqueue_exact_existing(
+                        &owned_agent_id,
+                        target_agent_fingerprint,
+                        ExactExistingDelivery::EndDisconnectedSessionStreams { session_key, epoch },
+                    )
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(error) => {
+                        error!(
+                            agent_id = %owned_agent_id,
+                            session_key = %session_key,
+                            error = %error,
+                            "Failed to end the input of a disconnected session"
+                        );
+                        false
+                    }
+                }
+            }
             ScheduledAction::Resume {
                 agent_created_by: _,
                 owned_agent_id,

@@ -125,7 +125,7 @@ fn part_record(first: (&str, SchemaType)) -> SchemaType {
     ])
 }
 
-fn case(name: &str, payload: SchemaType) -> VariantCaseType {
+pub(super) fn case(name: &str, payload: SchemaType) -> VariantCaseType {
     VariantCaseType {
         name: name.to_string(),
         payload: Some(payload),
@@ -217,7 +217,11 @@ pub fn is_task_update_schema_type(
     has_role(graph, ty, &Role::TaskUpdate)
 }
 
-fn has_role(graph: &SchemaGraph, ty: &SchemaType, role: &Role) -> Result<bool, RefResolutionError> {
+pub(super) fn has_role(
+    graph: &SchemaGraph,
+    ty: &SchemaType,
+    role: &Role,
+) -> Result<bool, RefResolutionError> {
     Ok(ty.metadata().role.as_ref() == Some(role)
         || graph.resolve_ref(ty)?.metadata().role.as_ref() == Some(role))
 }
@@ -237,7 +241,7 @@ pub fn check_role_shape(graph: &SchemaGraph, ty: &SchemaType) -> Result<(), Stri
     compare_shape(graph, &expected, actual, &mut Vec::new())
 }
 
-fn compare_shape(
+pub(super) fn compare_shape(
     graph: &SchemaGraph,
     expected: &SchemaType,
     actual: &SchemaType,

@@ -102,6 +102,8 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
         return Unstructured.binaryType(allowList(ty, "UnstructuredBinary MIME type"))
       if (ty.typeSymbol.fullName == "golem.schema.Multimodal") return StandardShapes.multimodalType
       if (ty.typeSymbol.fullName == "golem.schema.TaskUpdate") return StandardShapes.taskUpdateType
+      if (ty.typeSymbol.fullName == golem.websocket.WebsocketMessage.Fqn)
+        return golem.websocket.WebsocketMessage.schemaType
       if (ty.typeSymbol.fullName == "golem.schema.Quantity")
         return QuantityUnitMacro.spec(using q)(ty.typeArgs.head) match {
           case Right(spec) => SchemaType(SchemaTypeBody.QuantityType(spec))

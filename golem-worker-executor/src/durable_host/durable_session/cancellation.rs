@@ -51,8 +51,12 @@ impl StreamSession {
                     return Ok::<_, SessionError>(false);
                 }
                 let epoch = session.authoritative_attachment_state().await?.epoch;
-                let Some(records) =
-                    metadata.cancellation_records(epoch, &session.session_reference)?
+                let Some(records) = metadata.cancellation_records(
+                    epoch,
+                    &session.session_reference,
+                    "session deleted",
+                    |_| true,
+                )?
                 else {
                     return Ok::<_, SessionError>(false);
                 };
@@ -153,6 +157,54 @@ impl StreamSession {
         self.reconcile_local_cancellation_intents(Some(admission))
             .await?;
         Ok(true)
+    }
+
+    /// Ends every open stream of the session as interrupted, also the output streams that the
+    /// invocation returns later. The caller holds the session lock and has found that the
+    /// attachment of `epoch` is lost.
+    pub async fn interrupt_streams_owned(
+        &self,
+        admission: &Arc<StreamWriteAdmission>,
+        epoch: u64,
+        session_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), SessionError> {
+        if self.authoritative_attachment_state().await?.epoch != epoch {
+            return Ok(());
+        }
+        self.recover_session_mappings().await?;
+        let ended = self
+            .input_high_waters()
+            .await?
+            .into_iter()
+            .filter(|(_, high_water)| high_water.terminal)
+            .map(|(transport_stream_id, _)| transport_stream_id)
+            .collect::<HashSet<_>>();
+        let Some(records) = self
+            .current_control_metadata()
+            .await?
+            .cancellation_records(
+                epoch,
+                &self.session_reference,
+                "client connection lost",
+                |binding| !ended.contains(&binding.transport_stream_id),
+            )?
+        else {
+            return Ok(());
+        };
+        if !records.is_empty() {
+            let attribution = self.entity_parent_start_index;
+            admission
+                .submit(move |owner, context| async move {
+                    owner
+                        .append_session_records_owned(&context, attribution, records)
+                        .await
+                })
+                .await
+                .map_err(SessionError::from)?;
+        }
+        drop(session_guard);
+        self.reconcile_local_cancellation_intents(Some(admission))
+            .await
     }
 
     /// Journals consumer cancellation before forwarding it to the producer.

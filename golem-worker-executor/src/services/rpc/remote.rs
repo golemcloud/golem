@@ -652,6 +652,7 @@ impl Rpc for RemoteInvocationRpc {
         let proto_target = target.to_proto()?;
         let start = InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
+                streams_end_with_connection: false,
                 requires_own_record: false,
                 awaited_rpc_proof: awaited_rpc_proof
                     .map(golem_common::model::oplog::AwaitedRpcProof::into_dispatch_wire),
@@ -875,6 +876,7 @@ pub(super) fn scheduled_invocation_start(
         }
     };
     let start = InvocationStart {
+        streams_end_with_connection: false,
         requires_own_record: false,
         awaited_rpc_proof: None,
         target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {

@@ -1623,6 +1623,19 @@ pub struct DurableStreamSessionStatus {
 }
 
 impl DurableStreamSessionStatus {
+    /// The current attachment epoch of a session whose streams end with its connection, while one
+    /// of them can still be open. Background work can use them after the invocation returned, until
+    /// the session finishes. An invocation that ended before it was prepared never had a stream.
+    pub fn connection_epoch(&self) -> Option<u64> {
+        self.attachment_epoch.filter(|_| {
+            self.expiry_policy
+                == crate::model::durable_stream::StreamSessionExpiryPolicy::ConnectionBound
+                && (self.prepared.is_some() || !self.invocation_ended)
+                && self.finished.is_none()
+                && self.lifecycle_error.is_none()
+        })
+    }
+
     fn invalidate_initial_attachment(&mut self) {
         self.lifecycle_error =
             Some("durable Attached record does not identify an ordered pending invocation".into());
@@ -1712,7 +1725,13 @@ impl DurableStreamSessionStatus {
                     self.public_session_id = None;
                     self.route_scope = None;
                 }
-                self.expiry_policy = crate::model::durable_stream::StreamSessionExpiryPolicy::None;
+                // The client of a connection-bound session cannot reach the fork either.
+                if self.expiry_policy
+                    != crate::model::durable_stream::StreamSessionExpiryPolicy::ConnectionBound
+                {
+                    self.expiry_policy =
+                        crate::model::durable_stream::StreamSessionExpiryPolicy::None;
+                }
                 self.expiry_deadline_millis = None;
                 self.expired = false;
             }
@@ -2137,6 +2156,15 @@ impl AgentStatusRecord {
                 && session.finished.is_none()
                 && (session.invocation_ended || session.invocation_result.is_some() || owner_failed)
         })
+    }
+
+    /// Whether the input of a session can still end because its connection is lost. An executor
+    /// that crashes schedules nothing for the connections it held, so its successor loads the
+    /// agent to do so, also when the agent is suspended.
+    pub fn has_connection_bound_input(&self) -> bool {
+        self.durable_stream_sessions
+            .iter()
+            .any(|(_, session)| session.connection_epoch().is_some())
     }
 
     /// Whether a cancel request was recorded after the `Suspend` entry of a suspended agent. The

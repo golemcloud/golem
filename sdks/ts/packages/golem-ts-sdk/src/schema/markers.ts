@@ -100,6 +100,7 @@ import {
   taskUpdateType,
   TEXT_PART_CASE,
 } from '../internal/schema-model/multimodalShape';
+import type { WebSocketMessage } from '../websocket';
 import type {
   Multimodal,
   PartAnnotations,
@@ -1431,6 +1432,46 @@ function taskUpdateMarker(): MarkerSchema<TaskUpdate, 'rich'> {
     },
   });
   return marker<TaskUpdate, 'rich'>(validate, descriptor);
+}
+
+const WEBSOCKET_MESSAGE_ROLE: Role = { tag: 'other', val: 'web-socket-message' };
+const WEBSOCKET_TEXT_CASE = 0;
+const WEBSOCKET_BINARY_CASE = 1;
+
+/** The marker of a WebSocket message, `variant { text(string), binary(binary) }` with its role. */
+export function webSocketMessageMarker(): MarkerSchema<WebSocketMessage, 'rich'> {
+  const validate: Validator<WebSocketMessage> = (value) => {
+    const message = value as { tag?: unknown; val?: unknown } | null | undefined;
+    return (message?.tag === 'text' && typeof message.val === 'string') ||
+      (message?.tag === 'binary' && message.val instanceof Uint8Array)
+      ? ok(value as WebSocketMessage)
+      : fail(
+          'Expected a WebSocket message of { tag: "text", val: string } or { tag: "binary", val: Uint8Array }',
+        );
+  };
+  const type = t.variant([
+    variantCase('text', t.string()),
+    variantCase('binary', schemaType({ tag: 'binary', restrictions: {} })),
+  ]);
+  const descriptor: MarkerDescriptor = () => ({
+    graph: {
+      defs: new Map(),
+      root: { body: type.body, metadata: { ...emptyMetadata(), role: WEBSOCKET_MESSAGE_ROLE } },
+    },
+    toValue: (value) => {
+      const message = value as WebSocketMessage;
+      return message.tag === 'text'
+        ? v.variant(WEBSOCKET_TEXT_CASE, v.string(message.val))
+        : v.variant(WEBSOCKET_BINARY_CASE, v.binary(message.val));
+    },
+    fromValue: (sv) => {
+      const { payload } = sv as Extract<SchemaValue, { tag: 'variant' }>;
+      return payload!.tag === 'binary'
+        ? { tag: 'binary', val: payload!.bytes }
+        : { tag: 'text', val: (payload as Extract<SchemaValue, { tag: 'string' }>).value };
+    },
+  });
+  return marker<WebSocketMessage, 'rich'>(validate, descriptor);
 }
 
 function multimodal(): MarkerSchema<Multimodal, 'multimodal'>;

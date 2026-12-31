@@ -737,12 +737,16 @@ pub enum StreamSessionExpiryPolicy {
     Absolute {
         expires_at_millis: u64,
     },
+    /// The session has one client connection, which no later client can replace. It has no
+    /// deadline, but its open streams end as interrupted when a lost attachment is not replaced
+    /// in time.
+    ConnectionBound,
 }
 
 impl StreamSessionExpiryPolicy {
     pub fn accepts_deadline(self, deadline_millis: Option<u64>) -> bool {
         match (self, deadline_millis) {
-            (Self::None, None) => true,
+            (Self::None | Self::ConnectionBound, None) => true,
             (Self::Sliding { .. }, Some(_)) => true,
             (Self::Absolute { expires_at_millis }, Some(deadline_millis)) => {
                 expires_at_millis == deadline_millis

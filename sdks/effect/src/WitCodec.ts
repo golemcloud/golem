@@ -491,10 +491,12 @@ const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
 function declarationMetadata(metadata: MetadataEnvelope): MetadataEnvelope
 function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined
 function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined {
-  const tag = metadata?.role?.tag
-  if (metadata === undefined || (tag !== "standard-multimodal" && tag !== "task-update")) {
-    return metadata
-  }
+  const role = metadata?.role
+  const marksShape =
+    role?.tag === "standard-multimodal" ||
+    role?.tag === "task-update" ||
+    (role?.tag === "other" && role.val === "web-socket-message")
+  if (metadata === undefined || !marksShape) return metadata
   const { role: _role, ...rest } = metadata
   return rest
 }
@@ -1194,6 +1196,31 @@ const walk = (
               return {
                 type: taskUpdateType(),
                 pair: { toValue: taskUpdateToValue, fromValue: taskUpdateFromValue },
+              }
+            case "websocket-message":
+              return {
+                type: {
+                  ...t.variant([
+                    variantCase("text", t.string()),
+                    variantCase("binary", t.binary({})),
+                  ]),
+                  metadata: {
+                    ...emptyMetadata(),
+                    role: { tag: "other", val: "web-socket-message" },
+                  },
+                },
+                pair: {
+                  toValue: (message: string | Uint8Array) =>
+                    typeof message === "string"
+                      ? v.variant(0, v.string(message))
+                      : v.variant(1, v.binary(message)),
+                  fromValue: (value) => {
+                    const payload = value.tag === "variant" ? value.payload : undefined
+                    if (payload?.tag === "string") return payload.value
+                    if (payload?.tag === "binary") return payload.bytes
+                    throw new TypeError("Expected a WebSocket message")
+                  },
+                },
               }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }

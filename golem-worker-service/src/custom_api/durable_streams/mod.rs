@@ -15,6 +15,9 @@ mod session;
 mod sse;
 mod sse_events;
 
+pub use access::decide_start;
+pub use session::streaming_method_input;
+
 use super::call_agent::{CallAgentHandler, route_agent_binding, validate_query_parameters};
 use super::error::RequestHandlerError;
 use super::route_resolver::ResolvedRouteEntry;

@@ -2,6 +2,8 @@
 package "golemcloud/golem_sdk/websocket"
 
 import {
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
 }
 
@@ -38,6 +40,11 @@ pub(all) enum Message {
   Text(String)
   Binary(Bytes)
 }
+pub impl @schema.FromSchema for Message
+pub impl @schema.FromWire for Message
+pub impl @schema.IntoSchema for Message
+pub impl @schema.IntoWire for Message
+pub impl @schema.WireSchema for Message
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ReconstructionPolicy {

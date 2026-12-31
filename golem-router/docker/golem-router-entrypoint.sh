@@ -82,8 +82,8 @@ fi
 # so the router follows a service that restarts with a new address, and it starts before the
 # services can be resolved. The router sends HTTP/2 without TLS to the services, so a request
 # that the client cancels ends with a stream reset, which cancels it in the service. The
-# WebSockets of the management API need HTTP/1.1, so the worker service API port also has a
-# cluster for them. The limits are high, because every client connection of a proxy in front of
+# WebSockets of the management API and of the HTTP API deployments need HTTP/1.1, so both ports
+# of the worker service also have a cluster for them. The limits are high, because every client connection of a proxy in front of
 # the router can share one upstream connection. The services advertise HTTP/2 windows of 1 MiB,
 # so larger windows toward them add no throughput; see the listener for the window sizes.
 #
@@ -271,14 +271,11 @@ static_resources:
 $(route "{${runtime}, ${upgrade}}" worker_service_websocket)
 $(route "{${runtime}}" worker_service)
 $(route "{prefix: /}" registry_service)
-            # HTTP API deployments do not serve WebSockets, so the router answers an upgrade
-            # request for them with 403. Envoy decides on an upgrade before it routes the request,
-            # so it cannot send the request on without the upgrade.
             - name: deployments
               domains: ["*"]
               routes:
-              - match: {prefix: /}
-                route: {cluster: custom_request, timeout: 0s, upgrade_configs: [{upgrade_type: websocket, enabled: false}]}
+$(route "{prefix: /, ${upgrade}}" custom_request_websocket)
+$(route "{prefix: /}" custom_request)
           http_filters:
           - name: envoy.filters.http.router
             typed_config:
@@ -290,6 +287,7 @@ $(cluster registry_service "${GOLEM_ROUTER_REGISTRY_SERVICE_HOST}" "${GOLEM_ROUT
 $(cluster worker_service "${GOLEM_ROUTER_WORKER_SERVICE_HOST}" "${GOLEM_ROUTER_WORKER_SERVICE_PORT}" http2)
 $(cluster worker_service_websocket "${GOLEM_ROUTER_WORKER_SERVICE_HOST}" "${GOLEM_ROUTER_WORKER_SERVICE_PORT}" http1)
 $(cluster custom_request "${GOLEM_ROUTER_WORKER_SERVICE_HOST}" "${GOLEM_ROUTER_WORKER_SERVICE_CUSTOM_REQUEST_PORT}" http2)
+$(cluster custom_request_websocket "${GOLEM_ROUTER_WORKER_SERVICE_HOST}" "${GOLEM_ROUTER_WORKER_SERVICE_CUSTOM_REQUEST_PORT}" http1)
 $(stats_cluster)
 EOF
 )

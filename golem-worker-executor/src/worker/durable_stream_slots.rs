@@ -568,7 +568,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
             .epoch;
         let mut records = metadata
-            .cancellation_records(epoch, &session_reference)
+            .cancellation_records(epoch, &session_reference, "session deleted", |_| true)
             .map_err(WorkerExecutorError::runtime)?
             .unwrap_or_default();
         records.insert(
@@ -873,7 +873,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None => {
                 let now_millis = Timestamp::now_utc().to_millis();
                 let deadline = match requested_expiry_policy {
-                    StreamSessionExpiryPolicy::None => None,
+                    StreamSessionExpiryPolicy::None
+                    | StreamSessionExpiryPolicy::ConnectionBound => None,
                     StreamSessionExpiryPolicy::Sliding { ttl_seconds } => Some(
                         ttl_seconds
                             .checked_mul(1_000)

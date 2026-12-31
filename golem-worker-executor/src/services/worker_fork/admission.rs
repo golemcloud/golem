@@ -88,7 +88,7 @@ pub fn reserve(
         return Err(rejection);
     }
     match candidate.expiry_policy {
-        StreamSessionExpiryPolicy::None => {}
+        StreamSessionExpiryPolicy::None | StreamSessionExpiryPolicy::ConnectionBound => {}
         StreamSessionExpiryPolicy::Sliding { ttl_seconds } => {
             if ttl_seconds > MAX_TTL_SECONDS {
                 return Err(Admission::InvalidExpiry);

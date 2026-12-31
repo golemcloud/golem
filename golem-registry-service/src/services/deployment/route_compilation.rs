@@ -584,7 +584,16 @@ pub fn add_agent_method_http_routes(
                 errors
             );
 
-            let (http_input, durable_streams) = if route_mode == AgentRouteMode::DurableStreams {
+            let (http_input, durable_streams) = if route_mode == AgentRouteMode::WebSocket {
+                (
+                    ok_or_continue!(
+                        super::durable_streams::handshake_input(agent, agent_method, http_endpoint)
+                            .map_err(&make_route_validation_error),
+                        errors
+                    ),
+                    None,
+                )
+            } else if route_mode == AgentRouteMode::DurableStreams {
                 ok_or_continue!(
                     super::durable_streams::validate_route(
                         agent,
@@ -1727,6 +1736,90 @@ mod tests {
                 assert!(format!("{errors:?}").contains("mode not served yet"));
             }
         }
+    }
+
+    #[test]
+    fn web_socket_routes_bind_only_their_non_stream_inputs() {
+        use golem_common::model::agent::PathSegment as AgentPathSegment;
+        use golem_common::schema::{NamedField, NamedFieldType};
+        use golem_schema::http::PathVariable;
+        let stream = || SchemaType::stream(Some(SchemaType::string()));
+        let mut agent = test_agent(AgentMode::Durable, false);
+        agent.methods[0].http_endpoint[0].mode = Some(AgentRouteMode::WebSocket);
+        agent.methods[0].input_schema = InputSchema::parameters([
+            NamedField::user_supplied("messages", stream()),
+            NamedField::user_supplied("room", SchemaType::string()),
+        ]);
+        agent.methods[0].output_schema = OutputSchema::Single(Box::new(stream()));
+
+        let (routes, errors) = compile_test_routes(&agent);
+        assert!(errors.is_empty(), "{errors:?}");
+        let calls: Vec<_> = routes
+            .iter()
+            .filter_map(|route| match &route.behaviour {
+                RouteBehaviour::CallAgent(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].route_mode, AgentRouteMode::WebSocket);
+        assert!(calls[0].durable_streams.is_none());
+        assert!(matches!(calls[0].body, RequestBodySchema::Unused));
+        assert!(matches!(
+            calls[0].method_parameters.as_slice(),
+            [MethodParameter::Query { query_parameter_name, .. }] if query_parameter_name == "room"
+        ));
+
+        // The messages of the client fill a stream input, so the handshake cannot bind it.
+        let mut bound = agent.clone();
+        bound.methods[0].http_endpoint[0].path_suffix = vec![AgentPathSegment::Segment(
+            schema_http::PathSegment::PathVariable(PathVariable {
+                variable_name: "messages".into(),
+            }),
+        )];
+        let (routes, errors) = compile_test_routes(&bound);
+        assert!(routes.is_empty());
+        assert!(
+            format!("{errors:?}").contains("'messages' cannot be bound"),
+            "{errors:?}"
+        );
+
+        // A handshake cannot carry a record that holds a stream.
+        agent.methods[0].input_schema = InputSchema::parameters([NamedField::user_supplied(
+            "nested",
+            SchemaType::record(vec![NamedFieldType {
+                name: "messages".into(),
+                body: stream(),
+                metadata: Default::default(),
+            }]),
+        )]);
+        let (routes, errors) = compile_test_routes(&agent);
+        assert!(routes.is_empty());
+        assert!(format!("{errors:?}").contains("nested"), "{errors:?}");
+
+        // A connection carries the direct stream fields of a result, and no deeper ones.
+        let field = |name: &str, body: SchemaType| NamedFieldType {
+            name: name.into(),
+            body,
+            metadata: Default::default(),
+        };
+        agent.methods[0].input_schema = InputSchema::parameters([]);
+        let direct = vec![
+            field("messages", stream()),
+            field("room", SchemaType::string()),
+        ];
+        agent.methods[0].output_schema =
+            OutputSchema::Single(Box::new(SchemaType::record(direct.clone())));
+        let (_, errors) = compile_test_routes(&agent);
+        assert!(errors.is_empty(), "{errors:?}");
+        agent.methods[0].output_schema =
+            OutputSchema::Single(Box::new(SchemaType::record(vec![field(
+                "outer",
+                SchemaType::record(direct),
+            )])));
+        let (routes, errors) = compile_test_routes(&agent);
+        assert!(routes.is_empty());
+        assert!(format!("{errors:?}").contains("outer"), "{errors:?}");
     }
 
     #[test]

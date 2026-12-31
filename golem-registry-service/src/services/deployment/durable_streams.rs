@@ -168,6 +168,18 @@ pub(super) fn validate_mode(
             if !uses_streams {
                 return Err(format!("{} requires streams; use plain", mode.as_str()));
             }
+            // An EventSource and a WebSocket handshake can only send GET.
+            if !matches!(
+                endpoint.http_method,
+                golem_common::model::agent::HttpMethod::Method(
+                    golem_schema::http::HttpMethod::Get(_)
+                )
+            ) {
+                return Err(format!(
+                    "{} requires GET; use durableStreams",
+                    mode.as_str()
+                ));
+            }
             let mut inputs = Vec::new();
             for field in method.input_schema.fields() {
                 collect_stream_representations(
@@ -186,15 +198,24 @@ pub(super) fn validate_mode(
                     &mut HashSet::new(),
                 )?;
             }
-            if mode == HttpRouteMode::Sse {
-                if !matches!(
-                    endpoint.http_method,
-                    golem_common::model::agent::HttpMethod::Method(
-                        golem_schema::http::HttpMethod::Get(_)
-                    )
-                ) {
-                    return Err("sse requires GET; use durableStreams".into());
+            if mode == HttpRouteMode::WebSocket
+                && let OutputSchema::Single(output) = &method.output_schema
+                && let SchemaType::Record { fields, .. } = resolve(&agent.schema, output)?
+            {
+                for field in fields {
+                    if !matches!(
+                        resolve(&agent.schema, &field.body)?,
+                        SchemaType::Stream { .. }
+                    ) && contains_stream_in_graph(&agent.schema, &field.body)
+                    {
+                        return Err(format!(
+                            "webSocket output field '{}' must be a direct stream or contain no stream",
+                            field.name
+                        ));
+                    }
                 }
+            }
+            if mode == HttpRouteMode::Sse {
                 if endpoint
                     .header_vars
                     .iter()
@@ -222,10 +243,31 @@ pub(super) fn validate_mode(
             if mode == HttpRouteMode::Sse {
                 return validate_sse_output(&agent.schema, &method.output_schema);
             }
-            Err(format!("{} mode not served yet", mode.as_str()))
+            Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// The inputs of a `webSocket` route that the handshake binds. The items of its top-level stream
+/// inputs arrive as messages instead.
+pub fn handshake_input(
+    agent: &AgentTypeSchema,
+    method: &AgentMethodSchema,
+    endpoint: &HttpEndpointDetails,
+) -> Result<InputSchema, String> {
+    let mut fields = Vec::new();
+    for field in method.input_schema.fields() {
+        if matches!(
+            resolve(&agent.schema, &field.schema)?,
+            SchemaType::Stream { .. }
+        ) {
+            reject_stream_binding(endpoint, &field.name)?;
+        } else {
+            fields.push(field.clone());
+        }
+    }
+    Ok(InputSchema::parameters(fields))
 }
 
 /// The one output stream of an `sse` route is the result or a field of the result record. The
@@ -483,7 +525,7 @@ fn reject_stream_binding(endpoint: &HttpEndpointDetails, name: &str) -> Result<(
     let header_bound = endpoint.header_vars.iter().any(|v| v.variable_name == name);
     if path_bound || query_bound || header_bound {
         Err(format!(
-            "Durable Streams parameter '{name}' cannot be bound to path, query or header"
+            "stream parameter '{name}' cannot be bound to path, query or header"
         ))
     } else {
         Ok(())
@@ -790,27 +832,20 @@ mod tests {
                 vec![field("in", item())],
                 item(),
                 false,
-                "webSocket mode not served yet",
-            ),
-            (
-                HttpRouteMode::WebSocket,
-                vec![],
-                pair(),
-                false,
-                "webSocket mode not served yet",
+                "requires GET",
             ),
             (
                 HttpRouteMode::WebSocket,
                 vec![field("in", bytes())],
                 item(),
-                false,
+                true,
                 "item-typed",
             ),
             (
                 HttpRouteMode::WebSocket,
                 vec![field("in", item())],
                 bytes(),
-                false,
+                true,
                 "item-typed",
             ),
             (
@@ -849,6 +884,21 @@ mod tests {
             } else if !message.contains("not served yet") && mode != HttpRouteMode::DurableStreams {
                 assert!(error.contains("durableStreams"), "{error}");
             }
+        }
+
+        for (input, output) in [
+            (vec![field("in", item())], item()),
+            (vec![field("in", item())], SchemaType::string()),
+            (vec![], pair()),
+        ] {
+            let (agent, method) = fixtures(input, output);
+            let (_, mut endpoint) = route();
+            endpoint.http_method =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}));
+            assert_eq!(
+                validate_mode(&agent, &method, &endpoint, HttpRouteMode::WebSocket),
+                Ok(())
+            );
         }
 
         for element in [

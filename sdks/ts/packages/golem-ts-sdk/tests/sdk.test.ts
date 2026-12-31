@@ -49,6 +49,7 @@ import {
   validateSchemaRoot,
 } from '../src/internal/schema-model';
 import { Multimodal, TaskUpdate } from '../src/newTypes/multimodalAdvanced';
+import { WebSocketMessage } from '../src/websocket';
 import { PermissionCard, PolymorphicPermissionCard } from '../src/host/permissions';
 import { PrincipalRef } from '../src/caller';
 import {
@@ -552,6 +553,37 @@ describe('schema markers', () => {
     for (const update of updates) {
       const wire = schemaValueFromWit(schemaValueToWit(codec.toValue(update)));
       expect(codec.fromValue(wire)).toEqual(update);
+    }
+  });
+});
+
+describe('WebSocketMessage', () => {
+  it('round-trips text and binary messages with their kind', () => {
+    const codec = compileSchema(WebSocketMessage);
+    expect(codec.graph.root.metadata.role).toEqual({ tag: 'other', val: 'web-socket-message' });
+    expect(validateSchemaRoot(codec.graph, codec.graph.root)).toEqual([]);
+    const messages: WebSocketMessage[] = [
+      { tag: 'text', val: 'hello' },
+      { tag: 'text', val: '' },
+      { tag: 'binary', val: new Uint8Array([0, 159, 255]) },
+      { tag: 'binary', val: new Uint8Array() },
+      { tag: 'binary', val: new TextEncoder().encode('valid utf-8') },
+    ];
+    for (const message of messages) {
+      const wire = schemaValueFromWit(schemaValueToWit(codec.toValue(message)));
+      expect(codec.fromValue(wire)).toEqual(message);
+    }
+  });
+
+  it('rejects a value whose tag does not match its payload', async () => {
+    for (const bad of [
+      { tag: 'text', val: new Uint8Array() },
+      { tag: 'binary', val: 'x' },
+      'x',
+      null,
+    ]) {
+      const result = await WebSocketMessage['~standard'].validate(bad);
+      expect(result.issues, JSON.stringify(bad)).toBeDefined();
     }
   });
 });

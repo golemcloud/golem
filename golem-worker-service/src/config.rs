@@ -359,6 +359,8 @@ impl Default for WebSocketTransportLimits {
     }
 }
 
+/// Settings of the WebSockets that carry an invocation: the invocation session of the management
+/// API and the connections to `webSocket` routes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvocationSessionConfig {
     #[serde(with = "humantime_serde")]
@@ -367,7 +369,7 @@ pub struct InvocationSessionConfig {
     /// A positive deadline can disconnect a live peer when either endpoint is backpressured.
     #[serde(with = "humantime_serde")]
     pub max_pong_timeout: Duration,
-    /// The session answers a message or frame above the limit with close code 1009.
+    /// A message or frame above the limit closes the connection with close code 1009.
     #[serde(default)]
     pub websocket: WebSocketTransportLimits,
 }
