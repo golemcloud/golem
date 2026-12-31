@@ -30,8 +30,8 @@ pub use resolved_names::{
 
 pub use invocation::{
     AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationPayload,
-    AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, PendingBatch,
-    PendingInvocationRef, PendingInvocations, RedactedAgentInvocationResult,
+    AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, ManualUpdateDrain,
+    PendingBatch, PendingInvocationRef, PendingInvocations, RedactedAgentInvocationResult,
     StoredAgentInvocationPayload, TimestampedAgentInvocation,
 };
 pub use status::{
@@ -568,12 +568,14 @@ pub enum ScheduledAction {
         target_worker_fingerprint: AgentFingerprint,
     },
     /// Fails the manual update that the request `update` asked for when the agent has not become
-    /// idle for it. The request schedules it for its drain deadline before the update is
-    /// accepted, so an accepted update always has it, whatever happens to the agent's instance.
+    /// idle for it by `deadline`. The request schedules it before the update is accepted, so an
+    /// accepted update always has it, whatever happens to the agent's instance. Only an update
+    /// that was accepted without waking an agent that did not run gets it at the agent's next run.
     ExpireUpdateDrain {
         owned_agent_id: OwnedAgentId,
         target_worker_fingerprint: AgentFingerprint,
         update: InvocationId,
+        deadline: Timestamp,
         drain_timeout_nanos: u64,
     },
 }

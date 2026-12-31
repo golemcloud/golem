@@ -765,8 +765,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * ascending order
      */
     rejectedSnapshots: OplogIndex[];
-    /** The invocation tasks that waited only on in-guest state when the snapshot was taken */
-    parkedTasks: number;
+    /** The invocations whose tasks waited only on in-guest state when the snapshot was taken */
+    parkedInvocations: number;
   };
   /**
    * Where a recovery replay started
@@ -1054,10 +1054,10 @@ declare module 'golem:api/oplog@1.5.0' {
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
     /**
-     * The invocation tasks that waited only on in-guest state when the snapshot was taken.
+     * The invocations whose tasks waited only on in-guest state when the snapshot was taken.
      * The snapshot does not hold them.
      */
-    parkedTasks: number;
+    parkedInvocations: number;
   };
   /**
    * The store holds the named filesystem snapshot from this point
@@ -1699,8 +1699,8 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
-    /** The invocation tasks that waited only on in-guest state when the snapshot was taken */
-    parkedTasks: number;
+    /** The invocations whose tasks waited only on in-guest state when the snapshot was taken */
+    parkedInvocations: number;
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;

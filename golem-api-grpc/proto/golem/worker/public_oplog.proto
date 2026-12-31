@@ -273,8 +273,8 @@ message ReplayStart {
 message ReplaySnapshotStart {
   uint64 snapshot_index = 1;
   repeated uint64 rejected_snapshots = 2;
-  // The invocation tasks that waited only on in-guest state when the snapshot was taken.
-  uint32 parked_tasks = 3;
+  // The invocations whose tasks waited only on in-guest state when the snapshot was taken.
+  uint32 parked_invocations = 3;
 }
 
 // A replay without a snapshot, after the recovery rejected these snapshots.
@@ -1023,8 +1023,8 @@ message SnapshotDataParameters {
   }
   optional string filesystem_snapshot = 5;
   optional OplogRegion bootstrap = 6;
-  // The invocation tasks that waited only on in-guest state when the snapshot was taken.
-  uint32 parked_tasks = 7;
+  // The invocations whose tasks waited only on in-guest state when the snapshot was taken.
+  uint32 parked_invocations = 7;
 }
 
 message SnapshotConfirmedParameters {

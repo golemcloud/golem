@@ -44,6 +44,29 @@ pub enum AgentInvocationKind {
     WebhookDelivery,
 }
 
+/// How a manual update waits for the agent to become idle.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ManualUpdateDrain {
+    /// The update fails when the agent is not idle within this time.
+    pub timeout_nanos: u64,
+    /// Request the cancellation of the running invocations and their background work.
+    pub cancel_in_flight: bool,
+    /// The end of the timeout. `None` for an update that was accepted without waking an agent
+    /// that did not run: its timeout starts when the agent runs next.
+    pub deadline: Option<Timestamp>,
+}
+
+impl Default for ManualUpdateDrain {
+    fn default() -> Self {
+        Self {
+            timeout_nanos: 60_000_000_000,
+            cancel_in_flight: false,
+            deadline: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub enum AgentInvocation {
@@ -54,6 +77,7 @@ pub enum AgentInvocation {
         /// Who asked for the update. It is not a caller: the update's snapshot save runs as the
         /// agent itself, never as the requester.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         idempotency_key: InvocationId,
@@ -135,6 +159,7 @@ pub enum AgentInvocationPayload {
         target_revision: ComponentRevision,
         /// Who asked for the update.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         input: SchemaValue,
@@ -251,6 +276,7 @@ pub enum StoredAgentInvocationPayload {
     ManualUpdate {
         /// Who asked for the update.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         input: SchemaValue,
@@ -305,10 +331,11 @@ impl StoredAgentInvocationPayload {
     ) -> Result<AgentInvocationPayload, String> {
         type Op = InvocationRequestOperation;
         Ok(match (self, operation) {
-            (Self::ManualUpdate { requester }, Op::ManualUpdate { target_revision }) => {
+            (Self::ManualUpdate { requester, drain }, Op::ManualUpdate { target_revision }) => {
                 AgentInvocationPayload::ManualUpdate {
                     target_revision,
                     requester,
+                    drain,
                 }
             }
             (Self::AgentInitialization { input, caller }, Op::AgentInitialization) => {
@@ -469,9 +496,10 @@ impl AgentInvocationPayload {
             Self::ManualUpdate {
                 target_revision,
                 requester,
+                drain,
             } => (
                 Op::ManualUpdate { target_revision },
-                Stored::ManualUpdate { requester },
+                Stored::ManualUpdate { requester, drain },
             ),
             Self::AgentInitialization { input, caller } => (
                 Op::AgentInitialization,
@@ -990,10 +1018,12 @@ impl AgentInvocation {
             AgentInvocationPayload::ManualUpdate {
                 target_revision,
                 requester,
+                drain,
             } => Self::ManualUpdate {
                 idempotency_key,
                 target_revision,
                 requester,
+                drain,
             },
             AgentInvocationPayload::AgentInitialization { input, caller } => {
                 Self::AgentInitialization {
@@ -1102,11 +1132,13 @@ impl AgentInvocation {
                 idempotency_key,
                 target_revision,
                 requester,
+                drain,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::ManualUpdate {
                     target_revision,
                     requester,
+                    drain,
                 },
                 InvocationContextStack::fresh(),
                 InvocationAncestors::default(),

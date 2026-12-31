@@ -9122,7 +9122,7 @@
     },
     "ReplayStart": {
       "oneOf": [
-        { "type": "object", "required": ["type", "snapshotIndex", "rejectedSnapshots", "parkedTasks"], "properties": { "type": { "const": "Snapshot" }, "snapshotIndex": { "type": "integer", "minimum": 0 }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } }, "parkedTasks": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "snapshotIndex", "rejectedSnapshots", "parkedInvocations"], "properties": { "type": { "const": "Snapshot" }, "snapshotIndex": { "type": "integer", "minimum": 0 }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } }, "parkedInvocations": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "rejectedSnapshots"], "properties": { "type": { "const": "FullReplay" }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } } }, "additionalProperties": false }
       ]
     },
@@ -9302,8 +9302,8 @@
     },
     "PublicOplogEntrySnapshot": {
       "type": "object",
-      "required": ["type", "timestamp", "data", "parkedTasks"],
-      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] }, "parkedTasks": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "data", "parkedInvocations"],
+      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] }, "parkedInvocations": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntrySnapshotConfirmed": {

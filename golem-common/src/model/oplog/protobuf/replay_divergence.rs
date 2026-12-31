@@ -109,7 +109,7 @@ impl From<ReplayStart> for proto::ReplayStart {
                     .into_iter()
                     .map(Into::into)
                     .collect(),
-                parked_tasks: start.parked_tasks,
+                parked_invocations: start.parked_invocations,
             }),
             ReplayStart::FullReplay(start) => Start::FullReplay(proto::ReplayFullStart {
                 rejected_snapshots: start
@@ -136,7 +136,7 @@ impl TryFrom<proto::ReplayStart> for ReplayStart {
                     .into_iter()
                     .map(OplogIndex::from_u64)
                     .collect(),
-                parked_tasks: start.parked_tasks,
+                parked_invocations: start.parked_invocations,
             }),
             Start::FullReplay(start) => ReplayStart::FullReplay(ReplayFullStart {
                 rejected_snapshots: start

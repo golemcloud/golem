@@ -2889,7 +2889,7 @@ async fn selected_snapshot_leaves_only_post_snapshot_invocation_pin_for_root() {
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
-            parked_tasks: 0,
+            parked_invocations: 0,
         },
         invocation_started(pin.clone()),
         start_now(),
@@ -16430,7 +16430,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
-            parked_tasks: 0,
+            parked_invocations: 0,
         },
         start_now(),
         OplogEntry::CardDerived {

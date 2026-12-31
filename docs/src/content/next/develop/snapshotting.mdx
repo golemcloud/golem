@@ -991,7 +991,7 @@ A pause of zero never delays an invocation: Golem then takes a due snapshot only
 
 A background task that waits only for other code of the same actor, for example for a message on an in-memory channel, does not keep the actor busy. A snapshot cannot hold such a **parked task**, just as it cannot hold a pending promise in a field. After a restart from the snapshot, the task is gone.
 
-When a later invocation wakes the task and the task calls the host, a replay from the snapshot cannot repeat that call. Golem then rejects the snapshot and recovers from an older restore point. Each snapshot entry in the oplog records the number of parked tasks, and the recovery error names them as the cause.
+When a later invocation wakes the task and the task calls the host, a replay from the snapshot cannot repeat that call. Golem then rejects the snapshot and recovers from an older restore point. Each snapshot entry in the oplog records the number of invocations that had parked tasks, and the recovery error names them as the cause.
 
 Keep state that must survive a snapshot in the snapshotted state, and start the background work again when the snapshot loads.
 

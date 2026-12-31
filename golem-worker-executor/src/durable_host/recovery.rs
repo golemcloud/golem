@@ -1288,7 +1288,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 Some(snapshot_index) => golem_common::model::oplog::ReplayStart::snapshot(
                     snapshot_index,
                     rejected,
-                    state.loaded_parked_tasks,
+                    state.loaded_parked_invocations,
                 ),
                 None => golem_common::model::oplog::ReplayStart::full_replay(rejected),
             });

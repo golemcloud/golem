@@ -417,7 +417,7 @@ before (value) {}
         .map(|name| name.parse())
         .transpose()?,
         bootstrap: params.bootstrap.map(oplog_region_from_wit),
-        parked_tasks: params.parked_tasks,
+        parked_invocations: params.parked_invocations,
     } }
     OplogProcessorCheckpoint { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -977,7 +977,7 @@ before (value) {}
         wallet_generation: wallet_generation,
         filesystem_snapshot: filesystem_snapshot.map(String::from),
         bootstrap: bootstrap.map(oplog_region_to_wit),
-        parked_tasks: parked_tasks,
+        parked_invocations: parked_invocations,
     } }
     OplogProcessorCheckpoint { record () => RawOplogProcessorCheckpointParameters {
         timestamp: timestamp_to_instant(timestamp),

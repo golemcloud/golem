@@ -2526,6 +2526,7 @@ fn manual_update_payload_round_trips_the_requester() {
         idempotency_key: InvocationId(uuid::Uuid::from_u128(17)),
         target_revision,
         requester: sample_caller(),
+        drain: Default::default(),
     };
     assert_eq!(invocation.caller(), None);
 
@@ -2535,6 +2536,7 @@ fn manual_update_payload_round_trips_the_requester() {
         AgentInvocationPayload::ManualUpdate {
             target_revision,
             requester: sample_caller(),
+            drain: Default::default(),
         }
     );
     assert_eq!(

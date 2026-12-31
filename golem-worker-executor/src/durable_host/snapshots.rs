@@ -358,11 +358,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .data_mut()
             .durable_ctx_mut()
             .state
-            .loaded_parked_tasks = status
+            .loaded_parked_invocations = status
             .history
             .snapshots
             .get(&snapshot_index)
-            .map_or(0, |snapshot| snapshot.parked_tasks);
+            .map_or(0, |snapshot| snapshot.parked_invocations);
         let (data_payload, mime_type) = match worker.oplog().retained_snapshot(
             &worker.agent_id(),
             &status,
@@ -677,21 +677,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         error: &impl std::fmt::Display,
         emit_failure: bool,
     ) -> RetryDecision {
-        let (snapshot_index, parked_tasks) = {
+        let (snapshot_index, parked_invocations) = {
             let context = store.as_context();
             let state = &context.data().durable_ctx().state;
             (
                 state
                     .last_snapshot_index
                     .expect("an automatic snapshot tail is only replayed after loading a snapshot"),
-                state.loaded_parked_tasks,
+                state.loaded_parked_invocations,
             )
         };
-        let cause = match parked_tasks {
+        let cause = match parked_invocations {
             0 => String::new(),
             parked => format!(
                 "; {}",
-                golem_common::model::oplog::parked_tasks_cause(parked)
+                golem_common::model::oplog::parked_invocations_cause(parked)
             ),
         };
         let error = format!(

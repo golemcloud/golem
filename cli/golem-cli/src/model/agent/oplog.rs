@@ -967,10 +967,10 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
                     ));
                 }
-                if params.parked_tasks > 0 {
+                if params.parked_invocations > 0 {
                     logln(format!(
-                        "{pad}parked tasks:      {}",
-                        format_id(&params.parked_tasks)
+                        "{pad}parked invocations: {}",
+                        format_id(&params.parked_invocations)
                     ));
                 }
                 log_snapshot_data(pad, &params.data);

@@ -288,12 +288,17 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             AgentInvocation::ManualUpdate {
                 target_revision,
                 requester,
+                drain,
                 ..
             } => AgentStart::Ended(
                 match self
                     .parent
                     .owner_retirement_requested
-                    .run_until_cancelled(self.parent.end_update_drain(update_attempt_index))
+                    .run_until_cancelled(self.parent.end_update_drain(
+                        update_attempt_index,
+                        target_revision,
+                        &drain,
+                    ))
                     .await
                 {
                     None => CommandOutcome::BreakInnerLoop(RetryDecision::None),

@@ -69,6 +69,7 @@ fn manual_invocation(target: u64) -> OplogEntry {
         }),
         payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
         })),
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
         trace_states: Vec::new(),

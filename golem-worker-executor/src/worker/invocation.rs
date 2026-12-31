@@ -177,6 +177,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         {
             return Ok(None);
         }
+        self.mark_busy();
         if session_guard.is_some()
             && self
                 .durable_stream_session_status(&idempotency_key)

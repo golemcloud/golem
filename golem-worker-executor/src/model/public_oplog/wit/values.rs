@@ -273,7 +273,7 @@ pub(super) fn replay_divergence_to_wit(
                         .into_iter()
                         .map(Into::into)
                         .collect(),
-                    parked_tasks: start.parked_tasks,
+                    parked_invocations: start.parked_invocations,
                 })
             }
             ReplayStart::FullReplay(start) => oplog::ReplayStart::FullReplay(
@@ -307,7 +307,7 @@ pub(super) fn replay_divergence_from_wit(
                     .into_iter()
                     .map(golem_common::model::OplogIndex::from_u64)
                     .collect(),
-                start.parked_tasks,
+                start.parked_invocations,
             ),
             oplog::ReplayStart::FullReplay(indexes) => ReplayStart::full_replay(
                 indexes

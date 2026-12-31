@@ -11451,13 +11451,13 @@ components:
       description: |-
         A replay that started from the snapshot at `snapshot_index`. `rejected_snapshots` holds the
         oplog indexes of the automatic snapshots that the recovery rejected before it, in ascending
-        order. `parked_tasks` counts the invocation tasks that waited only on in-guest state when the
+        order. `parked_invocations` counts the invocations whose tasks waited only on in-guest state when the
         snapshot was taken: the snapshot does not hold them, so an invocation that wakes one of them
         diverges in this replay.
       required:
       - snapshotIndex
       - rejectedSnapshots
-      - parkedTasks
+      - parkedInvocations
       properties:
         snapshotIndex:
           type: integer
@@ -11467,7 +11467,7 @@ components:
           items:
             type: integer
             format: uint64
-        parkedTasks:
+        parkedInvocations:
           type: integer
           format: uint32
     ReplayStart:
@@ -13650,13 +13650,15 @@ components:
           description: |-
             How long a manual update waits for the agent to become idle, in nanoseconds. Meanwhile the
             agent starts no invocation. An update that waits longer fails with `update-drain-timeout`.
-            The default is 60 seconds. Only for manual updates.
+            The default is 60 seconds. With `disableWakeup`, the time of an agent that does not run
+            starts when the agent runs next. Only for manual updates.
         cancelInFlight:
           type: boolean
           description: |-
             Request the cancellation of every running invocation and its background work, so that the
-            agent becomes idle sooner. Needs the permission to cancel every invocation of the agent.
-            Only for manual updates.
+            agent becomes idle sooner. With `disableWakeup`, an agent that does not run gets the
+            requests when it runs next. A request that fails does not fail the update. Needs the
+            permission to cancel every invocation of the agent. Only for manual updates.
           default: false
     UpdateWorkerResponse:
       type: object
@@ -14999,7 +15001,7 @@ components:
       required:
       - timestamp
       - data
-      - parkedTasks
+      - parkedInvocations
       properties:
         timestamp:
           type: string
@@ -15010,7 +15012,7 @@ components:
           type: string
         bootstrap:
           $ref: '#/components/schemas/OplogRegion'
-        parkedTasks:
+        parkedInvocations:
           type: integer
           format: uint32
     r#SpanClosedParams:

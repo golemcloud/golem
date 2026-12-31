@@ -1312,7 +1312,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             read_only_cache,
             tool_results,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
-            drained_update: std::sync::Mutex::new(None),
+            update_drains: Default::default(),
             awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),

@@ -759,6 +759,7 @@ impl SchedulerServiceDefault {
                 owned_agent_id,
                 target_worker_fingerprint,
                 update,
+                deadline,
                 drain_timeout_nanos,
             } => {
                 match self
@@ -768,6 +769,7 @@ impl SchedulerServiceDefault {
                         target_worker_fingerprint,
                         ExactExistingDelivery::ExpireUpdateDrain {
                             update,
+                            deadline,
                             drain_timeout: Duration::from_nanos(drain_timeout_nanos),
                         },
                     )

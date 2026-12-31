@@ -773,9 +773,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
-    /// The admission index of the manual update that found the agent idle last. Its drain is over,
-    /// so its drain timeout no longer applies. Written under the instance lock.
-    drained_update: std::sync::Mutex<Option<OplogIndex>>,
+    update_drains: std::sync::Mutex<lifecycle::UpdateDrains>,
     /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
     /// with the call tree of each awaiter.
     awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,

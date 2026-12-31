@@ -367,7 +367,7 @@ fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
         wallet_generation: 73,
         filesystem_snapshot: None,
         bootstrap: Some(bootstrap()),
-        parked_tasks: 2,
+        parked_invocations: 2,
     };
 
     let encoded = oplog::OplogEntry::try_from(entry).unwrap();
@@ -376,7 +376,7 @@ fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
         active_cards,
         wallet_generation,
         bootstrap: decoded_bootstrap,
-        parked_tasks,
+        parked_invocations,
         ..
     }) = decoded
     else {
@@ -385,7 +385,7 @@ fn raw_snapshot_wit_roundtrip_preserves_wallet_state() {
     assert_eq!(active_cards, vec![card.into()]);
     assert_eq!(wallet_generation, 73);
     assert_eq!(decoded_bootstrap, Some(bootstrap()));
-    assert_eq!(parked_tasks, 2);
+    assert_eq!(parked_invocations, 2);
 }
 
 fn bootstrap() -> OplogRegion {
@@ -488,14 +488,14 @@ fn public_wit_projection_preserves_bootstrap_ranges() {
         }),
         filesystem_snapshot: None,
         bootstrap: Some(bootstrap()),
-        parked_tasks: 2,
+        parked_invocations: 2,
     });
     let oplog::PublicOplogEntry::Snapshot(snapshot) =
         oplog::PublicOplogEntry::try_from(snapshot).unwrap()
     else {
         panic!("expected public snapshot")
     };
-    assert_eq!(snapshot.parked_tasks, 2);
+    assert_eq!(snapshot.parked_invocations, 2);
     let wit_bootstrap = snapshot.bootstrap.unwrap();
     assert_eq!((wit_bootstrap.start, wit_bootstrap.end), (3, 7));
 

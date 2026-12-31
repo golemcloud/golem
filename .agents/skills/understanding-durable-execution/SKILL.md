@@ -3633,12 +3633,18 @@ while it waits no later one starts. A non-serial agent starts it while fewer tha
 `limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
 only while the agent is idle. A pending manual update drains the agent: from its acceptance only
 the constructor goes before it, and also invocations accepted earlier wait. Its drain timeout is
-the scheduled action `ExpireUpdateDrain`, stored before the update is accepted;
-`Worker::expire_update_drain` fails the update (`UpdateFailureClass::DrainTimeout`) when the agent
-is still busy, and `end_update_drain` decides the race with the start of the update. An automatic
+the scheduled action `ExpireUpdateDrain`, stored before the update is accepted, and the deadline is
+also in the update's request payload (`ManualUpdateDrain`). The deadline decides, not the delivery:
+`Worker::expire_update_drain`, or `end_update_drain` when the delivery is late, fails the update
+(`UpdateFailureClass::DrainTimeout`) when the agent was busy after the deadline (`busy_after`). A
+resident agent that runs nothing is not busy. An expiry starts the agent only when it timed out
+its own update. An update that is accepted with `disable_wakeup` while the agent does not run has
+no deadline: the next instance start schedules the expiry and sends the cancel requests
+(`begin_deferred_update_drains`). Cancel requests are best effort, and an instance start sends the
+missing ones again. An automatic
 snapshot that is due while the agent is busy also stops admission, until idle or for the idle
 admission pause of the agent type (`SnapshotPause`); then the agent goes on without a snapshot
-until the next due point. `OplogEntry::Snapshot::parked_tasks` counts the invocations whose task
+until the next due point. `OplogEntry::Snapshot::parked_invocations` counts the invocations whose task
 waited only on in-guest state at the snapshot; a divergence of the replay after such a snapshot
 names them as the cause. The save hook runs beside such a parked task: its call settles when the
 agent is idle, not when every guest task exited (`SettlementDeadline::RootReturnedToIdle`), and a

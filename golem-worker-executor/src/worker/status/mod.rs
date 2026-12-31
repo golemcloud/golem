@@ -864,7 +864,7 @@ fn fold_history(
                 mime_type,
                 active_cards,
                 wallet_generation,
-                parked_tasks,
+                parked_invocations,
                 ..
             } if baselines.contains(&index) => {
                 history.snapshots.insert(
@@ -874,7 +874,7 @@ fn fold_history(
                         mime_type: mime_type.clone(),
                         active_cards: active_cards.clone(),
                         wallet_generation: *wallet_generation,
-                        parked_tasks: *parked_tasks,
+                        parked_invocations: *parked_invocations,
                     }),
                 );
             }

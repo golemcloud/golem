@@ -1014,7 +1014,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 wallet_generation,
                 filesystem_snapshot,
                 bootstrap,
-                parked_tasks,
+                parked_invocations,
                 ..
             } => Entry::Snapshot(RawSnapshotParameters {
                 data: Some(oplog_payload_to_proto(data)?),
@@ -1026,7 +1026,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 wallet_generation,
                 filesystem_snapshot: filesystem_snapshot.map(String::from),
                 bootstrap: bootstrap.map(oplog_region_to_proto),
-                parked_tasks,
+                parked_invocations,
             }),
             OplogEntry::SnapshotConfirmed {
                 filesystem_snapshot,
@@ -1908,7 +1908,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .map(|name| name.parse())
                         .transpose()?,
                     bootstrap: p.bootstrap.map(oplog_region_from_proto),
-                    parked_tasks: p.parked_tasks,
+                    parked_invocations: p.parked_invocations,
                 })
             }
             Entry::SnapshotConfirmed(p) => Ok(OplogEntry::SnapshotConfirmed {

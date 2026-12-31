@@ -562,6 +562,7 @@ fn classify_non_method_variants_are_mutating() {
         idempotency_key: golem_common::model::InvocationId::new(),
         target_revision: ComponentRevision::new(2).unwrap(),
         requester: golem_common::model::caller::Caller::anonymous(),
+        drain: Default::default(),
     };
     assert_eq!(
         classify_invocation(None, None, &m),

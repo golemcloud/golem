@@ -68,7 +68,7 @@ golem actor update <AGENT_ID> [MODE] [TARGET_REVISION]
 | Flag | Description |
 |------|-------------|
 | `--await` | Wait for the update to complete before returning |
-| `--disable-wakeup` | Do not wake up suspended actors; the update is applied next time the actor wakes up |
+| `--disable-wakeup` | Do not wake up suspended actors; the update is applied next time the actor wakes up. The drain timeout and the cancellation requests of a manual update start then too |
 | `--drain-timeout <DURATION>` | Manual updates only: how long the update waits for the actor to become idle before it fails, for example `30s` or `5m` (default `60s`) |
 | `--cancel-in-flight` | Manual updates only: request the cancellation of every running invocation and its background work, so that the actor becomes idle |
 

@@ -1194,7 +1194,7 @@ pub struct SnapshotRecord {
     pub mime_type: String,
     pub active_cards: Vec<crate::model::card::StoredCard>,
     pub wallet_generation: u64,
-    pub parked_tasks: u32,
+    pub parked_invocations: u32,
 }
 
 /// Only active requests, queued updates and selectable recovery baselines keep payload references.

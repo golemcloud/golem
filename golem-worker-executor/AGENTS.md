@@ -90,7 +90,9 @@ before the next start; while another invocation is in flight it ends at once. Be
 of a busy period, resident requests that only read the Store run; a guest snapshot and a pending
 update wait for the period's end, and nothing new starts while an update waits. From its
 acceptance a manual update holds every other invocation but the constructor, until the agent is
-idle or the drain times out (`Worker::expire_update_drain`). An automatic snapshot that is due
+idle or the drain times out (`Worker::expire_update_drain`). The drain of an agent that does not
+run starts at the next instance start when the update was accepted with `disable_wakeup`
+(`Worker::begin_deferred_update_drains`). An automatic snapshot that is due
 while the agent is busy holds admission too, at most for the idle admission pause
 (`admission.rs::SnapshotPause`). An interrupt
 stops every invocation of the busy period at its next run, also when each one waits on in-guest

@@ -515,6 +515,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     StartupStep::Stop => break,
                 }
             }
+            self.parent.instance_starts().await;
             let permit = self
                 .permit_state
                 .take_permit()

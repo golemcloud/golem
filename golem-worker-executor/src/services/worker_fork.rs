@@ -1954,6 +1954,7 @@ mod tests {
             }),
             payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
@@ -2227,6 +2228,7 @@ mod tests {
                 bytes: golem_common::serialization::serialize(
                     &StoredAgentInvocationPayload::ManualUpdate {
                         requester: golem_common::model::caller::Caller::anonymous(),
+                        drain: Default::default(),
                     },
                 )
                 .unwrap(),

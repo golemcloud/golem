@@ -553,7 +553,10 @@ impl Walker<'_, '_> {
                                     "rejectedSnapshots",
                                     tuple(start.rejected_snapshots.iter().map(idx).collect()),
                                 )
-                                .add("parkedTasks", number(u64::from(start.parked_tasks)))
+                                .add(
+                                    "parkedInvocations",
+                                    number(u64::from(start.parked_invocations)),
+                                )
                                 .build(),
                         )
                         .build(),
@@ -1626,7 +1629,7 @@ impl Walker<'_, '_> {
                 data,
                 filesystem_snapshot,
                 bootstrap,
-                parked_tasks,
+                parked_invocations,
             }) => Fields::new()
                 .add("data", removed_snapshot(data))
                 .opt(
@@ -1634,7 +1637,7 @@ impl Walker<'_, '_> {
                     filesystem_snapshot.as_ref().map(|s| self.tok(s)),
                 )
                 .opt("bootstrap", bootstrap.as_ref().map(oplog_region))
-                .add("parkedTasks", number(u64::from(*parked_tasks)))
+                .add("parkedInvocations", number(u64::from(*parked_invocations)))
                 .build(),
             PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
                 timestamp: _,

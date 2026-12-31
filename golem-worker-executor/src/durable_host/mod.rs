@@ -1312,8 +1312,8 @@ struct PrivateDurableWorkerState {
     automatic_update_unsettled: bool,
 
     last_snapshot_index: Option<OplogIndex>,
-    /// `OplogEntry::Snapshot::parked_tasks` of the automatic snapshot that this Store loaded.
-    loaded_parked_tasks: u32,
+    /// `OplogEntry::Snapshot::parked_invocations` of the automatic snapshot that this Store loaded.
+    loaded_parked_invocations: u32,
     /// The baseline of the start: the column of the start outcome table.
     baseline_role: BaselineRole,
     /// The purpose of the speculative replay of this start: the replay after a periodic record,

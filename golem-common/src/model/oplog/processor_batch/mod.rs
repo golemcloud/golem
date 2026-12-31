@@ -229,7 +229,9 @@ fn remove_claims_from_invocation(
     payload: &mut StoredAgentInvocationPayload,
 ) -> Result<bool, String> {
     match payload {
-        StoredAgentInvocationPayload::ManualUpdate { requester } => Ok(requester.remove_claims()),
+        StoredAgentInvocationPayload::ManualUpdate { requester, .. } => {
+            Ok(requester.remove_claims())
+        }
         StoredAgentInvocationPayload::AgentInitialization { caller, .. }
         | StoredAgentInvocationPayload::AgentMethod { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }

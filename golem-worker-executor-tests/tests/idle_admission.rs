@@ -23,8 +23,8 @@ use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorke
 use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{
-    AgentEvent, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, ScheduleId, ScheduledAction,
-    ShardId,
+    AgentEvent, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, ScheduleId,
+    ScheduledAction, ShardAssignment, ShardId,
 };
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::serialization::deserialize;
@@ -35,7 +35,8 @@ use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, within};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
-use golem_worker_executor::storage::scheduler::SchedulerStorageError;
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
 };
@@ -47,7 +48,7 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
@@ -66,12 +67,19 @@ const COMPONENT: &str = "golem_it_agent_sdk_rust_release";
 const UNREACHED: Duration = Duration::from_secs(600);
 /// The pause or the drain timeout of an agent that never becomes idle.
 const SHORT: Duration = Duration::from_secs(3);
+/// Added to a wait that must end after a deadline of the executor.
+const CLOCK_MARGIN: Duration = Duration::from_millis(500);
 
 /// The configuration of an executor that takes a snapshot every second invocation. The
 /// constructor counts as one.
 fn snapshot_every_second_invocation(config: &mut GolemConfig, pause: Duration) {
     config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 2 };
     config.snapshots.default_idle_admission_pause = pause;
+}
+
+/// The configuration of an executor that suspends a waiting agent soon.
+fn suspend_soon(config: &mut GolemConfig) {
+    config.suspend.suspend_after = Duration::from_secs(1);
 }
 
 /// Drains for at most `timeout`.
@@ -271,6 +279,43 @@ impl Tally {
             .await
     }
 
+    /// Requests a manual update that does not wake the agent.
+    async fn request_manual_update_without_wakeup(
+        &self,
+        revision: ComponentRevision,
+        drain: UpdateDrainOptions,
+    ) -> anyhow::Result<OplogIndex> {
+        self.executor
+            .manual_update_worker_with_drain(&self.agent_id, revision, true, drain)
+            .await
+    }
+
+    /// Waits until the loaded agent runs nothing. An invocation returns, and even settles, a
+    /// little earlier.
+    async fn loaded_and_idle(&self) -> anyhow::Result<()> {
+        within(SETTLE_TIMEOUT, "the loaded agent to be idle", async {
+            while self.executor.worker_eviction_class(&self.agent_id).await
+                != Some(EvictionClass::LoadedIdle)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    /// Waits until the agent is suspended and unloaded.
+    async fn suspended(&self) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_status(&self.agent_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
+            .await?;
+        within(SETTLE_TIMEOUT, "the suspended agent to unload", async {
+            while self.executor.worker_is_loaded(&self.agent_id).await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+    }
+
     /// Waits until the agent's one update ended, and checks that it succeeded.
     async fn updated_to(&self, revision: ComponentRevision) -> anyhow::Result<OplogIndex> {
         let metadata = self
@@ -365,6 +410,98 @@ impl SchedulerStorageDecorator for ExpiryBeforeReceipt {
             let _ = tokio::time::timeout(SHORT, self.acknowledged.notified()).await;
         }
         Ok(())
+    }
+
+    async fn ack(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: &ScheduleId,
+        lease_owner: Uuid,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        let acknowledged = inner.ack(schedule_id, lease_owner, now).await?;
+        if self.expiry.get() == Some(schedule_id) {
+            self.acknowledged.notify_one();
+        }
+        Ok(acknowledged)
+    }
+}
+
+/// A schedule that is not in the scheduler's storage yet.
+#[derive(Debug)]
+struct HeldSchedule {
+    schedule_id: ScheduleId,
+    due_at: jiff::Timestamp,
+    shard_id: ShardId,
+    action: Vec<u8>,
+}
+
+/// Keeps the first scheduled drain expiry from the scheduler until [`Self::deliver`].
+#[derive(Debug, Default)]
+struct HeldExpiry {
+    expiry: OnceLock<ScheduleId>,
+    held: Mutex<Option<HeldSchedule>>,
+    delivering: AtomicBool,
+    acknowledged: Notify,
+}
+
+impl HeldExpiry {
+    /// Lets the scheduler deliver the expiry, and waits until it acknowledged the delivery.
+    async fn deliver(&self) -> anyhow::Result<()> {
+        assert!(self.held.lock().unwrap().is_some(), "an expiry is held");
+        self.delivering.store(true, Ordering::Release);
+        within(
+            SETTLE_TIMEOUT,
+            "the delivery of the expiry",
+            self.acknowledged.notified(),
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl SchedulerStorageDecorator for HeldExpiry {
+    async fn insert(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: ScheduleId,
+        due_at: jiff::Timestamp,
+        shard_id: ShardId,
+        action: &[u8],
+    ) -> Result<(), SchedulerStorageError> {
+        if matches!(
+            deserialize::<ScheduledAction>(action).unwrap(),
+            ScheduledAction::ExpireUpdateDrain { .. }
+        ) && self.expiry.set(schedule_id).is_ok()
+        {
+            *self.held.lock().unwrap() = Some(HeldSchedule {
+                schedule_id,
+                due_at,
+                shard_id,
+                action: action.to_vec(),
+            });
+            return Ok(());
+        }
+        inner.insert(schedule_id, due_at, shard_id, action).await
+    }
+
+    async fn claim_due(
+        &self,
+        inner: &InnerSchedulerStorage,
+        now: jiff::Timestamp,
+        assignment: &ShardAssignment,
+        limit: u32,
+        lease_ttl: Duration,
+    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
+        if self.delivering.load(Ordering::Acquire) {
+            let held = self.held.lock().unwrap().take();
+            if let Some(held) = held {
+                inner
+                    .insert(held.schedule_id, held.due_at, held.shard_id, &held.action)
+                    .await?;
+            }
+        }
+        inner.claim_due(now, assignment, limit, lease_ttl).await
     }
 
     async fn ack(
@@ -705,6 +842,236 @@ async fn a_drain_that_expires_before_its_update_is_accepted_times_out(
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
+async fn an_expiry_before_an_idle_loaded_agent_starts_its_update_does_not_fail_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let expiry = Arc::new(HeldExpiry::default());
+    let gate = Arc::new(PayloadLoadGate::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(expiry.clone().wrap_scheduler_storage()),
+            wrap_blob_storage: Some(gate.clone().wrap_blob_storage()),
+            // Every payload is a blob, so the start of the update loads one.
+            ..TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 0)
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    assert_eq!(tally.additions().await?, Vec::<u64>::new());
+    tally.loaded_and_idle().await?;
+
+    gate.armed.store(true, Ordering::Release);
+    tally
+        .request_manual_update(revision, drain(Duration::ZERO, false))
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the update to load its payload",
+        gate.entered.notified(),
+    )
+    .await?;
+    expiry.deliver().await?;
+    gate.release.notify_one();
+
+    tally.updated_to(revision).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_late_expiry_does_not_extend_the_drain(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let expiry = Arc::new(HeldExpiry::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(expiry.clone().wrap_scheduler_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(SHORT, false))
+        .await?;
+    tokio::time::sleep(SHORT + CLOCK_MARGIN).await;
+    tally.release(&held.release).await?;
+    tally.drain_timed_out().await?;
+
+    expiry.deliver().await?;
+    tally.drain_timed_out().await?;
+    assert_eq!(tally.additions().await?, vec![1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_expiry_of_an_applied_update_does_not_start_the_agent_for_a_later_one(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let expiry = Arc::new(HeldExpiry::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(expiry.clone().wrap_scheduler_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let first = tally.new_revision().await?;
+    let second = tally.new_revision().await?;
+    tally
+        .request_manual_update(first, drain(SHORT, false))
+        .await?;
+    tally.updated_to(first).await?;
+    tally
+        .executor
+        .stop_when_idle(&tally.agent_id, SETTLE_TIMEOUT)
+        .await?;
+
+    tally
+        .request_manual_update_without_wakeup(second, drain(UNREACHED, false))
+        .await?;
+    expiry.deliver().await?;
+    let applied = tally
+        .executor
+        .wait_for_update_counts(&tally.agent_id, UpdateCounts::new(0, 2, 0), SHORT)
+        .await;
+    assert!(applied.is_err(), "the expiry started the agent");
+    assert!(!tally.executor.worker_is_loaded(&tally.agent_id).await);
+
+    assert_eq!(tally.additions().await?, Vec::<u64>::new());
+    let metadata = tally
+        .executor
+        .wait_for_update_counts(&tally.agent_id, UpdateCounts::new(0, 2, 0), SETTLE_TIMEOUT)
+        .await?;
+    assert_eq!(metadata.component_revision, second);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn the_drain_of_an_update_without_wakeup_starts_when_the_agent_wakes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timeout = SHORT * 3;
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, suspend_soon).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    tally.suspended().await?;
+
+    tally
+        .request_manual_update_without_wakeup(revision, drain(timeout, false))
+        .await?;
+    tokio::time::sleep(timeout + CLOCK_MARGIN).await;
+    let metadata = tally
+        .executor
+        .wait_for_update_counts(&tally.agent_id, UpdateCounts::new(1, 0, 0), SETTLE_TIMEOUT)
+        .await?;
+    assert_eq!(metadata.status, AgentStatus::Suspended);
+    assert!(!tally.executor.worker_is_loaded(&tally.agent_id).await);
+
+    tally.release(&held.release).await?;
+    tally.updated_to(revision).await?;
+    assert_eq!(tally.additions().await?, vec![1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_update_without_wakeup_times_out_when_the_woken_agent_stays_busy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, suspend_soon).await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    tally.suspended().await?;
+
+    tally
+        .request_manual_update_without_wakeup(revision, drain(SHORT, false))
+        .await?;
+    // The call wakes the agent, and the drain holds it.
+    let later = tally
+        .accept("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    tally.drain_timed_out().await?;
+    tally.settled(&later).await?;
+
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+    assert_eq!(tally.additions().await?, vec![2, 1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_update_without_wakeup_requests_its_cancels_when_the_agent_wakes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, suspend_soon).await?;
+    let revision = tally.new_revision().await?;
+    let never: PromiseId = tally.call("create_release", data_value!()).await?;
+    let running = tally
+        .accept("add_unless_cancelled", data_value!(never, 1u64))
+        .await?;
+    tally.wait_until_started(&running).await?;
+    tally.suspended().await?;
+
+    let admission = tally
+        .request_manual_update_without_wakeup(revision, drain(UNREACHED, true))
+        .await?;
+    tokio::time::sleep(SHORT).await;
+    assert!(!tally.executor.worker_is_loaded(&tally.agent_id).await);
+    let oplog = tally.oplog().await?;
+    assert_eq!(
+        oplog.last().map(|entry| entry.oplog_index),
+        Some(admission),
+        "{}",
+        oplog.describe()
+    );
+
+    // The call wakes the agent and runs after the update.
+    assert_eq!(tally.additions().await?, Vec::<u64>::new());
+    tally.updated_to(revision).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
 async fn a_manual_update_holds_an_invocation_that_was_selected_before_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -892,7 +1259,7 @@ async fn a_divergence_after_a_snapshot_with_a_parked_task_names_the_parked_task(
     // The task that waits on in-guest state does not keep the agent busy.
     let _: () = tally.call("leave_waiter", data_value!()).await?;
     let snapshot = tally.snapshot(1).await?;
-    assert_eq!(parked_tasks(&tally.oplog().await?), vec![1]);
+    assert_eq!(parked_invocations(&tally.oplog().await?), vec![1]);
 
     // The woken task makes a host call that a replay from the snapshot cannot make.
     let _: () = tally.call("wake_waiters", data_value!()).await?;
@@ -912,7 +1279,7 @@ async fn a_divergence_after_a_snapshot_with_a_parked_task_names_the_parked_task(
         .await?;
     let (tally, error) = tally.failed_snapshot_recovery(snapshot).await?;
     assert!(
-        error.contains("1 invocation task(s) waited only on in-guest state"),
+        error.contains("1 invocation(s) had tasks that waited only on in-guest state"),
         "{error}"
     );
     assert_eq!(tally.additions().await?, Vec::<u64>::new());
@@ -935,7 +1302,7 @@ async fn a_divergence_after_a_snapshot_without_a_parked_task_names_no_parked_tas
 
     let _: () = tally.call("leave_note", data_value!()).await?;
     let snapshot = tally.snapshot(1).await?;
-    assert_eq!(parked_tasks(&tally.oplog().await?), vec![0]);
+    assert_eq!(parked_invocations(&tally.oplog().await?), vec![0]);
 
     // The snapshot misses the note, so a replay from it makes no host call here.
     let _: () = tally.call("create_promise_for_note", data_value!()).await?;
@@ -948,12 +1315,12 @@ async fn a_divergence_after_a_snapshot_without_a_parked_task_names_no_parked_tas
     Ok(())
 }
 
-/// The parked-task count of each snapshot, in oplog order.
-fn parked_tasks(oplog: &[PublicOplogEntryWithIndex]) -> Vec<u32> {
+/// How many invocations had parked tasks at each snapshot, in oplog order.
+fn parked_invocations(oplog: &[PublicOplogEntryWithIndex]) -> Vec<u32> {
     oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.parked_tasks),
+            PublicOplogEntry::Snapshot(params) => Some(params.parked_invocations),
             _ => None,
         })
         .collect()

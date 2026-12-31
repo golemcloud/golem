@@ -1112,7 +1112,7 @@ pub(crate) mod replay_divergence_tests {
             (
                 Some(ReplayStart::snapshot(index(30), vec![], 2)),
                 format!(
-                    "{plain}; replay started from the snapshot at oplog index 30; 2 invocation task(s) waited only on in-guest state when the snapshot was taken, and a snapshot does not hold such a parked task: work that woke one is missing from this replay"
+                    "{plain}; replay started from the snapshot at oplog index 30; 2 invocation(s) had tasks that waited only on in-guest state when the snapshot was taken, and a snapshot does not hold such a parked task: work that woke one is missing from this replay"
                 ),
             ),
             (

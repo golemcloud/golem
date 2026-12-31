@@ -79,13 +79,19 @@ This wait ends after 60 seconds by default. When the actor is not idle by then, 
 golem actor update <AGENT_ID> manual --drain-timeout 5m
 ```
 
-Add `--cancel-in-flight` to request the [cancellation](/next/develop/rpc#cancelling-a-running-invocation) of every running invocation and its background work. Golem never forces code to stop: code that ignores the request goes on, and the update can still time out.
+Add `--cancel-in-flight` to request the [cancellation](/next/develop/rpc#cancelling-a-running-invocation) of every running invocation and its background work. The requests are best effort: the accepted update stays accepted when one of them fails, and Golem sends a missing request again when the actor starts next. Golem never forces code to stop: code that ignores the request goes on, and the update can still time out.
 
 ```shell copy
 golem actor update <AGENT_ID> manual --cancel-in-flight
 ```
 
-The REST request takes the same options as `drainTimeoutNanos` and `cancelInFlight`. An update with `cancelInFlight` also needs the permission to cancel the invocations of the actor. An automatic update does not wait for an idle actor, so it refuses both options.
+Add `--disable-wakeup` to leave a suspended actor asleep. The update then waits for the next time that the actor runs. The drain timeout starts only then, and so do the cancellation requests of `--cancel-in-flight`. An actor that runs already drains at once.
+
+```shell copy
+golem actor update <AGENT_ID> manual --disable-wakeup
+```
+
+The REST request takes the same options as `drainTimeoutNanos`, `cancelInFlight` and `disableWakeup`. An update with `cancelInFlight` also needs the permission to cancel the invocations of the actor. An automatic update does not wait for an idle actor, so it refuses the timeout and the cancellation.
 
 ### When a manual update fails
 

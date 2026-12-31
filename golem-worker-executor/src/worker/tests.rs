@@ -1127,6 +1127,7 @@ fn pending_manual_update_keeps_storage_key_but_has_no_semantic_key() {
         into_pending_invocation_parts(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
             idempotency_key: golem_common::model::InvocationId::new(),
         });
 

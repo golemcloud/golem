@@ -74,6 +74,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let recovered_in_flight = !self.busy.is_empty();
         if !recovered_in_flight {
             self.check_no_active_tail_work_on_idle().await;
+            self.parent.mark_idle();
         }
         if !recovered_in_flight && let Err(error) = self.release_concurrent_agent_permit().await {
             error!(error = %error, "Failed to close worker resource billing window");
@@ -731,6 +732,9 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         outcome: CommandOutcome,
         completed: bool,
     ) -> CommandOutcome {
+        if self.busy.is_empty() {
+            self.parent.mark_idle();
+        }
         match outcome {
             CommandOutcome::Continue => {
                 if completed
@@ -814,8 +818,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     filesystem_snapshot_slot: self.filesystem_snapshot_slot,
                     uses_streams: false,
                 };
+                self.parent.mark_busy();
                 let (outcome, ended) =
                     with_end(invocation.take_guest_snapshot(), Timestamp::now_utc).await;
+                self.parent.mark_idle();
                 *self.last_periodic_attempt = Some(ended);
                 return outcome;
             }

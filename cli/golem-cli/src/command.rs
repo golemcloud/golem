@@ -1265,7 +1265,8 @@ pub mod shared_args {
     #[derive(Debug, Clone, Copy, Default, Args)]
     pub struct UpdateDrainArgs {
         /// How long a manual update waits for the agent to become idle before it fails, for
-        /// example 30s or 5m (default is 60s). Only for manual updates
+        /// example 30s or 5m (default is 60s). With --disable-wakeup, the time starts when a
+        /// suspended agent wakes up. Only for manual updates
         #[arg(long)]
         pub drain_timeout: Option<humantime::Duration>,
         /// Request the cancellation of all running invocations and their background work, so that

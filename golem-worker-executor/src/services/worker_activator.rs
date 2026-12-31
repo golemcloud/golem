@@ -24,7 +24,7 @@ use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocation, InvocationId, OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentId, AgentInvocation, InvocationId, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::marker::PhantomData;
@@ -40,9 +40,10 @@ pub enum ExactExistingDelivery {
     StartPendingWork,
     CompletePromise(PromiseId),
     /// Fails the manual update that the request `update` asked for, unless the agent became idle
-    /// for it.
+    /// for it by `deadline`.
     ExpireUpdateDrain {
         update: InvocationId,
+        deadline: Timestamp,
         drain_timeout: Duration,
     },
 }
@@ -684,9 +685,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
             }
             ExactExistingDelivery::ExpireUpdateDrain {
                 update,
+                deadline,
                 drain_timeout,
             } => {
-                worker.expire_update_drain(update, drain_timeout).await?;
+                worker
+                    .expire_update_drain(update, deadline, drain_timeout)
+                    .await?;
                 return Ok(true);
             }
             ExactExistingDelivery::CompletePromise(promise_id) => {

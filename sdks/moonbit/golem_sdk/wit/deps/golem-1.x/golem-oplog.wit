@@ -810,8 +810,8 @@ interface oplog {
         /// The oplog indexes of the automatic snapshots that the recovery rejected before it, in
         /// ascending order
         rejected-snapshots: list<oplog-index>,
-        /// The invocation tasks that waited only on in-guest state when the snapshot was taken
-        parked-tasks: u32,
+        /// The invocations whose tasks waited only on in-guest state when the snapshot was taken
+        parked-invocations: u32,
     }
 
     /// One step of a replay
@@ -990,9 +990,9 @@ interface oplog {
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
-        /// The invocation tasks that waited only on in-guest state when the snapshot was taken.
+        /// The invocations whose tasks waited only on in-guest state when the snapshot was taken.
         /// The snapshot does not hold them.
-        parked-tasks: u32,
+        parked-invocations: u32,
     }
 
     /// The store holds the named filesystem snapshot from this point
@@ -1543,8 +1543,8 @@ interface oplog {
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
-        /// The invocation tasks that waited only on in-guest state when the snapshot was taken
-        parked-tasks: u32,
+        /// The invocations whose tasks waited only on in-guest state when the snapshot was taken
+        parked-invocations: u32,
     }
 
     record raw-oplog-processor-checkpoint-parameters {

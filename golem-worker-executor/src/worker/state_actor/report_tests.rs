@@ -468,7 +468,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     wallet_generation: 0,
                     filesystem_snapshot: Some(name.clone()),
                     bootstrap: None,
-                    parked_tasks: 0,
+                    parked_invocations: 0,
                 };
                 oplog.add(snapshot(&previous)).await.unwrap();
                 assert_eq!(
