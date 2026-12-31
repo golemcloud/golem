@@ -368,6 +368,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -377,7 +378,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
     };
     let mut queue = ResidentQueue::default();
     let status = Arc::new(AgentStatusRecord {
-        pending_invocations: vec![future.clone(), ready.clone()],
+        pending_invocations: vec![future.clone(), ready.clone()].into(),
         ..Default::default()
     });
     assert!(matches!(
@@ -385,7 +386,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         SelectedWork::Durable(pending, _) if pending == ready
     ));
     let status = Arc::new(AgentStatusRecord {
-        pending_invocations: vec![future.clone()],
+        pending_invocations: vec![future.clone()].into(),
         ..Default::default()
     });
     assert!(matches!(
@@ -431,6 +432,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();
@@ -439,7 +441,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
     queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
 
     let without_update = Arc::new(AgentStatusRecord {
-        pending_invocations: vec![call.clone()],
+        pending_invocations: vec![call.clone()].into(),
         ..Default::default()
     });
     assert!(matches!(
@@ -459,7 +461,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
     ));
 
     let with_update = Arc::new(AgentStatusRecord {
-        pending_invocations: vec![call],
+        pending_invocations: vec![call].into(),
         pending_updates: vec![PendingUpdateRef {
             timestamp: Timestamp::from(900),
             oplog_index: OplogIndex::from_u64(5),

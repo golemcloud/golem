@@ -17,9 +17,10 @@ use golem_common::model::{
     AuthoritativeSnapshot, AuthoritativeSnapshotKind, AutomaticSnapshot, DurableStreamSessionIndex,
     ExportForkAdmissions, FailedUpdateRecord, InvocationEnd, InvocationRequestRef,
     InvocationResultMembership, InvocationResultPosition, OplogProcessorCheckpointState,
-    OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
-    ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig, RetryPolicyState,
-    RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp, UsableAutomaticSnapshot,
+    OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingInvocations, PendingUpdateKind,
+    PendingUpdateRef, ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig,
+    RetryPolicyState, RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp,
+    UsableAutomaticSnapshot,
 };
 use golem_common::serialization::decode;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -43,15 +44,16 @@ use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
 pub(crate) use fields::calculate_pending_card_events;
-use fields::calculate_pending_invocations;
 use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
 use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
+use fields::calculate_tool_creation_records;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
+use fields::{DeadlineOrder, calculate_pending_invocations};
 pub(crate) use fields::{
     InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
     fold_invocation_result_entries,
@@ -128,6 +130,7 @@ impl From<StatusError> for WorkerExecutorError {
 pub(super) struct StatusOplogReader<'a> {
     service: Arc<dyn OplogService>,
     opened: Option<&'a dyn Oplog>,
+    committed_entries: Option<&'a BTreeMap<OplogIndex, OplogEntry>>,
     owned_agent_id: &'a OwnedAgentId,
     agent_mode: AgentMode,
     horizon: OplogIndex,
@@ -180,21 +183,30 @@ pub fn update_status_with_new_entries(
     // TODO: changing the retry policy will cause inconsistencies when reading existing oplogs.
     default_retry_policy: &RetryConfig,
 ) -> Result<Option<AgentStatusRecord>, String> {
-    update_status_with_new_entries_internal(
+    let mut status = update_status_with_new_entries_internal(
         agent_mode,
         last_known,
         new_entries,
         default_retry_policy,
         true,
-    )
+        DeadlineOrder::PerRegion,
+    )?;
+    if let Some(status) = &mut status {
+        status.pending_invocations.order_deadlines();
+    }
+    Ok(status)
 }
 
+/// Folds like [`update_status_with_new_entries`], but adds the deadlines of the pending
+/// invocations as `order` says and leaves them as the fold left them, so that a fold of many
+/// chunks in turn orders them once, after its last chunk.
 fn update_status_with_new_entries_internal(
     agent_mode: AgentMode,
     mut last_known: AgentStatusRecord,
     new_entries: BTreeMap<OplogIndex, OplogEntry>,
     default_retry_policy: &RetryConfig,
     validate_baseline: bool,
+    order: DeadlineOrder,
 ) -> Result<Option<AgentStatusRecord>, String> {
     let pending_updates = std::mem::take(&mut last_known.pending_updates);
     let RegionFold {
@@ -223,6 +235,7 @@ fn update_status_with_new_entries_internal(
             unreplayed,
             steps: &steps,
             promoted: None,
+            order,
         },
         pending_updates,
     )?;
@@ -289,6 +302,29 @@ fn baseline_is_invalidated(
             || has_uncovered_prefix(&baseline_without_overrides, &new_without_overrides))
 }
 
+/// Borrows the decoded record retained by a live append, without decoding or loading its payload.
+fn cached_stream_session_record(entry: &OplogEntry) -> Option<&StreamSessionRecord> {
+    match entry {
+        OplogEntry::StreamSession {
+            record: OplogPayload::Inline(record),
+            ..
+        } => Some(record.as_ref()),
+        OplogEntry::StreamSession {
+            record:
+                OplogPayload::SerializedInline {
+                    cached: Some(record),
+                    ..
+                }
+                | OplogPayload::External {
+                    cached: Some(record),
+                    ..
+                },
+            ..
+        } => Some(record.as_ref()),
+        _ => None,
+    }
+}
+
 /// The regions and the update steps of a region fold, which the status after the folded range
 /// takes: it moves the regions in.
 struct FoldedRegions<'a> {
@@ -297,6 +333,8 @@ struct FoldedRegions<'a> {
     unreplayed: DeletedRegions,
     steps: &'a BTreeMap<OplogIndex, UpdateStep>,
     promoted: Option<OplogIndex>,
+    /// How the fold adds the deadlines of the schedules it pushes.
+    order: DeadlineOrder,
 }
 
 /// The status after `new_entries`, with the regions and the update steps of `regions`, which a
@@ -317,6 +355,7 @@ fn update_status_with_precomputed_regions(
         unreplayed,
         steps,
         promoted,
+        order,
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
@@ -378,6 +417,7 @@ fn update_status_with_precomputed_regions(
         agent_id.as_ref(),
         steps,
         &new_entries,
+        order,
     );
     let pending_card_events =
         calculate_pending_card_events(last_known.pending_card_events, &new_entries);
@@ -422,6 +462,11 @@ fn update_status_with_precomputed_regions(
         deleted_regions,
         &new_entries,
     )?;
+    let tool_creation_records = calculate_tool_creation_records(
+        last_known.tool_creation_records,
+        deleted_regions,
+        &new_entries,
+    );
     let resolved_names = resolved_names::calculate_resolved_names(
         last_known.resolved_names,
         &unreplayed,
@@ -445,12 +490,8 @@ fn update_status_with_precomputed_regions(
         if deleted_regions.is_in_deleted_region(*index) {
             continue;
         }
-        if let OplogEntry::StreamSession {
-            record: OplogPayload::Inline(record),
-            ..
-        } = entry
-        {
-            match record.as_ref() {
+        if let Some(record) = cached_stream_session_record(entry) {
+            match record {
                 StreamSessionRecord::ConsumerCancelIntent(intent) => {
                     if !pending_durable_stream_cancellations
                         .values()
@@ -594,6 +635,7 @@ fn update_status_with_precomputed_regions(
         source_card_transfers,
         secret_stand_ins,
         entity_replay_progress,
+        tool_creation_records,
         resolved_names,
         durable_stream_sessions,
         awaited_rpc,

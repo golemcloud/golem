@@ -73,6 +73,7 @@ pub(all) struct AgentTypeDef {
   methods : Array[AgentMethodDef]
   dependencies : Array[@common.AgentDependency]
   mode : @common.AgentMode
+  serial : Bool
   http_mount : @common.HttpMountDetails?
   snapshotting : @common.Snapshotting
   config : Array[AgentConfigDef]
@@ -204,7 +205,7 @@ pub fn AgentTypeDef::to_agent_type(
     methods,
     dependencies: self.dependencies,
     mode: self.mode,
-    serial: true,
+    serial: self.serial,
     http_mount: self.http_mount,
     snapshotting: self.snapshotting,
     config,

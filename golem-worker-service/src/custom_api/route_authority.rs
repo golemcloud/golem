@@ -85,7 +85,7 @@ pub(crate) fn test_route_authority() -> Arc<RouteAuthority> {
 /// The compatibility answer for route requests: every route path ran as `AuthCtx::System` in
 /// 1.6, and on such a path the compatibility authorizer allows (A25). The 2.0 card model replaces
 /// it at the switch.
-struct CompatibilityRouteAuthorizer;
+pub(crate) struct CompatibilityRouteAuthorizer;
 
 #[async_trait]
 impl Authorizer for CompatibilityRouteAuthorizer {

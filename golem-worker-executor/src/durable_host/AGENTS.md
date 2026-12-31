@@ -141,9 +141,13 @@ admission. A trigger returns a handle that observes its invocation by ID, so it 
 
 Every outgoing call carries the call tree from `outgoing_ancestors()`: an awaited call, a trigger
 and a create extend the calling invocation's `InvocationAncestors` with (own agent, own
-invocation), or with `AgentWork` from a snapshot save or load; a tool body's call uses its owner
-invocation's tree; a schedule sends an empty tree. The tree is recorded in the call's `Start`
-request, so replay and repair resend the recorded tree. There is no self-call trap: a self-call
+invocation), or with `AgentWork` from a snapshot save or load, after dropping from the own agent's
+entry the invocations that the published status shows ended (`AgentStatusRecord::has_ended`) and
+whose work can no longer run in the Store (`Invocations::may_run`: a settled invocation keeps
+occupying the agent while its late work can start a host call); a tool body's call uses its owner invocation's tree; a schedule sends an empty tree. The tree is
+recorded in the call's `Start` request. A resend after replay builds the tree again from a status
+that can show other ends; the target's idempotency check does not compare trees, and an ended
+invocation never occupies the target again. There is no self-call trap: a self-call
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
 stays. An import that keeps the calling invocation waiting for another agent must hold the calling
@@ -406,6 +410,13 @@ so store tasks it spawns capture the same cut-off state
 background work stay the method's, and the scope card stays installed until the drain ends.
 Code that must see the installed card regardless of the caller, such as replay application of
 root cards, uses the admitted card explicitly.
+
+Data that an owner attaches to an invocation follows the hooks of `InvocationData`
+(`invocation_lifecycle.rs`): start, recovery, final outcome, next invocation and fork. Change it
+only there. A suspension, a crash, a retried trap or an interrupt that the agent can resume from is
+not a final outcome: end such a guest call with `GuestCallEnd::Undecided`. An ephemeral agent never
+resumes after an interrupt, so there the interrupt is the final outcome. A hook records nothing, so
+derive its data from the recorded acceptance on recovery and call no external service.
 
 Work that resumes after its invocation settled still belongs to that invocation. It reads the record
 that `Invocations::close` keeps: the invocation's ID, caller, ancestry, strictness, call counts,

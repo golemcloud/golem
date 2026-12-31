@@ -17,6 +17,7 @@
 //! more scenarios (durability/replay, RPC, config, …) build on this wiring.
 
 pub mod blobstore;
+pub mod concurrency;
 pub mod config;
 pub mod custom_durability_concurrency;
 pub mod durability;

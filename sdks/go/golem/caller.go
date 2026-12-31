@@ -23,6 +23,7 @@ import (
 	"time"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witasync"
 )
 
 // A [Caller] says who caused the running invocation. A method handler, a
@@ -517,12 +518,12 @@ const misplacedCaller = "Principal and Caller cannot appear in a method, constru
 // call and remembers the answer, and a function that ends the call. Reading is
 // deferred because it allocates, and an allocation can start a garbage
 // collection whose clock reads record in the oplog: an invocation that never
-// looks at its caller never pays for it. Once the call has ended the host holds
-// another invocation's caller, so a first read after that panics, and a caller
-// read during the call stays what it was. A call that returned a stream ends
-// with returnedStream set: its producer runs after the return, so the end reads
-// the caller while the call still holds it, and the producer gets that value.
-func lazyCaller() (read func() Caller, end func(returnedStream bool)) {
+// looks at its caller never pays for it. A first read after the call has ended
+// panics; a caller read during the call stays what it was. A call that returned
+// a stream ends with returnedStream set: its producer runs after the return, so
+// the end reads the caller while the call still holds it, and the producer gets
+// that value.
+func lazyCaller(ownsComponentTask func() bool) (read func() Caller, end func(returnedStream bool)) {
 	var c Caller
 	var have, ended bool
 	read = func() Caller {
@@ -530,13 +531,16 @@ func lazyCaller() (read func() Caller, end func(returnedStream bool)) {
 			if ended {
 				panic(callerEnded)
 			}
+			if !ownsComponentTask() {
+				panic("caller read requires this InvocationContext's component task")
+			}
 			c, have = callerFromWit(currentCaller()), true
 		}
 		return c
 	}
 	return read, func(returnedStream bool) {
 		if returnedStream && !have && !ended {
-			c, have = callerFromWit(currentCaller()), true
+			read()
 		}
 		ended = true
 	}
@@ -584,6 +588,9 @@ func (c *InvocationContext) Err() error { return c.baseContext().Err() }
 func (c *InvocationContext) Value(key any) any { return c.baseContext().Value(key) }
 
 // Caller says who caused the invocation. The host is asked on the first read.
+// Read it before a non-stream handler returns if a child will read it later;
+// a first read after the result or outside the owning component task panics.
+// A cached caller remains available.
 func (c *InvocationContext) Caller() Caller {
 	if c == nil {
 		return AnonymousCaller()
@@ -592,6 +599,6 @@ func (c *InvocationContext) Caller() Caller {
 }
 
 func newInvocationContext() (*InvocationContext, func(bool)) {
-	read, end := lazyCaller()
+	read, end := lazyCaller(witasync.CurrentTaskOwner())
 	return &InvocationContext{Context: cancellationContext(), caller: read}, end
 }

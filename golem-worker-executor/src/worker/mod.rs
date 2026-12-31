@@ -15,6 +15,7 @@
 use golem_common::model::caller::Caller;
 use golem_common::model::{IdempotencyKey, InvocationId};
 
+mod acceptance;
 mod acquisition;
 mod ingress;
 mod persistence;
@@ -67,9 +68,10 @@ pub use streaming::QueuedResume;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,
-    AppendToStreamSlotResult, CreateStreamSessionResult, ExportStreamControlRequest,
-    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult, StreamSlotItem,
-    StreamSlotItemContent, StreamSlotProducer, StreamSlotReadAdmission,
+    AppendToStreamSlotResult, CreateStreamSessionResult, ExportSlotDelete,
+    ExportStreamControlRequest, ExportStreamControlResult, ReadStreamSlotRequest,
+    ReadStreamSlotResult, StreamSlotItem, StreamSlotItemContent, StreamSlotProducer,
+    StreamSlotReadAdmission,
 };
 pub mod entity_invocation;
 pub mod entity_slot;
@@ -1042,9 +1044,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     fn await_invocation(
         &self,
         invocation: InvocationId,
-        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        ancestors_here: golem_common::base_model::LocalAncestors,
     ) -> invocation_loop::Awaiting {
         self.awaited_invocations.begin(invocation, ancestors_here)
+    }
+
+    /// Whether an `await()` on the handle of a pending invocation is marked.
+    pub(in crate::worker) fn awaits_pending_invocations(&self) -> bool {
+        !self.awaited_invocations.is_empty()
     }
 
     /// Refuses each `await()` on the handle of the pending invocation `invocation` whose call
@@ -1052,9 +1059,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) fn refuse_reentrant_awaits(
         &self,
         invocation: &InvocationId,
-        reenters: impl Fn(
-            &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
-        ) -> bool,
+        reenters: impl Fn(&golem_common::base_model::LocalAncestors) -> bool,
     ) {
         self.awaited_invocations
             .refuse_reentrant(invocation, reenters);
@@ -1631,6 +1636,7 @@ enum StopResult {
 #[cfg(test)]
 mod resource_release_tests;
 
+pub use acceptance::{AcceptedInvocation, InvocationAcceptance};
 pub use acquisition::merge_agent_env_with_default_env;
 pub use ingress::OwnerSend;
 pub(crate) use ingress::{

@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationRequestOperation;
+use golem_common::model::agent::PendingBatch;
 use golem_common::model::agent::{
     FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
     QueuedWebhookDelivery, WebhookRecord, WebhookState,
@@ -10,8 +11,10 @@ use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::entity::EntityCreationRecord;
 use golem_common::model::webhook::{PendingInvocationRemovalReason, WebhookKind};
 use golem_common::model::{AgentId, InvocationCancelScope, InvocationId};
+use im::OrdMap;
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -47,65 +50,131 @@ pub(super) fn calculate_revoked_cards(
 /// The list keeps a lightweight reference to the originating oplog entry; the full invocation
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
 pub(super) fn calculate_pending_invocations(
-    initial: Vec<PendingInvocationRef>,
+    initial: PendingInvocations,
     agent_id: Option<&AgentId>,
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> Vec<PendingInvocationRef> {
-    entries
-        .iter()
-        .fold(initial, |mut result, (oplog_idx, entry)| {
-            let step = steps.get(oplog_idx);
-            if let Some(index) = step.and_then(UpdateStep::consumed_admission) {
-                result.retain(|invocation| invocation.oplog_index != index);
+    order: DeadlineOrder,
+) -> PendingInvocations {
+    // A fold of a long region, such as a status computed from the whole oplog, can push a
+    // backlog of schedules in descending order of their deadlines. A batch appends them, and the
+    // caller orders the deadlines once after its last region, which costs less than an ordered
+    // insertion for each.
+    let mut schedules = entries.values().filter(|entry| {
+        matches!(
+            entry,
+            OplogEntry::PendingAgentInvocation {
+                not_before: Some(_),
+                ..
             }
-            match entry {
-                OplogEntry::PendingAgentInvocation {
-                    timestamp,
-                    not_before,
-                    invocation_id: idempotency_key,
-                    ancestors,
-                    caller_waits,
-                    ..
-                } => {
-                    // A manual update is the only invocation variant without a semantic
-                    // idempotency key, so we capture its target revision and drop the (freshly
-                    // generated, unused) idempotency key for it. The region fold decoded the
-                    // invocation and gave a manual update its step.
-                    let manual_update_target_revision =
-                        step.and_then(UpdateStep::manual_admission_target);
-                    let idempotency_key = if manual_update_target_revision.is_some() {
-                        None
-                    } else {
-                        Some(*idempotency_key)
-                    };
-                    result.push(PendingInvocationRef {
-                        timestamp: *timestamp,
-                        not_before: *not_before,
-                        oplog_index: *oplog_idx,
-                        idempotency_key,
-                        manual_update_target_revision,
-                        operation: request_operation(entry),
-                        ancestors_here: agent_id
-                            .map(|agent_id| ancestors.on(agent_id).cloned().collect())
-                            .unwrap_or_default(),
-                        caller_waits: *caller_waits,
-                    });
-                }
-                OplogEntry::AgentInvocationStarted {
-                    invocation_id: idempotency_key,
-                    ..
-                }
-                | OplogEntry::CancelPendingInvocation {
-                    invocation_id: idempotency_key,
-                    ..
-                } => {
-                    result.retain(|invocation| !invocation.has_idempotency_key(idempotency_key));
-                }
-                _ => {}
+        )
+    });
+    let mut result = initial;
+    if order == DeadlineOrder::Deferred || schedules.nth(1).is_some() {
+        result.batch(|batch| fold_pending_invocations(batch, agent_id, steps, entries));
+    } else {
+        fold_pending_invocations(&mut result, agent_id, steps, entries);
+    }
+    result
+}
+
+/// How a fold adds the deadlines of the schedules that it pushes to the pending invocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeadlineOrder {
+    /// A fold of one region, such as a commit: it inserts a single schedule in order, and appends
+    /// two or more unordered for its caller to order after the fold.
+    PerRegion,
+    /// A fold of one chunk of many, such as a reconstruction that reads the oplog in chunks: it
+    /// appends every schedule unordered, also a chunk's only one, and the caller orders the
+    /// deadlines once after its last chunk.
+    Deferred,
+}
+
+/// The pending list that [`fold_pending_invocations`] changes.
+trait PendingList {
+    fn push(&mut self, pending: PendingInvocationRef);
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool);
+}
+
+impl PendingList for PendingBatch<'_> {
+    fn push(&mut self, pending: PendingInvocationRef) {
+        PendingBatch::push(self, pending)
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        PendingBatch::retain(self, keep)
+    }
+}
+
+impl PendingList for PendingInvocations {
+    fn push(&mut self, pending: PendingInvocationRef) {
+        PendingInvocations::push(self, pending)
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        PendingInvocations::retain(self, keep)
+    }
+}
+
+fn fold_pending_invocations(
+    result: &mut impl PendingList,
+    agent_id: Option<&AgentId>,
+    steps: &BTreeMap<OplogIndex, UpdateStep>,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) {
+    for (oplog_idx, entry) in entries {
+        let step = steps.get(oplog_idx);
+        if let Some(index) = step.and_then(UpdateStep::consumed_admission) {
+            result.retain(|invocation| invocation.oplog_index != index);
+        }
+        match entry {
+            OplogEntry::PendingAgentInvocation {
+                timestamp,
+                not_before,
+                invocation_id: idempotency_key,
+                ancestors,
+                caller_waits,
+                creation_record,
+                ..
+            } => {
+                // A manual update is the only invocation variant without a semantic
+                // idempotency key, so we capture its target revision and drop the (freshly
+                // generated, unused) idempotency key for it. The region fold decoded the
+                // invocation and gave a manual update its step.
+                let manual_update_target_revision =
+                    step.and_then(UpdateStep::manual_admission_target);
+                let idempotency_key = if manual_update_target_revision.is_some() {
+                    None
+                } else {
+                    Some(*idempotency_key)
+                };
+                result.push(PendingInvocationRef {
+                    timestamp: *timestamp,
+                    not_before: *not_before,
+                    oplog_index: *oplog_idx,
+                    idempotency_key,
+                    manual_update_target_revision,
+                    operation: request_operation(entry),
+                    ancestors_here: agent_id
+                        .map(|agent_id| ancestors.on(agent_id))
+                        .unwrap_or_default(),
+                    caller_waits: *caller_waits,
+                    creation_record: creation_record.as_deref().cloned(),
+                });
             }
-            result
-        })
+            OplogEntry::AgentInvocationStarted {
+                invocation_id: idempotency_key,
+                ..
+            }
+            | OplogEntry::CancelPendingInvocation {
+                invocation_id: idempotency_key,
+                ..
+            } => {
+                result.retain(|invocation| !invocation.has_idempotency_key(idempotency_key));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn calculate_pending_card_events(
@@ -367,11 +436,8 @@ pub(super) fn calculate_durable_stream_sessions(
         if !deleted_regions.is_in_deleted_region(*oplog_idx) {
             // Queued methods attach before preparation. The pending entry can belong to the
             // previous checkpoint, or to this batch even when a later Start consumes it.
-            if let OplogEntry::StreamSession {
-                record: OplogPayload::Inline(record),
-                ..
-            } = entry
-                && let StreamSessionRecord::Attached(attached) = record.as_ref()
+            if let Some(StreamSessionRecord::Attached(attached)) =
+                cached_stream_session_record(entry)
                 && sessions
                     .get(&attached.session_key)
                     .is_none_or(|s| s.validated_initial_pending_invocation.is_none())
@@ -781,6 +847,7 @@ pub(super) fn calculate_invocation_results(
                     request: known.request,
                     operation: known.operation.clone(),
                     accepted_at: known.accepted_at,
+                    creation_record: known.creation_record.clone(),
                     ..position
                 },
                 _ => position,
@@ -870,6 +937,7 @@ impl InvocationRequests {
                                 index: pending.oplog_index,
                                 accepted_at: pending.timestamp,
                                 operation: pending.operation.clone(),
+                                creation_record: pending.creation_record.clone(),
                             },
                         )
                     })
@@ -934,6 +1002,7 @@ pub(crate) fn fold_invocation_result_entries(
             OplogEntry::PendingAgentInvocation {
                 invocation_id,
                 timestamp,
+                creation_record,
                 ..
             } => {
                 requests.pending.insert(
@@ -942,6 +1011,7 @@ pub(crate) fn fold_invocation_result_entries(
                         index: *oplog_idx,
                         accepted_at: *timestamp,
                         operation: request_operation(entry),
+                        creation_record: creation_record.as_deref().cloned(),
                     },
                 );
                 None
@@ -1001,23 +1071,24 @@ pub(crate) fn fold_invocation_result_entries(
             end,
             operation: request.and_then(|request| request.operation.clone()),
             accepted_at: request.map(|request| request.accepted_at),
+            creation_record: request.and_then(|request| request.creation_record.clone()),
             changed_at,
         };
         match entry {
             OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
-                let (accepted_at, operation) = match pending_request {
-                    Some(pending) => (pending.accepted_at, pending.operation),
-                    None => (changed_at, request_operation(entry)),
-                };
-                requests.running.start(
-                    *invocation_id,
-                    InvocationRequestRef {
+                let request = match pending_request {
+                    Some(pending) => InvocationRequestRef {
                         index: *oplog_idx,
-                        accepted_at,
-                        operation,
+                        ..pending
                     },
-                    changed_at,
-                );
+                    None => InvocationRequestRef {
+                        index: *oplog_idx,
+                        accepted_at: changed_at,
+                        operation: request_operation(entry),
+                        creation_record: None,
+                    },
+                };
+                requests.running.start(*invocation_id, request, changed_at);
             }
             OplogEntry::AgentInvocationReturned { invocation_id, .. } => {
                 requests.running.record_returned(invocation_id, *oplog_idx);
@@ -1211,6 +1282,28 @@ pub(crate) fn fold_invocation_result_entries(
         running_after.record(*oplog_idx, !requests.running.is_empty());
     }
     running_after
+}
+
+/// The creation records of the agent's tool invocations. A skipped `Start` keeps its record, as
+/// the result of a skipped invocation stays.
+pub(super) fn calculate_tool_creation_records(
+    initial: OrdMap<OplogIndex, EntityCreationRecord>,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> OrdMap<OplogIndex, EntityCreationRecord> {
+    entries
+        .iter()
+        .filter(|(index, _)| !deleted_regions.is_in_deleted_region(**index))
+        .fold(initial, |mut records, (index, entry)| {
+            if let OplogEntry::Start {
+                creation_record: Some(record),
+                ..
+            } = entry
+            {
+                records.insert(*index, record.as_ref().clone());
+            }
+            records
+        })
 }
 
 pub(super) fn calculate_total_linear_memory_size(

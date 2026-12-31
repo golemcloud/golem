@@ -72,6 +72,12 @@ func init() {
 		defer retry.With(retry.Named("flaky-endpoint", pol).WithPriority(10))()
 		return fetch(in.Payload)
 	})
+	agent.Handle(httpcall.ScopedCallback, func(_ *golem.Context[state], in httpcall.ScopedCallbackIn) string {
+		pol := retry.Immediate().MaxRetries(in.Retries).OnlyWhen(retry.StatusCode.OneOf(500))
+		defer retry.With(retry.Named("flaky-endpoint", pol).WithPriority(10))()
+		fetch("gate-" + in.Payload)
+		return fetch(in.Payload)
+	})
 	agent.Handle(httpcall.ScheduleCallback, func(ctx *golem.Context[state], in httpcall.CallbackIn) string {
 		sched := golem.Must(retry.Periodic(50 * time.Millisecond).
 			OnlyWhen(retry.StatusCode.Eq(500)).

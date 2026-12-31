@@ -29,6 +29,7 @@
 use super::attribution::InvocationKey;
 use super::cancel_delivery::CancelDelivery;
 use super::durability::{ImportOrdinals, RetryPolicyScope};
+use super::invocation_lifecycle::{InvocationData, InvocationLifecycle};
 use super::stream_outcome::InvocationStreams;
 use super::tail_work::TailWorkTracker;
 use super::{InvocationStrictness, authority_snapshot_is_current_at};
@@ -301,11 +302,6 @@ impl InvocationAuthority {
         self.scope.hidden_card()
     }
 
-    /// Whether the invocation reached its final outcome.
-    pub fn final_outcome_reached(&self) -> bool {
-        matches!(self.scope, ScopeBinding::FinalOutcome { .. })
-    }
-
     /// Replaces the surface with one the caller derived for the invocation.
     pub fn replace_surface(&mut self, surface: EffectiveSurface) {
         self.surface = surface;
@@ -334,13 +330,13 @@ impl InvocationAuthority {
     }
 
     /// Installs the scope the invocation is admitted with, replacing the previous scope. Returns
-    /// the previous scope's wallet handles, which the caller retires in the resource table.
-    pub fn install_scope(
-        &mut self,
-        card: Option<ScopeCard>,
-        root_cards: Vec<StoredCard>,
-        interest: Option<Arc<CardInterestContribution>>,
-    ) -> HashSet<u32> {
+    /// the previous scope's wallet handles.
+    fn install_scope(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        let AcceptedScope {
+            card,
+            root_cards,
+            interest,
+        } = accepted;
         let previous = self.clear_scope();
         self.scope = card.map_or(ScopeBinding::Unscoped, ScopeBinding::Bound);
         self.root_cards = root_cards
@@ -460,11 +456,35 @@ impl InvocationAuthority {
     pub fn forget_scope_handle(&mut self, rep: u32) {
         self.handles.remove(&rep);
     }
+}
 
-    /// Hides the scope card from the invocation's later calls once its export returns, its guest
-    /// call ends or its failure gives up. The surface was derived with the card: it stays as the
-    /// surface of the calls made before, until the caller derives both surfaces again.
-    pub fn reach_final_outcome(&mut self) {
+/// The scope an invocation was accepted with: its scope card, the validated root cards of that
+/// card and the Store's interest in them.
+#[derive(Default)]
+pub struct AcceptedScope {
+    pub card: Option<ScopeCard>,
+    /// Empty for a recorded acceptance: replay and the next liveness check find the live ones.
+    pub root_cards: Vec<StoredCard>,
+    pub interest: Option<Arc<CardInterestContribution>>,
+}
+
+impl InvocationData for InvocationAuthority {
+    type Accepted = AcceptedScope;
+    /// The wallet handles of the previous scope, to retire in the resource table.
+    type Replaced = HashSet<u32>;
+
+    fn on_start(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        self.install_scope(accepted)
+    }
+
+    fn on_recovery(&mut self, accepted: AcceptedScope) -> HashSet<u32> {
+        self.install_scope(accepted)
+    }
+
+    /// Hides the scope card from the invocation's later calls. The surface was derived with the
+    /// card: it stays as the surface of the calls made before, until the caller derives both
+    /// surfaces again.
+    fn on_final_outcome(&mut self) {
         self.scope = match std::mem::take(&mut self.scope) {
             ScopeBinding::Unscoped => ScopeBinding::FinalOutcome { admitted: None },
             ScopeBinding::Bound(card) => {
@@ -477,9 +497,9 @@ impl InvocationAuthority {
         };
     }
 
-    /// Binds the admitted scope card again for the next invocation, after a reached final
-    /// outcome. The surface was derived without the card, so it is stale.
-    fn rebind_scope(&mut self) {
+    /// Binds the admitted scope card again. The surface was derived without the card, so it is
+    /// stale.
+    fn on_next_invocation(&mut self) {
         self.scope = match std::mem::take(&mut self.scope) {
             ScopeBinding::FinalOutcome { admitted } => {
                 self.invalidate();
@@ -488,6 +508,16 @@ impl InvocationAuthority {
             }
             unchanged => unchanged,
         };
+    }
+
+    /// The scope card was lent to the source agent, so the copy has neither the card nor what
+    /// depends on it: the root cards, the handles, the reservations, the card interest and the
+    /// surfaces. The copy derives its surface from its own wallet.
+    fn on_fork(&self) -> Self {
+        Self {
+            scope: self.scope.without_card(),
+            ..Self::default()
+        }
     }
 }
 
@@ -533,8 +563,8 @@ pub struct InvocationExecutionState {
     /// change. The retry decision for a guest trap, which names no task, uses them. They are not
     /// carried to the next invocation.
     pub trap_retry_scopes: Vec<RetryPolicyScope>,
-    /// The authority of the invocation.
-    pub authority: InvocationAuthority,
+    /// The authority of the invocation, with the lifecycle hooks that the invocation loop calls.
+    pub authority: InvocationLifecycle<InvocationAuthority>,
     /// Whether the invocation recorded its result at the export's return, so that a failure of
     /// its background work is no longer the outcome of the invocation.
     pub result_recorded_at_return: bool,
@@ -657,7 +687,7 @@ impl InvocationExecutionState {
                 .without_spans(&self.current_span_id, |span_id| {
                     resource_spans.contains_key(span_id)
                 }),
-            authority: InvocationAuthority::default(),
+            authority: InvocationLifecycle::default(),
             open_replay_anchor: None,
             replayed_terminal: None,
             streams: InvocationStreams::default(),
@@ -709,11 +739,14 @@ impl InvocationExecutionState {
     }
 
     /// The ancestry that a call made by the running export call carries to its target: the
-    /// export call's own ancestry, with `agent` and the export call's invocation added. Work
-    /// without an invocation ID, a snapshot save or load, adds the agent's own work.
+    /// export call's own ancestry, with `agent` and the export call's invocation added, without
+    /// the invocations on `agent` that `ended` reports
+    /// ([`golem_common::base_model::InvocationAncestors::outgoing`]). Work without an invocation
+    /// ID, a snapshot save or load, adds the agent's own work.
     pub fn outgoing_ancestors(
         &self,
         agent: golem_common::model::AgentId,
+        ended: impl Fn(&golem_common::model::InvocationId) -> bool,
     ) -> golem_common::base_model::InvocationAncestors {
         let own = match &self.call.invocation_id {
             Some(invocation_id) => {
@@ -721,7 +754,7 @@ impl InvocationExecutionState {
             }
             None => golem_common::base_model::AncestorInvocation::AgentWork,
         };
-        self.call.ancestors.extended_with(agent, own)
+        self.call.ancestors.outgoing(agent, own, ended)
     }
 }
 
@@ -744,7 +777,7 @@ impl Default for InvocationExecutionState {
             tool_invocation_attempt_ordinals: HashMap::new(),
             tail_work: TailWorkTracker::default(),
             trap_retry_scopes: Vec::new(),
-            authority: InvocationAuthority::default(),
+            authority: InvocationLifecycle::default(),
             result_recorded_at_return: false,
             open_replay_anchor: None,
             replayed_terminal: None,
@@ -865,7 +898,7 @@ impl Invocations {
             entry.call.read_only_method_name = None;
             entry.reads_with_tool = false;
             entry.trap_retry_scopes.clear();
-            entry.authority.rebind_scope();
+            entry.authority.begin_next();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
             entry.close_cancel_delivery();
@@ -956,6 +989,16 @@ impl Invocations {
             .map(|(key, entry)| (*key, entry))
     }
 
+    /// Records the final outcome of the invocations that a failure of the agent stops for good
+    /// ([`Self::stopped_by_failure`]). Returns whether one of them had none yet.
+    pub fn end_stopped_by_failure(&mut self) -> bool {
+        let stopped: Vec<_> = self.stopped_by_failure().map(|(key, _)| key).collect();
+        stopped.into_iter().fold(false, |ended, key| {
+            let entry = self.entries.get_mut(&key).expect("the invocation is open");
+            entry.authority.reach_final_outcome() || ended
+        })
+    }
+
     /// Whether an open invocation other than `key` is a writer: an invocation that is not
     /// restricted to read-only side effects. A read-only method keeps its strictness until its
     /// call ends, after its drain.
@@ -981,6 +1024,13 @@ impl Invocations {
     /// Whether `attributed` is an invocation whose entry closed.
     pub fn is_closed(&self, attributed: Option<InvocationKey>) -> bool {
         attributed.is_some_and(|key| key != InvocationKey::AgentLevel && !self.is_open(key))
+    }
+
+    /// Whether work of the invocation `id` can still run in this Store: its entry is open, or it
+    /// closed and its late work has not all ended.
+    pub fn may_run(&self, id: golem_common::model::InvocationId) -> bool {
+        let key = InvocationKey::Invocation(id);
+        self.is_open(key) || self.closed.contains_key(&key)
     }
 
     /// The record of `key` when it is a closed invocation whose work can still run.
@@ -1023,7 +1073,7 @@ impl Invocations {
     pub fn authorities(&self) -> impl Iterator<Item = &InvocationAuthority> {
         self.entries
             .values()
-            .map(|entry| &entry.authority)
+            .map(|entry| &*entry.authority)
             .chain(std::iter::once(&self.closed_authority))
     }
 
@@ -1031,7 +1081,7 @@ impl Invocations {
     pub fn authorities_mut(&mut self) -> impl Iterator<Item = &mut InvocationAuthority> {
         self.entries
             .values_mut()
-            .map(|entry| &mut entry.authority)
+            .map(|entry| &mut *entry.authority)
             .chain(std::iter::once(&mut self.closed_authority))
     }
 
@@ -1337,14 +1387,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_carries_the_callers_ancestry_with_the_running_work_added() {
+    fn a_call_carries_the_callers_ancestry_without_its_agents_finished_invocations() {
         use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
-        use golem_common::model::{AgentFingerprint, IdempotencyKey, OwnedInvocationId};
+        use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OwnedInvocationId};
 
-        let agent = golem_common::model::AgentId::from_parts(1, 1);
-        let upstream = golem_common::model::AgentId::from_parts(1, 2);
+        let agent = AgentId::from_parts(1, 1);
+        let upstream = AgentId::from_parts(1, 2);
         let upstream_call = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(7)));
-        // The agent is already listed once: an earlier invocation of it is up the tree.
+        // The agent is already listed: an earlier invocation of it and its own work are up the
+        // tree.
         let earlier = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(8)));
         let running = OwnedInvocationId::internal(
             agent,
@@ -1352,36 +1403,57 @@ mod tests {
             "run",
             &IdempotencyKey::from("running"),
         );
+        let own = AncestorInvocation::Invocation(running.id());
         let mut state = InvocationExecutionState {
             call: CallIdentity {
-                ancestors: [(upstream, upstream_call), (agent, earlier)]
-                    .into_iter()
-                    .collect(),
+                ancestors: [
+                    (upstream, upstream_call),
+                    (agent, earlier),
+                    (agent, AncestorInvocation::AgentWork),
+                ]
+                .into_iter()
+                .collect(),
                 invocation_id: Some(running.clone()),
                 ..Default::default()
             },
             ..Default::default()
         };
+        let map = |listed: &[(AgentId, AncestorInvocation)]| -> InvocationAncestors {
+            listed.iter().copied().collect()
+        };
 
-        let expected: InvocationAncestors = [
-            (upstream, upstream_call),
-            (agent, earlier),
-            (agent, AncestorInvocation::Invocation(running.id())),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(state.outgoing_ancestors(agent), expected);
+        // The earlier invocation has not ended: the call lists it.
+        assert_eq!(
+            state.outgoing_ancestors(agent, |_| false),
+            map(&[
+                (upstream, upstream_call),
+                (agent, earlier),
+                (agent, AncestorInvocation::AgentWork),
+                (agent, own),
+            ])
+        );
+        // The earlier invocation ended: the call drops it. Agent work stays, and so does the
+        // other agent's entry, although the check reports every invocation as ended.
+        assert_eq!(
+            state.outgoing_ancestors(agent, |_| true),
+            map(&[
+                (upstream, upstream_call),
+                (agent, AncestorInvocation::AgentWork),
+                (agent, own),
+            ])
+        );
 
         // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
         state.call.invocation_id = None;
-        let expected: InvocationAncestors = [
-            (upstream, upstream_call),
-            (agent, earlier),
-            (agent, AncestorInvocation::AgentWork),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(state.outgoing_ancestors(agent), expected);
+        state.call.ancestors = map(&[(upstream, upstream_call), (agent, earlier)]);
+        assert_eq!(
+            state.outgoing_ancestors(agent, |_| false),
+            map(&[
+                (upstream, upstream_call),
+                (agent, earlier),
+                (agent, AncestorInvocation::AgentWork),
+            ])
+        );
     }
 
     #[test]
@@ -1748,7 +1820,10 @@ mod tests {
         let bobs_card = scope_card(vec![CardId(uuid::Uuid::from_u128(2))]);
         let install = |invocations: &mut Invocations, card: &ScopeCard| {
             let authority = &mut invocations.loop_entry_mut().authority;
-            let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+            let _ = authority.start(AcceptedScope {
+                card: Some(card.clone()),
+                ..Default::default()
+            });
         };
         let admitted = |invocations: &Invocations, key| {
             invocations
@@ -1929,13 +2004,48 @@ mod tests {
         assert!(!authority.is_current_at(true, 4, jiff::Timestamp::now()));
     }
 
+    /// A waits while B, the invocation the loop acts on, fails the agent for good. Both end, each
+    /// once. C has settled its export call but is still open, so the failure does not stop it.
+    #[test]
+    fn a_failure_of_the_agent_ends_every_invocation_it_stops() {
+        let mut invocations = Invocations::default();
+        let [a, b, c] = [invocation(), invocation(), invocation()];
+        for (key, card) in [(c, 3), (a, 1), (b, 2)] {
+            invocations.focus_agent_level();
+            invocations.begin(key);
+            let _ = invocations.loop_entry_mut().authority.start(AcceptedScope {
+                card: Some(scope_card(vec![CardId(uuid::Uuid::from_u128(card))])),
+                ..Default::default()
+            });
+            invocations.set_in_flight(key, true);
+        }
+        invocations.set_in_flight(c, false);
+        invocations.focus(b);
+        let bound = |invocations: &Invocations| {
+            [a, b, c].map(|key| {
+                invocations.entries[&key]
+                    .authority
+                    .bound_scope_card()
+                    .is_some()
+            })
+        };
+        assert_eq!(bound(&invocations), [true, true, true]);
+
+        assert!(invocations.end_stopped_by_failure());
+        assert_eq!(bound(&invocations), [false, false, true]);
+        assert!(!invocations.end_stopped_by_failure(), "each ends once");
+    }
+
     #[test]
     fn beginning_after_the_final_outcome_binds_the_scope_card_again() {
         let mut invocations = Invocations::default();
         invocations.begin(invocation());
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
         let authority = &mut invocations.loop_entry_mut().authority;
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.synchronize_at(4);
         authority.reach_final_outcome();
         assert!(authority.bound_scope_card().is_none());
@@ -1963,13 +2073,15 @@ mod tests {
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
         let with_card = surface_from(100);
         let without_card = surface_from(1);
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
         authority.replace_surface(with_card.clone());
 
         authority.reach_final_outcome();
-        assert!(authority.final_outcome_reached());
         assert_eq!(authority.hidden_scope_card(), Some(&card));
         let later = AuthorityView::new(&authority, false);
         let earlier = AuthorityView::new(&authority, true);
@@ -2012,8 +2124,11 @@ mod tests {
     #[test]
     fn an_earlier_call_sees_the_current_scope_before_the_final_outcome() {
         let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(card.clone()),
+            ..Default::default()
+        });
         authority.replace_surface(surface_from(100));
         authority.replace_admitted_surface(Some(surface_from(2)));
 
@@ -2031,8 +2146,11 @@ mod tests {
     fn an_unrelated_revocation_keeps_the_scope_and_its_handles() {
         let scope_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![scope_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![scope_root])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![scope_root]);
 
         let removal = authority.remove_scope_for_revoked_roots(&[unrelated]);
@@ -2046,8 +2164,11 @@ mod tests {
     fn a_revoked_root_removes_the_scope_and_only_its_dependent_handles() {
         let revoked_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated_root = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![revoked_root])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![revoked_root]);
         authority.hold_scope_handle(11, vec![unrelated_root]);
         authority.hold_scope_handle(13, vec![revoked_root, unrelated_root]);
@@ -2064,12 +2185,11 @@ mod tests {
 
     #[test]
     fn clearing_the_scope_removes_the_card_and_every_handle() {
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(
-            Some(scope_card(vec![CardId(uuid::Uuid::from_u128(1))])),
-            Vec::new(),
-            None,
-        );
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![CardId(uuid::Uuid::from_u128(1))])),
+            ..Default::default()
+        });
         authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
         authority.hold_scope_handle(11, vec![CardId(uuid::Uuid::from_u128(2))]);
         authority.reach_final_outcome();
@@ -2084,8 +2204,11 @@ mod tests {
     #[test]
     fn a_scope_handle_reservation_stands_until_its_delivery_takes_it() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let reservation = authority.reserve_scope_handle(vec![root]);
         let number = reservation.number;
         assert_eq!(
@@ -2110,8 +2233,11 @@ mod tests {
     fn a_revoked_root_withdraws_only_the_reservations_that_depend_on_it() {
         let revoked_root = CardId(uuid::Uuid::from_u128(1));
         let unrelated_root = CardId(uuid::Uuid::from_u128(2));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![revoked_root])),
+            ..Default::default()
+        });
         let dependent = authority.reserve_scope_handle(vec![revoked_root, unrelated_root]);
         let independent = authority.reserve_scope_handle(vec![unrelated_root]);
 
@@ -2129,23 +2255,35 @@ mod tests {
     #[test]
     fn a_cleared_or_replaced_scope_withdraws_every_reservation() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let cleared = authority.reserve_scope_handle(vec![root]);
         let _ = authority.clear_scope();
         assert!(!authority.take_scope_handle_reservation(cleared));
 
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let replaced = authority.reserve_scope_handle(vec![root]);
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         assert!(!authority.take_scope_handle_reservation(replaced));
     }
 
     #[test]
     fn a_dropped_reservation_is_removed_and_never_taken() {
         let root = CardId(uuid::Uuid::from_u128(1));
-        let mut authority = InvocationAuthority::default();
-        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let mut authority = InvocationLifecycle::<InvocationAuthority>::default();
+        let _ = authority.start(AcceptedScope {
+            card: Some(scope_card(vec![root])),
+            ..Default::default()
+        });
         let dropped = authority.reserve_scope_handle(vec![root]);
         let number = dropped.number;
         drop(dropped);

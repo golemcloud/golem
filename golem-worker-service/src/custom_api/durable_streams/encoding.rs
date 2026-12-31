@@ -210,7 +210,9 @@ fn render_items(
 /// Encodes one batch as SSE frames: an optional `data` event followed by a
 /// `control` event. Binary payloads are base64 encoded. Until the stream is
 /// closed and up to date the control event carries a fresh live cursor, which
-/// is stored back into `cursor` for the next batch.
+/// is stored back into `cursor` for the next batch. The last control event of a
+/// cancelled stream has `streamCancelled: true`, because the response headers
+/// were sent before the stream ended.
 pub(super) fn sse_batch(
     r: &ReadStreamSlotSuccess,
     cursor: &mut Option<u64>,
@@ -236,6 +238,9 @@ pub(super) fn sse_batch(
     });
     if r.closed && r.up_to_date {
         control["streamClosed"] = true.into();
+        if r.cancelled {
+            control["streamCancelled"] = true.into();
+        }
     } else {
         let next = live_cursor(*cursor)?;
         control["streamCursor"] = next.to_string().into();
@@ -611,6 +616,19 @@ mod tests {
         let final_control = control(&batch);
         assert_eq!(final_control["streamClosed"], true);
         assert!(final_control.get("streamCursor").is_none());
+        assert!(final_control.get("streamCancelled").is_none());
+    }
+
+    #[test]
+    fn cancelled_sse_ends_differently_from_a_clean_end() {
+        let mut batch = binary_batch();
+        batch.closed = true;
+        batch.cancelled = true;
+        assert!(control(&batch).get("streamCancelled").is_none());
+        batch.up_to_date = true;
+        let final_control = control(&batch);
+        assert_eq!(final_control["streamClosed"], true);
+        assert_eq!(final_control["streamCancelled"], true);
     }
 
     #[test]
