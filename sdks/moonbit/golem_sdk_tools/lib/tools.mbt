@@ -117,6 +117,7 @@ pub(all) struct ToolCommandInfo {
   destructive : Bool?
   idempotent : Bool?
   open_world : Bool?
+  cache_ttl_nanos : UInt64?
   params : Array[(String, ToolParamType)]
   args : Array[ToolArgInfo]
   success_type : ParamType?
@@ -355,10 +356,24 @@ fn derive_props(
   name : String,
 ) -> Array[@attribute.Prop]? {
   match attr.parsed {
-    Some(Ident({ qual: Some("derive"), name: n, })) if n == name => Some([])
-    Some(Apply({ qual: Some("derive"), name: n, }, props)) if n == name =>
-      Some(props.to_array())
+    Some(Ident({ qual: Some("derive"), name: n, })) if canonical_derive_name(n) ==
+      name => Some([])
+    Some(Apply({ qual: Some("derive"), name: n, }, props)) if canonical_derive_name(
+        n,
+      ) ==
+      name => Some(props.to_array())
     _ => None
+  }
+}
+
+///|
+fn canonical_derive_name(name : String) -> String {
+  match name {
+    "actor" => "agent"
+    "function" => "tool"
+    "function_middleware" => "tool_middleware"
+    "universal_function_middleware" => "universal_tool_middleware"
+    _ => name
   }
 }
 
@@ -400,7 +415,11 @@ fn rewrite_command_alias_label(raw : String) -> String {
       chars[i + 2] == 'i' &&
       chars[i + 3] == 'a' &&
       chars[i + 4] == 's'
-    if is_alias {
+    if is_alias &&
+      (
+        i == 0 ||
+        !(chars[i - 1] is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '_'))
+      ) {
       let mut next = i + 5
       while next < chars.length() && attribute_space(chars[next]) {
         next = next + 1
@@ -433,10 +452,14 @@ fn command_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
 
 ///|
 fn tool_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
-  guard attr.raw.has_prefix("#derive.tool(") else {
+  let prefix = if attr.raw.has_prefix("#derive.function(") {
+    "#derive.function"
+  } else {
+    "#derive.tool"
+  }
+  guard attr.raw.has_prefix(prefix + "(") else {
     return derive_props(attr, "tool")
   }
-  let prefix = "#derive.tool"
   let repaired = rewrite_command_alias_label(attr.raw)
   let reparsed = @attribute.Attribute::new(
     loc=attr.loc,
@@ -690,7 +713,7 @@ fn parse_arg(
           "scope" => set_once(scope, v, k)
           "kind" => set_once(kind, v, k)
           "short" => set_once(short, parse_tool_char(v, k, owner), k)
-          "alias" | "tool_alias" => aliases.push(v)
+          "alias" | "tool_alias" | "function_alias" => aliases.push(v)
           "env" => set_once(env, v, k)
           "repeatable" => set_once(repeatable, v, k)
           "delim" => set_once(delim, parse_tool_char(v, k, owner), k)
@@ -930,15 +953,19 @@ fn hidden_or_public(ty : @syntax.Type) -> ToolParamType raise ToolParseError {
   match pt {
     Simple(
       "@tool.InvocationContext"
+      | "@function.InvocationContext"
       | "@agents.InvocationContext"
+      | "@actors.InvocationContext"
       | "@caller.InvocationContext",
     ) => Hidden(InvocationContext)
-    Simple("@tool.ProviderOutput") => Hidden(OutputStream)
+    Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+      Hidden(OutputStream)
     Parameterized("@asyncCore.Stream" | "Stream", [_]) => Hidden(InputStream)
     Parameterized("@asyncCore.Sink" | "Sink", [_]) => Hidden(OutputStream)
     Optional(inner) =>
       match inner {
-        Simple("@tool.ProviderOutput") => OptionalHidden(OutputStream)
+        Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+          OptionalHidden(OutputStream)
         Parameterized("@asyncCore.Stream" | "Stream", [_]) =>
           OptionalHidden(InputStream)
         Parameterized("@asyncCore.Sink" | "Sink", [_]) =>
@@ -1206,6 +1233,7 @@ fn parse_command(
   let destructive : Ref[Bool?] = Ref(None)
   let idempotent : Ref[Bool?] = Ref(None)
   let open_world : Ref[Bool?] = Ref(None)
+  let cache_ttl_nanos : Ref[UInt64?] = Ref(None)
   let mut result : ToolResultInfo? = None
   let mut command_seen = false
   for attr in decl.attrs {
@@ -1254,8 +1282,27 @@ fn parse_command(
         for p in props {
           match prop_string(p) {
             Some((Some("name"), v)) => set_once(name_override, v, "name")
-            Some((Some("alias" | "tool_alias"), v)) => aliases.push(v)
+            Some((Some("alias" | "tool_alias" | "function_alias"), v)) =>
+              aliases.push(v)
             Some((Some("subtree"), v)) => set_once(subtree, v, "subtree")
+            Some((Some("ttl"), v)) =>
+              match parse_uint64_str(v) {
+                Some(0) =>
+                  tool_fail(
+                    "#derive.command ttl on " +
+                    owner +
+                    " must not be zero; leave it out to run every call",
+                  )
+                Some(nanos) => set_once(cache_ttl_nanos, nanos, "ttl")
+                None =>
+                  tool_fail(
+                    "Invalid #derive.command ttl value '" +
+                    v +
+                    "' on " +
+                    owner +
+                    ": must be a positive integer of nanoseconds that fits UInt64",
+                  )
+              }
             _ =>
               match prop_bool(p) {
                 Some(("read_only", v)) => set_once(read_only, v, "read_only")
@@ -1348,6 +1395,13 @@ fn parse_command(
       Some((Some("derive"), n)) if n == "endpoint" || n == "read_only" => ()
       _ => ()
     }
+  }
+  if cache_ttl_nanos.val is Some(_) && read_only.val != Some(true) {
+    tool_fail(
+      "#derive.command ttl on " +
+      owner +
+      " needs read_only=true: only the result of a read-only command can be reused",
+    )
   }
   for arg in args {
     if !params.any(p => p.0 == arg.source_param) {
@@ -1478,6 +1532,7 @@ fn parse_command(
     destructive: destructive.val,
     idempotent: idempotent.val,
     open_world: open_world.val,
+    cache_ttl_nanos: cache_ttl_nanos.val,
     params,
     args,
     success_type,
@@ -1495,6 +1550,7 @@ fn parse_command(
 }
 
 ///|
+#alias(parse_functions)
 pub fn parse_tools(
   files : Array[(String, String)],
 ) -> Array[ToolInfo] raise ToolParseError {
@@ -1583,8 +1639,8 @@ pub fn parse_tools(
                     } else {
                       tool_fail("Duplicate tool version")
                     }
-                  (Some((Some("alias" | "tool_alias"), v)), _) =>
-                    aliases.push(v)
+                  (Some((Some("alias" | "tool_alias" | "function_alias"), v)), _
+                  ) => aliases.push(v)
                   (_, Some(("requires_filesystem", value))) =>
                     requires_filesystem = value
                   _ =>

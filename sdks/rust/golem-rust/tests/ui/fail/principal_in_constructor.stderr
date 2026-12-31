@@ -5,6 +5,8 @@ error[E0080]: evaluation panicked: Principal and Caller cannot appear in a metho
   |
  ::: src/caller.rs
   |
+  | impl<T: ?Sized> Rule8<T> {
+  |     #[doc(hidden)]
   |     pub const REJECTED: () = panic!(rule_8_message!());
   |                              ------------------------- in this macro invocation
 
@@ -14,7 +16,7 @@ note: erroneous constant encountered
   |         let () = Rule8::<T>::REJECTED;
   |                  ^^^^^^^^^^^^^^^^^^^^
 
-note: the above error was encountered while instantiating `fn <&golem_rust::agentic::AgentParameterProbe<golem_rust::caller::TokenProvenance> as golem_rust::agentic::AgentParameterStreams>::parameter_contains_stream`
+note: the above error was encountered while instantiating `fn <&golem_rust::agentic::ActorParameterProbe<golem_rust::caller::TokenProvenance> as golem_rust::agentic::ActorParameterStreams>::parameter_contains_stream`
  --> tests/ui/fail/principal_in_constructor.rs:4:1
   |
 4 | #[agent_definition]

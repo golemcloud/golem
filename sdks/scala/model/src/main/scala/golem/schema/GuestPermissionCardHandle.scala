@@ -19,6 +19,8 @@ package golem.schema
 import golem.schema.wire.{ConcreteCodec, WitSchemaTypeBody, WitSchemaValueNode}
 
 import scala.collection.immutable.ListMap
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /**
  * Opaque, affine holder for an owned `permission-card` resource handle.
@@ -35,8 +37,15 @@ final class GuestPermissionCardHandle private (private var cell: Option[Any]) {
   /** True while the card has not yet been transferred. */
   def isPresent: Boolean = cell.isDefined
 
-  /** Move the raw host resource out of this holder at most once. */
-  private[golem] def take(): Option[Any] = {
+  private var borrows = 0
+
+  /**
+   * Move the raw host resource out of this holder at most once. Throws while a
+   * pending host call borrows the resource.
+   */
+  private[golem] def take(): Option[Any] = synchronized {
+    if (borrows != 0)
+      throw new IllegalStateException("permission card is borrowed by a pending host call and cannot move")
     val current = cell
     cell = None
     current
@@ -44,6 +53,27 @@ final class GuestPermissionCardHandle private (private var cell: Option[Any]) {
 
   /** Borrow the raw resource identity without transferring it. */
   private[golem] def withHandle[T](f: Any => T): Option[T] = cell.map(f)
+
+  /**
+   * Keep the owned resource in the holder until the asynchronous host borrow
+   * ends.
+   */
+  private[golem] def withHandleAsync[T](f: Any => Future[T])(implicit ec: ExecutionContext): Option[Future[T]] =
+    synchronized {
+      cell.map { raw =>
+        borrows += 1
+        try
+          f(raw).transform { result =>
+            synchronized(borrows -= 1)
+            result
+          }
+        catch {
+          case NonFatal(error) =>
+            borrows -= 1
+            throw error
+        }
+      }
+    }
 
   private var claimedByCard = false
 

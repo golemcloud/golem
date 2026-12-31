@@ -5,11 +5,8 @@
  * and surfaced as Effect-typed accessors / setters so tests stay
  * Effect-idiomatic.
  *
- * The underlying `WebsocketClient.connect` shape is synchronous (it
- * mirrors the WIT host call which throws on handshake failure), so
- * the closure cannot use `Ref.set` directly inside the synchronous
- * handler — Effect's `Ref` does not expose a synchronous `setUnsafe`.
- * The public surface is still Ref-shaped (`setResponder`,
+ * The underlying `WebsocketClient.connect` returns a Promise and rejects
+ * on handshake failure. The public surface is Ref-shaped (`setResponder`,
  * `setNextConnectError`, `recordedConnects` all return `Effect`s) to
  * match the rest of the layer-mocks fakes.
  *
@@ -34,7 +31,7 @@ export type WsResponder = (
   url: string,
   headers: [string, string][] | undefined,
   reconstructionPolicy: WsClient.ReconstructionPolicy | undefined,
-) => WsMock.WebsocketConnection
+) => WsMock.WebsocketConnection | Promise<WsMock.WebsocketConnection>
 
 /** Recorded entry per `WebsocketClient.connect(...)` call. */
 export interface WsConnectCall {
@@ -80,7 +77,7 @@ export const make: Effect.Effect<WsFake> = Effect.sync(() => {
   const layer = Layer.succeed(
     WebsocketClient,
     WebsocketClient.of({
-      connect: (url, headers, reconstructionPolicy) => {
+      connect: async (url, headers, reconstructionPolicy) => {
         // Record the call up front so even failure cases are visible.
         recorded.push({ url, headers, reconstructionPolicy })
         if (Option.isSome(nextError)) {
@@ -96,11 +93,11 @@ export const make: Effect.Effect<WsFake> = Effect.sync(() => {
         // `Pollable` class brand. Cast through `unknown` to bridge
         // the nominal vs. structural gap; the runtime behaviour is
         // exercised in full by the surrounding tests.
-        return responder(
+        return (await responder(
           url,
           headers,
           reconstructionPolicy,
-        ) as unknown as WsClient.WebsocketConnection
+        )) as unknown as WsClient.WebsocketConnection
       },
     }),
   )

@@ -22,7 +22,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // namedFields turns a parameter list into WIT named-fields, adding each
@@ -89,7 +89,7 @@ func (d *definitions) buildAgentType(e *agentEntry) (common.AgentType, map[refle
 		},
 		Methods:      methods,
 		Mode:         e.mode,
-		Serial:       true,
+		Serial:       e.serial,
 		HttpMount:    witTypes.None[common.HttpMountDetails](),
 		Snapshotting: e.snapshot.toWit(),
 		Config:       configDecls,

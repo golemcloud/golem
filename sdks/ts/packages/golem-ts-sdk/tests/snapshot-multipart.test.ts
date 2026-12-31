@@ -184,51 +184,471 @@ describe('explicit multipart snapshots', () => {
     await expect(sdk.saveSnapshot.save()).rejects.toThrow(/not initialized/);
   });
 
-  it('persists schema input, restores transformed output into independent live state, and installs no principal', async () => {
+  it.each([
+    ['required', z.union([z.object({ tag: z.undefined(), text: z.string() }), z.object({})])],
+    [
+      'optional',
+      z.union([
+        z.object({ tag: z.string().exactOptional() }),
+        z.object({ tag: z.string().optional(), text: z.string() }),
+      ]),
+    ],
+  ])('rejects multipart omission that changes the %s union branch', async (label, item) => {
     const sdk = await import('../src');
+    const name = `MultipartUndefinedUnion${label}`;
+    sdk
+      .defineAgent({
+        name,
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: z.object({ item }) } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({
+            state: { item: { tag: undefined, text: 'keep me' } },
+            parts: new Map(),
+          }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent(name);
+    await sdk.golemAgent200Guest.initialize(name, input);
+    await expect(sdk.saveSnapshot.save()).rejects.toContain(
+      'snapshot state does not match its declared schema',
+    );
+  });
+
+  it.each(['object', 'array'])(
+    'rejects multipart omission that changes scalar output from a shared %s',
+    async (kind) => {
+      const sdk = await import('../src');
+      const shared = kind === 'object' ? { text: 'keep me' } : [{ text: 'keep me' }];
+      const savedState = { first: shared, second: shared, tag: undefined };
+      const schema = z
+        .object({ first: z.unknown(), second: z.unknown(), tag: z.string().optional() })
+        .transform(({ first, second }) => ({ label: first === second ? 'shared' : 'separate' }));
+      expect(schema.parse(savedState)).toEqual({ label: 'shared' });
+      expect(schema.parse(JSON.parse(JSON.stringify(savedState)))).toEqual({ label: 'separate' });
+      sdk
+        .defineAgent({
+          name: 'SharedParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: savedState, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('SharedParts');
+      await sdk.golemAgent200Guest.initialize('SharedParts', input);
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+      expect(savedState.first).toBe(savedState.second);
+      expect(savedState.first).toStrictEqual(
+        kind === 'object' ? { text: 'keep me' } : [{ text: 'keep me' }],
+      );
+    },
+  );
+
+  it.each(['non-enumerable', 'symbol', 'array'] as const)(
+    'rejects uncopyable %s multipart input properties only on omission',
+    async (kind) => {
+      const sdk = await import('../src');
+      const key = kind === 'symbol' ? Symbol('label') : 'label';
+      const payload = Object.defineProperty(kind === 'array' ? [] : {}, key, {
+        value: 'present',
+        enumerable: kind !== 'non-enumerable',
+      });
+      let omitted = false;
+      const schema = z
+        .object({ tag: z.undefined().optional(), payload: z.unknown() })
+        .transform(({ payload }) => ({
+          label: (payload as Record<string | symbol, unknown>)[key] ?? 'absent',
+        }));
+      expect(schema.parse({ tag: undefined, payload })).toEqual({ label: 'present' });
+      sdk
+        .defineAgent({
+          name: 'HiddenInputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({
+              state: { payload, ...(omitted ? { tag: undefined } : {}) },
+              parts: new Map(),
+            }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('HiddenInputParts');
+      await sdk.golemAgent200Guest.initialize('HiddenInputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('Snapshot state.payload');
+    },
+  );
+
+  it.each(
+    ['non-enumerable', 'symbol', 'array'].flatMap((kind) =>
+      [true, false].map((before) => ({ kind, before })),
+    ),
+  )(
+    'rejects uncopyable $kind multipart output before=$before only on omission',
+    async ({ kind, before }) => {
+      const sdk = await import('../src');
+      const key = kind === 'symbol' ? Symbol('label') : 'label';
+      let omitted = false;
+      const schema = z.object({ tag: z.undefined().optional() }).transform((value) => {
+        const payload = kind === 'array' ? [] : {};
+        if (Object.hasOwn(value, 'tag') === before) {
+          Object.defineProperty(payload, key, {
+            value: 'present',
+            enumerable: kind !== 'non-enumerable',
+          });
+        }
+        return { payload };
+      });
+      expect((schema.parse({ tag: undefined }).payload as Record<PropertyKey, unknown>)[key]).toBe(
+        before ? 'present' : undefined,
+      );
+      expect((schema.parse({}).payload as Record<PropertyKey, unknown>)[key]).toBe(
+        before ? undefined : 'present',
+      );
+      sdk
+        .defineAgent({
+          name: 'HiddenOutputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('HiddenOutputParts');
+      await sdk.golemAgent200Guest.initialize('HiddenOutputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('Snapshot schema output.payload');
+    },
+  );
+
+  it.each(['frozen', 'sealed', 'non-extensible'] as const)(
+    'preserves %s multipart input during omission validation',
+    async (kind) => {
+      const sdk = await import('../src');
+      const payload = { count: 3 };
+      if (kind === 'frozen') Object.freeze(payload);
+      else if (kind === 'sealed') Object.seal(payload);
+      else Object.preventExtensions(payload);
+      let omitted = false;
+      const schema = z
+        .object({ tag: z.undefined().optional(), payload: z.unknown() })
+        .transform(({ payload }) => ({
+          frozen: Object.isFrozen(payload),
+          sealed: Object.isSealed(payload),
+          extensible: Object.isExtensible(payload),
+        }));
+      expect(schema.parse({ payload })).toEqual({
+        frozen: kind === 'frozen',
+        sealed: kind !== 'non-extensible',
+        extensible: false,
+      });
+      sdk
+        .defineAgent({
+          name: 'RestrictedInputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({
+              state: { payload, ...(omitted ? { tag: undefined } : {}) },
+              parts: new Map(),
+            }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('RestrictedInputParts');
+      await sdk.golemAgent200Guest.initialize('RestrictedInputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+      expect(payload.count).toBe(3);
+    },
+  );
+
+  it.each(['non-writable', 'non-configurable', 'accessor'] as const)(
+    'rejects uncopyable %s multipart input descriptors only on omission',
+    async (kind) => {
+      const sdk = await import('../src');
+      const payload = Object.defineProperty(
+        { count: 3 },
+        'count',
+        kind === 'accessor'
+          ? { get: () => 3 }
+          : kind === 'non-writable'
+            ? { writable: false }
+            : { configurable: false },
+      );
+      let omitted = false;
+      const schema = z
+        .object({ tag: z.undefined().optional(), payload: z.unknown() })
+        .transform(({ payload }) => {
+          const descriptor = Object.getOwnPropertyDescriptor(payload, 'count')!;
+          return {
+            access: !('value' in descriptor)
+              ? 'accessor'
+              : !descriptor.writable
+                ? 'non-writable'
+                : !descriptor.configurable
+                  ? 'non-configurable'
+                  : 'default',
+          };
+        });
+      expect(schema.parse({ payload })).toEqual({ access: kind });
+      sdk
+        .defineAgent({
+          name: 'DescriptorInputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({
+              state: { payload, ...(omitted ? { tag: undefined } : {}) },
+              parts: new Map(),
+            }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('DescriptorInputParts');
+      await sdk.golemAgent200Guest.initialize('DescriptorInputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain(
+        'Snapshot state.payload.count has a descriptor',
+      );
+      expect(payload.count).toBe(3);
+    },
+  );
+
+  it.each(
+    ['frozen', 'sealed', 'non-extensible'].flatMap((kind) =>
+      [true, false].map((before) => ({ kind, before })),
+    ),
+  )('rejects $kind multipart output before=$before only on omission', async ({ kind, before }) => {
+    const sdk = await import('../src');
+    let omitted = false;
+    const schema = z.object({ tag: z.undefined().optional() }).transform((value) => {
+      const counter = { count: 3 };
+      if (Object.hasOwn(value, 'tag') === before) {
+        if (kind === 'frozen') Object.freeze(counter);
+        else if (kind === 'sealed') Object.seal(counter);
+        else Object.preventExtensions(counter);
+      }
+      return { counter };
+    });
+    expect(Object.isExtensible(schema.parse({ tag: undefined }).counter)).toBe(!before);
+    expect(Object.isExtensible(schema.parse({}).counter)).toBe(before);
+    sdk
+      .defineAgent({
+        name: 'RestrictedOutputParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent('RestrictedOutputParts');
+    await sdk.golemAgent200Guest.initialize('RestrictedOutputParts', input);
+    await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+    omitted = true;
+    await expect(sdk.saveSnapshot.save()).rejects.toContain(
+      'Snapshot schema output.counter is non-extensible',
+    );
+  });
+
+  it('rejects multipart omission that loses an own __proto__ output key', async () => {
+    const sdk = await import('../src');
+    let omitted = false;
+    const schema = z
+      .object({ tag: z.undefined().optional() })
+      .transform((value) =>
+        Object.hasOwn(value, 'tag') ? Object.fromEntries([['__proto__', {}]]) : {},
+      );
+    expect(Object.hasOwn(schema.parse({ tag: undefined }), '__proto__')).toBe(true);
+    expect(Object.hasOwn(schema.parse({}), '__proto__')).toBe(false);
+    sdk
+      .defineAgent({
+        name: 'OwnProtoParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent('OwnProtoParts');
+    await sdk.golemAgent200Guest.initialize('OwnProtoParts', input);
+    await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+    omitted = true;
+    await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+  });
+
+  it('rejects multipart omission that changes the sign of output zero', async () => {
+    const sdk = await import('../src');
+    let omitted = false;
+    const schema = z
+      .object({ tag: z.undefined().optional() })
+      .transform((value) => ({ value: Object.hasOwn(value, 'tag') ? -0 : 0 }));
+    expect(Object.is(schema.parse({ tag: undefined }).value, -0)).toBe(true);
+    expect(Object.is(schema.parse({}).value, 0)).toBe(true);
+    sdk
+      .defineAgent({
+        name: 'SignedZeroParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent('SignedZeroParts');
+    await sdk.golemAgent200Guest.initialize('SignedZeroParts', input);
+    await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+    omitted = true;
+    await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+  });
+
+  it('rejects multipart omission when the validator reuses its output object', async () => {
+    const sdk = await import('../src');
+    const result = { label: '' };
+    const schema: StandardSchemaV1<{ tag?: undefined }, { label: string }> = {
+      '~standard': {
+        version: 1,
+        vendor: 'reused-output',
+        validate(value) {
+          result.label = Object.hasOwn(value as object, 'tag') ? 'present' : 'absent';
+          return { value: result };
+        },
+      },
+    };
+    sdk
+      .defineAgent({
+        name: 'ReusedOutputParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: { tag: undefined }, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent('ReusedOutputParts');
+    await sdk.golemAgent200Guest.initialize('ReusedOutputParts', input);
+    await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+  });
+
+  it('persists schema input, restores transformed output into independent live state, and installs no principal', async () => {
     let initCalls = 0;
     let loads = 0;
     let loadedBytes: Uint8Array | undefined;
-    sdk
-      .defineAgent({
-        name: 'MultipartIndex',
-        id: {},
-        methods: {},
-        snapshotting: {
-          multipart: { state: z.object({ revision: z.string().transform(Number) }) },
-        },
-      })
-      .implement({
-        init: () => {
-          initCalls++;
-          return { counter: 0, index: bytes };
-        },
-        methods: {},
-        snapshot: {
-          async save() {
-            return {
-              state: { revision: String(this.counter) },
-              parts: new Map([
-                ['index', { bytes: this.index, contentType: 'Application/Octet-Stream' }],
-                ['__proto__', { bytes: new Uint8Array(), contentType: 'text/plain' }],
-                ['state', { bytes: new Uint8Array([1]), contentType: 'application/json' }],
-              ]),
-            };
+    const register = async () => {
+      const sdk = await import('../src');
+      sdk
+        .defineAgent({
+          name: 'MultipartIndex',
+          id: {},
+          methods: {},
+          snapshotting: {
+            multipart: {
+              state: z.object({
+                revision: z.string().transform(Number),
+                tag: z.string().optional(),
+              }),
+            },
           },
-          async load(saved, ctx) {
-            loads++;
-            expect(saved.state.revision).toBe(17);
-            expect(ctx.caller.original.kind).toBe('anonymous');
-            loadedBytes = sdk.Snapshot.requirePart(
-              saved.parts,
-              'index',
-              'APPLICATION/OCTET-STREAM',
-            );
-            expect([...saved.parts.keys()]).toEqual(['index', '__proto__', 'state']);
-            return { counter: saved.state.revision, index: loadedBytes };
+        })
+        .implement({
+          init: () => {
+            initCalls++;
+            return { counter: 0, index: bytes };
           },
-        },
-      });
+          methods: {},
+          snapshot: {
+            async save() {
+              return {
+                state: { revision: String(this.counter), tag: undefined },
+                parts: new Map([
+                  ['index', { bytes: this.index, contentType: 'Application/Octet-Stream' }],
+                  ['__proto__', { bytes: new Uint8Array(), contentType: 'text/plain' }],
+                  ['state', { bytes: new Uint8Array([1]), contentType: 'application/json' }],
+                ]),
+              };
+            },
+            async load(saved, ctx) {
+              loads++;
+              expect(saved.state.revision).toBe(17);
+              expect(saved.state).not.toHaveProperty('tag');
+              expect(ctx.caller.original.kind).toBe('anonymous');
+              expect(ctx.actorId).toBe(ctx.agentId);
+              expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
+              expect({ ...ctx }).not.toHaveProperty('actorId');
+              loadedBytes = sdk.Snapshot.requirePart(
+                saved.parts,
+                'index',
+                'APPLICATION/OCTET-STREAM',
+              );
+              expect([...saved.parts.keys()]).toEqual(['index', '__proto__', 'state']);
+              return { counter: saved.state.revision, index: loadedBytes };
+            },
+          },
+        });
+      return sdk;
+    };
+    const sdk = await register();
     selectSelfAgent('MultipartIndex');
     await sdk.loadSnapshot.load(
       wireSnapshot({ revision: '17' }, [
@@ -253,6 +673,11 @@ describe('explicit multipart snapshots', () => {
       contentType: 'application/octet-stream',
       body: bytes,
     });
+    vi.resetModules();
+    const restored = await register();
+    await restored.loadSnapshot.load(saved, input);
+    expect(loads).toBe(2);
+    expect(initCalls).toBe(0);
   });
 
   it('always emits multipart with null state and no parts', async () => {
@@ -441,7 +866,7 @@ describe('explicit multipart snapshots', () => {
       });
     selectSelfAgent('SaveValidationParts');
     await sdk.loadSnapshot.load(wireSnapshot(null), input);
-    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), { x: undefined }]) {
+    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), [undefined]]) {
       state = invalid;
       await expect(sdk.saveSnapshot.save()).rejects.toBeDefined();
     }
@@ -508,22 +933,25 @@ describe('explicit multipart snapshots', () => {
     }
   });
 
-  it('captures schema input before a mutating validator runs', async () => {
+  it.each([false, true])('isolates mutating validation with omission=%s', async (omitted) => {
     const sdk = await import('../src');
-    const schema: StandardSchemaV1<{ revision: string }, { revision: number }> = {
+    const schema: StandardSchemaV1<
+      { nested: { revision: string }; tag?: undefined },
+      { nested: { revision: number }; tag?: undefined }
+    > = {
       '~standard': {
         version: 1,
         vendor: 'mutating',
         validate(value) {
-          const state = value as { revision: string | number };
-          if (typeof state.revision !== 'string')
+          const state = value as { nested: { revision: string | number }; tag?: undefined };
+          if (typeof state.nested.revision !== 'string')
             return { issues: [{ message: 'revision must be input string' }] };
-          state.revision = Number(state.revision);
-          return { value: state as { revision: number } };
+          state.nested.revision = Number(state.nested.revision);
+          return { value: state as { nested: { revision: number }; tag?: undefined } };
         },
       },
     };
-    const projection = { revision: '17' };
+    const projection = { nested: { revision: '17' }, ...(omitted ? { tag: undefined } : {}) };
     sdk
       .defineAgent({
         name: 'MutatingParts',
@@ -536,18 +964,57 @@ describe('explicit multipart snapshots', () => {
         methods: {},
         snapshot: {
           save: () => ({ state: projection, parts: new Map() }),
-          load: (saved) => ({ counter: saved.state.revision }),
+          load: (saved) => ({ counter: saved.state.nested.revision }),
         },
       });
     selectSelfAgent('MutatingParts');
-    await sdk.loadSnapshot.load(wireSnapshot({ revision: '17' }), input);
+    await sdk.loadSnapshot.load(wireSnapshot({ nested: { revision: '17' } }), input);
     for (let i = 0; i < 2; i++) {
       const saved = await sdk.saveSnapshot.save();
       const parts = decodeMultipart(saved.payload, extractBoundary(saved.mimeType)!);
-      expect(JSON.parse(new TextDecoder().decode(parts[0].body)).state).toEqual({ revision: '17' });
-      expect(projection).toEqual({ revision: '17' });
+      expect(JSON.parse(new TextDecoder().decode(parts[0].body)).state).toEqual({
+        nested: { revision: '17' },
+      });
+      expect(projection).toStrictEqual({
+        nested: { revision: '17' },
+        ...(omitted ? { tag: undefined } : {}),
+      });
     }
   });
+
+  it.each(['Date', 'Set'])(
+    'rejects opaque %s comparison outputs only on omission',
+    async (kind) => {
+      const sdk = await import('../src');
+      let omitted = false;
+      const schema = z.object({ tag: z.undefined().optional() }).transform((state) => {
+        const value = Object.hasOwn(state, 'tag') ? 17 : 23;
+        return { value: kind === 'Date' ? new Date(value) : new Set([value]) };
+      });
+      sdk
+        .defineAgent({
+          name: 'OpaqueParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('OpaqueParts');
+      await sdk.loadSnapshot.load(wireSnapshot({}), input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain(
+        'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields',
+      );
+    },
+  );
 
   it('rejects malformed multipart principals before loading or installing state', async () => {
     const sdk = await import('../src');

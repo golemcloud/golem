@@ -19,6 +19,19 @@ package golem.concurrent
 import scala.annotation.nowarn
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutor}
 import scala.scalajs.concurrent.JSExecutionContext
+import scala.scalajs.js
+import scala.scalajs.js.annotation.JSImport
+
+@js.native
+private[golem] sealed trait TaskContextToken extends js.Object
+
+@js.native
+@JSImport("wasm-rquickjs:task-context", JSImport.Namespace)
+private[golem] object TaskContext extends js.Object {
+  def capture(): TaskContextToken                                          = js.native
+  def isCurrent(token: TaskContextToken): Boolean                          = js.native
+  def enqueue(token: TaskContextToken, callback: js.Function0[Unit]): Unit = js.native
+}
 
 /**
  * An execution context that runs each task in the custom durability scope of
@@ -41,16 +54,25 @@ import scala.scalajs.concurrent.JSExecutionContext
  */
 final class GolemExecutionContext private (
   underlying: ExecutionContext,
-  captured: CustomInvocationToken | Null
+  captured: CustomInvocationToken | Null,
+  cancellation: golem.CancellationSignal,
+  task: TaskContextToken | Null
 ) extends ExecutionContextExecutor {
 
   @nowarn("cat=deprecation")
   override def prepare(): ExecutionContext =
-    new GolemExecutionContext(underlying.prepare(), CustomInvocationContext.capture())
+    new GolemExecutionContext(
+      underlying.prepare(),
+      CustomInvocationContext.capture(),
+      InvocationCancellation.current,
+      TaskContext.capture()
+    )
 
   override def execute(runnable: Runnable): Unit = {
-    val token = if (captured == null) CustomInvocationContext.capture() else captured
-    val scope = DurableScope.waitingFor(token)
+    val token  = if (captured == null) CustomInvocationContext.capture() else captured
+    val signal = if (captured == null) InvocationCancellation.current else cancellation
+    val owner  = if (task == null) TaskContext.capture() else task
+    val scope  = DurableScope.waitingFor(token)
     // The scope waits for the task until it starts, or until the executor rejects it.
     var pending         = scope != null
     def release(): Unit =
@@ -59,10 +81,27 @@ final class GolemExecutionContext private (
         scope.nn.taskReleased()
       }
     if (scope != null) scope.taskSubmitted()
+    def run(): Unit = {
+      release()
+      CustomInvocationContext.run[Unit](token, () => InvocationCancellation.run(signal)(runnable.run()))
+    }
     try
       underlying.execute { () =>
-        release()
-        CustomInvocationContext.run[Unit](token, () => runnable.run())
+        try
+          if (TaskContext.isCurrent(owner)) run()
+          else
+            TaskContext.enqueue(
+              owner,
+              () => {
+                try run()
+                catch { case error: Throwable => reportFailure(error) }
+              }
+            )
+        catch {
+          case error: Throwable =>
+            release()
+            throw error
+        }
       }
     catch {
       case error: Throwable =>
@@ -84,7 +123,7 @@ object GolemExecutionContext {
   def wrap(underlying: ExecutionContext): ExecutionContextExecutor =
     underlying match {
       case scoped: GolemExecutionContext => scoped
-      case other                         => new GolemExecutionContext(other, null)
+      case other                         => new GolemExecutionContext(other, null, golem.CancellationSignal.never, null)
     }
 }
 

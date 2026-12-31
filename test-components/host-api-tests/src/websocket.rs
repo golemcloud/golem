@@ -4,41 +4,52 @@ use golem_rust::{
     PromiseId, WebSocketMessage, WebsocketConnection, agent_definition, agent_implementation,
 };
 use std::cell::RefCell;
+use std::rc::Rc;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait WebsocketTest {
     fn new(name: String) -> Self;
-    fn connect_report_loss(&self, url: String) -> String;
-    fn replace_report_loss(&self, url: String) -> Result<String, String>;
-    fn connect_both_policies(&self, report_url: String, automatic_url: String) -> (String, String);
+    async fn connect_report_loss(&self, url: String) -> String;
+    async fn replace_report_loss(&self, url: String) -> Result<String, String>;
+    async fn connect_both_policies(
+        &self,
+        report_url: String,
+        automatic_url: String,
+    ) -> (String, String);
     fn probe_both_policies(&self) -> (bool, String);
     fn receive_is_closed(&self) -> bool;
     fn live_disconnect_is_not_session_lost(&self) -> bool;
     async fn probe_report_loss(&self) -> (bool, bool, bool, bool);
     async fn discard_report_loss(&self, cancel: PromiseId) -> bool;
     fn drop_persisted(&self);
-    fn echo(&self, url: String, msg: String) -> String;
+    async fn echo(&self, url: String, msg: String) -> String;
     /// Like `echo`, but appends each echoed payload to agent-local history and returns `history.join("|")`.
     /// Used in tests to assert state survives replay across executor restarts.
-    fn echo_and_record(&self, url: String, msg: String) -> String;
+    async fn echo_and_record(&self, url: String, msg: String) -> String;
     /// Connects once, stores the connection in agent state and receives one message.
-    fn connect_and_receive_first(&self, url: String) -> String;
+    async fn connect_and_receive_first(&self, url: String) -> String;
     /// Like `connect_and_receive_first`, but passes no reconstruction policy.
-    fn connect_default_and_receive_first(&self, url: String) -> String;
+    async fn connect_default_and_receive_first(&self, url: String) -> String;
     /// Receives the next message from the connection stored in agent state.
     fn receive_next_from_persisted(&self) -> String;
     /// Like `receive_next_from_persisted`, but returns websocket errors to the caller.
     fn receive_next_from_persisted_result(&self) -> Result<String, String>;
     /// Like `receive_next_from_persisted_result`, but sends a text frame on the
     /// connection stored in agent state and returns any send error to the caller.
-    fn send_persisted_result(&self, message: String) -> Result<(), String>;
+    async fn send_persisted_result(&self, message: String) -> Result<(), String>;
     /// Concurrent `receive` and `receive-with-timeout` on the connection stored in
     /// agent state, so both calls contend on reconnecting the same reconstructed
     /// handle. Each result is the received text, `"timeout"` if the timed receive
     /// expired, or `"Receive error: ..."` on failure.
     async fn receive_lock_contention_from_persisted(&self, timeout_ms: u64) -> (String, String);
     /// Closes the persisted websocket and returns any close error to the caller.
-    fn close_persisted_result(&self) -> Result<(), String>;
+    async fn close_persisted_result(&self) -> Result<(), String>;
+    async fn drop_pending_write_and_replace(
+        &self,
+        replacement_url: String,
+        close: bool,
+        cancel: PromiseId,
+    ) -> bool;
     /// Connects to two peers and receives one message from each at the same time. Each result
     /// is the received text or `"Receive error: ..."`. The peers decide when they send, so a
     /// test can crash the agent while one receive is complete and the other is still pending.
@@ -50,20 +61,23 @@ pub trait WebsocketTest {
 
     /// Activates the agent without touching the persisted websocket.
     fn noop(&self) -> String;
-    fn create_promise(&self) -> PromiseId;
-    fn replay_reconnect_roundtrip(&self, url: String, barrier: PromiseId)
-    -> Result<String, String>;
-    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
+    async fn create_promise(&self) -> PromiseId;
+    async fn replay_reconnect_roundtrip(
+        &self,
+        url: String,
+        barrier: PromiseId,
+    ) -> Result<String, String>;
+    async fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
     async fn async_bidi_test(&self, url: String) -> Result<String, String>;
     async fn receive_lock_contention(
         &self,
         url: String,
         timeout_ms: u64,
     ) -> Result<(String, Option<String>), String>;
-    fn connect_result(&self, url: String) -> Result<(), String>;
+    async fn connect_result(&self, url: String) -> Result<(), String>;
 
-    fn poll_for_message(&self, url: String, timeout_ms: u64) -> Result<String, String>;
-    fn poll_until_message_after_timeouts(
+    async fn poll_for_message(&self, url: String, timeout_ms: u64) -> Result<String, String>;
+    async fn poll_until_message_after_timeouts(
         &self,
         url: String,
         timeout_ms: u64,
@@ -71,11 +85,11 @@ pub trait WebsocketTest {
     ) -> Result<String, String>;
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(ephemeral, serial = true)]
 pub trait EphemeralWebsocketTest {
     fn new(name: String) -> Self;
-    fn connect_and_receive_first(&self, url: String) -> String;
-    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
+    async fn connect_and_receive_first(&self, url: String) -> String;
+    async fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
     async fn receive_lock_contention(
         &self,
         url: String,
@@ -84,12 +98,13 @@ pub trait EphemeralWebsocketTest {
 }
 
 /// The reconnect tests need the non-default policy, so they opt into it explicitly.
-fn connect_reconnecting(url: &str) -> Result<WebsocketConnection, WebSocketError> {
+async fn connect_reconnecting(url: &str) -> Result<WebsocketConnection, WebSocketError> {
     WebsocketConnection::connect(
         url,
         None,
         Some(WebSocketReconstructionPolicy::ReconnectAutomatically),
     )
+    .await
 }
 
 async fn receive_lock_contention(
@@ -98,8 +113,10 @@ async fn receive_lock_contention(
 ) -> Result<(String, Option<String>), String> {
     use futures_concurrency::future::Join;
 
-    let ws = connect_reconnecting(url).map_err(|e| format!("Connect: {e:?}"))?;
-    let reader_ready = golem_rust::create_promise();
+    let ws = connect_reconnecting(url)
+        .await
+        .map_err(|e| format!("Connect: {e:?}"))?;
+    let reader_ready = golem_rust::create_promise().await;
     let timed = async {
         golem_rust::await_promise(&reader_ready).await;
         ws.receive_with_timeout(timeout_ms).await
@@ -125,16 +142,16 @@ impl EphemeralWebsocketTest for EphemeralWebsocketTestImpl {
         Self
     }
 
-    fn connect_and_receive_first(&self, url: String) -> String {
-        let ws = connect_reconnecting(&url).expect("connect failed");
+    async fn connect_and_receive_first(&self, url: String) -> String {
+        let ws = connect_reconnecting(&url).await.expect("connect failed");
         match ws.blocking_receive().expect("receive failed") {
             WebSocketMessage::Text(t) => t,
             WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
         }
     }
 
-    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String> {
-        let ws = connect_reconnecting(&url).expect("connect failed");
+    async fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String> {
+        let ws = connect_reconnecting(&url).await.expect("connect failed");
         match ws
             .blocking_receive_with_timeout(timeout_ms)
             .expect("receive failed")
@@ -157,8 +174,18 @@ impl EphemeralWebsocketTest for EphemeralWebsocketTestImpl {
 pub struct WebsocketTestImpl {
     _name: String,
     echo_history: RefCell<Vec<String>>,
-    persisted_ws: RefCell<Option<WebsocketConnection>>,
-    automatic_ws: RefCell<Option<WebsocketConnection>>,
+    persisted_ws: RefCell<Option<Rc<WebsocketConnection>>>,
+    automatic_ws: RefCell<Option<Rc<WebsocketConnection>>>,
+}
+
+impl WebsocketTestImpl {
+    /// The persisted connection, shared so that no borrow of the cell is held across an await.
+    fn persisted(&self) -> Rc<WebsocketConnection> {
+        self.persisted_ws
+            .borrow()
+            .clone()
+            .expect("persisted websocket was not initialized")
+    }
 }
 
 #[agent_implementation]
@@ -172,10 +199,12 @@ impl WebsocketTest for WebsocketTestImpl {
         }
     }
 
-    fn echo(&self, url: String, msg: String) -> String {
-        let ws = connect_reconnecting(&url).expect("connect failed");
+    async fn echo(&self, url: String, msg: String) -> String {
+        let ws = connect_reconnecting(&url).await.expect("connect failed");
 
-        ws.send(&WebSocketMessage::Text(msg)).expect("send failed");
+        ws.send(&WebSocketMessage::Text(msg))
+            .await
+            .expect("send failed");
 
         match ws.blocking_receive().expect("receive failed") {
             WebSocketMessage::Text(t) => t,
@@ -183,29 +212,31 @@ impl WebsocketTest for WebsocketTestImpl {
         }
     }
 
-    fn echo_and_record(&self, url: String, msg: String) -> String {
-        let echoed = self.echo(url, msg);
+    async fn echo_and_record(&self, url: String, msg: String) -> String {
+        let echoed = self.echo(url, msg).await;
         self.echo_history.borrow_mut().push(echoed);
         self.echo_history.borrow().join("|")
     }
 
-    fn connect_and_receive_first(&self, url: String) -> String {
-        let ws = connect_reconnecting(&url).expect("connect failed");
+    async fn connect_and_receive_first(&self, url: String) -> String {
+        let ws = connect_reconnecting(&url).await.expect("connect failed");
         let first = match ws.blocking_receive().expect("receive failed") {
             WebSocketMessage::Text(t) => t,
             WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
         };
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
-    fn connect_default_and_receive_first(&self, url: String) -> String {
-        let ws = WebsocketConnection::connect(&url, None, None).expect("connect failed");
+    async fn connect_default_and_receive_first(&self, url: String) -> String {
+        let ws = WebsocketConnection::connect(&url, None, None)
+            .await
+            .expect("connect failed");
         let first = match ws.blocking_receive().expect("receive failed") {
             WebSocketMessage::Text(t) => t,
             WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
         };
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
@@ -234,20 +265,15 @@ impl WebsocketTest for WebsocketTestImpl {
         }
     }
 
-    fn send_persisted_result(&self, message: String) -> Result<(), String> {
-        let mut ws_ref = self.persisted_ws.borrow_mut();
-        let ws = ws_ref
-            .as_mut()
-            .expect("persisted websocket was not initialized");
+    async fn send_persisted_result(&self, message: String) -> Result<(), String> {
+        let ws = self.persisted();
         ws.send(&WebSocketMessage::Text(message))
+            .await
             .map_err(|e| format!("Send error: {:?}", e))
     }
 
     async fn receive_lock_contention_from_persisted(&self, timeout_ms: u64) -> (String, String) {
-        let ws = self.persisted_ws.borrow();
-        let ws = ws
-            .as_ref()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         fn text(message: WebSocketMessage) -> String {
             match message {
                 WebSocketMessage::Text(t) => t,
@@ -275,8 +301,12 @@ impl WebsocketTest for WebsocketTestImpl {
         first_url: String,
         second_url: String,
     ) -> (String, String) {
-        let first = connect_reconnecting(&first_url).expect("connect failed");
-        let second = connect_reconnecting(&second_url).expect("connect failed");
+        let first = connect_reconnecting(&first_url)
+            .await
+            .expect("connect failed");
+        let second = connect_reconnecting(&second_url)
+            .await
+            .expect("connect failed");
         fn text(result: Result<WebSocketMessage, WebSocketError>) -> String {
             match result {
                 Ok(WebSocketMessage::Text(t)) => t,
@@ -288,12 +318,10 @@ impl WebsocketTest for WebsocketTestImpl {
         (text(first_message), text(second_message))
     }
 
-    fn close_persisted_result(&self) -> Result<(), String> {
-        let mut ws_ref = self.persisted_ws.borrow_mut();
-        let ws = ws_ref
-            .as_mut()
-            .expect("persisted websocket was not initialized");
+    async fn close_persisted_result(&self) -> Result<(), String> {
+        let ws = self.persisted();
         ws.close(None, None)
+            .await
             .map_err(|e| format!("Close error: {:?}", e))
     }
 
@@ -301,57 +329,65 @@ impl WebsocketTest for WebsocketTestImpl {
         "ok".to_string()
     }
 
-    fn connect_report_loss(&self, url: String) -> String {
+    async fn connect_report_loss(&self, url: String) -> String {
         let ws = WebsocketConnection::connect(
             &url,
             None,
             Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
         )
+        .await
         .expect("connect failed");
         let WebSocketMessage::Text(first) = ws.blocking_receive().expect("receive failed") else {
             panic!("expected text greeting");
         };
         ws.send(&WebSocketMessage::Text("completed-before-crash".into()))
+            .await
             .expect("send failed");
         assert!(
             ws.blocking_receive_with_timeout(0)
                 .expect("timeout failed")
                 .is_none()
         );
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         first
     }
 
-    fn replace_report_loss(&self, url: String) -> Result<String, String> {
+    async fn replace_report_loss(&self, url: String) -> Result<String, String> {
         let ws = WebsocketConnection::connect(
             &url,
             None,
             Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
         )
+        .await
         .map_err(|error| format!("Connect error: {error:?}"))?;
         let first = ws
             .blocking_receive()
             .map_err(|error| format!("Initialize error: {error:?}"));
-        *self.persisted_ws.borrow_mut() = Some(ws);
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(ws));
         match first? {
             WebSocketMessage::Text(text) => Ok(text),
             WebSocketMessage::Binary(_) => panic!("expected text greeting"),
         }
     }
 
-    fn connect_both_policies(&self, report_url: String, automatic_url: String) -> (String, String) {
-        let report = self.connect_report_loss(report_url);
+    async fn connect_both_policies(
+        &self,
+        report_url: String,
+        automatic_url: String,
+    ) -> (String, String) {
+        let report = self.connect_report_loss(report_url).await;
         let automatic = WebsocketConnection::connect(
             &automatic_url,
             None,
             Some(WebSocketReconstructionPolicy::ReconnectAutomatically),
         )
+        .await
         .expect("connect failed");
         let WebSocketMessage::Text(first) = automatic.blocking_receive().expect("receive failed")
         else {
             panic!("expected text greeting");
         };
-        *self.automatic_ws.borrow_mut() = Some(automatic);
+        *self.automatic_ws.borrow_mut() = Some(Rc::new(automatic));
         (report, first)
     }
 
@@ -377,19 +413,17 @@ impl WebsocketTest for WebsocketTestImpl {
     }
 
     async fn probe_report_loss(&self) -> (bool, bool, bool, bool) {
-        let ws = self.persisted_ws.borrow();
-        let ws = ws
-            .as_ref()
-            .expect("persisted websocket was not initialized");
+        let ws = self.persisted();
         let (received, timed) = (ws.receive(), ws.receive_with_timeout(0)).join().await;
         (
             matches!(received, Err(WebSocketError::SessionLost)),
             matches!(timed, Err(WebSocketError::SessionLost)),
             matches!(
-                ws.send(&WebSocketMessage::Text("must-not-send".into())),
+                ws.send(&WebSocketMessage::Text("must-not-send".into()))
+                    .await,
                 Err(WebSocketError::SessionLost)
             ),
-            matches!(ws.close(None, None), Err(WebSocketError::SessionLost)),
+            matches!(ws.close(None, None).await, Err(WebSocketError::SessionLost)),
         )
     }
 
@@ -397,8 +431,7 @@ impl WebsocketTest for WebsocketTestImpl {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let ws = self.persisted_ws.borrow();
-        let ws = ws.as_ref().expect("persisted websocket missing");
+        let ws = self.persisted();
         let mut receive = Box::pin(ws.receive());
         poll_fn(|cx| match receive.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
@@ -423,6 +456,59 @@ impl WebsocketTest for WebsocketTestImpl {
         self.persisted_ws.borrow_mut().take();
     }
 
+    async fn drop_pending_write_and_replace(
+        &self,
+        replacement_url: String,
+        close: bool,
+        cancel: PromiseId,
+    ) -> bool {
+        use futures_concurrency::future::Race;
+
+        let ws = self
+            .persisted_ws
+            .borrow_mut()
+            .take()
+            .expect("persisted websocket missing");
+        let operation = async {
+            if close {
+                ws.close(Some(1000), Some("retained close".into())).await
+            } else {
+                ws.send(&WebSocketMessage::Text("retained send".into()))
+                    .await
+            }
+        };
+        let completed = (
+            async {
+                let _ = operation.await;
+                true
+            },
+            async {
+                golem_rust::await_promise(&cancel).await;
+                false
+            },
+        )
+            .race()
+            .await;
+        if completed {
+            return true;
+        }
+        drop(ws);
+        let replacement = connect_reconnecting(&replacement_url)
+            .await
+            .expect("replacement connect failed");
+        replacement
+            .receive()
+            .await
+            .expect("replacement greeting missing");
+        replacement
+            .send(&WebSocketMessage::Text("replacement only".into()))
+            .await
+            .expect("replacement send failed");
+        *self.persisted_ws.borrow_mut() = Some(Rc::new(replacement));
+        println!("replacement websocket ready");
+        false
+    }
+
     fn receive_is_closed(&self) -> bool {
         let ws = self.persisted_ws.borrow();
         matches!(
@@ -445,20 +531,23 @@ impl WebsocketTest for WebsocketTestImpl {
         }
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
-    fn replay_reconnect_roundtrip(
+    async fn replay_reconnect_roundtrip(
         &self,
         url: String,
         barrier: PromiseId,
     ) -> Result<String, String> {
-        let ws = connect_reconnecting(&url).map_err(|e| format!("Failed to connect: {:?}", e))?;
+        let ws = connect_reconnecting(&url)
+            .await
+            .map_err(|e| format!("Failed to connect: {:?}", e))?;
         let mut received = Vec::new();
 
         for payload in ["msg-1", "msg-2"] {
             ws.send(&WebSocketMessage::Text(payload.to_string()))
+                .await
                 .map_err(|e| format!("Send error: {:?}", e))?;
             let message = ws
                 .blocking_receive()
@@ -476,6 +565,7 @@ impl WebsocketTest for WebsocketTestImpl {
 
         for payload in ["msg-3", "msg-4"] {
             ws.send(&WebSocketMessage::Text(payload.to_string()))
+                .await
                 .map_err(|e| format!("Send error: {:?}", e))?;
             let message = ws
                 .blocking_receive()
@@ -491,8 +581,8 @@ impl WebsocketTest for WebsocketTestImpl {
         Ok(received.join("|"))
     }
 
-    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String> {
-        let ws = connect_reconnecting(&url).expect("connect failed");
+    async fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String> {
+        let ws = connect_reconnecting(&url).await.expect("connect failed");
 
         match ws
             .blocking_receive_with_timeout(timeout_ms)
@@ -513,13 +603,16 @@ impl WebsocketTest for WebsocketTestImpl {
     }
 
     async fn async_bidi_test(&self, url: String) -> Result<String, String> {
-        let ws = connect_reconnecting(&url).map_err(|e| format!("Failed to connect: {:?}", e))?;
+        let ws = connect_reconnecting(&url)
+            .await
+            .map_err(|e| format!("Failed to connect: {:?}", e))?;
 
         let payloads = ["msg-a", "msg-b", "msg-c"];
         let mut received = Vec::new();
 
         for payload in payloads {
             ws.send(&WebSocketMessage::Text(payload.to_string()))
+                .await
                 .map_err(|e| format!("Send error: {:?}", e))?;
 
             let msg = ws
@@ -537,14 +630,17 @@ impl WebsocketTest for WebsocketTestImpl {
         Ok(received.join("|"))
     }
 
-    fn connect_result(&self, url: String) -> Result<(), String> {
+    async fn connect_result(&self, url: String) -> Result<(), String> {
         connect_reconnecting(&url)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn poll_for_message(&self, url: String, timeout_ms: u64) -> Result<String, String> {
-        let ws = connect_reconnecting(&url).map_err(|e| format!("Failed to connect: {:?}", e))?;
+    async fn poll_for_message(&self, url: String, timeout_ms: u64) -> Result<String, String> {
+        let ws = connect_reconnecting(&url)
+            .await
+            .map_err(|e| format!("Failed to connect: {:?}", e))?;
         match ws
             .blocking_receive_with_timeout(timeout_ms)
             .map_err(|e| format!("Receive error: {:?}", e))?
@@ -555,13 +651,15 @@ impl WebsocketTest for WebsocketTestImpl {
         }
     }
 
-    fn poll_until_message_after_timeouts(
+    async fn poll_until_message_after_timeouts(
         &self,
         url: String,
         timeout_ms: u64,
         max_timeouts: u32,
     ) -> Result<String, String> {
-        let ws = connect_reconnecting(&url).map_err(|e| format!("Failed to connect: {:?}", e))?;
+        let ws = connect_reconnecting(&url)
+            .await
+            .map_err(|e| format!("Failed to connect: {:?}", e))?;
 
         for _ in 0..max_timeouts {
             match ws

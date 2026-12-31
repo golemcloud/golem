@@ -467,15 +467,17 @@ fn quota_token_value_strategy() -> BoxedStrategy<SchemaValue> {
         any::<u64>(),
         any::<i64>(),
         datetime_strategy(),
+        proptest::option::of(any::<u128>()),
     )
         .prop_map(
-            |(hi, lo, resource_name, expected_use, last_credit, last_credit_at)| {
+            |(hi, lo, resource_name, expected_use, last_credit, last_credit_at, transfer_id)| {
                 SchemaValue::QuotaToken(QuotaTokenValuePayload {
                     environment_id: EnvironmentId::new(uuid::Uuid::from_u64_pair(hi, lo)),
                     resource_name,
                     expected_use,
                     last_credit,
                     last_credit_at,
+                    transfer_id: transfer_id.map(uuid::Uuid::from_u128),
                 })
             },
         )

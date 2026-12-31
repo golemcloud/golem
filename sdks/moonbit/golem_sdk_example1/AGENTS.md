@@ -13,7 +13,7 @@ Key concepts:
 
 - Every agent has an opaque **agent ID** (a UUID that Golem issues). An agent reached through `upsert` is the **keyed** agent of its constructor parameter values — two upserts with the same parameters reach the same agent; `create` without `keyed` makes a new agent with a new ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Invocations **overlap cooperatively by default**. Another invocation can access shared state while a method waits. Use `#derive.agent(serial)` for serial admission or `@actors.Mutex` to protect shared state across waits
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - An agent is created implicitly on first invocation — no separate creation step needed
 
@@ -317,7 +317,7 @@ The `agents` code generation tool auto-generates a `<AgentName>Client` struct fo
 - `schedule_method(scheduled_at, args)` — async; schedules the invocation and returns its handle, which can `cancel()` it until it starts
 - `get_method_invocation(id)` — rebuilds the handle from the ID that `trigger_method` or `schedule_method` returned
 
-The handle's ID only locates the invocation: only the caller that started it, or a manager, may observe or cancel it. Dropping a handle only detaches; a running invocation cannot be cancelled.
+The handle's ID only locates the invocation: only the caller that started it, or a manager, may observe or cancel it. Dropping a handle only detaches; `cancel()` on a running invocation records a cancel request, which its code observes.
 
 ```moonbit
 // Awaited call — use an async method and scoped_upsert for automatic cleanup
@@ -355,11 +355,11 @@ pub async fn create_counter() -> @schema.AgentId {
   id
 }
 
-// Keyed create fails with `@agentHost.RpcError::Conflict` when the keyed
+// Keyed create fails with `@types.RpcError::Conflict` when the keyed
 // agent already exists
 pub async fn create_keyed_counter() -> Unit {
   let counter = CounterClient::create("my-counter", keyed=true) catch {
-    @agentHost.RpcError::Conflict(_) => return
+    @types.RpcError::Conflict(_) => return
     error => raise error
   }
   counter.drop()
@@ -394,7 +394,8 @@ body started. When the body fails or is cancelled, the combinator cancels the ta
 of the scope and propagates the error at once. A producer that does not end at cancellation, such
 as a future producer that waits for a value the body never supplied, keeps the scope open until it
 ends; an agent invocation that returns while a scope is still open fails. Agent invocations
-themselves still run one at a time.
+overlap by default. Use `#derive.agent(serial)` for serial admission or an await-safe mutex
+to protect shared state across waits.
 
 ## Environments and Build Presets
 
@@ -556,10 +557,11 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Agent types admit concurrent invocations by default. Use `#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission. Protect shared state across awaits with `@agents.Mutex`: call `acquire()` and release it with `defer mutex.release()`
+- Start invocation-owned background work with `ctx.spawn(async fn() { ... })`. It shares `ctx.signal()` and retains the caller after the result. The task may spawn children after the result while its component task is active. A call from another component task raises `SpawnError` before reading the caller or starting work. Ordinary callback errors fail the owning component task after cleanup; cancellation stays separate. New host calls after result return use the agent's own authority without the invocation's lent scope card or another invocation's scope card. Calls admitted before the result retain their admitted authority
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
-- **Async handles cannot outlive invocations** — every WASI `pollable` or `future-*` resource (e.g. those returned by `@http.handle`) must be subscribed to / `get()`-ed within the same invocation; do not store unresolved pollables or futures in agent state to consume them from a later invocation
+- Keep host futures and streams on the task that started them, including invocation-owned background tasks. Do not store unresolved host handles in agent state for another invocation to consume
 
 ## Durability & Automatic Retries
 

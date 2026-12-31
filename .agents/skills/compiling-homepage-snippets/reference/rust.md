@@ -301,7 +301,7 @@ Golem schema, as OpenAI `text.format` and Anthropic `output_format`),
 runtime:
 
 - `bash_tool_guest_client::BashClient` (`new()`, async `run(script, cwd,
-  timeout, stdin: Option<InputStream>) -> Result<ToolInvocation<BashResult,
+  timeout) -> Result<ToolInvocation<BashResult,
   BashRunError>, ToolError<BashRunError>>`, where `collect().await` gives
   the result, stdout and stderr and `BashResult` is `{ exit_code, cwd }`):
   the client `golem build` generates for the built-in `bash@0.4.0` release.
@@ -475,7 +475,7 @@ description in the descriptor.
   request; `Regex::new(..)?`). TS's `request.method !== 'GET' || !m` is a
   `let Some(m) = m.filter(|_| request.method == "GET") else { 404 }`.
   TS `Analyst.client.upsert({ chat }).exportCsv({ id })` is
-  `AnalystAgentClient::upsert(chat)?.export_csv(id).await?` (the generated
+  `AnalystAgentClient::upsert(chat).await?.export_csv(id).await?` (the generated
   client from the prelude's `#[agent_client]` trait). The 200 response
   puts `status` and `headers: vec![` on one line and closes with `], body:
   csv })` (height); the `body` marker is on that closing line.
@@ -619,7 +619,7 @@ schema taken from `T`.
   (`golem-rust-macro/src/lib.rs:118`; a `new` constructor requires
   `type_name`, `golem-rust-macro/src/agentic/agent_client_impl.rs:164`),
   documented in `docs/src/content/v1.6/develop/reflection.mdx`
-  (`XClient::upsert(..)?` then `.method(..).await?`).
+  (`XClient::upsert(..).await?` then `.method(..).await?`).
 - Caller (`sdks/rust/golem-rust/src/caller.rs`): `InvocationContext::caller()
   -> &Caller` (`:637`), `Caller::original() -> &Principal` (`:587`), the
   enum `Principal` with `User(UserPrincipal)` (`:446-447`),

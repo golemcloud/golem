@@ -13,10 +13,10 @@ pub(all) enum ResourceKind {
 /// One candidate resource observed while scanning a newly acquired wire
 /// carrier. The constructor is hidden from generated documentation because it
 /// is guest-boundary plumbing, not an authoring API.
-pub struct ResourceCandidate {
-  priv kind : ResourceKind
-  priv raw_index : Int32
-  priv drop_raw : () -> Unit
+struct ResourceCandidate {
+  kind : ResourceKind
+  raw_index : Int32
+  drop_raw : () -> Unit
 }
 
 ///|
@@ -34,10 +34,10 @@ pub fn resource_candidate(
 /// canonical-ABI table index can be reused, so the local generation is part of
 /// the identity even though the token's fields remain private.
 #derive(Eq, Debug)
-pub struct ResourceAcquisitionToken {
-  priv kind : ResourceKind
-  priv raw_index : Int32
-  priv generation : Int32
+struct ResourceAcquisitionToken {
+  kind : ResourceKind
+  raw_index : Int32
+  generation : Int32
 }
 
 ///|
@@ -72,8 +72,8 @@ priv struct InvocationOwnershipState {
 /// Shared ownership state for one middleware guest invocation. Every copied
 /// underlying wrapper and every owned carrier created for the invocation holds
 /// this same context.
-pub struct OwnershipContext {
-  priv state : Ref[InvocationOwnershipState]
+struct OwnershipContext {
+  state : Ref[InvocationOwnershipState]
 }
 
 ///|
@@ -194,10 +194,10 @@ fn ResourceKind::label(self : ResourceKind) -> String {
 /// Opaque ownership attachment for one unchanged raw WIT carrier. Copies share
 /// ledger state through the context and therefore cannot transfer or drop the
 /// same acquisitions twice.
-pub struct ResourceCarrierOwnership {
-  priv context : OwnershipContext
-  priv tokens : Array[ResourceAcquisitionToken]
-  priv valid : Bool
+struct ResourceCarrierOwnership {
+  context : OwnershipContext
+  tokens : Array[ResourceAcquisitionToken]
+  valid : Bool
 }
 
 ///|
@@ -356,9 +356,9 @@ priv struct MiddlewareStdinState {
 
 ///|
 /// Opaque one-shot owner of the outer middleware stdin stream.
-pub struct MiddlewareStdin {
-  priv context : OwnershipContext
-  priv state : Ref[MiddlewareStdinState]
+struct MiddlewareStdin {
+  context : OwnershipContext
+  state : Ref[MiddlewareStdinState]
 }
 
 ///|
@@ -468,9 +468,9 @@ priv struct OwnedInvocationResultState {
 ///|
 /// Opaque owner of a decoded underlying result. The value and output streams
 /// remain a single cleanup unit until projection, final transfer, or abandonment.
-pub struct OwnedInvocationResult {
-  priv context : OwnershipContext
-  priv state : Ref[OwnedInvocationResultState]
+struct OwnedInvocationResult {
+  context : OwnershipContext
+  state : Ref[OwnedInvocationResultState]
 }
 
 ///|

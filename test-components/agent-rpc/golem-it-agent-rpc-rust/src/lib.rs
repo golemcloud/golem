@@ -1,13 +1,17 @@
 use bytes::Bytes;
-use golem_rust::agentic::{AgentStream, Config, spawn_local};
+use golem_rust::agentic::{
+    AgentStream, Cancelled, Config, InvocationContext, IsCancelled, spawn_local,
+};
 use golem_rust::bindings::golem::agent::host::{Datetime, RpcError, WasmRpc};
 use golem_rust::bindings::golem::api::context::{AttributeValue, current_context, start_span};
 use golem_rust::bindings::wasi::config::store as wasi_config;
 use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, OutgoingValue, get, set};
 use golem_rust::retry::{NamedPolicy, Policy, set_named_policy};
+use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, PromiseId, SchemaValue, Uuid,
-    WireSchema, agent_definition, agent_implementation, encode_schema_value, oplog_commit,
+    WireSchema, actor_definition, actor_implementation, agent_definition, agent_implementation,
+    encode_schema_value, oplog_commit,
 };
 use std::cell::RefCell;
 use std::future::Future;
@@ -41,15 +45,15 @@ pub struct Payload {
     pub field3: State,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustParent {
     fn new(name: String) -> Self;
 
     async fn spawn_child(&self, data: String) -> Uuid;
     async fn call_ts_agent(&self, name: String) -> f64;
-    fn inspect_missing_rpc_type(&self) -> String;
+    async fn inspect_missing_rpc_type(&self) -> String;
     /// Looks up a `RustChild` by ID: "found", or the error of the lookup.
-    fn get_child_by_id(&self, agent_id: Uuid) -> String;
+    async fn get_child_by_id(&self, agent_id: Uuid) -> String;
 }
 
 struct RustParentImpl {
@@ -69,34 +73,34 @@ impl RustParent for RustParentImpl {
             field2: uuid,
             field3: State::Initial,
         };
-        let mut child = RustChildClient::upsert(uuid.clone());
+        let mut child = RustChildClient::upsert(uuid.clone()).await;
         child.set(payload).await;
         uuid
     }
 
     async fn call_ts_agent(&self, name: String) -> f64 {
-        let client = SimpleChildAgentClient::upsert(name);
+        let client = SimpleChildAgentClient::upsert(name).await;
         client.value().await
     }
 
-    fn inspect_missing_rpc_type(&self) -> String {
+    async fn inspect_missing_rpc_type(&self) -> String {
         let constructor = encode_schema_value(&SchemaValue::Record { fields: Vec::new() })
             .expect("failed to encode empty RPC constructor");
-        match WasmRpc::upsert("MissingReflectedType", constructor) {
+        match WasmRpc::upsert("MissingReflectedType".into(), constructor).await {
             Ok(_) => "unexpected success".to_string(),
             Err(error) => format!("{error:?}"),
         }
     }
 
-    fn get_child_by_id(&self, agent_id: Uuid) -> String {
-        match RustChildClient::get_by_id(&golem_rust::AgentId::new(agent_id)) {
+    async fn get_child_by_id(&self, agent_id: Uuid) -> String {
+        match RustChildClient::get_by_id(&golem_rust::AgentId::new(agent_id)).await {
             Ok(_) => "found".to_string(),
             Err(error) => format!("{error:?}"),
         }
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RustChild {
     fn new(id: Uuid) -> Self;
     fn set(&mut self, payload: Payload);
@@ -126,14 +130,14 @@ impl RustChild for RustChildImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SimpleChildAgent {
     fn new(name: String) -> Self;
     fn value(&self) -> f64;
 }
 // implemented in `golem-it-agent-rpc`
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Counter {
     fn new(id: String) -> Self;
     fn get_value(&self) -> String;
@@ -167,7 +171,7 @@ fn datetime_200ms_from_now() -> Datetime {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationServer {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -198,7 +202,7 @@ impl ScheduledInvocationServer for ScheduledInvocationServerImpl {
 }
 
 /// Schedules `inc_global_by(1)` on itself from its constructor, at `seconds` since the epoch
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConstructorSelfScheduler {
     async fn new(name: String, seconds: u64) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -217,13 +221,14 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     async fn new(_name: String, seconds: u64) -> Self {
         assert!(
             matches!(
-                RustParentClient::bind_self(),
+                RustParentClient::bind_self().await,
                 Err(golem_rust::GolemReflectError::InvalidType(_))
             ),
             "self binding must reject another agent type"
         );
-        let mut this =
-            ConstructorSelfSchedulerClient::bind_self().expect("bind current incarnation");
+        let mut this = ConstructorSelfSchedulerClient::bind_self()
+            .await
+            .expect("bind current incarnation");
         assert_eq!(
             this.agent_id().await.expect("bound agent ID"),
             golem_rust::agentic::get_agent_id()
@@ -252,8 +257,9 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     }
 
     async fn bind_and_schedule(&mut self) -> String {
-        let mut this =
-            ConstructorSelfSchedulerClient::bind_self().expect("bind current incarnation");
+        let mut this = ConstructorSelfSchedulerClient::bind_self()
+            .await
+            .expect("bind current incarnation");
         this.schedule_inc_global_by(
             7,
             Datetime {
@@ -278,7 +284,7 @@ impl ConstructorSelfScheduler for ConstructorSelfSchedulerImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ScheduledInvocationClient {
     fn new(name: String) -> Self;
 
@@ -307,7 +313,7 @@ pub trait ScheduledInvocationClient {
         nanoseconds: u32,
     );
     /// Constructor and `inc` effect counts of the ephemeral targets named `target_name`
-    fn read_effects(&self, target_name: String) -> (u64, u64);
+    async fn read_effects(&self, target_name: String) -> (u64, u64);
 
     fn inc_global_by(&mut self, value: u64);
     fn get_global_value(&self) -> u64;
@@ -330,7 +336,7 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
     }
 
     async fn test1(&self, server_agent_name: String) {
-        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name);
+        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name).await;
         let scheduled_for = datetime_200ms_from_now();
         server
             .schedule_inc_global_by(1, scheduled_for)
@@ -339,7 +345,7 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
     }
 
     async fn test2(&self, server_agent_name: String) {
-        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name);
+        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name).await;
         let scheduled_for = datetime_200ms_from_now();
         let invocation = server
             .schedule_inc_global_by(1, scheduled_for)
@@ -355,7 +361,7 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
     }
 
     async fn test3(&mut self) {
-        let mut self_client = ScheduledInvocationClientClient::upsert(self._name.clone());
+        let mut self_client = ScheduledInvocationClientClient::upsert(self._name.clone()).await;
         let scheduled_for = datetime_200ms_from_now();
         self_client
             .schedule_inc_global_by(1, scheduled_for)
@@ -364,7 +370,7 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
     }
 
     async fn schedule_at(&mut self, server_agent_name: String, seconds: u64, nanoseconds: u32) {
-        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name);
+        let mut server = ScheduledInvocationServerClient::upsert(server_agent_name).await;
         let invocation = server
             .schedule_inc_global_by(
                 17,
@@ -397,7 +403,7 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
         seconds: u64,
         nanoseconds: u32,
     ) {
-        let target = ScheduledEphemeralTargetClient::upsert(target_name);
+        let target = ScheduledEphemeralTargetClient::upsert(target_name).await;
         let invocation = target
             .schedule_inc(
                 hold_ms,
@@ -411,10 +417,10 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
         self.scheduled = Some(invocation.id().clone());
     }
 
-    fn read_effects(&self, target_name: String) -> (u64, u64) {
+    async fn read_effects(&self, target_name: String) -> (u64, u64) {
         (
-            read_effect(&format!("constructed:{target_name}")),
-            read_effect(&format!("inc:{target_name}")),
+            read_effect(&format!("constructed:{target_name}")).await,
+            read_effect(&format!("inc:{target_name}")).await,
         )
     }
 
@@ -429,9 +435,10 @@ impl ScheduledInvocationClient for ScheduledInvocationClientImpl {
 
 const SCHEDULED_EPHEMERAL_EFFECTS: &str = "scheduled-ephemeral-effects";
 
-fn read_effect(key: &str) -> u64 {
+async fn read_effect(key: &str) -> u64 {
     let bucket = Bucket::open_bucket(SCHEDULED_EPHEMERAL_EFFECTS).unwrap();
-    get(&bucket, key)
+    get(&bucket, key.to_string())
+        .await
         .unwrap()
         .map(|value| {
             String::from_utf8(value.incoming_value_consume_sync().unwrap())
@@ -442,20 +449,20 @@ fn read_effect(key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn record_effect(key: &str) {
-    let next = read_effect(key) + 1;
+async fn record_effect(key: &str) {
+    let next = read_effect(key).await + 1;
     let bucket = Bucket::open_bucket(SCHEDULED_EPHEMERAL_EFFECTS).unwrap();
     let value = OutgoingValue::new_outgoing_value();
     value
         .outgoing_value_write_body_sync(next.to_string().as_bytes())
         .unwrap();
-    set(&bucket, key, &value).unwrap();
+    set(&bucket, key.to_string(), &value).await.unwrap();
 }
 
 /// Counts its constructor and `inc` runs in key-value storage, which survives the agent.
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait ScheduledEphemeralTarget {
-    fn new(name: String) -> Self;
+    async fn new(name: String) -> Self;
     /// Counts the run, then waits `hold_ms` before returning
     async fn inc(&self, hold_ms: u64);
 }
@@ -466,13 +473,13 @@ struct ScheduledEphemeralTargetImpl {
 
 #[agent_implementation]
 impl ScheduledEphemeralTarget for ScheduledEphemeralTargetImpl {
-    fn new(name: String) -> Self {
-        record_effect(&format!("constructed:{name}"));
+    async fn new(name: String) -> Self {
+        record_effect(&format!("constructed:{name}")).await;
         Self { name }
     }
 
     async fn inc(&self, hold_ms: u64) {
-        record_effect(&format!("inc:{}", self.name));
+        record_effect(&format!("inc:{}", self.name)).await;
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(hold_ms * 1_000_000).await;
     }
 }
@@ -533,7 +540,7 @@ pub struct ConfiguredRpcTargetConfig {
     pub count: u32,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConfiguredRpcTarget {
     fn new(name: String, #[agent_config] config: Config<ConfiguredRpcTargetConfig>) -> Self;
 
@@ -557,7 +564,7 @@ impl ConfiguredRpcTarget for ConfiguredRpcTargetImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingRpcTarget {
     fn new(name: String) -> Self;
 
@@ -616,7 +623,7 @@ pub trait StreamingRpcTarget {
         &self,
     ) -> (AgentStream<NestedStreamItem>, AgentStream<NestedStreamItem>);
     fn produce_siblings(&self) -> (AgentStream<String>, AgentStream<u32>);
-    fn create_output_gate(&self) -> PromiseId;
+    async fn create_output_gate(&self) -> PromiseId;
     fn produce_gated_siblings(&self, gate: PromiseId) -> (AgentStream<String>, AgentStream<u32>);
     fn benchmark_output(&self, length: u32, domain: u32) -> AgentStream<u32>;
     fn benchmark_gated_output(&self, length: u32, domain: u32, gate: PromiseId)
@@ -693,6 +700,7 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
         spawn_local(async move {
             golem_rust::await_promise(&gate).await;
             let values = StreamingRpcTargetClient::upsert(target)
+                .await
                 .consume(input)
                 .await;
             observed.borrow_mut().extend(values);
@@ -771,7 +779,8 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
         &self,
         counter_name: String,
     ) -> Result<AgentStream<u32>, String> {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
             "inc_by".to_string(),
@@ -1108,8 +1117,8 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
         )
     }
 
-    fn create_output_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_output_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn produce_gated_siblings(&self, gate: PromiseId) -> (AgentStream<String>, AgentStream<u32>) {
@@ -1265,13 +1274,13 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
     fn noop(&self) {}
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralStreamingRpcTarget {
     fn new(name: String) -> Self;
 
     fn transform(&self, input: AgentStream<u32>) -> AgentStream<u32>;
     fn produce_siblings(&self) -> (AgentStream<String>, AgentStream<u32>);
-    fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>);
+    async fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>);
     fn produce_then_spin(&self, input: AgentStream<u32>) -> AgentStream<u32>;
     async fn hold_input(&self, input: AgentStream<u32>) -> u64;
     fn spin(&self) -> u64;
@@ -1297,8 +1306,8 @@ impl EphemeralStreamingRpcTarget for EphemeralStreamingRpcTargetImpl {
         self.inner.produce_siblings()
     }
 
-    fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>) {
-        let gate = golem_rust::create_promise();
+    async fn produce_gated_siblings(&self) -> (PromiseId, AgentStream<String>, AgentStream<u32>) {
+        let gate = golem_rust::create_promise().await;
         let (strings, numbers) = self.inner.produce_gated_siblings(gate.clone());
         (gate, strings, numbers)
     }
@@ -1321,7 +1330,7 @@ impl EphemeralStreamingRpcTarget for EphemeralStreamingRpcTargetImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StreamingRpcCaller {
     fn new(name: String) -> Self;
 
@@ -1332,7 +1341,7 @@ pub trait StreamingRpcCaller {
         chunk_count: u32,
         chunk_size: u32,
     ) -> StreamingRpcBenchmarkResult;
-    fn create_input_gate(&self) -> PromiseId;
+    async fn create_input_gate(&self) -> PromiseId;
     async fn recover_input_after_caller_crash(&self, gate: PromiseId) -> Vec<u32>;
     async fn recover_cancelled_output(
         &self,
@@ -1387,9 +1396,10 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         let input = agent_stream(vec![2, 7, 13]);
         let output = if synchronous {
             let rpc = WasmRpc::upsert(
-                "EphemeralStreamingRpcTarget",
+                "EphemeralStreamingRpcTarget".into(),
                 encode_single_parameter(self.name.clone()),
             )
+            .await
             .expect("failed to create the RPC client");
             let input = golem_rust::encode_schema_value_async(&SchemaValue::Record {
                 fields: vec![input.to_value()],
@@ -1406,6 +1416,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
             .unwrap()
         } else {
             EphemeralStreamingRpcTargetClient::upsert(self.name.clone())
+                .await
                 .transform(input)
                 .await
                 .value
@@ -1418,6 +1429,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
     async fn collect_context_stream(&self, gate: PromiseId) -> Vec<(String, String, String)> {
         StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .produce_context_stream(gate)
             .await
             .collect()
@@ -1431,7 +1443,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         chunk_size: u32,
     ) -> StreamingRpcBenchmarkResult {
         assert!(chunk_count > 0);
-        let target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
         let started = std::time::Instant::now();
         let mut output = target.produce_binary_chunks(chunk_count, chunk_size).await;
         let mut chunks_read = 0;
@@ -1454,7 +1466,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     }
 
     async fn run(&self) -> StreamingRpcReport {
-        let target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
 
         let input_only = target.consume(agent_stream(vec![1, 2, 3])).await;
         let output_only = target
@@ -1520,12 +1532,13 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         }
     }
 
-    fn create_input_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_input_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn drop_gated_output(&self, gate: PromiseId) -> u64 {
         let mut output = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .produce_drop_probe(gate)
             .await;
         assert_eq!(output.next().await, Some(Ok(17)));
@@ -1535,6 +1548,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
     async fn call_drop_awaited_call_then_return_error(&self, counter_name: String) -> String {
         match StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .drop_awaited_call_then_return_error(counter_name)
             .await
         {
@@ -1553,6 +1567,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
             writer.close().await.unwrap();
         });
         StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .consume(input)
             .await
     }
@@ -1560,9 +1575,10 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     async fn streaming_increment(&self, synchronous: bool) -> Vec<u64> {
         let output = if synchronous {
             let rpc = WasmRpc::upsert(
-                "StreamingRpcTarget",
+                "StreamingRpcTarget".into(),
                 encode_single_parameter(self.name.clone()),
             )
+            .await
             .expect("failed to create the RPC client");
             let input = encode_schema_value(&SchemaValue::Record { fields: vec![] }).unwrap();
             let result = rpc
@@ -1575,6 +1591,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
             .unwrap()
         } else {
             StreamingRpcTargetClient::upsert(self.name.clone())
+                .await
                 .increment_stream_input(agent_stream(vec![13, 29]))
                 .await
         };
@@ -1585,7 +1602,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     }
 
     async fn recover_input_after_caller_crash(&self, gate: PromiseId) -> Vec<u32> {
-        let target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
         let (mut writer, input) = AgentStream::new();
         spawn_local(async move {
             writer
@@ -1618,6 +1635,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         use std::task::Poll;
 
         let output = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .benchmark_gated_output(7, 17, source_gate)
             .await;
         let (mut reader, outcome) = output.into_raw().await.expect("unwrap durable output");
@@ -1683,6 +1701,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         use std::task::Poll;
 
         let output = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .benchmark_gated_output(7, 17, source_gate)
             .await;
         let (mut reader, outcome) = output.into_raw().await.expect("unwrap durable output");
@@ -1727,9 +1746,10 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         forwarded_drop: bool,
     ) -> Vec<u64> {
         let output = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .increment_gated_stream(gate)
             .await;
-        if golem_rust::get_self_metadata()
+        if golem_rust::get_self_metadata().await
             .unwrap()
             .agent_id
             .uuid
@@ -1740,6 +1760,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
         } else if forwarded_drop {
             assert_eq!(
                 StreamingRpcTargetClient::upsert(format!("{}-forwarded-drop", self.name))
+                    .await
                     .drop_input_u64(output)
                     .await,
                 42
@@ -1754,13 +1775,14 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     async fn drop_new_increment_output(&self) {
         drop(
             StreamingRpcTargetClient::upsert(self.name.clone())
+                .await
                 .increment_many_stream()
                 .await,
         );
     }
 
     async fn call_producer_error(&self) -> Vec<u32> {
-        let target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
         target
             .produce_error()
             .await
@@ -1771,12 +1793,15 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
     async fn catch_producer_outcome(&self, kind: u8) -> Vec<u32> {
         use golem_rust::agentic::StreamError;
-        let mut effect = StreamingRpcTargetClient::upsert(format!("{}-outcome-effect", self.name));
+        let mut effect =
+            StreamingRpcTargetClient::upsert(format!("{}-outcome-effect", self.name)).await;
         let sibling = effect.produce(vec![101, 307]).await;
         let source = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .produce_outcome(kind)
             .await;
         let mut output = StreamingRpcTargetClient::upsert(format!("{}-forward", self.name))
+            .await
             .forward_outcome(source)
             .await;
         assert_eq!(output.next().await, Some(Ok(17)));
@@ -1798,6 +1823,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
     async fn call_producer_error_after_gate(&self, gate: PromiseId) -> Vec<u32> {
         let mut output = StreamingRpcTargetClient::upsert(self.name.clone())
+            .await
             .produce_error()
             .await;
         assert_eq!(output.next().await, Some(Ok(1)));
@@ -1806,12 +1832,12 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     }
 
     async fn call_stream_free(&self) -> u64 {
-        let mut target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let mut target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
         target.increment_scalar().await
     }
 
     async fn call_stream_free_while_fetching(&self, host: String, port: u16) -> u64 {
-        let mut target = StreamingRpcTargetClient::upsert(self.name.clone());
+        let mut target = StreamingRpcTargetClient::upsert(self.name.clone()).await;
         let mut rpc = Box::pin(target.increment_scalar());
         let mut request = Box::pin(
             wasi_fetch::Client::new()
@@ -1847,7 +1873,7 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
 
 // -- RPC test agents (replacing old caller/counters components) --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -1855,6 +1881,7 @@ pub trait RpcCounter {
     fn get_value(&self) -> u64;
     fn get_args(&self) -> Vec<String>;
     fn get_env(&self) -> Vec<(String, String)>;
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String>;
 }
 
 struct RpcCounterImpl {
@@ -1891,6 +1918,16 @@ impl RpcCounter for RpcCounterImpl {
     fn get_env(&self) -> Vec<(String, String)> {
         std::env::vars().collect()
     }
+
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String> {
+        let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
+        let expected = golem_rust::encode_schema_graph(&graph).unwrap();
+        let borrowed = secret.borrow_handle().expect("secret handle must be owned");
+        golem_rust::bindings::golem::secrets::reveal::reveal(&borrowed, expected)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
 }
 
 #[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
@@ -1898,7 +1935,7 @@ pub enum TimelineNode {
     Leaf,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcGlobalState {
     fn new(name: String) -> Self;
     fn inc_global_by(&mut self, value: u64);
@@ -1939,7 +1976,7 @@ impl RpcGlobalState for RpcGlobalStateImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcCaller {
     fn new(name: String) -> Self;
 
@@ -1982,9 +2019,9 @@ impl RpcCaller for RpcCallerImpl {
     async fn test1(&self) -> Vec<(String, u64)> {
         let counter_prefix = format!("{}_test1", self.name);
 
-        let mut counter1 = RpcCounterClient::upsert(format!("{counter_prefix}_counter1"));
-        let mut counter2 = RpcCounterClient::upsert(format!("{counter_prefix}_counter2"));
-        let mut counter3 = RpcCounterClient::upsert(format!("{counter_prefix}_counter3"));
+        let mut counter1 = RpcCounterClient::upsert(format!("{counter_prefix}_counter1")).await;
+        let mut counter2 = RpcCounterClient::upsert(format!("{counter_prefix}_counter2")).await;
+        let mut counter3 = RpcCounterClient::upsert(format!("{counter_prefix}_counter3")).await;
 
         counter1.inc_by(1).await;
         counter1.inc_by(1).await;
@@ -2015,19 +2052,19 @@ impl RpcCaller for RpcCallerImpl {
                 n
             }
         };
-        let mut counter = RpcCounterClient::upsert(counter_name);
+        let mut counter = RpcCounterClient::upsert(counter_name).await;
         counter.inc_by(1).await;
         counter.get_value().await
     }
 
     async fn test3(&self) -> u64 {
-        let mut global = RpcGlobalStateClient::upsert(format!("{}_test3", self.name));
+        let mut global = RpcGlobalStateClient::upsert(format!("{}_test3", self.name)).await;
         global.inc_global_by(1).await;
         global.get_global_value().await
     }
 
     async fn test4(&self) -> (Vec<String>, Vec<(String, String)>) {
-        let counter = RpcCounterClient::upsert(format!("{}_test4_counter", self.name));
+        let counter = RpcCounterClient::upsert(format!("{}_test4_counter", self.name)).await;
         let args = counter.get_args().await;
         let env = counter.get_env().await;
         (args, env)
@@ -2036,9 +2073,9 @@ impl RpcCaller for RpcCallerImpl {
     async fn test5(&self) -> Vec<u64> {
         let counter_prefix = format!("{}_test5", self.name);
 
-        let mut counter1 = RpcCounterClient::upsert(format!("{counter_prefix}_counter1"));
-        let mut counter2 = RpcCounterClient::upsert(format!("{counter_prefix}_counter2"));
-        let mut counter3 = RpcCounterClient::upsert(format!("{counter_prefix}_counter3"));
+        let mut counter1 = RpcCounterClient::upsert(format!("{counter_prefix}_counter1")).await;
+        let mut counter2 = RpcCounterClient::upsert(format!("{counter_prefix}_counter2")).await;
+        let mut counter3 = RpcCounterClient::upsert(format!("{counter_prefix}_counter3")).await;
 
         counter1.inc_by(1).await;
         counter1.inc_by(1).await;
@@ -2057,28 +2094,83 @@ impl RpcCaller for RpcCallerImpl {
     }
 
     async fn bug_wasm_rpc_i32(&self, node: TimelineNode) -> TimelineNode {
-        let global = RpcGlobalStateClient::upsert(format!("{}_bug32", self.name));
+        let global = RpcGlobalStateClient::upsert(format!("{}_bug32", self.name)).await;
         global.bug_wasm_rpc_i32(node).await
     }
 
     async fn bug_golem1265(&self, s: String) -> Result<(), String> {
-        let global = RpcGlobalStateClient::upsert(format!("{}_bug1265", self.name));
+        let global = RpcGlobalStateClient::upsert(format!("{}_bug1265", self.name)).await;
         global.bug_golem1265(s).await
     }
 }
 
-#[agent_definition]
+#[actor_definition(serial = true)]
 pub trait RpcBlockingCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
     fn get_value(&self) -> u64;
     /// Creates a promise and returns its ID so the test can complete it later
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     /// Blocks on a previously created promise
     fn await_promise(&self, promise_id: PromiseId);
+    /// Waits until the cancel request of this invocation reaches it
+    async fn await_cancel_request(&self) -> String;
+    /// Awaits the promise while it waits for a cancel request of this invocation, and returns
+    /// whether the request reached it first
+    async fn await_promise_noting_cancel(&self, promise_id: PromiseId) -> bool;
+    /// Starts to wait for a cancel request, sleeps in a synchronous import, and then waits for
+    /// the request. Returns whether the request reached it before the sleep
+    async fn sleep_sync_then_await_cancel(&self, millis: u64) -> bool;
+    /// Polls for a cancel request of this invocation every `interval_ms` without waiting for
+    /// its delivery, adds the number of polls that saw no request to the value and returns it
+    async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32;
+    /// Waits for a cancel request with a fresh future in each round of a loop that ticks every
+    /// `interval_ms`, dropping the future when the tick wins. Adds the number of ticks to the
+    /// value and returns it
+    async fn tick_until_cancel(&mut self, interval_ms: u64) -> u32;
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
     /// Grows the linear memory by one page
     fn grow_memory(&self);
+    /// Adds `amount` to the value, then waits for the promise or for the cancel request of this
+    /// invocation. On the request it ends as cancelled; on the promise it adds `amount` again
+    /// and returns the value
+    async fn add_unless_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled>;
+    /// Adds `amount` and ends as cancelled at once, whether or not a request was recorded
+    fn add_and_claim_cancelled(&mut self, amount: u64) -> Result<u64, Cancelled>;
+    /// Waits for the cancel request of this invocation, then adds `amount` and returns the value
+    /// instead of ending as cancelled
+    async fn add_after_cancel_request(&mut self, ctx: InvocationContext, amount: u64) -> u64;
+    /// Adds 1 every `interval_ms` until `ctx.signal().check()` reports the request, and then ends
+    /// with the error that the request converts to
+    async fn count_until_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        interval_ms: u64,
+    ) -> Result<u64, CountError>;
+}
+
+/// An error of its own that a cancel request converts to through `?`
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum CountError {
+    Stopped { counted: u64 },
+    Cancelled,
+}
+
+impl From<Cancelled> for CountError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl IsCancelled for CountError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 struct RpcBlockingCounterImpl {
@@ -2103,12 +2195,82 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
         self.value
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn await_promise(&self, promise_id: PromiseId) {
         golem_rust::blocking_await_promise(&promise_id);
+    }
+
+    async fn await_cancel_request(&self) -> String {
+        golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
+        // A future taken after the request reached the invocation resolves at once.
+        golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
+        "cancel request received".to_string()
+    }
+
+    async fn await_promise_noting_cancel(&self, promise_id: PromiseId) -> bool {
+        let mut cancel = std::pin::pin!(async {
+            golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+        });
+        let mut promise = std::pin::pin!(golem_rust::await_promise(&promise_id));
+        let mut cancelled = false;
+        std::future::poll_fn(|cx| {
+            if !cancelled && cancel.as_mut().poll(cx).is_ready() {
+                cancelled = true;
+            }
+            promise.as_mut().poll(cx).map(|_| ())
+        })
+        .await;
+        cancelled
+    }
+
+    async fn sleep_sync_then_await_cancel(&self, millis: u64) -> bool {
+        let mut cancel = std::pin::pin!(async {
+            golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+        });
+        let early =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(cancel.as_mut().poll(cx).is_ready()))
+                .await;
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+        cancel.await;
+        early
+    }
+
+    async fn tick_until_cancel(&mut self, interval_ms: u64) -> u32 {
+        let mut ticks = 0;
+        loop {
+            let mut cancel = std::pin::pin!(async {
+                golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+            });
+            let mut tick = std::pin::pin!(golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+                interval_ms * 1_000_000
+            ));
+            let cancelled = std::future::poll_fn(|cx| {
+                if cancel.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(true);
+                }
+                tick.as_mut().poll(cx).map(|_| false)
+            })
+            .await;
+            if cancelled {
+                break;
+            }
+            ticks += 1;
+        }
+        self.value += u64::from(ticks);
+        ticks
+    }
+
+    async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32 {
+        let mut polls = 0;
+        while !golem_rust::bindings::golem::agent::invocation_context::is_cancel_requested() {
+            polls += 1;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(interval_ms * 1_000_000).await;
+        }
+        self.value += u64::from(polls);
+        polls
     }
 
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64 {
@@ -2119,6 +2281,56 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
 
     fn grow_memory(&self) {
         assert_ne!(core::arch::wasm32::memory_grow::<0>(1), usize::MAX);
+    }
+
+    async fn add_unless_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled> {
+        self.value += amount;
+        let signal = ctx.signal();
+        let mut cancelled = std::pin::pin!(signal.cancelled());
+        let mut promise = std::pin::pin!(golem_rust::await_promise(&promise_id));
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(cancelled) = cancelled.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(cancelled));
+            }
+            promise.as_mut().poll(cx).map(|_| Ok(()))
+        })
+        .await?;
+        self.value += amount;
+        Ok(self.value)
+    }
+
+    fn add_and_claim_cancelled(&mut self, amount: u64) -> Result<u64, Cancelled> {
+        self.value += amount;
+        Err(Cancelled)
+    }
+
+    async fn add_after_cancel_request(&mut self, ctx: InvocationContext, amount: u64) -> u64 {
+        let Cancelled = ctx.signal().cancelled().await;
+        self.value += amount;
+        self.value
+    }
+
+    async fn count_until_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        interval_ms: u64,
+    ) -> Result<u64, CountError> {
+        let signal = ctx.signal();
+        loop {
+            signal.check()?;
+            self.value += 1;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(interval_ms * 1_000_000).await;
+            if self.value > 1_000_000 {
+                return Err(CountError::Stopped {
+                    counted: self.value,
+                });
+            }
+        }
     }
 }
 
@@ -2133,9 +2345,9 @@ pub enum RpcCallOutcome {
     NotFound { details: String },
     ProtocolError { details: String },
     RemoteInternalError { details: String },
+    ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
     ReentrantCall { details: String },
 }
 
@@ -2149,9 +2361,12 @@ impl From<RpcError> for RpcCallOutcome {
             RpcError::RemoteAgentError(_) => Self::RemoteInternalError {
                 details: "remote agent error".to_string(),
             },
+            RpcError::RemoteToolError(_) => Self::ProtocolError {
+                details: "unexpected tool error in an agent call".to_string(),
+            },
+            RpcError::ResourceExhausted(details) => Self::ResourceExhausted { details },
             RpcError::Conflict(details) => Self::Conflict { details },
             RpcError::Cancelled(details) => Self::Cancelled { details },
-            RpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             RpcError::ReentrantCall(details) => Self::ReentrantCall { details },
         }
     }
@@ -2160,7 +2375,7 @@ impl From<RpcError> for RpcCallOutcome {
 /// Agent used to test RPC authorization parity (local vs remote path).
 /// All methods return `RpcCallOutcome` so integration tests can do typed assertions
 /// on the exact error variant rather than string matching.
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcAuthTester {
     fn new(name: String) -> Self;
 
@@ -2181,7 +2396,7 @@ struct RpcAuthTesterImpl {
 
 // -- Cancel test agents --
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait CancelTester {
     fn new(name: String) -> Self;
 
@@ -2208,6 +2423,29 @@ pub trait CancelTester {
 
     /// Polls an awaited `inc_after_promise` call until it is pending, then drops it.
     async fn drop_awaited_call_after_poll(&self, counter_name: String, promise_id: PromiseId);
+
+    async fn create_promise(&self) -> PromiseId;
+
+    /// Starts an awaited `add_unless_cancelled(promise_id, amount)` call on the blocking counter
+    /// and keeps it pending until `drop_after` is completed, then drops it.
+    async fn drop_cooperative_call_when_released(
+        &self,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+        drop_after: PromiseId,
+    );
+
+    /// Awaits `add_unless_cancelled(promise_id, amount)` on the blocking counter and races it
+    /// with the cancel request of its own invocation. On the request it drops the call, which
+    /// passes the request on to the counter, and ends cancelled.
+    async fn forward_cancel(
+        &self,
+        ctx: InvocationContext,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled>;
 
     /// Triggers `inc_after_promise(promise_id)` on the blocking counter, polls an await of its
     /// handle once and drops the await. Keeps the ID of the invocation for `await_detached`.
@@ -2264,7 +2502,7 @@ struct CancelTesterImpl {
     detached: Option<golem_rust::OwnedInvocationId>,
 }
 
-#[agent_definition(mode = "ephemeral")]
+#[agent_definition(mode = "ephemeral", serial = true)]
 pub trait EphemeralRpcCaller {
     fn new(name: String) -> Self;
 
@@ -2285,8 +2523,12 @@ impl EphemeralRpcCaller for EphemeralRpcCallerImpl {
 }
 
 async fn await_counter_result(counter_name: String, promise_id: PromiseId) -> u64 {
-    let rpc = WasmRpc::upsert("RpcBlockingCounter", encode_single_parameter(counter_name))
-        .expect("failed to create the RPC client");
+    let rpc = WasmRpc::upsert(
+        "RpcBlockingCounter".into(),
+        encode_single_parameter(counter_name),
+    )
+    .await
+    .expect("failed to create the RPC client");
     let input = encode_single_parameter(promise_id);
     let result = rpc
         .invoke_and_await("inc_after_promise".to_string(), input, None)
@@ -2310,9 +2552,10 @@ impl RpcAuthTester for RpcAuthTesterImpl {
 
     async fn try_ephemeral_call(&self) -> RpcCallOutcome {
         let rpc = WasmRpc::upsert(
-            "EphemeralStreamingRpcTarget",
+            "EphemeralStreamingRpcTarget".into(),
             encode_single_parameter("denied-target".to_string()),
         )
+        .await
         .expect("failed to create the RPC client");
         match rpc
             .invoke_and_await("spin".to_string(), no_rpc_input(), None)
@@ -2325,9 +2568,10 @@ impl RpcAuthTester for RpcAuthTesterImpl {
 
     async fn invalid_awaited_call_dropped_after_poll(&self) -> Option<RpcCallOutcome> {
         let rpc = WasmRpc::upsert(
-            "RpcCounter",
+            "RpcCounter".into(),
             encode_single_parameter("invalid-async-target".to_string()),
         )
+        .await
         .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
             "method-that-does-not-exist".to_string(),
@@ -2348,7 +2592,7 @@ impl RpcAuthTester for RpcAuthTesterImpl {
         let constructor = encode_single_parameter(counter_name);
 
         // Connect to the RpcCounter agent in the same component.
-        let rpc = match WasmRpc::upsert("RpcCounter", constructor) {
+        let rpc = match WasmRpc::upsert("RpcCounter".into(), constructor).await {
             Ok(rpc) => rpc,
             Err(e) => return RpcCallOutcome::from(e),
         };
@@ -2362,7 +2606,7 @@ impl RpcAuthTester for RpcAuthTesterImpl {
     }
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CancelTester for CancelTesterImpl {
     fn new(name: String) -> Self {
         Self {
@@ -2382,11 +2626,13 @@ impl CancelTester for CancelTesterImpl {
     ) -> u64 {
         let mut a = Box::pin(async move {
             RpcBlockingCounterClient::upsert(target_a)
+                .await
                 .inc_after_promise(gate_a)
                 .await
         });
         let mut b = Box::pin(async move {
-            let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter))
+            let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter))
+                .await
                 .expect("failed to create the RPC client");
             for _ in 0..rounds {
                 rpc.invoke_and_await("inc_by".to_string(), encode_single_parameter(3u64), None)
@@ -2394,6 +2640,7 @@ impl CancelTester for CancelTesterImpl {
                     .unwrap();
             }
             let value = RpcBlockingCounterClient::upsert(target_b)
+                .await
                 .inc_after_promise(gate_b)
                 .await;
             for _ in 0..rounds {
@@ -2431,8 +2678,8 @@ impl CancelTester for CancelTesterImpl {
         target_b: String,
         gate_b: PromiseId,
     ) -> (u64, u64) {
-        let mut client_a = RpcBlockingCounterClient::upsert(target_a);
-        let mut client_b = RpcBlockingCounterClient::upsert(target_b);
+        let mut client_a = RpcBlockingCounterClient::upsert(target_a).await;
+        let mut client_b = RpcBlockingCounterClient::upsert(target_b).await;
         let mut a = Box::pin(client_a.inc_after_promise(gate_a));
         let mut b = Box::pin(client_b.inc_after_promise(gate_b));
         let mut result_a = None;
@@ -2463,8 +2710,9 @@ impl CancelTester for CancelTesterImpl {
     async fn grow_memory_before_rpc_activation(&self, counter_name: String) {
         let constructor = encode_single_parameter(counter_name);
         let input = encode_single_parameter(1u64);
-        let rpc =
-            WasmRpc::upsert("RpcCounter", constructor).expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert("RpcCounter".into(), constructor)
+            .await
+            .expect("failed to create the RPC client");
         assert_ne!(core::arch::wasm32::memory_grow::<0>(1), usize::MAX);
         rpc.invoke_and_await("inc_by".to_string(), input, None)
             .await
@@ -2472,7 +2720,8 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn inc_after_stdout(&self, counter_name: String, mode: String) {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         rpc.invoke_and_await("get_value".to_string(), no_rpc_input(), None)
             .await
@@ -2497,8 +2746,12 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn await_counter_after_timer(&self, counter_name: String, promise_id: PromiseId) -> u64 {
-        let rpc = WasmRpc::upsert("RpcBlockingCounter", encode_single_parameter(counter_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "RpcBlockingCounter".into(),
+            encode_single_parameter(counter_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
             "inc_after_promise".to_string(),
             encode_single_parameter(promise_id),
@@ -2529,7 +2782,8 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn receive_large_rpc_result(&self, counter_name: String) -> u64 {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         let result = rpc
             .invoke_and_await(
@@ -2548,7 +2802,8 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn grow_memory_after_rpc_result(&self, counter_name: String) {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         rpc.invoke_and_await("inc_by".to_string(), encode_single_parameter(1u64), None)
             .await
@@ -2562,7 +2817,8 @@ impl CancelTester for CancelTesterImpl {
         } else {
             None
         };
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         assert!(
             rpc.invoke_and_await("inc_by".to_string(), encode_single_parameter(1u64), None)
@@ -2575,7 +2831,9 @@ impl CancelTester for CancelTesterImpl {
 
         match operation.as_str() {
             "kv-get" => {
-                let _ = get(bucket.as_ref().unwrap(), "missing").unwrap();
+                let _ = get(bucket.as_ref().unwrap(), "missing".to_string())
+                    .await
+                    .unwrap();
             }
             "config-get" => {
                 let _ = wasi_config::get("missing").unwrap();
@@ -2599,7 +2857,7 @@ impl CancelTester for CancelTesterImpl {
                 drop(span);
             }
             "commit" => {
-                oplog_commit(0);
+                oplog_commit(0).await;
             }
             "retry-policy" => {
                 let policy = NamedPolicy::named("rpc-replay-tail", Policy::immediate());
@@ -2614,7 +2872,7 @@ impl CancelTester for CancelTesterImpl {
         counter_name: String,
         promise_id: PromiseId,
     ) -> (bool, RpcCallOutcome) {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         counter
             .trigger_inc_after_promise(promise_id)
             .await
@@ -2640,7 +2898,8 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn drop_awaited_call_before_completion(&self, counter_name: String) -> bool {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
             "inc_by".to_string(),
@@ -2651,15 +2910,20 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn drop_trigger_before_acceptance(&self, counter_name: String) -> bool {
-        let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
+        let rpc = WasmRpc::upsert("RpcCounter".into(), encode_single_parameter(counter_name))
+            .await
             .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.trigger("inc_by".to_string(), encode_single_parameter(1u64)));
         std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx).is_pending())).await
     }
 
     async fn drop_awaited_call_after_poll(&self, counter_name: String, promise_id: PromiseId) {
-        let rpc = WasmRpc::upsert("RpcBlockingCounter", encode_single_parameter(counter_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "RpcBlockingCounter".into(),
+            encode_single_parameter(counter_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
             "inc_after_promise".to_string(),
             encode_single_parameter(promise_id),
@@ -2672,8 +2936,54 @@ impl CancelTester for CancelTesterImpl {
         .await;
     }
 
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
+    }
+
+    async fn forward_cancel(
+        &self,
+        ctx: InvocationContext,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled> {
+        let signal = ctx.signal();
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name).await;
+        let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
+        let mut cancelled = Box::pin(signal.cancelled());
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(cancelled) = cancelled.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(cancelled));
+            }
+            call.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn drop_cooperative_call_when_released(
+        &self,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+        drop_after: PromiseId,
+    ) {
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name).await;
+        let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
+        let mut release = Box::pin(golem_rust::await_promise(&drop_after));
+        std::future::poll_fn(|cx| {
+            if call.as_mut().poll(cx).is_ready() {
+                panic!("the promise-blocked call completed unexpectedly");
+            }
+            release.as_mut().poll(cx).map(|_| ())
+        })
+        .await;
+        drop(call);
+        golem_rust::wasip3::clocks::monotonic_clock::wait_until(0).await;
+    }
+
     async fn drop_handle_await(&mut self, counter_name: String, promise_id: PromiseId) -> bool {
         let invocation = RpcBlockingCounterClient::upsert(counter_name)
+            .await
             .trigger_inc_after_promise(promise_id)
             .await
             .expect("failed to trigger the blocking invocation");
@@ -2701,7 +3011,7 @@ impl CancelTester for CancelTesterImpl {
     }
 
     async fn test_cancel_completed(&self, counter_name: String) -> (bool, u64) {
-        let mut counter = RpcCounterClient::upsert(counter_name);
+        let mut counter = RpcCounterClient::upsert(counter_name).await;
         let invocation = counter
             .trigger_inc_by(5)
             .await
@@ -2737,7 +3047,7 @@ fn datetime_500ms_from_now() -> Datetime {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait HttpPollingSelfScheduler {
     fn new(name: String) -> Self;
 
@@ -2761,7 +3071,7 @@ impl HttpPollingSelfScheduler for HttpPollingSelfSchedulerImpl {
             .send()
             .await;
 
-        let me = HttpPollingSelfSchedulerClient::upsert(self.name.clone());
+        let me = HttpPollingSelfSchedulerClient::upsert(self.name.clone()).await;
         me.schedule_tick(host, port, datetime_500ms_from_now())
             .await
             .expect("failed to schedule polling tick");

@@ -1151,8 +1151,8 @@ async fn reconcile_blob_storage_usage(
 }
 
 fn account_usage_metering(metering: Option<ResourceUsageMetering>) -> AccountUsageMetering {
-    metering.map_or_else(
-        || AccountUsageMetering {
+    metering.map_or(
+        AccountUsageMetering {
             compute: MeteringStatus::Unknown,
             memory: MeteringStatus::Unknown,
             durable_storage: MeteringStatus::Unknown,

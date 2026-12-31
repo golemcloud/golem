@@ -10,8 +10,13 @@ license-file = "../LICENSE"
 [lib]
 harness = false
 
+[[bin]]
+name = "golem-js-name-table"
+required-features = ["javascript"]
+test = false
+
 [features]
-javascript = ["dep:camino", "dep:walkdir", "dep:wasm-rquickjs"]
+javascript = ["dep:camino", "dep:tempfile", "dep:walkdir", "dep:wasm-rquickjs"]
 
 [dependencies]
 golem-common = { workspace = true, features = ["engine", "full"] }
@@ -20,6 +25,7 @@ golem-schema = { workspace = true, features = ["host"] }
 anyhow = { workspace = true }
 camino = { workspace = true, optional = true }
 prost-types = { workspace = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 walkdir = { workspace = true, optional = true }

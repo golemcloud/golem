@@ -157,7 +157,13 @@ pub(crate) fn calculate_entity_replay_progress(
                 },
             );
         }
-        if !entry.is_hint() || matches!(entry, OplogEntry::CompletionDelivered { .. }) {
+        if !entry.is_hint()
+            || matches!(
+                entry,
+                OplogEntry::CompletionDelivered { .. }
+                    | OplogEntry::InvocationCancelDelivered { .. }
+            )
+        {
             advance(&mut progress, entity, index);
         }
 
@@ -260,6 +266,7 @@ mod tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 
@@ -505,6 +512,7 @@ mod tests {
                 start_index: idx(2),
                 partial: None,
                 span_finished: None,
+                awaited_rpc_binding: None,
             },
         ]);
         let progress = fold(&entries);

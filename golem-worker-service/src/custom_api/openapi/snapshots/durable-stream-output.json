@@ -23,6 +23,24 @@
         ],
         "type": "object"
       },
+      "GolemDSIdempotencyKeyExpired": {
+        "properties": {
+          "error": {
+            "const": "idempotency-key-expired",
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
       "GolemDSInvocationOutcome": {
         "oneOf": [
           {
@@ -780,7 +798,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -1682,6 +1700,32 @@
               }
             }
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "The session expired; its session ID is never used again",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "422": {
             "content": {
               "application/problem+json": {
@@ -1889,7 +1933,7 @@
                 }
               }
             },
-            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor.",
+            "description": "Catch-up or live data; SSE emits data arrays or base64 byte batches, followed by control events with streamNextOffset and upToDate. Control has streamClosed: true at EOF, otherwise string streamCursor. At the EOF of a cancelled stream, control also has streamCancelled: true.",
             "headers": {
               "Cache-Control": {
                 "description": "Caching policy",
@@ -2418,7 +2462,40 @@
             }
           },
           "409": {
-            "description": "Content type mismatch or tombstoned slot",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyExpired"
+                }
+              }
+            },
+            "description": "Content type mismatch, tombstoned slot, or expired session. Only an expired session has a body.",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GolemDSIdempotencyKeyConflict"
+                }
+              }
+            },
+            "description": "The session ID was already used for a different request",
             "headers": {
               "Golem-Environment-Id": {
                 "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",

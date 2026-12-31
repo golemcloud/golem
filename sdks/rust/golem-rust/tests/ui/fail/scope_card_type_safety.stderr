@@ -1,7 +1,7 @@
 error[E0308]: mismatched types
-  --> tests/ui/fail/scope_card_type_safety.rs:23:26
+  --> tests/ui/fail/scope_card_type_safety.rs:24:26
    |
-23 |         .with_scope_card(card)
+24 |         .with_scope_card(card)
    |          --------------- ^^^^ expected `&ScopeCard`, found `&PermissionCard`
    |          |
    |          arguments to this method are incorrect
@@ -16,9 +16,9 @@ note: method defined here
    = note: this error originates in the attribute macro `agent_definition` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0308]: mismatched types
-  --> tests/ui/fail/scope_card_type_safety.rs:30:35
+  --> tests/ui/fail/scope_card_type_safety.rs:31:35
    |
-30 |     client.set_default_scope_card(card);
+31 |     client.set_default_scope_card(card);
    |            ---------------------- ^^^^ expected `&ScopeCard`, found `&PermissionCard`
    |            |
    |            arguments to this method are incorrect
@@ -33,26 +33,27 @@ note: method defined here
    = note: this error originates in the attribute macro `agent_definition` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0599]: no method named `trigger_call` found for struct `ReceiverClientWithScopeCard<'a>` in the current scope
-  --> tests/ui/fail/scope_card_type_safety.rs:36:10
+  --> tests/ui/fail/scope_card_type_safety.rs:38:10
    |
- 4 | #[agent_definition]
-   | ------------------- method `trigger_call` not found for this struct
+ 4 |   #[agent_definition]
+   |   ------------------- method `trigger_call` not found for this struct
 ...
-34 |     ReceiverClient::upsert("target".to_string())
-   |     -------------------------------------------- method `trigger_call` is available on `&ReceiverClient`
-35 |         .with_scope_card(card)
-36 |         .trigger_call();
-   |          ^^^^^^^^^^^^ method not found in `ReceiverClientWithScopeCard<'_>`
+35 | /     ReceiverClient::upsert("target".to_string())
+36 | |         .await
+   | |______________- method `trigger_call` is available on `&ReceiverClient`
+37 |           .with_scope_card(card)
+38 |           .trigger_call();
+   |            ^^^^^^^^^^^^ method not found in `ReceiverClientWithScopeCard<'_>`
    |
 help: one of the expressions' fields has a method of the same name
    |
-36 |         .client.trigger_call();
+38 |         .client.trigger_call();
    |          +++++++
 
 error[E0277]: the trait bound `ScopeCard: IntoSchema` is not satisfied
-  --> tests/ui/fail/scope_card_type_safety.rs:40:38
+  --> tests/ui/fail/scope_card_type_safety.rs:42:38
    |
-40 |     golem_rust::IntoSchema::to_value(card)
+42 |     golem_rust::IntoSchema::to_value(card)
    |     -------------------------------- ^^^^ the trait `IntoSchema` is not implemented for `ScopeCard`
    |     |
    |     required by a bound introduced by this call
@@ -69,7 +70,7 @@ error[E0277]: the trait bound `ScopeCard: IntoSchema` is not satisfied
            and $N others
 
 error[E0599]: no method named `revoke` found for struct `ScopeCard` in the current scope
-  --> tests/ui/fail/scope_card_type_safety.rs:44:18
+  --> tests/ui/fail/scope_card_type_safety.rs:46:18
    |
-44 |     let _ = card.revoke();
+46 |     let _ = card.revoke();
    |                  ^^^^^^ method not found in `ScopeCard`

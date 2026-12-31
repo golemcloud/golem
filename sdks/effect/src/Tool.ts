@@ -4,9 +4,14 @@ export { toolGuest } from "./internal/tool/runtime.js"
 
 import type * as Common from "golem:tool/common@0.1.0"
 import type * as Host from "golem:tool/host@0.1.0"
+import { withSignal } from "wasm-rquickjs:import-abort"
 import { Cause, Context, Deferred, Duration, Effect, Exit, Schema, Scope, Stream } from "effect"
 import { AbortableStreamIterable } from "./internal/abortableStreamIterable.js"
 import { ToolClient } from "./host/ToolClient.js"
+import { toolInvocation, withUnsentToolInput } from "./internal/tool/invocation.js"
+import type { Invocation, InvocationId } from "./InvocationId.js"
+import { parseUuid } from "golem:core/types@2.0.0"
+import { agentIdToWit } from "./internal/agentId.js"
 import {
   type BodyModel,
   canonicalInputFields,
@@ -17,7 +22,10 @@ import {
 import { compile } from "./WitCodec.js"
 import { withCapabilityTransaction } from "./internal/schema-model/capabilityTransaction.js"
 import { schemaValueFromWit } from "./internal/schema-model/wit.js"
-import { discardRejectedPayload } from "./internal/tool/discardRejectedPayload.js"
+import {
+  decodedToolFailure,
+  discardRejectedPayload,
+} from "./internal/tool/discardRejectedPayload.js"
 import { makeResultObserver, wholeToolCall } from "./internal/tool/resultObserver.js"
 
 export { ToolClient } from "./host/ToolClient.js"
@@ -96,10 +104,34 @@ type DeclaredError<B extends BodyModel> = B["errors"][number] extends infer E
     : never
   : never
 type ClientNode<M extends CommandModel, R = never> = (M["body"] extends BodyModel
-  ? (
+  ? ((
       input: Input<M["body"]>,
       streams?: Streams,
-    ) => Effect.Effect<Output<M["body"]>, ToolClientError | DeclaredError<M["body"]>, R>
+    ) => Effect.Effect<Output<M["body"]>, ToolClientError | DeclaredError<M["body"]>, R>) & {
+      readonly trigger: (
+        input: Input<M["body"]>,
+        stdin?: Stream.Stream<Uint8Array>,
+      ) => Effect.Effect<
+        Invocation<Output<M["body"]>, ToolClientError | DeclaredError<M["body"]>>,
+        ToolClientError,
+        ToolClient | Scope.Scope
+      >
+      readonly schedule: (
+        at: Host.Datetime,
+        input: Input<M["body"]>,
+      ) => Effect.Effect<
+        Invocation<Output<M["body"]>, ToolClientError | DeclaredError<M["body"]>>,
+        ToolClientError,
+        ToolClient | Scope.Scope
+      >
+      readonly getInvocation: (
+        id: InvocationId,
+      ) => Effect.Effect<
+        Invocation<Output<M["body"]>, ToolClientError | DeclaredError<M["body"]>>,
+        ToolClientError,
+        ToolClient | Scope.Scope
+      >
+    }
   : object) & {
   readonly [K in keyof M["children"] as CamelCase<string & K>]: ClientNode<M["children"][K], R>
 }
@@ -137,14 +169,69 @@ export const liveToolStart = (
       try: () => (reflected ? host.createRpc(tool) : host.rpc(tool)),
       catch: (cause) => new ToolClientError("invoke", cause),
     })
-    const inputEndpoints = stdin ? host.createStdin() : undefined
-    const stdout = withStdout ? host.createOutput() : undefined
-    const stderr = withStderr ? host.createOutput() : undefined
-    const future = yield* Effect.try({
-      try: () =>
-        rpc.asyncInvokeAndAwait([...path], input, inputEndpoints?.[1], stdout?.[0], stderr?.[0]),
-      catch: (cause) => new ToolClientError("invoke", cause),
-    })
+    // The endpoints, the submission that owns them and the finalizer that releases an unobserved
+    // submission are set up while masked, so an interrupt never leaves endpoints without an owner.
+    let observed = false
+    const { inputEndpoints, stdout, stderr, future } = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        // Until the submission takes them, the start owns the input and every endpoint it opened.
+        const releaseUnsent = async (endpoints: readonly unknown[]) => {
+          for (const endpoint of endpoints) {
+            try {
+              ;(endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.()
+            } catch {
+              // Continue releasing unsent attachments.
+            }
+          }
+          await Effect.runPromise(discardRejectedPayload(input, Effect.fail(undefined))).catch(
+            () => undefined,
+          )
+        }
+        const { inputEndpoints, stdout, stderr } = yield* Effect.tryPromise({
+          try: async () => {
+            let inputEndpoints: Awaited<ReturnType<typeof host.createStdin>> | undefined
+            let stdout: Awaited<ReturnType<typeof host.createOutput>> | undefined
+            let stderr: Awaited<ReturnType<typeof host.createOutput>> | undefined
+            try {
+              inputEndpoints = stdin ? await host.createStdin() : undefined
+              stdout = withStdout ? await host.createOutput() : undefined
+              stderr = withStderr ? await host.createOutput() : undefined
+            } catch (cause) {
+              await releaseUnsent([...(inputEndpoints ?? []), stdout?.[0], stderr?.[0]])
+              throw cause
+            }
+            return { inputEndpoints, stdout, stderr }
+          },
+          catch: (cause) => new ToolClientError("invoke", cause),
+        })
+        const controller = new AbortController()
+        const pending = Promise.resolve().then(async () => {
+          if (controller.signal.aborted) {
+            await releaseUnsent([inputEndpoints?.[1], stdout?.[0], stderr?.[0]])
+            throw controller.signal.reason
+          }
+          return withSignal(controller.signal, () =>
+            rpc.invokeAndAwait([...path], input, inputEndpoints?.[1], stdout?.[0], stderr?.[0]),
+          )
+        })
+        const future = {
+          get: () => pending,
+          cancel: () => controller.abort({ tag: "cancelled", val: "tool invocation cancelled" }),
+        }
+        // Until the result observer owns the invocation, closing the scope cancels it: before
+        // submission the endpoints are released, after it the host cancels the call. Nothing
+        // awaits the cancelled submission, so the finalizer also consumes its rejection.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (!observed) {
+              pending.catch(() => undefined)
+              future.cancel()
+            }
+          }),
+        )
+        return { inputEndpoints, stdout, stderr, future }
+      }),
+    )
     if (inputEndpoints && stdin) {
       const [writer, , closed] = inputEndpoints
       const pump = decodeByteStream(stdin).pipe(
@@ -174,6 +261,7 @@ export const liveToolStart = (
         () => undefined,
       )
     })
+    observed = true
     yield* Effect.addFinalizer(() => observer.detach.pipe(Effect.ignoreCause))
     return {
       ...observer,
@@ -475,10 +563,127 @@ function clientCompiled(
     )
 
   const nodes = new Map<string, any>()
-  for (const command of commands)
-    nodes.set(command.path.join("/"), (input: Record<string, unknown>, streams?: Streams) =>
-      call(command, input, streams),
-    )
+  for (const command of commands) {
+    const decode = (
+      terminal: import("golem:core/types@2.0.0").Result<
+        Common.TypedSchemaValue | undefined,
+        import("golem:core/types@2.0.0").RpcError
+      >,
+    ): Effect.Effect<any, any, any> => {
+      const error = terminal.tag === "err" ? remoteToolError(terminal.val) : undefined
+      const declared =
+        error?.tag === "custom-error"
+          ? command.errors.find((entry) => entry.name === error.val.name)
+          : undefined
+      const payload =
+        terminal.tag === "ok"
+          ? terminal.val
+          : error?.tag === "custom-error"
+            ? error.val.payload
+            : undefined
+      return discardRejectedPayload(
+        payload,
+        Effect.gen(function* () {
+          if (terminal.tag === "err" && (!declared || error?.tag !== "custom-error"))
+            return yield* Effect.fail(new ToolClientError("invoke", terminal.val))
+          const codecEffect = terminal.tag === "err" ? declared!.codec : command.output
+          if (!codecEffect) {
+            if (payload)
+              return yield* Effect.fail(new ToolClientError("result", "unexpected remote result"))
+            return undefined
+          }
+          if (!payload) return yield* Effect.fail(new ToolClientError("result", "missing result"))
+          const codec = yield* codecEffect
+          if (!sameWireGraph(codec.schemaGraph, payload.graph))
+            return yield* Effect.fail(new ToolClientError("result", "remote schema does not match"))
+          const value = yield* withCapabilityTransaction((transaction) =>
+            Effect.try(() => schemaValueFromWit(payload.value, transaction)).pipe(
+              Effect.flatMap(codec.decodeModel),
+            ),
+          )
+          if (terminal.tag === "err")
+            return yield* Effect.fail(
+              decodedToolFailure({ _tag: "ToolFailure", name: declared!.name, value }),
+            )
+          return value
+        }).pipe(
+          Effect.mapError((cause) =>
+            cause instanceof ToolClientError ||
+            (typeof cause === "object" &&
+              cause !== null &&
+              "_tag" in cause &&
+              cause._tag === "ToolFailure")
+              ? cause
+              : new ToolClientError("result", cause),
+          ),
+        ),
+      )
+    }
+    const accept = (
+      input: Record<string, unknown>,
+      at?: Host.Datetime,
+      stdin?: Stream.Stream<Uint8Array>,
+    ) =>
+      Effect.gen(function* () {
+        const host = yield* ToolClient
+        const codec = yield* command.input
+        const canonical = Object.fromEntries(
+          command.fields.map((field) => [
+            field,
+            input[field.replace(/-([a-z0-9])/g, (_, c: string) => c.toUpperCase())],
+          ]),
+        )
+        return yield* withUnsentToolInput(codec.encodeAsync(canonical), (value, transfer) =>
+          Effect.gen(function* () {
+            const source = stdin
+              ? yield* Stream.toAsyncIterableEffect(
+                  Stream.map(stdin, (val): Host.ByteStreamItem => ({ tag: "ok", val })),
+                )
+              : undefined
+            const rpc = host.rpc(options.lookupName ?? name)
+            return yield* toolInvocation(
+              Effect.tryPromise({
+                try: () => {
+                  const endpoint = !at && source ? host.createStdinFromStream(source) : undefined
+                  transfer()
+                  return at
+                    ? rpc.schedule(at, [...command.path], { graph: codec.schemaGraph, value })
+                    : rpc.trigger([...command.path], { graph: codec.schemaGraph, value }, endpoint)
+                },
+                catch: (cause) => new ToolClientError("invoke", cause),
+              }),
+              decode,
+            )
+          }),
+        )
+      })
+    const method = (input: Record<string, unknown>, streams?: Streams) =>
+      call(command, input, streams)
+    Object.assign(method, {
+      trigger: (input: Record<string, unknown>, stdin?: Stream.Stream<Uint8Array>) =>
+        accept(input, undefined, stdin),
+      schedule: (at: Host.Datetime, input: Record<string, unknown>) => accept(input, at),
+      getInvocation: (id: InvocationId) =>
+        Effect.gen(function* () {
+          const host = yield* ToolClient
+          return yield* toolInvocation(
+            Effect.try({
+              try: () =>
+                host.getInvocation!({
+                  owner:
+                    id.toolName === undefined
+                      ? { tag: "agent", val: agentIdToWit(id.agentId) }
+                      : { tag: "tool", val: id.toolName },
+                  id: parseUuid(id.uuid),
+                }),
+              catch: (cause) => new ToolClientError("invoke", cause),
+            }),
+            decode,
+          )
+        }),
+    })
+    nodes.set(command.path.join("/"), method)
+  }
   if (!nodes.has("")) nodes.set("", {})
   for (const command of commands) {
     for (let i = 0; i < command.path.length; i++) {
@@ -532,3 +737,25 @@ const remoteToolError = (value: unknown): Common.ToolError | undefined => {
 const sameWireGraph = (left: unknown, right: unknown): boolean =>
   JSON.stringify(left, (_key, value) => (typeof value === "bigint" ? `${value}n` : value)) ===
   JSON.stringify(right, (_key, value) => (typeof value === "bigint" ? `${value}n` : value))
+/** Function models, clients, and shared runtime hooks. @since 1.6.0 @category models */
+export {
+  toolGuest as functionGuest,
+  ToolClient as FunctionClient,
+  ToolClientError as FunctionClientError,
+  ToolTransport as FunctionTransport,
+  liveToolStart as liveFunctionStart,
+  type ToolClientDefinition as FunctionClientDefinition,
+  toolClientDefinition as functionClientDefinition,
+  registeredTools as registeredFunctions,
+  resetTools as resetFunctions,
+  type ToolErrorCase as FunctionErrorCase,
+  type ToolSuccess as FunctionSuccess,
+  type ToolFailure as FunctionFailure,
+  ToolInvokeError as FunctionInvokeError,
+  type ToolDefinition as FunctionDefinition,
+  registerToolClientFactory as registerFunctionClientFactory,
+  type ErasedToolImplementation as ErasedFunctionImplementation,
+  type ToolImplementation as FunctionImplementation,
+  type ImplementedTool as ImplementedFunction,
+  toolDefinition as functionDefinition,
+} from "./Tool.js"

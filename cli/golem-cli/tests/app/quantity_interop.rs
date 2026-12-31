@@ -108,7 +108,7 @@ fn write_rust_target(ctx: &TestContext) {
                 pub all: Vec<Quantity<Length>>,
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustQuantityTarget {
                 fn new(name: String) -> Self;
                 fn echo(&self, value: Quantity<Length>) -> Quantity<Length>;
@@ -150,7 +150,7 @@ fn write_rust_caller(ctx: &TestContext) {
                         length(i64::MIN, i32::MIN, "m"),
                         length(i64::MAX, i32::MAX, "cm"),
                     ];
-                    let target = $agent::upsert("hub".to_string()).unwrap();
+                    let target = $agent::upsert("hub".to_string()).await.unwrap();
                     for value in &values {
                         assert_eq!(&target.echo(value.clone()).await.unwrap(), value);
                     }
@@ -167,7 +167,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 }};
             }
 
-            #[agent_definition]
+            #[agent_definition(serial = true)]
             pub trait RustQuantityCaller {
                 fn new(name: String) -> Self;
                 async fn run(&self, target: String) -> String;
@@ -277,7 +277,7 @@ fn write_ts(ctx: &TestContext) {
                   const min: Length = { mantissa: -(2n ** 63n), scale: -(2 ** 31), unit: 'm' };
                   const max: Length = { mantissa: 2n ** 63n - 1n, scale: 2 ** 31 - 1, unit: 'cm' };
                   const values = [km, min, max];
-                  const target = RustQuantityTarget.upsert(this.name);
+                  const target = await RustQuantityTarget.upsert(this.name);
                   for (const value of values) {
                     check(text(await target.echo(value)) === text(value), `echo ${text(value)}`);
                   }
@@ -404,16 +404,16 @@ fn write_go(ctx: &TestContext) {
             		}}
             		remote := golem.Must(rust.UpsertRustQuantityTarget(rust.RustQuantityTargetID{{Name: ctx.State.name}}))
             		for _, value := range all {{
-            			echoed := golem.Must(remote.Echo(value))
+            			echoed := golem.Must(remote.Echo(ctx, value))
             			check(echoed == value, "echo %+v returned %+v", value, echoed)
             		}}
             		for _, maybe := range []values.Option[length]{{values.Some(all[2]), values.None[length]()}} {{
-            			back := golem.Must(remote.Nested(rust.QuantityHolder{{Primary: all[0], Maybe: maybe, All: all}}))
+            			back := golem.Must(remote.Nested(ctx, rust.QuantityHolder{{Primary: all[0], Maybe: maybe, All: all}}))
             			check(back.Primary == all[0], "nested primary %+v", back.Primary)
             			check(back.Maybe == maybe, "nested maybe %+v", back.Maybe)
             			check(slices.Equal(back.All, all), "nested all %+v", back.All)
             		}}
-            		_, err := remote.Echo(length{{Mantissa: 1, Unit: "mi"}})
+            		_, err := remote.Echo(ctx, length{{Mantissa: 1, Unit: "mi"}})
             		var rejection *golem.RemoteCallError
             		check(errors.As(err, &rejection) && rejection.Kind == golem.RemoteProtocolError && strings.Contains(err.Error(), `unit "mi"`), "disallowed unit: %v", err)
             		return "quantities-ok"
@@ -496,8 +496,8 @@ fn write_scala(ctx: &TestContext) {
                   Quantity[UnitM](Long.MinValue, Int.MinValue, "m"),
                   Quantity[UnitM](Long.MaxValue, Int.MaxValue, "cm")
                 )
-                val target = RustQuantityTargetClient.upsert(name)
                 for {
+                  target <- RustQuantityTargetClient.upsert(name)
                   echoed <- Future.sequence(values.map(v => target.echo(v)))
                   withSome <- target.nested(RustHolder(values.head, Some(values(2)), values))
                   withNone <- target.nested(RustHolder(values.head, None, values))
@@ -554,8 +554,8 @@ fn write_scala_caller(ctx: &TestContext) {
                   Quantity[UnitM](Long.MinValue, Int.MinValue, "m"),
                   Quantity[UnitM](Long.MaxValue, Int.MaxValue, "cm")
                 )
-                val target = ScalaQuantityTargetClient.upsert(name)
                 for {
+                  target <- ScalaQuantityTargetClient.upsert(name)
                   echoed <- Future.sequence(values.map(v => target.echo(v)))
                   withSome <- target.nested(QuantityHolder(values.head, Some(values(2)), values))
                   withNone <- target.nested(QuantityHolder(values.head, None, values))

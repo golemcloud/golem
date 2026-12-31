@@ -1,6 +1,6 @@
 ---
 name: golem-custom-snapshot-go
-description: "Configures custom snapshot recovery for Go agents and explains unresolved default JSON recovery and manual update limitations. Use when asked about custom snapshots, snapshot-based updates, or slow recovery in Go agents."
+description: "Configures custom snapshot recovery for Go actors (agents) and explains unresolved default JSON recovery and manual update limitations. Use when asked about custom snapshots, snapshot-based updates, or slow recovery in Go actors."
 ---
 
 # Custom Snapshots in Go
@@ -17,18 +17,18 @@ calls remain a separate limitation.
 
 ## Overview
 
-Snapshotting serializes a running Go agent's state so the host can save it and later restore it. Custom snapshots reduce recovery replay for long-running agents: recovery loads a restore point and replays subsequent oplog entries. This recovery workflow is distinct from changing the component through a manual update.
+Snapshotting serializes a running Go actor's state so the host can save it and later restore it. Custom snapshots reduce recovery replay for long-running actors: recovery loads a restore point and replays subsequent oplog entries. This recovery workflow is distinct from changing the component through a manual update.
 
-> **You cannot opt out of oplog writes for a durable agent.** Do not skip persistence to reduce oplog volume or replay cost. Use custom snapshot recovery when reducing replay cost, with the limitations above.
+> **You cannot opt out of oplog writes for a durable actor.** Do not skip persistence to reduce oplog volume or replay cost. Use custom snapshot recovery when reducing replay cost, with the limitations above.
 
 ## Two things to set
 
-1. **A snapshot policy** on the agent's `Spec` — *whether and how often* the platform snapshots. Without a policy, no snapshots are taken.
-2. **A custom serializer** — implement `golem.Snapshotter` to save and restore the agent's state.
+1. **A snapshot policy** on the actor's `Spec` — *whether and how often* the platform snapshots. Without a policy, no snapshots are taken.
+2. **A custom serializer** — implement `golem.Snapshotter` to save and restore the actor's state.
 
 ## Step 1: enable a snapshot policy (`Spec.Snapshot`)
 
-Set `Snapshot` on the agent definition's `Spec`. The zero value is `golem.SnapshotDisabled`.
+Set `Snapshot` on the actor definition's `Spec`. The zero value is `golem.SnapshotDisabled`.
 
 ```go
 var Agent = golem.DefineAgent[ID](golem.Spec{
@@ -46,7 +46,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 | `golem.SnapshotPeriodic(d time.Duration)` | Snapshot at most once per interval |
 | `golem.SnapshotEveryN(n uint16)` | Snapshot every `n` invocations (`SnapshotEveryN(1)` = every invocation) |
 
-Snapshots are for durable agents only. An ephemeral agent takes no snapshots, and the SDK refuses an ephemeral agent definition whose `Snapshot` is not `golem.SnapshotDisabled`, with an error that names the agent.
+Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `Snapshot` is not `golem.SnapshotDisabled`, with an error that names the actor.
 
 ```go
 Snapshot: golem.SnapshotEveryN(1)                     // every invocation
@@ -108,7 +108,7 @@ Part names start with a letter, a digit or `_`, and continue with those, `.` or 
 
 ## Saving Is Read-Only
 
-For now, Golem runs `Save` and `SaveParts` in read-only mode, like the restore, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the agent's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the agent stays on its source revision. The hooks also reject the creation of tool stdin and output attachments. This is a restriction for now, not the final contract of the hooks: later versions can allow more calls in them.
+For now, Golem runs `Save` and `SaveParts` in read-only mode, like the restore, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the actor's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or actor RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the actor stays on its source revision. The hooks also reject the creation of function stdin and output attachments. This is a restriction for now, not the final contract of the hooks: later versions can allow more calls in them.
 
 ## Step 3 (optional): rebuild runtime-only state (`OnRestore`)
 
@@ -118,29 +118,29 @@ A restore does **not** run the constructor passed to `Implement`: whatever it di
 agent.OnRestore(func(ic *golem.InitContext[session.ID, state, golem.NoConfig], s *state) error {
     // rebuild runtime-only fields of s, e.g. from ic.ID().User;
     // ic also has AgentID(), Config() and Caller(); during a restore,
-    // Caller() returns the agent itself, not the creator
+    // Caller() returns the actor itself, not the creator
     return nil
 })
 ```
 
 An error from the hook fails the restore, like an error from `Load`. The restored state must behave like the state it replaces: the calls recorded after the snapshot are replayed on it, and a different result is a divergence.
 
-## Agent Files
+## Actor Files
 
-A snapshot holds only the agent's in-memory state: the JSON of the exported fields, or what `Save` or `SaveParts` returns. It does not hold the files that the agent wrote.
+A snapshot holds only the actor's in-memory state: the JSON of the exported fields, or what `Save` or `SaveParts` returns. It does not hold the files that the actor wrote.
 
-- On an executor with filesystem snapshots, Golem captures the agent's files at the same point as the snapshot and restores them before `Load` or `LoadParts` runs, so those methods and `OnRestore` can read them. The snapshot and the files form one restore point.
+- On an executor with filesystem snapshots, Golem captures the actor's files at the same point as the snapshot and restores them before `Load` or `LoadParts` runs, so those methods and `OnRestore` can read them. The snapshot and the files form one restore point.
 - Do not write files in `Save`, `SaveParts`, `Load`, `LoadParts` or `OnRestore`, and do not copy file contents into the snapshot to keep them. Golem does not run `Save` again in a replay, and the save and load methods run in read-only mode.
-- On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss.
+- On an executor without filesystem snapshots, Golem takes a snapshot only while the actor's files are its initial files. After the actor changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss.
 
-The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Actor files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#actor-files-and-snapshots).
 
-## Full example: session agent with custom snapshot
+## Full example: session actor with custom snapshot
 
 ### Definition (`agents/session/session.go`)
 
 ```go
-// Package session is the DEFINITION of the session agent. Its behaviour, private
+// Package session is the DEFINITION of the session actor. Its behaviour, private
 // state, and custom snapshot serialization live in the impl subpackage.
 package session
 
@@ -166,8 +166,8 @@ var (
 ### Implementation (`agents/session/impl/impl.go`)
 
 ```go
-// Package impl holds the session agent's private state, method handlers, and
-// custom snapshot serialization. Importing it registers the agent.
+// Package impl holds the session actor's private state, method handlers, and
+// custom snapshot serialization. Importing it registers the actor.
 package impl
 
 import (
@@ -226,12 +226,12 @@ func init() {
 - Implement `Save` and `Load` as a pair on the state (usually pointer receiver); the host calls `Save` to capture and `Load` to restore.
 - `Save`/`Load` return an `error`; a non-nil `Load` error fails restoration.
 - A restore never runs the constructor: the state starts from its zero value, `Load` (or the JSON default) fills it, and `OnRestore` rebuilds the rest. Do not rely on fields the constructor sets unless they are in the snapshot or rebuilt in `OnRestore`.
-- The snapshot holds only your payload; `Save`/`Load` see only your own bytes. To remember who created the agent, keep `ctx.Caller().Original.Ref()` (a `golem.PrincipalRef`) in the state you save.
+- The snapshot holds only your payload; `Save`/`Load` see only your own bytes. To remember who created the actor, keep `ctx.Caller().Original.Ref()` (a `golem.PrincipalRef`) in the state you save.
 
 ### Related Skills
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Define the agent whose state is snapshotted |
-| `golem-configure-durability-go` | Other durability controls on an agent |
-| `golem-recurring-task-go` | Long-running agents that benefit most from snapshotting |
+| `golem-add-agent-go` | Define the actor whose state is snapshotted |
+| `golem-configure-durability-go` | Other durability controls on an actor |
+| `golem-recurring-task-go` | Long-running actors that benefit most from snapshotting |

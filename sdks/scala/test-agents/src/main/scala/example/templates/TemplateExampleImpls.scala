@@ -38,7 +38,7 @@ final class CounterImpl(@unused private val name: String) extends Counter {
 @agentImplementation()
 final class RpcClientImpl(@unused private val name: String) extends RpcClient {
   override def callCounter(counterId: String): Future[Int] =
-    CounterClient.upsert(counterId).increment()
+    CounterClient.upsert(counterId).flatMap(_.increment())
 }
 
 @agentImplementation()
@@ -148,15 +148,15 @@ final class ApprovalWorkflowImpl(private val workflowId: String) extends Approva
   private var decided: Option[String]              = None
 
   override def begin(): Future[String] =
-    Future.successful {
-      promiseId match {
-        case Some(_) =>
-          s"workflow $workflowId already pending"
-        case None =>
-          promiseId = Some(HostApi.createPromise())
+    promiseId match {
+      case Some(_) =>
+        Future.successful(s"workflow $workflowId already pending")
+      case None =>
+        HostApi.createPromise().map { created =>
+          promiseId = Some(created)
           decided = None
           s"workflow $workflowId pending"
-      }
+        }
     }
 
   override def awaitOutcome(): Future[String] =
@@ -181,11 +181,8 @@ final class ApprovalWorkflowImpl(private val workflowId: String) extends Approva
       case None =>
         Future.successful(false)
       case Some(p) =>
-        Future.successful {
-          decided = Some(decision)
-          val ok = HostApi.completePromise(p, Utf8.encodeBytes(decision))
-          ok
-        }
+        decided = Some(decision)
+        HostApi.completePromise(p, Utf8.encodeBytes(decision))
     }
 }
 
@@ -194,7 +191,7 @@ final class HumanAgentImpl(private val username: String) extends HumanAgent {
   override def decide(workflowId: String, decision: String): Future[String] =
     ApprovalWorkflowClient
       .upsert(workflowId)
-      .complete(decision)
+      .flatMap(_.complete(decision))
       .map { ok =>
         if (ok) s"$username decided $decision for $workflowId"
         else s"$username failed to decide for $workflowId"

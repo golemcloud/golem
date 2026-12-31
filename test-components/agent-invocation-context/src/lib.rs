@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use wasip3::http::{client, types};
 use wasip3::{wit_future, wit_stream};
 
-#[agent_definition(mount = "/{name}")]
+#[agent_definition(serial = true, mount = "/{name}")]
 pub trait InvocationContextAgent {
     fn new(name: String) -> Self;
 
@@ -28,7 +28,7 @@ impl InvocationContextAgent for InvocationContextAgentImpl {
     async fn test1(&mut self) {
         broadcast_current_invocation_context("test1a").await;
 
-        let mut client = InvocationContextAgentClient::upsert("w2".to_string());
+        let mut client = InvocationContextAgentClient::upsert("w2".to_string()).await;
         client.test2().await;
     }
 
@@ -42,7 +42,7 @@ impl InvocationContextAgent for InvocationContextAgentImpl {
         let span2 = start_span("custom2");
         span2.set_attribute("z", &AttributeValue::String("3".to_string()));
 
-        let mut client = InvocationContextAgentClient::upsert("w1".to_string());
+        let mut client = InvocationContextAgentClient::upsert("w1".to_string()).await;
         client.test3().await;
     }
 

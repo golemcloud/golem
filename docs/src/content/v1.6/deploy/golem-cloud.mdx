@@ -2,7 +2,9 @@ import { websiteOrigin } from "@/lib/site"
 
 # Deploy to Golem Cloud
 
-Check <a href={`${websiteOrigin}/cloud/`}>Developer Preview access and conditions</a> before you begin. You need an authorized account and a project with a cloud environment. Keep the sample spending tracker on your machine. Use a separate project with a route you intend to publish.
+Golem Cloud runs the servers for you. To publish a route, you need an authorized account, a project with a cloud environment and a subdomain you control. The example below uses the TypeScript [quickstart counter](/v1.6/quickstart) with public test data.
+
+The same runtime enforces permissions and recovers work locally and in the cloud. Idle app compute can reach zero while stored data remains. Review <a href={`${websiteOrigin}/cloud/#pricing`}>Developer Preview limits and terms</a> before relying on capacity or data retention.
 
 ## Connect your account
 
@@ -24,6 +26,8 @@ cloud:
       CounterAgent: {}
 ```
 
+Under `environments.cloud`, alongside `server: cloud`, set `tools: { defaults: [] }` to omit the default shell. This counter needs no tools. A first plan that stops at a tool grant has yet to show the route changes. Check the [default bindings](/v1.6/app-manifest#default-tools) and repeat the plan before proceeding.
+
 Review the [manifest’s version settings](/v1.6/how-to-guides/common/golem-deployment-version) and permissions. Make a clean commit if your cloud environment uses Git version checks.
 
 ```shell copy
@@ -39,6 +43,10 @@ golem -C actor get 'CounterAgent("demo")'
 golem -C actor oplog 'CounterAgent("demo")'
 ```
 
+Before publishing another app, check who can read and change its data. For example, keep the [sample spending tracker](/v1.6/spending-tracker) local. It has no sign-in and gives every visitor access to the same records.
+
 ## Take the route offline
 
-Remove the example entry from the cloud HTTP deployment list. Review `golem -C deploy --plan` for the expected removal and deploy the change. Verify the old endpoint no longer responds with a counter value. Removing a public route leaves the actor and its stored history intact. Use the [CLI](/v1.6/cli/agents) to delete disposable test actors only after confirming their identity and environment.
+Remove the example entry from the cloud HTTP deployment list. Commit the removal so the generated Git version check sees a clean tree and a new revision. If you use explicit versions, choose a new version. Review `golem -C deploy --plan` for the expected removal and deploy the change. Verify the old endpoint no longer responds with a counter value. Removing a public route leaves the actor and its stored history intact. Run `golem -C actor get 'CounterAgent("demo")'` to verify the actor still exists.
+
+To retire this disposable counter, confirm the account, environment and actor ID again. [Deleting the actor](/v1.6/cli/agents#deleting-actors) discards its state. Only if that is your intent, run `golem -C actor delete 'CounterAgent("demo")'`. Repeat the get command to confirm it is gone. Invoking the counter could create a new one.

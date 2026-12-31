@@ -17,7 +17,7 @@ use golem_schema::proto::golem::common::Uuid as ProtoUuid;
 use golem_test_framework::dsl::invocation_session::InvocationStartBuilder;
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};
 use golem_test_framework::oplog::{Count, OplogRules};
-use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::services::oplog::{OplogOps, TEST_READ};
 use golem_worker_executor::services::{HasOplog, HasOplogService};
 use golem_worker_executor::workerctx::default::Context;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
@@ -247,7 +247,7 @@ impl QuietStdinSession {
         let tip = worker.oplog().current_oplog_index().await;
         let entries = worker
             .oplog()
-            .read_exact(OplogIndex::INITIAL, tip.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, tip.as_u64())
             .await?;
         eprintln!(
             "STDIN_STOPPED key={:?} stream={} durable_stream={:?} epoch={} worker={}",
@@ -408,7 +408,7 @@ impl QuietStdinSession {
         ensure!(
             self.worker
                 .oplog()
-                .read_exact(OplogIndex::INITIAL, stopped.tip.as_u64())
+                .read_exact(TEST_READ, OplogIndex::INITIAL, stopped.tip.as_u64())
                 .await?
                 == stopped.entries
         );
@@ -423,6 +423,7 @@ impl QuietStdinSession {
         let tip = service.get_last_index(&owned, AgentMode::Durable).await?;
         let committed = service
             .read_exact(
+                TEST_READ,
                 &owned,
                 AgentMode::Durable,
                 OplogIndex::INITIAL,

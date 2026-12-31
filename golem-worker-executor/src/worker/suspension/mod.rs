@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -155,12 +156,16 @@ struct RuntimeActivity {
     activity: ActivityId,
     kind: RuntimeActivityKind,
     root: bool,
-    /// A host transfer started inside [`RuntimeStore::relays`]: it moves a value between ends
-    /// that the guest owns, so only a guest action lets it progress.
-    relay: bool,
+    /// A host transfer that is no work in progress: a relay ([`RuntimeStore::relays`]), which
+    /// only a guest action lets progress, or a wait for a cancel request
+    /// ([`RuntimeStore::next_transfer_waits_for_cancel`]).
+    passive: bool,
     /// An import that its guest caller lowered synchronously and that did not complete at once:
     /// the caller waits until it returns.
     holds_caller: bool,
+    /// Marks the invocation of an import, or of a host transfer that is not passive, as having a
+    /// host call in progress.
+    _pending_host_call: Option<super::invocation_loop::MarkedInvocation>,
 }
 
 /// What waits for a guest block in [`RuntimeStore::await_guest_blocked`].
@@ -252,6 +257,10 @@ struct DriverState {
     /// The number of the last blocked poll of the run that ended the wait of the root in
     /// [`RuntimeStore::idle_or`]: it found the owner idle, or the root's own work ended.
     reached_seq: Option<u64>,
+    /// The waker of the run's last poll that returned pending.
+    run_waker: Option<std::task::Waker>,
+    /// The number of the last blocked poll before the current run started.
+    run_start: u64,
 }
 
 #[derive(Default)]
@@ -261,6 +270,12 @@ struct StoreState {
     delegated: HashSet<ActivityId>,
     /// The open [`Relays`] scopes of the Store.
     relaying: usize,
+    /// Whether the transfer that the Store starts next waits for a cancel request; see
+    /// [`RuntimeStore::next_transfer_waits_for_cancel`].
+    cancel_wait_starts: bool,
+    /// The [`CancelDeliveryHold`]s of the Store: committed cancel requests that wait for a guest
+    /// block to reach the guest.
+    cancel_deliveries: usize,
 }
 
 #[derive(Default)]
@@ -297,7 +312,7 @@ impl OwnerSuspension {
                 .all(|activity| match activity.kind {
                     RuntimeActivityKind::Root => true,
                     RuntimeActivityKind::Background => !activity.root,
-                    RuntimeActivityKind::Transfer => activity.relay,
+                    RuntimeActivityKind::Transfer => activity.passive,
                     RuntimeActivityKind::Import
                     | RuntimeActivityKind::StoreRetainingFiber
                     | RuntimeActivityKind::GuestCall
@@ -385,6 +400,12 @@ impl OwnerSuspension {
         let mut eligible_waits = 0;
         for store in state.stores.values() {
             if store.driver.active_poll {
+                return None;
+            }
+            // A committed cancel request reaches the guest at its next block that no import
+            // holds. A guest inside a synchronous import cannot receive it until the import
+            // returns, so that wait does not keep the agent in memory.
+            if store.cancel_deliveries > 0 && store.driver.blocks.last_holders.is_empty() {
                 return None;
             }
             if store.activities.is_empty()
@@ -1198,11 +1219,14 @@ pub(crate) struct RuntimeStore {
     store_id: u64,
     guest_imports: Arc<GuestImportNumbering>,
     attribution: InvocationAttribution,
+    resident_work: super::ResidentWork,
     guest_blocked: tokio::sync::Notify,
     /// What the root that waits in [`Self::idle_or`] waits for.
     idle_waiter: Mutex<Option<Arc<IdleWait>>>,
     /// Notified at a blocked poll that ends the wait of [`Self::idle_or`].
     idle_reached: tokio::sync::Notify,
+    /// See [`Self::guest_stopped`].
+    guest_stopped: AtomicBool,
 }
 
 /// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
@@ -1229,15 +1253,22 @@ impl RuntimeStore {
 
     #[cfg(test)]
     pub(crate) fn new(owner: Arc<OwnerSuspension>) -> Arc<Self> {
-        Self::with_guest_imports(owner, Default::default(), Default::default())
+        Self::with_guest_imports(
+            owner,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
     }
 
     /// A Store whose guest import calls are numbered by `guest_imports`, and whose guest imports
-    /// `attribution` tracks for the authority cut-off.
+    /// `attribution` tracks for the authority cut-off. It marks the invocation of each host call
+    /// in progress in `resident_work`.
     pub(crate) fn with_guest_imports(
         owner: Arc<OwnerSuspension>,
         guest_imports: Arc<GuestImportNumbering>,
         attribution: InvocationAttribution,
+        resident_work: super::ResidentWork,
     ) -> Arc<Self> {
         let store_id = {
             let mut state = owner.state.lock().unwrap();
@@ -1252,15 +1283,30 @@ impl RuntimeStore {
             store_id,
             guest_imports,
             attribution,
+            resident_work,
             guest_blocked: tokio::sync::Notify::new(),
             idle_waiter: Mutex::new(None),
             idle_reached: tokio::sync::Notify::new(),
+            guest_stopped: AtomicBool::new(false),
         })
     }
 
+    /// Records that a run of the Store's event loop failed, which stops its guest for good.
+    pub(crate) fn stop_guest(&self) {
+        self.guest_stopped.store(true, Ordering::Release);
+    }
+
+    /// Whether a run of the Store's event loop failed, for example because the guest trapped.
+    /// Wasmtime then refuses new calls into the guest. The Store is still polled to settle its
+    /// tool children, and a host future could still lower a value through the guest's `realloc`.
+    pub(crate) fn guest_stopped(&self) -> bool {
+        self.guest_stopped.load(Ordering::Acquire)
+    }
+
     /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
-    /// and `quiet` true: no export of the Store runs; no import, host transfer, queued guest
-    /// call, worker function or Store-retaining fiber of the Store is active; and no other
+    /// and `quiet` true: no export of the Store runs; no import, host transfer that is not
+    /// passive, queued guest call, worker function or Store-retaining fiber of the Store is
+    /// active; and no other
     /// Store, external activity or delegated activity of the owner is open. A guest task still
     /// alive then waits only on in-guest state. Store tasks
     /// ([`RuntimeActivityKind::Background`]) are not part of this check: `quiet` covers them,
@@ -1364,6 +1410,13 @@ impl RuntimeStore {
 
     pub(crate) fn promise(&self, runtime: RuntimeActivityId) -> Option<SuspensionWait> {
         self.wait(runtime, Wakeup::OnActivation)
+    }
+
+    /// Completes once the agent committed to suspend, with the interrupt that stops the guest. For
+    /// a wait that a producer polls, which cannot use [`SuspensionWait::wait`].
+    pub fn suspended(self: &Arc<Self>) -> impl Future<Output = InterruptKind> + Send + 'static {
+        let owner = self.owner.clone();
+        async move { InterruptKind::Suspend(owner.stopped().await.suspend_at) }
     }
 
     pub(crate) fn rpc_activity(
@@ -1598,6 +1651,45 @@ impl RuntimeStore {
         }
     }
 
+    /// Says that the host transfer which this Store starts next waits for a cancel request. The
+    /// wait is passive: it is not live background work of the invocation, and it does not keep the
+    /// owner busy ([`Self::idle`], D8). A request that must still reach the guest holds back the
+    /// settlement on its own (`CancelDelivery::must_deliver_before_settlement`). Call this only
+    /// from the poll that makes the transfer start, with no other transfer between.
+    pub fn next_transfer_waits_for_cancel(&self) {
+        self.update_store(|store| store.cancel_wait_starts = true);
+    }
+
+    /// Marks the invocation that starts an activity of `kind` when the activity keeps the owner
+    /// busy on the invocation's behalf (D8): an import, or a transfer that is not passive.
+    fn mark_host_call(
+        &self,
+        kind: RuntimeActivityKind,
+    ) -> Option<super::invocation_loop::MarkedInvocation> {
+        let marks = match kind {
+            RuntimeActivityKind::Import => true,
+            RuntimeActivityKind::Transfer => self
+                .owner
+                .state
+                .lock()
+                .unwrap()
+                .stores
+                .get(&self.store_id)
+                .is_some_and(|store| store.relaying == 0 && !store.cancel_wait_starts),
+            RuntimeActivityKind::Root
+            | RuntimeActivityKind::Background
+            | RuntimeActivityKind::StoreRetainingFiber
+            | RuntimeActivityKind::GuestCall
+            | RuntimeActivityKind::WorkerFunction => false,
+        };
+        let invocation = self
+            .attribution
+            .resolve()
+            .filter(|_| marks)?
+            .invocation_id()?;
+        Some(self.resident_work.begin_host_call(invocation))
+    }
+
     fn update_store(&self, update: impl FnOnce(&mut StoreState)) {
         if let Some(store) = self
             .owner
@@ -1608,6 +1700,31 @@ impl RuntimeStore {
             .get_mut(&self.store_id)
         {
             update(store);
+        }
+    }
+
+    /// Holds back automatic suspension of the owner while a committed cancel request waits for a
+    /// guest block of this Store, and polls the run again, so a guest that is already blocked
+    /// blocks afresh and the request can reach it. A block that an import holds does not hold
+    /// suspension back.
+    pub fn hold_cancel_delivery(self: &Arc<Self>) -> CancelDeliveryHold {
+        let (after, waker) = {
+            let mut state = self.owner.state.lock().unwrap();
+            OwnerSuspension::invalidate(&mut state);
+            state
+                .stores
+                .get_mut(&self.store_id)
+                .map_or((0, None), |store| {
+                    store.cancel_deliveries += 1;
+                    (store.driver.blocks.last, store.driver.run_waker.take())
+                })
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        CancelDeliveryHold {
+            store: self.clone(),
+            after,
         }
     }
 
@@ -1670,6 +1787,7 @@ impl RuntimeStore {
             .get_mut(&self.store_id)
         {
             store.driver.reached_seq = None;
+            store.driver.run_start = store.driver.blocks.last;
         }
         let mut future = std::pin::pin!(future);
         let driver = std::pin::pin!(std::future::poll_fn(|cx| {
@@ -1707,6 +1825,7 @@ impl RuntimeStore {
                     let mut only_root = false;
                     if let Some(store) = state.stores.get_mut(&self.store_id) {
                         store.driver.active_poll = false;
+                        store.driver.run_waker = result.is_pending().then(|| cx.waker().clone());
                         if result.is_pending() && store.driver.runtime_candidate.is_some() {
                             store.driver.blocked_generation = Some(store.driver.generation);
                             let holders = store
@@ -1773,6 +1892,12 @@ impl RuntimeStore {
                 return result;
             }
         }));
+
+        let driver = driver.inspect(|result| {
+            if result.is_err() {
+                self.stop_guest();
+            }
+        });
 
         // Keep policy in the same task as the Wasmtime driver: dropping this future drops both.
         let Some((scheduler, config)) = policy else {
@@ -1857,6 +1982,69 @@ impl RootOutsideWait {
 impl Drop for RootOutsideWait {
     fn drop(&mut self) {
         self.store.update_root_outside_waits(|waits| waits - 1);
+    }
+}
+
+/// See [`RuntimeStore::hold_cancel_delivery`].
+pub struct CancelDeliveryHold {
+    store: Arc<RuntimeStore>,
+    /// The last blocked poll before the hold woke the run.
+    after: u64,
+}
+
+impl CancelDeliveryHold {
+    /// Completes at the first blocked poll after the hold woke the run that no import holds, and
+    /// consumes its edge. A block published before the hold does not release it: the guest may
+    /// have entered a synchronous import since, and cannot receive the request there.
+    ///
+    /// When another input took the newest free block, the guest may not run again on its own:
+    /// a cancel delivery gives it nothing to run. The hold then polls the run again, so the guest
+    /// blocks afresh.
+    pub async fn guest_block(&mut self) {
+        loop {
+            let notified = self.store.guest_blocked.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (retired, waker) = {
+                let mut state = self.store.owner.state.lock().unwrap();
+                match state.stores.get_mut(&self.store.store_id) {
+                    None => (true, None),
+                    Some(store) => {
+                        // A block of a run that ended does not deliver: the request must reach
+                        // the guest in a run that polls the delivery.
+                        let after = self.after.max(store.driver.run_start);
+                        let blocks = &mut store.driver.blocks;
+                        if blocks.consume(after, GuestBlockWaiter::Input) {
+                            return;
+                        }
+                        if blocks.last_free > after {
+                            self.after = blocks.last;
+                            (false, store.driver.run_waker.take())
+                        } else {
+                            (false, None)
+                        }
+                    }
+                }
+            };
+            if retired {
+                // A retired Store has no guest left to deliver to.
+                return std::future::pending().await;
+            }
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CancelDeliveryHold {
+    fn drop(&mut self) {
+        let mut state = self.store.owner.state.lock().unwrap();
+        OwnerSuspension::invalidate(&mut state);
+        if let Some(store) = state.stores.get_mut(&self.store.store_id) {
+            store.cancel_deliveries -= 1;
+        }
     }
 }
 
@@ -2017,6 +2205,11 @@ impl RuntimeObserver for RuntimeStore {
             }
             _ => {}
         }
+        // Set before the owner state lock is taken: the mark can wake the run, which observes.
+        let pending_host_call = match &event {
+            RuntimeObservation::ActivityStarted { kind, .. } => self.mark_host_call(*kind),
+            _ => None,
+        };
         let mut state = self.owner.state.lock().unwrap();
         match event {
             RuntimeObservation::ActivityStarted { activity, kind } => {
@@ -2026,14 +2219,17 @@ impl RuntimeObserver for RuntimeStore {
                 let Some(store) = state.stores.get_mut(&self.store_id) else {
                     return;
                 };
+                let passive = kind == RuntimeActivityKind::Transfer
+                    && (std::mem::take(&mut store.cancel_wait_starts) || store.relaying > 0);
                 if let Some(old) = store.activities.insert(
                     activity,
                     RuntimeActivity {
                         activity: id,
                         kind,
                         root: false,
-                        relay: kind == RuntimeActivityKind::Transfer && store.relaying > 0,
+                        passive,
                         holds_caller: false,
+                        _pending_host_call: pending_host_call,
                     },
                 ) {
                     state.activities.remove(&old.activity);

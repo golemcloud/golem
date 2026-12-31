@@ -72,7 +72,7 @@ tools checkout with `moon -C <tools-path> run cmd --` instead.
 
 For an ordinary registry dependency, run `moon check --target wasm` and `golem build --yes`. Confirm that the
 dependency supports the component's `wasm` target; native-only and JavaScript-only packages cannot
-be linked into a Golem agent.
+be linked into a Golem actor.
 
 ## Files that only one preset compiles
 
@@ -89,7 +89,7 @@ options(
 )
 ```
 
-The two presets then compile different files, so the agent can behave differently in `debug` and
+The two presets then compile different files, so the actor can behave differently in `debug` and
 in `release`. Golem does not check or warn about these conditions. Test such a package with both
 presets, for example with `golem build --yes -P release`. Load [`golem-profiles-and-environments`](/next/how-to-guides/common/golem-profiles-and-environments) for
 how the presets of each SDK differ.

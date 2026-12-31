@@ -164,6 +164,11 @@ function instantiate(code, overrides = {}, format = 'cjs') {
       ['GOLEM_AGENT_TYPE', 'Counter'],
     ],
     caller: () => ({ original: { tag: 'anonymous' }, immediate: { tag: 'anonymous' }, tokens: [] }),
+    invocationId: () => undefined,
+    cancelRequested: () => {
+      const future = new Promise(() => undefined);
+      return Object.assign(future, { weak: () => future });
+    },
     parseUuid: (uuid) => {
       const hex = uuid.replace(/-/g, '');
       return { highBits: BigInt(`0x${hex.slice(0, 16)}`), lowBits: BigInt(`0x${hex.slice(16)}`) };
@@ -731,8 +736,16 @@ describe('component exports', () => {
         doc,
       })),
     ).toEqual(expectedRender.body.errors.map(({ payload: _payload, ...error }) => error));
-    expect(render.body.annotations).toEqual(expectedRender.body.annotations);
-    expect(statusNode.body.annotations).toEqual(expectedStatus.body.annotations);
+    for (const [actual, expected] of [
+      [render, expectedRender],
+      [statusNode, expectedStatus],
+    ]) {
+      const { cacheTtlNanos, ...annotations } = expected.body.annotations;
+      expect(actual.body.annotations).toEqual({
+        ...annotations,
+        cacheTtlNanos: cacheTtlNanos === null ? undefined : BigInt(cacheTtlNanos),
+      });
+    }
 
     const schemaTag = (index) => metadata.schema.typeNodes[index].body.tag;
     expect(schemaTag(render.body.positionals.fixed[0].type)).toBe('record-type');

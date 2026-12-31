@@ -22,13 +22,20 @@ import golem.host.SchemaWireInterop
 import golem.runtime.{AgentMethod, AgentType, OutputCodec, OutputMetadata}
 import golem.runtime.{WireAgentClientType, WireClientMethod}
 import golem.schema.wire.{ConcreteCodec, WitSchemaValueTree}
-import golem.{AgentId, Datetime}
+import golem.{AgentId, CancellationSignal, Datetime}
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
+import golem.concurrent.Implicits.global
 import scala.scalajs.js
 import scala.util.control.NonFatal
+import scala.util.{Failure, Success}
 
 object AgentClientRuntime {
+  type ResolvedActor[Trait] = ResolvedAgent[Trait]
+  val ResolvedActor: ResolvedAgent.type = ResolvedAgent
+  type WireResolvedActor[Trait] = WireResolvedAgent[Trait]
+  val WireResolvedActor: WireResolvedAgent.type = WireResolvedAgent
+
   private var remoteResolverOverride: Option[(String, JsSchemaValueTree) => Either[AgentRpcError, RemoteAgentClient]] =
     None
 
@@ -40,11 +47,13 @@ object AgentClientRuntime {
   def upsertWire[Trait, Constructor](
     agentType: WireAgentClientType[Trait, Constructor],
     constructorArgs: Constructor
-  ): Either[AgentRpcError, WireResolvedAgent[Trait]] =
+  ): Future[Either[AgentRpcError, WireResolvedAgent[Trait]]] =
     encodeWireSync(agentType.ctorCodec, agentType.ctorContainsStream, constructorArgs).left
-      .map(AgentRpcError.InvalidInput(_))
-      .flatMap(upsertRemote(agentType.metadata.name, _))
-      .map(remote => WireResolvedAgent(agentType, remote))
+      .map(AgentRpcError.InvalidInput(_)) match {
+      case Left(error)    => Future.successful(Left(error))
+      case Right(payload) =>
+        upsertRemote(agentType.metadata.name, payload).map(_.map(remote => WireResolvedAgent(agentType, remote)))
+    }
 
   /**
    * Creates a durable agent and returns a client of it. Fails with
@@ -73,10 +82,10 @@ object AgentClientRuntime {
   def getByIdWire[Trait](
     agentType: WireAgentClientType[Trait, ?],
     agentId: AgentId
-  ): Either[AgentRpcError, WireResolvedAgent[Trait]] =
+  ): Future[Either[AgentRpcError, WireResolvedAgent[Trait]]] =
     AgentIdentity
       .getById(agentType.metadata.name, agentId)
-      .map(remote => WireResolvedAgent(agentType, remote))
+      .map(_.map(remote => WireResolvedAgent(agentType, remote)))
 
   /**
    * Bind the current durable incarnation without creating it or waiting for
@@ -93,8 +102,8 @@ object AgentClientRuntime {
    */
   def bindSelfWire[Trait, Constructor](
     agentType: WireAgentClientType[Trait, Constructor]
-  ): Either[String, WireResolvedAgent[Trait]] =
-    AgentIdentity.bindSelf(agentType.metadata.name).map(remote => WireResolvedAgent(agentType, remote))
+  ): Future[Either[String, WireResolvedAgent[Trait]]] =
+    AgentIdentity.bindSelf(agentType.metadata.name).map(_.map(remote => WireResolvedAgent(agentType, remote)))
 
   /**
    * Bind self using a typed reflective agent definition, without waiting for
@@ -107,10 +116,12 @@ object AgentClientRuntime {
    */
   def bindSelf[Trait, Constructor](
     agentType: AgentType[Trait, Constructor]
-  ): Either[String, ResolvedAgent[Trait]] =
-    AgentIdentity.bindSelf(agentType.typeName).map { remote =>
-      ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote)
-    }
+  ): Future[Either[String, ResolvedAgent[Trait]]] =
+    AgentIdentity
+      .bindSelf(agentType.typeName)
+      .map(_.map { remote =>
+        ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote)
+      })
 
   private def encodeWireSync[A](
     codec: ConcreteCodec[A],
@@ -136,11 +147,14 @@ object AgentClientRuntime {
     lowered: JsSchemaValueTree,
     scopeCard: Option[ScopeCard]
   ) {
+    private[AgentClientRuntime] def discard(): Unit =
+      SchemaWireInterop.returnCapabilityHandles(wit, lowered)
 
     /** Checks the scope card again in the same turn as the host call. */
-    def call[A](host: JsSchemaValueTree => A): A = {
-      if (scopeCard.exists(!_.isPresent)) {
-        SchemaWireInterop.returnCapabilityHandles(wit, lowered)
+    def call[A](host: JsSchemaValueTree => A, signal: CancellationSignal = CancellationSignal.never): A = {
+      if (signal.aborted || scopeCard.exists(!_.isPresent)) {
+        discard()
+        signal.throwIfAborted()
         throw new IllegalStateException(ScopeCardMoved)
       }
       host(lowered)
@@ -151,16 +165,26 @@ object AgentClientRuntime {
    * Checks the scope card before encoding, so a moved card never consumes an
    * argument.
    */
-  private[golem] def awaitedInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedInput(scopeCard: Option[ScopeCard], signal: CancellationSignal = CancellationSignal.never)(
     encode: => Future[(WitSchemaValueTree, JsSchemaValueTree)]
   ): Future[AwaitedInput] =
-    if (scopeCard.exists(!_.isPresent)) Future.failed(new IllegalStateException(ScopeCardMoved))
+    if (signal.aborted) Future.failed(signal.reason)
+    else if (scopeCard.exists(!_.isPresent)) Future.failed(new IllegalStateException(ScopeCardMoved))
     else {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
+      val result      = Promise[AwaitedInput]()
+      val remove      = signal.onAbort { () => result.tryFailure(signal.reason); () }
       (try encode
-      catch { case NonFatal(error) => Future.failed(error) }).map { case (wit, lowered) =>
-        new AwaitedInput(wit, lowered, scopeCard)
+      catch { case NonFatal(error) => Future.failed(error) }).onComplete { completion =>
+        remove()
+        completion match {
+          case Success((wit, lowered)) =>
+            val input = new AwaitedInput(wit, lowered, scopeCard)
+            if (!result.trySuccess(input)) input.discard()
+          case Failure(error) => result.tryFailure(error)
+        }
       }
+      result.future
     }
 
   /**
@@ -168,27 +192,34 @@ object AgentClientRuntime {
    * path: the scope card is checked before encoding and again with
    * [[AwaitedInput.call]].
    */
-  private[golem] def awaitedWireInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedWireInput(
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal = CancellationSignal.never
+  )(
     wit: => WitSchemaValueTree
   ): Future[AwaitedInput] =
-    awaitedInput(scopeCard) {
+    awaitedInput(scopeCard, signal) {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
       val tree        = wit
       SchemaWireInterop.ownedValueTreeToJsAsync(tree).map(lowered => (tree, lowered))
     }
 
   /** Like [[awaitedWireInput]], from a schema value. */
-  private[golem] def awaitedValueInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedValueInput(
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal = CancellationSignal.never
+  )(
     value: => golem.schema.SchemaValue
   ): Future[AwaitedInput] =
-    awaitedInput(scopeCard)(golem.runtime.autowire.SchemaPayload.encodeValueWithWireAsync(value))
+    awaitedInput(scopeCard, signal)(golem.runtime.autowire.SchemaPayload.encodeValueWithWireAsync(value))
 
   private def encodeWireAsync[A](
     codec: ConcreteCodec[A],
     value: A,
-    scopeCard: Option[ScopeCard]
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal
   ): Future[AwaitedInput] =
-    awaitedWireInput(scopeCard)(codec.encodeValue(value))
+    awaitedWireInput(scopeCard, signal)(codec.encodeValue(value))
 
   private def decodeWire[A](codec: Option[ConcreteCodec[A]], value: Option[JsSchemaValueTree]): A =
     codec match {
@@ -209,11 +240,14 @@ object AgentClientRuntime {
   def upsert[Trait, Constructor](
     agentType: AgentType[Trait, Constructor],
     constructorArgs: Constructor
-  ): Either[AgentRpcError, ResolvedAgent[Trait]] =
+  ): Future[Either[AgentRpcError, ResolvedAgent[Trait]]] =
     encodeInput[Constructor](agentType.constructor.inputCodec, constructorArgs).left
-      .map(AgentRpcError.InvalidInput(_))
-      .flatMap(upsertRemote(agentType.typeName, _))
-      .map(remote => ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote))
+      .map(AgentRpcError.InvalidInput(_)) match {
+      case Left(error)    => Future.successful(Left(error))
+      case Right(payload) =>
+        upsertRemote(agentType.typeName, payload)
+          .map(_.map(remote => ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote)))
+    }
 
   /** Like [[createWire]], for a reflective agent type. */
   def create[Trait, Constructor](
@@ -232,10 +266,13 @@ object AgentClientRuntime {
     }
 
   /** Like [[getByIdWire]], for a reflective agent type. */
-  def getById[Trait](agentType: AgentType[Trait, ?], agentId: AgentId): Either[AgentRpcError, ResolvedAgent[Trait]] =
+  def getById[Trait](
+    agentType: AgentType[Trait, ?],
+    agentId: AgentId
+  ): Future[Either[AgentRpcError, ResolvedAgent[Trait]]] =
     AgentIdentity
       .getById(agentType.typeName, agentId)
-      .map(remote => ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote))
+      .map(_.map(remote => ResolvedAgent(agentType.asInstanceOf[AgentType[Trait, Any]], remote)))
 
   private def encodeInput[In](
     inputCodec: golem.runtime.InputRecordCodec[In],
@@ -270,9 +307,10 @@ object AgentClientRuntime {
   private def encodeInputAsync[In](
     inputCodec: golem.runtime.InputRecordCodec[In],
     input: In,
-    scopeCard: Option[ScopeCard]
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal
   ): Future[AwaitedInput] =
-    awaitedValueInput(scopeCard)(inputCodec.toValue(input))
+    awaitedValueInput(scopeCard, signal)(inputCodec.toValue(input))
 
   private def decodeOutputAsync[Out](outputCodec: OutputCodec[Out], result: Option[JsSchemaValueTree]): Future[Out] =
     outputCodec.metadata match {
@@ -290,9 +328,9 @@ object AgentClientRuntime {
   private def upsertRemote(
     agentTypeName: String,
     payload: JsSchemaValueTree
-  ): Either[AgentRpcError, RemoteAgentClient] =
+  ): Future[Either[AgentRpcError, RemoteAgentClient]] =
     remoteResolverOverride match {
-      case Some(custom) => custom(agentTypeName, payload)
+      case Some(custom) => Future.successful(custom(agentTypeName, payload))
       case None         => AgentIdentity.upsert(agentTypeName, payload)
     }
 
@@ -309,6 +347,9 @@ object AgentClientRuntime {
 
     /** The ID of the target agent; see [[RemoteAgentClient.agentId]]. */
     def agentId(): Future[AgentId] = client.agentId()
+
+    def actorId(): Future[AgentId]       = agentId()
+    def actorType: AgentType[Trait, Any] = agentType
 
     /**
      * A view of this agent whose awaited invocations borrow `card` as the scope
@@ -333,15 +374,24 @@ object AgentClientRuntime {
      * This enables "await/trigger/schedule for any method" APIs (TS/Rust
      * parity).
      */
-    def await[In, Out](method: AgentMethod[Trait, In, Out], input: In): Future[Out] = {
+    def await[In, Out](
+      method: AgentMethod[Trait, In, Out],
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
+    ): Future[Out] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      awaitWithMetadata(method, input).map(_.value)
+      awaitWithMetadata(method, input, signal).map(_.value)
     }
 
-    def awaitWithMetadata[In, Out](method: AgentMethod[Trait, In, Out], input: In): Future[InvocationResult[Out]] = {
+    def awaitWithMetadata[In, Out](
+      method: AgentMethod[Trait, In, Out],
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
+    ): Future[InvocationResult[Out]] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      encodeInputAsync(method.inputCodec, input, scopeCard)
-        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.functionName, _, scopeCard)))
+      if (signal.aborted) return Future.failed(signal.reason)
+      encodeInputAsync(method.inputCodec, input, scopeCard, signal)
+        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.functionName, _, scopeCard, signal), signal))
         .flatMap(raw => decodeOutputAsync(method.outputCodec, raw.value).map(InvocationResult(raw.metadata, _)))
     }
 
@@ -392,6 +442,9 @@ object AgentClientRuntime {
     /** The ID of the target agent; see [[RemoteAgentClient.agentId]]. */
     def agentId(): Future[AgentId] = client.agentId()
 
+    def actorId(): Future[AgentId]               = agentId()
+    def actorType: WireAgentClientType[Trait, ?] = agentType
+
     /**
      * A view of this agent whose awaited invocations borrow `card` as the scope
      * card.
@@ -412,19 +465,22 @@ object AgentClientRuntime {
 
     def await[In, Out](
       method: WireClientMethod[Trait] { type Input = In; type Output = Out },
-      input: In
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
     ): Future[Out] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      awaitWithMetadata(method, input).map(_.value)
+      awaitWithMetadata(method, input, signal).map(_.value)
     }
 
     def awaitWithMetadata[In, Out](
       method: WireClientMethod[Trait] { type Input = In; type Output = Out },
-      input: In
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
     ): Future[InvocationResult[Out]] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      encodeWireAsync(method.input, input, scopeCard)
-        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.name, _, scopeCard)))
+      if (signal.aborted) return Future.failed(signal.reason)
+      encodeWireAsync(method.input, input, scopeCard, signal)
+        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.name, _, scopeCard, signal), signal))
         .map(raw => InvocationResult(raw.metadata, decodeWire(method.output, raw.value)))
     }
 

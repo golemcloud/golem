@@ -33,6 +33,20 @@ object WasmRpcErrorSpec extends ZIOSpecDefault {
     js.Dynamic.literal("tag" -> tag, "val" -> value).asInstanceOf[js.Any]
 
   def spec = suite("WasmRpcErrorSpec")(
+    test("shared RPC errors preserve remote tool custom payloads and resource exhaustion") {
+      val payload = golem.schema.IntoSchema[String].toTyped("tool failure")
+      val tool    = golem.host.ToolWireInterop.toolErrorToJs(
+        golem.tool.wire.WitToolError.CustomError(
+          golem.tool.wire.WitCustomToolError("failed", golem.schema.wire.SchemaWire.typedSchemaValueToWit(payload))
+        )
+      )
+      val remote = AgentRpcError.fromRpcError(WasmRpcApi.decodeRpcError(variant("remote-tool-error", tool)))
+      assertTrue(
+        remote == AgentRpcError.RemoteTool(golem.tool.ToolInvokeError.UnknownToolError("failed", payload)),
+        AgentRpcError.fromRpcError(WasmRpcApi.decodeRpcError(variant("resource-exhausted", "limit"))) ==
+          AgentRpcError.ResourceExhausted("limit")
+      )
+    },
     test("decodes the string-carrying error cases with their messages") {
       val protocol = WasmRpcApi.decodeRpcError(variant("protocol-error", "bad frame"))
       val denied   = WasmRpcApi.decodeRpcError(variant("denied", "nope"))

@@ -25,7 +25,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func rootBody(t *testing.T, rt reflect.Type) types.SchemaTypeBody {
@@ -208,7 +208,7 @@ func TestAQuantityUnitIsCheckedBothWays(t *testing.T) {
 // An argument that is not valid UTF-8 is an error from the call, not a panic.
 func TestInvalidUTF8InACallArgumentIsAnError(t *testing.T) {
 	note := "ok\xffno"
-	_, err := tCharge.encodeInput("target", tChargeIn{AmountCents: 1, Note: &note})
+	_, err := tCharge.encodeInput(&engine.ValBuilder{}, "target", tChargeIn{AmountCents: 1, Note: &note})
 	if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {
 		t.Fatalf("got %v", err)
 	}

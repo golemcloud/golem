@@ -428,7 +428,45 @@ object SchemaModelSpec extends ZIOSpecDefault {
           assert(res)(isFailure(isSubtype[SchemaDecodeError](anything)))
         }
       ),
+      suite("secret handle async borrow semantics")(
+        test("encoding refuses transfer until successful and failed reveals both settle") {
+          zio.ZIO.fromFuture { implicit ec =>
+            val h            = GuestSecretHandle.fromRaw("borrowed-secret")
+            val first        = scala.concurrent.Promise[Unit]()
+            val second       = scala.concurrent.Promise[Unit]()
+            val firstBorrow  = h.withHandleAsync(_ => first.future).get
+            val secondBorrow = h.withHandleAsync(_ => second.future).get
+            def encode       = Try(SchemaWire.schemaValueToWit(SchemaValue.SecretValue(h)))
+            val bothPending  = encode.isFailure
+            second.failure(new IllegalStateException("reveal failed"))
+            secondBorrow.failed.flatMap { _ =>
+              val onePending = encode.isFailure
+              first.success(())
+              firstBorrow.map(_ => assertTrue(bothPending, onePending, encode.isSuccess))
+            }
+          }
+        }
+      ),
       suite("quota-token handle affine semantics")(
+        test("encoding refuses transfer until every outstanding quota borrow ends") {
+          zio.ZIO.fromFuture { implicit ec =>
+            val h            = GuestQuotaTokenHandle.fromRaw("borrowed-quota")
+            val first        = scala.concurrent.Promise[Unit]()
+            val second       = scala.concurrent.Promise[Unit]()
+            val firstBorrow  = h.withHandleAsync(_ => first.future).get
+            val secondBorrow = h.withHandleAsync(_ => second.future).get
+            def encode       = Try(SchemaWire.schemaValueToWit(SchemaValue.QuotaTokenHandle(h)))
+            val bothPending  = encode.isFailure
+            second.success(())
+            secondBorrow.flatMap { _ =>
+              val onePending = encode.isFailure
+              first.success(())
+              firstBorrow.map { _ =>
+                assertTrue(bothPending, onePending, encode.isSuccess)
+              }
+            }
+          }
+        },
         test("a single quota-token handle round-trips preserving handle identity") {
           import SchemaValue._
           val h          = GuestQuotaTokenHandle.fromRaw("raw-1")

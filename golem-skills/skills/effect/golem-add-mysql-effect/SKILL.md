@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-effect
-description: "Uses MySQL from Effect-based Golem agents through @golemcloud/effect-golem/mysql. Use when connecting to MySQL, running SQL, or adding transactional MySQL operations to an Effect agent."
+description: "Uses MySQL from Effect-based Golem actors (agents) through @golemcloud/effect-golem/mysql. Use when connecting to MySQL, running SQL, or adding transactional MySQL operations to an Effect actor."
 ---
 
-# Using MySQL from an Effect Agent
+# Using MySQL from an Effect Actor
 
 Use the Effect SDK's MySQL adapter. It implements Effect's SQL client API over the
 `golem:rdbms/mysql@1.5.0` host interface. Native Node database drivers such as `mysql2` and
@@ -53,9 +53,9 @@ through Effect context.
 
 ## Open and Reuse a Connection
 
-Pass a MySQL URL to `MySqlClient.make` in the agent's `init` Effect. Construct the client once and
+Pass a MySQL URL to `MySqlClient.make` in the actor's `init` Effect. Construct the client once and
 return it as state before `methods` constructs the handlers, so
-the implemented agent instance reuses one host connection:
+the implemented actor instance reuses one host connection:
 
 ```typescript
 // In the existing .implement({ ... }) object:
@@ -87,7 +87,7 @@ Do not open a new client in every method or wrap this client in a shorter-lived
 `Effect.scoped(...)`. The host MySQL API has no explicit close operation; the SDK relies on the
 host to reclaim an unreachable connection handle.
 
-## Add a String Method to an Existing Agent
+## Add a String Method to an Existing Actor
 
 Add the method contract to the existing definition's `methods` map:
 
@@ -101,9 +101,9 @@ checkMysql: method({
 Add a handler with the same TypeScript-cased property name to the object returned by `methods`.
 Keep existing contracts and handlers unchanged unless the task requests otherwise.
 
-The CLI agent type comes from the definition's `name`, not the exported TypeScript constant.
+The CLI actor type comes from the definition's `name`, not the exported TypeScript constant.
 The default Effect template declares `name: "CounterAgent"`, so invoke it as
-`CounterAgent("db-test")`. If you rename an agent, keep the matching agent key in `golem.yaml`
+`CounterAgent("db-test")`. If you rename an actor, keep the matching actor key in `golem.yaml`
 aligned:
 
 ```yaml
@@ -115,7 +115,7 @@ httpApi:
           CounterAgent: {}
 ```
 
-Changing only the exported constant name does not change the registered agent type.
+Changing only the exported constant name does not change the registered actor type.
 
 For a positional query, use the statement's `.values` Effect. It returns
 `ReadonlyArray<ReadonlyArray<unknown>>`, so explicitly validate the requested cell:
@@ -136,7 +136,7 @@ checkMysql: () =>
   }).pipe(Effect.orDie),
 ```
 
-The handler succeeds with a plain `string`; it does not expose a result wrapper in the agent
+The handler succeeds with a plain `string`; it does not expose a result wrapper in the actor
 method contract. Make sure the handler explicitly returns `value`; `.values` yields all positional
 rows, not the first cell. The success-only handler converts unexpected SQL failures to defects
 with `Effect.orDie`. For an expected domain failure, declare a matching `error` schema and map the
@@ -206,7 +206,7 @@ const deleteNote = (noteId: number) =>
 
 ## Initialize External State Idempotently
 
-MySQL data is external and is not part of a Golem agent snapshot. Initialization can run again
+MySQL data is external and is not part of a Golem actor snapshot. Initialization can run again
 after an update or load, so make it idempotent:
 
 ```typescript
@@ -255,9 +255,9 @@ Nested `withTransaction` calls use savepoints. Do not invent public `begin`, `co
 - Prefer repository code that consumes `SqlClient.SqlClient`; provide it with `MySqlClient.layer`.
 - Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer when their schema, batching, or migration behavior is needed.
-- Return Effects from agent handlers; do not replace them with `async` functions.
-- Reuse one `MySqlClient` per implemented agent instance.
-- Declare every added handler in the agent's `methods` map with an Effect Schema.
+- Return Effects from actor handlers; do not replace them with `async` functions.
+- Reuse one `MySqlClient` per implemented actor instance.
+- Declare every added handler in the actor's `methods` map with an Effect Schema.
 - Use `.values` when the result must be read by row and column position.
 - Use tagged-template interpolation rather than manual MySQL placeholders.
 - Let host retry policy handle retryable SQL host failures. A returned `SqlError` still needs

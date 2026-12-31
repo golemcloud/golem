@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::services::oplog::retention::OplogRetention;
+use golem_common::base_model::InvocationCreationRecord;
 use golem_common::model::InvocationId;
 
 use super::*;
@@ -40,10 +41,15 @@ use golem_common::model::card::{
     Card, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::entity::{AgentEntity, EntityCreationRecord};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
-use golem_common::model::oplog::{OplogPayload, PayloadId, RawOplogPayload};
+use golem_common::model::oplog::{
+    AwaitedRpcAcknowledgement, AwaitedRpcBinding, AwaitedRpcBindingRef, AwaitedRpcReservation,
+    AwaitedRpcSource, DroppedRpcCancelDisposition, OplogPayload, PayloadId, RawOplogPayload,
+};
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
     PendingUpdateRef, ScanCursor, ShardEpoch,
@@ -216,6 +222,7 @@ impl OplogService for IndexTestOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         _owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
@@ -444,12 +451,14 @@ fn invocation_entries(keys: &[InvocationId]) -> BTreeMap<OplogIndex, OplogEntry>
 
 fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
+        stderr: Default::default(),
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
         end: golem_common::model::InvocationEnd::Completed,
         operation: None,
         accepted_at: None,
         changed_at: golem_common::model::Timestamp::from(0),
+        creation_record: None,
     }
 }
 
@@ -1015,6 +1024,29 @@ fn source_transfer_state() -> SourceCardTransferState {
     })
 }
 
+/// A binding of the source call that started at `start_index`, with an input of `input_bytes`.
+fn sample_binding(start_index: u64, input_bytes: usize) -> AwaitedRpcBinding {
+    let environment_id = EnvironmentId::new();
+    AwaitedRpcBinding {
+        source: AwaitedRpcSource {
+            owner: OwnedAgentId::new(environment_id, &AgentId::from_parts(72, 3)),
+            fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(5)),
+            start_index: OplogIndex::from_u64(start_index),
+        },
+        target: OwnedAgentId::new(environment_id, &AgentId::from_parts(71, 9)),
+        target_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(6)),
+        request_key: golem_common::model::InvocationRequestKey::Internal(
+            golem_common::model::IdempotencyKey::new(format!("call-{start_index}")),
+        ),
+        method_name: "x".repeat(input_bytes),
+        payload: StoredAgentInvocationPayload::SaveSnapshot {
+            caller: golem_common::model::caller::Caller::anonymous(),
+        },
+        source_request_digest: [3; 32],
+        logical_streaming_origin: None,
+    }
+}
+
 fn sample_status() -> AgentStatusRecord {
     let mut status = AgentStatusRecord {
         status: AgentStatus::Running,
@@ -1047,6 +1079,39 @@ fn sample_status() -> AgentStatusRecord {
             invocation_result: Some(OplogIndex::from_u64(40)),
             finished: None,
             ..Default::default()
+        },
+    );
+    status.awaited_rpc.reservations.insert(
+        InvocationId(uuid::Uuid::from_u128(1000)),
+        AwaitedRpcReservation {
+            index: OplogIndex::from_u64(32),
+            binding_digest: [1; 32],
+            disposition: Some(DroppedRpcCancelDisposition::ObserverDetached),
+            observation: None,
+        },
+    );
+    status.awaited_rpc.bindings.insert(
+        OplogIndex::from_u64(33),
+        AwaitedRpcBindingRef {
+            index: OplogIndex::from_u64(34),
+            digest: [2; 32],
+            invocation_id: InvocationId(uuid::Uuid::from_u128(1001)),
+        },
+    );
+    status
+        .awaited_rpc
+        .binding_records
+        .insert(OplogIndex::from_u64(33), Arc::new(sample_binding(33, 1)));
+    status
+        .awaited_rpc
+        .pending_cancellations
+        .insert(OplogIndex::from_u64(36), OplogIndex::from_u64(34));
+    status.awaited_rpc.acknowledgements.insert(
+        OplogIndex::from_u64(20),
+        AwaitedRpcAcknowledgement {
+            cancelled_index: OplogIndex::from_u64(24),
+            binding_index: OplogIndex::from_u64(22),
+            disposition: DroppedRpcCancelDisposition::Requested,
         },
     );
     status.skipped_regions = DeletedRegions::from_regions([OplogRegion::from_index_range(
@@ -1181,6 +1246,13 @@ fn sample_status() -> AgentStatusRecord {
 fn promise_record(state: PromiseState) -> PromiseRecord {
     PromiseRecord {
         schema_entry: OplogIndex::from_u64(11),
+        schema: golem_common::model::oplog::OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &golem_common::schema::SchemaGraph::empty(),
+            )
+            .unwrap(),
+            cached: None,
+        },
         state,
         creating_invocation_id: idempotency_key("creator"),
     }
@@ -1274,6 +1346,182 @@ fn webhook_and_promise_records_stay_out_of_the_core() {
     );
 }
 
+/// A target keeps every awaited RPC reservation, so each one has a field of its own: the core does
+/// not grow with them, and a change writes only the reservations it touches.
+#[test]
+fn awaited_rpc_reservations_stay_out_of_the_core() {
+    let id = |number: u128| InvocationId(uuid::Uuid::from_u128(number));
+    let reservation = |index: u64| AwaitedRpcReservation {
+        index: OplogIndex::from_u64(index),
+        binding_digest: [7; 32],
+        disposition: None,
+        observation: Some(OplogIndex::from_u64(index + 1)),
+    };
+    let empty = sample_status();
+    let mut previous = empty.clone();
+    for number in 1..=200 {
+        previous
+            .awaited_rpc
+            .reservations
+            .insert(id(number), reservation(number as u64));
+    }
+    assert_eq!(
+        serialize(&status_core(&previous)).unwrap(),
+        serialize(&status_core(&empty)).unwrap()
+    );
+
+    let mut store = HashMap::new();
+    let mut core = previous.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&previous)
+    );
+
+    let mut new = previous.clone();
+    new.awaited_rpc.reservations[&id(3)].disposition =
+        Some(DroppedRpcCancelDisposition::ObserverDetached);
+    new.awaited_rpc.reservations.remove(&id(5));
+    new.awaited_rpc
+        .reservations
+        .insert(id(201), reservation(201));
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.clone())
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            STATUS_CORE_FIELD.to_string(),
+            format!("ar:{}", id(3)),
+            format!("ar:{}", id(201)),
+        ])
+    );
+    assert_eq!(dels, vec![format!("ar:{}", id(5))]);
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&new)
+    );
+
+    let stale = format!("ar:{}", id(999));
+    let (_, dels) =
+        compute_status_field_writes(None, std::slice::from_ref(&stale), &core, &parts).unwrap();
+    assert_eq!(dels, vec![stale], "a rebuild removes stale reservations");
+}
+
+/// An agent keeps the creation record of every tool invocation, so each one has a field of its own:
+/// a new tool invocation writes its record only.
+#[test]
+fn tool_creation_records_are_written_once_and_survive_the_cache() {
+    let index = OplogIndex::from_u64;
+    let accepted = |tool: &str, bytes: &[u8]| EntityCreationRecord {
+        entity: AgentEntity::Tool(ToolName::try_from(tool).unwrap()),
+        record: InvocationCreationRecord(bytes.to_vec()),
+    };
+    let mut previous = sample_status();
+    previous
+        .tool_creation_records
+        .insert(index(11), accepted("one", &[1, 0, 255]));
+    previous
+        .tool_creation_records
+        .insert(index(12), accepted("two", &[]));
+    let mut store = HashMap::new();
+    let mut core = previous.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&previous)
+    );
+
+    let mut new = previous.clone();
+    new.tool_creation_records.remove(&index(11));
+    new.tool_creation_records
+        .insert(index(13), accepted("one", &[2]));
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<HashSet<_>>(),
+        HashSet::from([STATUS_CORE_FIELD, "tc:13"])
+    );
+    assert_eq!(dels, ["tc:11"]);
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&new)
+    );
+}
+
+/// The input of an open source call is unbounded, so its binding has a field of its own, which
+/// leaves with the binding. A cache that lost such a field is a miss, not a status without it.
+#[test]
+fn awaited_rpc_bindings_stay_out_of_the_core() {
+    let start = OplogIndex::from_u64(40);
+    let bind = |status: &mut AgentStatusRecord, start_index: u64| {
+        let binding = sample_binding(start_index, 64 * 1024);
+        status.awaited_rpc.bindings.insert(
+            OplogIndex::from_u64(start_index),
+            AwaitedRpcBindingRef {
+                index: OplogIndex::from_u64(start_index + 1),
+                digest: binding.digest().unwrap(),
+                invocation_id: binding.invocation_id(),
+            },
+        );
+        status
+            .awaited_rpc
+            .binding_records
+            .insert(OplogIndex::from_u64(start_index), Arc::new(binding));
+    };
+    let mut previous = sample_status();
+    bind(&mut previous, 40);
+    assert!(
+        serialize(&status_core(&previous)).unwrap().len() < 16 * 1024,
+        "the core keeps no input"
+    );
+
+    let mut store = HashMap::new();
+    let mut core = previous.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+    assert!(
+        sets.iter()
+            .any(|(field, _)| *field == format!("ab:{}", start.as_u64()))
+    );
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&previous)
+    );
+
+    let mut new = previous.clone();
+    new.awaited_rpc.bindings.remove(&start);
+    new.awaited_rpc.binding_records.remove(&start);
+    bind(&mut new, 50);
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.clone())
+            .collect::<HashSet<_>>(),
+        HashSet::from([STATUS_CORE_FIELD.to_string(), "ab:50".to_string()])
+    );
+    assert_eq!(dels, vec!["ab:40".to_string()]);
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&new)
+    );
+
+    assert_eq!(
+        apply_and_reassemble(&mut store, vec![], vec!["ab:50".to_string()]),
+        None,
+        "a binding without its record is a cache miss"
+    );
+}
+
 /// Applies a computed `(sets, dels)` to a field map simulating the per-worker hash, then
 /// reassembles the cached status from it.
 fn apply_and_reassemble(
@@ -1312,6 +1560,58 @@ fn split_status_round_trips_through_fields() {
 
     // `agent_mode` is transient and defaults to `Durable`; `full` uses the default.
     assert_eq!(reassembled, full);
+}
+
+#[test]
+async fn a_written_status_is_a_complete_baseline_for_the_next_write() {
+    let service = DefaultWorkerService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::new(ShardServiceDefault::new()),
+        Arc::new(IndexTestOplogService::new(BTreeMap::new())),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 4));
+    let namespace =
+        DefaultWorkerService::status_namespace(&owned_agent_id, AgentFingerprint::new());
+    let mut status = sample_status();
+    let mut entries = BTreeMap::new();
+    let key = InvocationId::new();
+    invocation_pair(&mut entries, 40, &key);
+    let index = OplogIndex::from_u64(40);
+    let entry = decode::<OplogEntry>(&serialize(&entries[&index]).unwrap()).unwrap();
+    status.history.requests.insert(
+        index,
+        Arc::new(golem_common::model::agent::InvocationPayloadRef::from_entry(&entry).unwrap()),
+    );
+    status.history.initialization = Some((index, key));
+    let written = service
+        .write_split_status(&owned_agent_id, namespace.clone(), None, status.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        written, status,
+        "a part missing from the baseline is written again on every flush"
+    );
+    status.oplog_idx = status.oplog_idx.next();
+    status.history.requests.clear();
+    service
+        .write_split_status(
+            &owned_agent_id,
+            namespace.clone(),
+            Some(&written),
+            status.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap(),
+        Some(status)
+    );
 }
 
 #[test]
@@ -1678,6 +1978,7 @@ async fn webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close
             Vec::new(),
             Box::default(),
             false,
+            None,
         ),
         promise_completed_entry(1),
         promise_created_entry(2),
@@ -1870,6 +2171,7 @@ async fn webhook_and_promise_index_keeps_a_used_webhook_whose_delivery_start_was
             Vec::new(),
             Box::default(),
             false,
+            None,
         ),
         OplogEntry::AgentInvocationStarted {
             ancestors: Default::default(),
@@ -2127,6 +2429,76 @@ async fn webhook_and_promise_index_lookup_reads_no_open_promise() {
         open_with_many > open_with_none + 100,
         "the open state holds the unrelated promises: {open_with_none} and {open_with_many} bytes"
     );
+}
+
+/// The acceptance, the start and the result are in different chunks, so the catch-up carries the
+/// creation record of the acceptance to the indexed result.
+#[test]
+async fn invocation_result_index_keeps_the_creation_record_of_an_earlier_chunk() {
+    let key = idempotency_key("recorded");
+    let record = InvocationCreationRecord(vec![1, 0, 255]);
+    let mut entries = BTreeMap::from([
+        (OplogIndex::INITIAL, OplogEntry::recovery_succeeded()),
+        (
+            OplogIndex::from_u64(2),
+            OplogEntry::PendingAgentInvocation {
+                timestamp: Timestamp::now_utc(),
+                not_before: None,
+                invocation_id: key,
+                operation: Box::new(InvocationRequestOperation::ManualUpdate {
+                    target_revision: ComponentRevision::INITIAL,
+                }),
+                payload: OplogPayload::Inline(Box::new(
+                    StoredAgentInvocationPayload::ManualUpdate {
+                        requester: golem_common::model::caller::Caller::anonymous(),
+                    },
+                )),
+                trace_id: TraceId::generate(),
+                trace_states: Vec::new(),
+                invocation_context: Vec::new(),
+                ancestors: Default::default(),
+                caller_waits: true,
+                creation_record: Some(Box::new(record.clone())),
+            },
+        ),
+    ]);
+    invocation_pair(&mut entries, 3, &key);
+    let mut config = GolemConfig::default();
+    config.invocation_results.physical_index_catch_up_chunk_size = 1;
+    let service = DefaultWorkerService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::new(ShardServiceDefault::new()),
+        Arc::new(IndexTestOplogService::new(entries)),
+        Arc::new(IndexTestComponentService),
+        Arc::new(config),
+    );
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
+    let status = invocation_status(4, 0, &[(&key, 4)], 0, DeletedRegions::new());
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    let InvocationResultIndexLookup::Found(position) = service
+        .lookup_invocation_result_index(
+            &owned_agent_id,
+            invocation_index_fingerprint(),
+            &status,
+            &key,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the finished invocation is not in the index");
+    };
+    assert_eq!(position.terminal, OplogIndex::from_u64(4));
+    assert_eq!(position.creation_record, Some(record));
 }
 
 /// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk
@@ -2966,19 +3338,24 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         ),
         operation: None,
         caller_waits: true,
+        creation_record: None,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
 
-    status.pending_invocations[0].not_before = Some(Timestamp::from(
+    let mut scheduled = status.pending_invocations.remove(0);
+    scheduled.not_before = Some(Timestamp::from(
         Timestamp::now_utc().to_millis() + 3_600_000,
     ));
+    status.pending_invocations.push(scheduled);
     assert!(!DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
-    status.pending_invocations[0].not_before = Some(Timestamp::from(0));
+    let mut due = status.pending_invocations.remove(0);
+    due.not_before = Some(Timestamp::from(0));
+    status.pending_invocations.push(due);
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
@@ -3054,6 +3431,105 @@ fn does_not_track_idle_workers_without_pending_work() {
     };
 
     assert!(!DefaultWorkerService::should_track_for_assignment_recovery(
+        &status
+    ));
+}
+
+#[test]
+fn tracks_unfinished_stream_session_completion_for_assignment_recovery() {
+    use golem_common::model::DurableStreamSessionStatus;
+    use golem_common::model::oplog::OplogErrorKind;
+
+    let key = test_invocation_id("stream-completion".into());
+    for (owner, error_kind, ended, expected) in [
+        (AgentStatus::Idle, None, false, false),
+        (AgentStatus::Idle, None, true, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            false,
+        ),
+    ] {
+        for never_live in [false, true] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    never_live,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared: Some(OplogIndex::from_u64(2)),
+                        invocation_ended: ended,
+                        finished,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    DefaultWorkerService::should_track_for_assignment_recovery(&status),
+                    expected && !never_live && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, never_live={never_live}, finished={finished:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_session_completion_survives_recent_invocation_result_eviction() {
+    use golem_common::model::DurableStreamSessionStatus;
+
+    let key = test_invocation_id("cancelled-stream".into());
+    let mut initial = AgentStatusRecord {
+        invocation_results: InvocationResultMembership::new(1, 128, 3),
+        ..Default::default()
+    };
+    initial.durable_stream_sessions.insert(
+        key,
+        DurableStreamSessionStatus {
+            session_key: Some(key),
+            prepared: Some(OplogIndex::INITIAL),
+            ..Default::default()
+        },
+    );
+    let mut entries = BTreeMap::from([
+        (OplogIndex::INITIAL, OplogEntry::recovery_succeeded()),
+        (
+            OplogIndex::from_u64(2),
+            OplogEntry::cancel_pending_invocation(key, None, None),
+        ),
+    ]);
+    invocation_pair(&mut entries, 3, &test_invocation_id("later-one".into()));
+    invocation_pair(&mut entries, 5, &test_invocation_id("later-two".into()));
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        initial,
+        entries,
+        &golem_common::model::RetryConfig::default(),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(status.status, AgentStatus::Idle);
+    assert!(!status.invocation_results.is_exact_complete());
+    assert!(status.invocation_results.position(&key).is_none());
+    assert!(status.invocation_results.might_contain(&key));
+    let session = status.durable_stream_sessions.get(&key).unwrap();
+    assert!(session.invocation_ended);
+    assert!(session.invocation_result.is_none());
+    assert!(status.has_pending_stream_session_completion());
+    assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
 }
@@ -3190,6 +3666,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _idx: OplogIndex,
@@ -3209,6 +3686,7 @@ impl OplogService for FakeOplogService {
 
     async fn read_source(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         _idx: OplogIndex,
@@ -4407,6 +4885,7 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
             Vec::new(),
             Default::default(),
             true,
+            None,
         ),
     );
     entries.insert(
@@ -4516,6 +4995,7 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             Vec::new(),
             Default::default(),
             true,
+            None,
         ),
     );
     entries.insert(
@@ -4542,7 +5022,9 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+            creation_record: None,
+        }]
+        .into(),
         ..AgentStatusRecord::default()
     };
     service
@@ -4789,6 +5271,7 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
             Vec::new(),
             Default::default(),
             true,
+            None,
         )
     };
 

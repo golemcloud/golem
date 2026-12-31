@@ -4,7 +4,6 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use crate::durable_host::EffectRelease;
 use crate::durable_host::authorization::targets::CanonicalGuestPath;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallReplayOutcome, DurableCallSession,
@@ -16,12 +15,15 @@ use crate::durable_host::durability::{
 use crate::durable_host::tool::attachment::{AttachmentController, AttachmentWriter};
 use crate::durable_host::tool::durability::native_host_failure;
 use crate::durable_host::tool::input::NativeAttachmentInput;
+use crate::durable_host::{EffectRelease, filesystem_gone};
+use crate::services::HasWorker;
 use crate::services::agent_filesystem::{
-    FilesystemGenerationHandle, OpenNode, PathTarget, WritePlacement,
+    AccessError, Error as AgentFilesystemError, FilesystemGenerationHandle, OpenNode,
+    WritePlacement,
 };
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, agent_descriptor_guest_path,
-    filesystem_permission_targets, permission_check_request, route_agent_open,
+    agent_path_target, filesystem_permission_targets, permission_check_request, route_agent_open,
 };
 use crate::worker::tasks::NativeReconstructionSpawner;
 use crate::workerctx::WorkerCtx;
@@ -29,7 +31,6 @@ use async_trait::async_trait;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::FilesystemVerb;
-use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::oplog::host_functions::{FilesystemPermissionCheck, HostFunctionName};
 use golem_common::model::oplog::payload::types::{
     SerializableToolError, SerializableToolResultValue, SerializableToolRpcError,
@@ -43,9 +44,12 @@ use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod cancellation;
+
 /// Native host access backed by the invocation's real context. Durable calls acquire only
 /// synchronous context windows; owned continuations can progress while the handler awaits.
 pub struct NativeToolContext<Ctx: WorkerCtx> {
+    cancellation: Arc<cancellation::NativeCancellationScope<Ctx>>,
     pub(crate) shared: SharedDurableContext<Ctx>,
     tasks: NativeReconstructionSpawner,
 }
@@ -70,10 +74,23 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         registration: crate::worker::entity_slot::EntitySlotRegistration,
         tasks: NativeReconstructionSpawner,
     ) -> Self {
+        let shared = SharedDurableContext::new(context, None, registration);
         Self {
-            shared: SharedDurableContext::new(context, None, registration),
+            cancellation: Arc::new(cancellation::NativeCancellationScope::new(
+                shared.clone(),
+                tasks.clone(),
+            )),
+            shared,
             tasks,
         }
+    }
+
+    pub fn cancellation(&self) -> golem_native_tool::NativeToolCancellation {
+        self.cancellation.handle()
+    }
+
+    pub fn close_cancellation(&self) {
+        self.cancellation.close();
     }
 
     pub fn is_live(&self) -> bool {
@@ -95,6 +112,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         let context = Self {
             shared: self.shared.clone(),
             tasks: self.tasks.clone(),
+            cancellation: self.cancellation.clone(),
         };
         self.tasks.spawn(async move { task(context).await })
     }
@@ -211,6 +229,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         let mut body = Self {
             shared: scope.context(),
             tasks: self.tasks.clone(),
+            cancellation: self.cancellation.clone(),
         };
         let response = match effect(&mut body, call.take_agent_auth_ctx(), key).await {
             Ok(response) => response.into_typed_schema_value()?,
@@ -255,7 +274,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         options: NativeFileOptions,
     ) -> anyhow::Result<NativeFile<'_, Ctx>> {
         let (preopen, guest_path) = self.shared.with_ctx(|ctx| {
-            if ctx.filesystem_capability() != FilesystemCapability::Capable {
+            if !ctx.has_filesystem() {
                 return Err(WorkerExecutorError::permission_denied(
                     "tool has no filesystem access",
                 )
@@ -276,10 +295,8 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
             mutate_directory: false,
             unsupported_sync: false,
         };
-        let target = preopen.with_node(|node| match node {
-            OpenNode::Directory(directory) => Ok(PathTarget::at(directory, path)),
-            _ => anyhow::bail!("sandbox preopen is not a directory"),
-        })?;
+        let target = agent_path_target(&preopen, path)
+            .ok_or_else(|| anyhow::anyhow!("sandbox preopen is not a directory"))?;
         let node = self
             .ordered_filesystem_effect(
                 open.permissions(guest_path.clone()),
@@ -303,6 +320,9 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
                         AgentOpenRouteError::Interrupted(kind) => {
                             WorkerExecutorError::Interrupted { kind }.into()
                         }
+                        AgentOpenRouteError::Filesystem(AgentFilesystemError::Access(
+                            AccessError::Revoked,
+                        )) => filesystem_gone().into(),
                         AgentOpenRouteError::Filesystem(error) => error.into(),
                     })?;
                     Ok(opened.node)
@@ -317,6 +337,7 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
             context: Self {
                 shared: self.shared.clone(),
                 tasks: self.tasks.clone(),
+                cancellation: self.cancellation.clone(),
             },
             path: guest_path,
             descriptor: AgentDescriptor::new(node, preopen.path().join(path)),
@@ -602,7 +623,7 @@ pub struct NativeToolInvocation {
     pub command_path: Vec<String>,
     pub input: TypedSchemaValue,
     pub caller: Caller,
-    pub cancellation: Option<tokio_util::sync::CancellationToken>,
+    pub cancellation: golem_native_tool::NativeToolCancellation,
     pub stdin: Option<NativeToolStdin>,
     pub stdout: Option<NativeToolOutput>,
     pub stderr: Option<NativeToolOutput>,
@@ -727,31 +748,6 @@ pub trait NativeToolHandler<Ctx: WorkerCtx>: Send + Sync + 'static {
 /// Connects a typed macro-generated invoker to the executor's durable tool operation.
 pub struct NativeToolAdapter<T>(pub T);
 
-struct NativeToolCancellationObserver(tokio_util::sync::CancellationToken);
-
-fn cancellation_handle(
-    token: Option<tokio_util::sync::CancellationToken>,
-) -> golem_native_tool::NativeToolCancellation {
-    token.map_or_else(
-        golem_native_tool::NativeToolCancellation::unavailable,
-        |token| {
-            golem_native_tool::NativeToolCancellation::from_observer(
-                NativeToolCancellationObserver(token),
-            )
-        },
-    )
-}
-
-impl golem_native_tool::NativeToolCancellationObserver for NativeToolCancellationObserver {
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-
-    fn cancelled(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.0.cancelled())
-    }
-}
-
 impl<Ctx: WorkerCtx> golem_native_tool::NativeToolStdinHandle<NativeToolContext<Ctx>>
     for NativeToolStdin
 {
@@ -801,7 +797,7 @@ where
                     command_path: invocation.command_path,
                     input: invocation.input,
                     caller: invocation.caller,
-                    cancellation: cancellation_handle(invocation.cancellation),
+                    cancellation: invocation.cancellation,
                     stdin: invocation.stdin.map(|input| Box::new(input) as _),
                     stdout: invocation.stdout.map(|output| Box::new(output) as _),
                     stderr: invocation.stderr.map(|output| Box::new(output) as _),
@@ -829,6 +825,9 @@ where
             Err(error) => {
                 use golem_native_tool::NativeToolRpcError;
                 let error = match error {
+                    NativeToolRpcError::Cancelled => {
+                        return Ok(Err(SerializableToolRpcError::Cancelled));
+                    }
                     NativeToolRpcError::InvalidCommandPath(path) => {
                         SerializableToolError::InvalidCommandPath(path)
                     }
@@ -954,6 +953,3 @@ impl<Ctx: WorkerCtx> Default for NativeToolCatalog<Ctx> {
         Self::new(compiled_native_tools()).expect("compiled native tool inventory is invalid")
     }
 }
-
-#[cfg(test)]
-mod tests;

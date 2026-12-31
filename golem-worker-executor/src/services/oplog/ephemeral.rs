@@ -68,6 +68,7 @@ pub struct EphemeralOplog {
     primary_service: Arc<dyn OplogService>,
     jobs: UnboundedSender<EphemeralJob>,
     closed: OplogCloseCompletion,
+    settled: OplogCloseCompletion,
     tasks: super::WorkerTasks,
     retired: AtomicBool,
     executor_shutdown: Arc<AtomicBool>,
@@ -90,10 +91,15 @@ enum EphemeralJob {
     },
     Add {
         entry: OplogEntry,
+        assigned: super::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {
         make_batch: DurableStreamBatchBuilder,
+        done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
+    },
+    AddAtomicBatch {
+        entries: Vec<OplogEntry>,
         done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
     },
     AddPair {
@@ -109,11 +115,21 @@ enum EphemeralJob {
         wait_for_storage: bool,
         done: tokio::sync::oneshot::Sender<Result<BTreeMap<OplogIndex, OplogEntry>, OplogError>>,
     },
+    SettleWrites {
+        done: tokio::sync::oneshot::Sender<()>,
+    },
     Drain {
         done: tokio::sync::oneshot::Sender<()>,
     },
     CurrentIndex {
         done: tokio::sync::oneshot::Sender<OplogIndex>,
+    },
+    TrackCalls {
+        request: super::CallTracking,
+        done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
+    },
+    StreamTail {
+        done: tokio::sync::oneshot::Sender<super::StreamTail>,
     },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
@@ -167,6 +183,7 @@ struct EphemeralOplogState {
     retained_receipts: VecDeque<BTreeMap<OplogIndex, OplogEntry>>,
     writer_watermark: Arc<AtomicU64>,
     last_added_non_hint_entry: Option<OplogIndex>,
+    tracked_calls: super::TrackedCalls,
     durable_stream_sessions: super::raw_session::RawSessionCache,
     fence: Arc<OnceLock<OplogFence>>,
     /// The archive write the writer task could not store, latched like the fence.
@@ -194,6 +211,8 @@ impl EphemeralOplogState {
         let is_hint = entry.is_hint();
         self.durable_stream_sessions
             .apply_entry(self.last_oplog_idx.next(), &entry);
+        self.tracked_calls
+            .append(self.last_oplog_idx.next(), &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = self.last_oplog_idx.next();
         if !is_hint {
@@ -210,9 +229,16 @@ impl EphemeralOplogState {
         }
     }
 
-    async fn add(&mut self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+    async fn add(
+        &mut self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> Result<OplogIndex, OplogError> {
         self.refuse_if_fenced()?;
         let idx = self.push(entry);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(idx);
+        }
         self.maybe_commit().await?;
         Ok(idx)
     }
@@ -356,6 +382,7 @@ impl EphemeralOplog {
             retained_receipts: VecDeque::new(),
             writer_watermark,
             last_added_non_hint_entry: None,
+            tracked_calls: Default::default(),
             durable_stream_sessions: super::raw_session::RawSessionCache::default(),
             fence: fence.clone(),
             failure,
@@ -377,8 +404,32 @@ impl EphemeralOplog {
                         let _ = done.send(());
                         break;
                     }
-                    EphemeralJob::Add { entry, done } => {
-                        let result = state.add(entry).await;
+                    EphemeralJob::Add {
+                        entry,
+                        assigned,
+                        done,
+                    } => {
+                        let result = state.add(entry, assigned).await;
+                        let _ = done.send(result);
+                    }
+                    EphemeralJob::AddAtomicBatch { entries, done } => {
+                        let result = async {
+                            if entries.len() > super::MAX_ATOMIC_OPLOG_BATCH_SIZE {
+                                return Err(OplogError::Payload(
+                                    "atomic oplog batch is too large".into(),
+                                ));
+                            }
+                            // Isolate the batch inside the writer job. A caller-side commit
+                            // leaves room for guest writes to fill the next archive chunk.
+                            state.flush(true).await?;
+                            let result = entries
+                                .into_iter()
+                                .map(|entry| (state.push(entry.clone()), entry))
+                                .collect();
+                            state.flush(true).await?;
+                            Ok(result)
+                        }
+                        .await;
                         let _ = done.send(result);
                     }
                     EphemeralJob::AddDurableStreamBatch { make_batch, done } => {
@@ -458,6 +509,13 @@ impl EphemeralOplog {
                             .map(|()| state.take_receipts());
                         let _ = done.send(result);
                     }
+                    EphemeralJob::SettleWrites { done } => {
+                        let _ = state.flush(true).await;
+                        // A fence can refuse flush before its barrier. Writes already handed
+                        // to the writer must still finish before storage can prove absence.
+                        state.wait_for_admitted_writes().await;
+                        let _ = done.send(());
+                    }
                     EphemeralJob::Drain { done } => {
                         // The job has no error to reply with: a fence stays latched, where
                         // `archive` and every later write read it.
@@ -466,6 +524,19 @@ impl EphemeralOplog {
                     }
                     EphemeralJob::CurrentIndex { done } => {
                         let _ = done.send(state.last_oplog_idx);
+                    }
+                    EphemeralJob::TrackCalls { request, done } => {
+                        let _ = done.send(state.tracked_calls.apply(request, state.last_oplog_idx));
+                    }
+                    EphemeralJob::StreamTail { done } => {
+                        let _ = done.send(super::StreamTail::capture(
+                            state.last_committed_idx,
+                            state
+                                .handed_off
+                                .iter()
+                                .map(|(_, entry)| entry)
+                                .chain(state.buffer.iter()),
+                        ));
                     }
                     EphemeralJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
@@ -536,10 +607,22 @@ impl EphemeralOplog {
         let transfer_closed = MultiLayerOplogService::transfer_closed(&transfer_fiber);
         let transfer_to_close = transfer_fiber.clone();
         let service_to_close = multi_layer_oplog_service.clone();
+        let (settle, settled) = tokio::sync::oneshot::channel();
         // Independently drive shutdown even when the last observer drops its completion future.
         // Joining the writer outside the actor also covers actor panics and abandoned replies.
         let cleanup = tokio::spawn(async move {
             let (actor, writer) = futures::join!(actor, writer_task);
+            let settlement = actor
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+                .and(
+                    writer
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                );
+            let _ = settle.send(settlement);
             service_to_close.abort_transfer_in_drop(&transfer_to_close);
             let transfer = transfer_closed.await;
             actor.map_err(|error| error.to_string())?;
@@ -556,6 +639,9 @@ impl EphemeralOplog {
             primary_service,
             jobs,
             closed,
+            settled: async move { settled.await.map_err(|error| error.to_string())? }
+                .boxed()
+                .shared(),
             tasks: super::WorkerTasks::default(),
             retired: AtomicBool::new(false),
             executor_shutdown,
@@ -1055,10 +1141,22 @@ impl Oplog for EphemeralOplog {
         Some(&self.tasks)
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: super::OplogAssignment,
+    ) -> OplogAddReceipt {
         record_oplog_call("add");
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        if self.jobs.send(EphemeralJob::Add { entry, done }).is_err() {
+        if self
+            .jobs
+            .send(EphemeralJob::Add {
+                entry,
+                assigned,
+                done,
+            })
+            .is_err()
+        {
             panic!(
                 "Ephemeral oplog actor for {:?} terminated unexpectedly",
                 self.owned_agent_id
@@ -1072,6 +1170,14 @@ impl Oplog for EphemeralOplog {
                 )
             })
         })
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.run_job(|done| EphemeralJob::AddAtomicBatch { entries, done })
+            .await
     }
 
     async fn add_durable_stream_batch(
@@ -1133,6 +1239,7 @@ impl Oplog for EphemeralOplog {
         let index = self
             .run_job(|done| EphemeralJob::Add {
                 entry: entry.clone(),
+                assigned: None,
                 done,
             })
             .await?;
@@ -1178,6 +1285,16 @@ impl Oplog for EphemeralOplog {
         dropped
     }
 
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        if self.jobs.send(EphemeralJob::SettleWrites { done }).is_ok() && reply.await.is_ok() {
+            Ok(())
+        } else {
+            // Normal actor/writer exits settle writes even if archive storage refused them.
+            self.settled.clone().await
+        }
+    }
+
     async fn commit(
         &self,
         level: CommitLevel,
@@ -1209,6 +1326,15 @@ impl Oplog for EphemeralOplog {
         record_oplog_call("current_oplog_index");
         self.run_job(|done| EphemeralJob::CurrentIndex { done })
             .await
+    }
+
+    async fn track_calls(&self, request: super::CallTracking) -> (OplogIndex, bool) {
+        self.run_job(|done| EphemeralJob::TrackCalls { request, done })
+            .await
+    }
+
+    async fn stream_tail(&self) -> super::StreamTail {
+        self.run_job(|done| EphemeralJob::StreamTail { done }).await
     }
 
     async fn raw_durable_stream_session_status(
@@ -1272,6 +1398,7 @@ impl Oplog for EphemeralOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {

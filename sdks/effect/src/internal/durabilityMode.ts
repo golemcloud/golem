@@ -60,7 +60,7 @@ export const oplogCommit = (
   }
   return Effect.gen(function* () {
     const client = yield* DurabilityModeClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () => client.oplogCommit(replicas),
       catch: (e) => new DurabilityHostError(e),
     })

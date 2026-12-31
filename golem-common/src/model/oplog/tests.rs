@@ -43,13 +43,14 @@ use crate::model::oplog::public_oplog_entry::{
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PromiseCompletedParams,
-    PromiseCreatedParams, RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
-    RpcWaitersWokenParams, SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
-    WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
+    InterruptedParams, InvocationCancelDeliveredParams, InvocationCancelRequestedParams, LogParams,
+    PendingAgentInvocationParams, PendingUpdateParams, PreCommitRemoteTransactionParams,
+    PreRollbackRemoteTransactionParams, PromiseCompletedParams, PromiseCreatedParams,
+    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams, WebhookClosedParams,
+    WebhookCreatedParams, WebhookGateParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -138,6 +139,7 @@ fn durable_function_type_contract() {
             durable_function_type: function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
         let bytes = crate::serialization::serialize(&entry).unwrap();
         assert_eq!(
@@ -201,6 +203,7 @@ fn start_desert_roundtrip() {
             kind: SpanKind::Client,
         })),
         denial: None,
+        creation_record: None,
     };
 
     let bytes = crate::serialization::serialize(&entry).unwrap();
@@ -237,6 +240,7 @@ fn end_and_cancelled_desert_roundtrip_with_spans() {
             timestamp: Timestamp::now_utc().rounded(),
             start_index: OplogIndex::from_u64(8),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(9)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc().rounded(),
@@ -1547,6 +1551,76 @@ fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
 }
 
 #[test]
+fn secret_verify_mac_payloads_round_trip() {
+    use crate::base_model::oplog::secret::SecretStandInIdentity;
+    use crate::model::agent_secret::AgentSecretRevision;
+    use crate::model::oplog::payload::types::{
+        SecretEgressError, SecretMacAlgorithm, SecretMacVerdict, SecretSignatureEncoding,
+        SecretVerifyMacError,
+    };
+    use crate::model::oplog::payload::{HostRequestSecretVerifyMac, HostResponseSecretMacVerified};
+    use crate::schema::schema_value::SecretOwner;
+    use crate::schema::{FromSchema, IntoTypedSchemaValue};
+
+    for (algorithm, encoding) in [
+        (
+            SecretMacAlgorithm::HmacSha1,
+            Some(SecretSignatureEncoding::Base64),
+        ),
+        (
+            SecretMacAlgorithm::HmacSha256,
+            Some(SecretSignatureEncoding::Hex),
+        ),
+        (SecretMacAlgorithm::HmacSha256, None),
+    ] {
+        let request = HostRequestSecretVerifyMac {
+            identity: SecretStandInIdentity {
+                environment_id: Uuid::from_u128(13).into(),
+                owner: SecretOwner::Environment,
+                secret_id: Uuid::from_u128(31),
+            },
+            config_key: Some(vec!["service".into(), "token".into()]),
+            algorithm,
+            encoding,
+        };
+        let typed = request.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostRequestSecretVerifyMac::from_value(typed.value()).unwrap(),
+            request
+        );
+        let restored: HostRequestSecretVerifyMac =
+            crate::serialization::deserialize(&crate::serialization::serialize(&request).unwrap())
+                .unwrap();
+        assert_eq!(restored, request);
+    }
+
+    let verdict = |valid| {
+        Ok(SecretMacVerdict {
+            path: vec!["service".into(), "token".into()],
+            revision: AgentSecretRevision::new(5).unwrap(),
+            valid,
+        })
+    };
+    for result in [
+        verdict(true),
+        verdict(false),
+        Err(SecretVerifyMacError::Refused(SecretEgressError::HoldDenied)),
+        Err(SecretVerifyMacError::UnsupportedKey),
+    ] {
+        let response = HostResponseSecretMacVerified { result };
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostResponseSecretMacVerified::from_value(typed.value()).unwrap(),
+            response
+        );
+        let restored: HostResponseSecretMacVerified =
+            crate::serialization::deserialize(&crate::serialization::serialize(&response).unwrap())
+                .unwrap();
+        assert_eq!(restored, response);
+    }
+}
+
+#[test]
 fn matcher_matches_secret_stand_in_hint_names_and_path() {
     let entry = PublicOplogEntry::SecretStandInCreated(
         crate::model::oplog::public_oplog_entry::SecretStandInCreatedParams {
@@ -2450,6 +2524,8 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
             invocation_context: vec![],
             ancestors: Box::new(sample_ancestors()),
             caller_waits: true,
+            creation_record: not_before
+                .map(|_| Box::new(crate::base_model::InvocationCreationRecord(vec![1, 0, 255]))),
         };
         assert!(raw.is_hint());
         let bytes = crate::serialization::serialize(&raw).unwrap();
@@ -2707,6 +2783,7 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             invocation_context: vec![],
             ancestors: Default::default(),
             caller_waits: true,
+            creation_record: None,
         };
         let decoded: OplogEntry =
             crate::serialization::deserialize(&crate::serialization::serialize(&pending).unwrap())
@@ -3591,6 +3668,61 @@ fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
 }
 
 #[test]
+fn invocation_cancel_entries_are_hints_and_roundtrip() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let invocation_id = crate::model::InvocationId::new();
+    let body = OplogIndex::from_u64(11);
+    let cases = [
+        (
+            OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            },
+            PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            }),
+            "invocation-cancel-requested",
+            Some(body),
+        ),
+        (
+            OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            },
+            PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                timestamp,
+                invocation_id,
+            }),
+            "invocation-cancel-delivered",
+            Some(body),
+        ),
+    ];
+    for (raw, public, term, entity_parent) in cases {
+        assert!(raw.is_hint());
+        assert_eq!(raw.entity_parent_start_index(), entity_parent);
+
+        let bytes = crate::serialization::serialize(&raw).unwrap();
+        let decoded = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+        assert_eq!(decoded, raw);
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            raw.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+        let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+        assert_eq!(json, public);
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            public.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+        assert!(public.matches(&CompiledQuery::parse(term).unwrap()));
+        assert!(public.matches(&CompiledQuery::parse(&invocation_id.to_string()).unwrap()));
+    }
+}
+
+#[test]
 fn public_snapshot_with_filesystem_snapshot_roundtrips() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -4207,6 +4339,7 @@ mod scope_projection {
             durable_function_type,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 

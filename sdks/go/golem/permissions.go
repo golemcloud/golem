@@ -28,7 +28,7 @@ import (
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	perm "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_permissions_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Permission-card management.

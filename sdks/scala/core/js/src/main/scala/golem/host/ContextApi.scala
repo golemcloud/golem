@@ -141,6 +141,13 @@ object ContextApi {
   def currentContext(): InvocationContext =
     new InvocationContext(ContextModule.currentContext())
 
+  /**
+   * Allows or disallows forwarding of trace context headers in outgoing HTTP
+   * requests, and returns the previous setting. The setting belongs to the
+   * current invocation and its tasks, also after the invocation returned its
+   * result. Every invocation starts with forwarding allowed: a change made in
+   * the constructor does not reach later invocations.
+   */
   def allowForwardingTraceContextHeaders(allow: Boolean): Boolean =
     ContextModule.allowForwardingTraceContextHeaders(allow)
 

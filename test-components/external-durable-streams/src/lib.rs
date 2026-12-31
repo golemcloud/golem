@@ -6,13 +6,13 @@ use golem_rust::durable_streams::{
 };
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::{
-    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, WireSchema, agent_definition,
-    agent_implementation,
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, PromiseId, WireSchema,
+    agent_definition, agent_implementation, tool_definition, tool_implementation,
 };
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ExternalDurableStreams {
     fn new(id: String) -> Self;
     async fn consume_json(
@@ -27,6 +27,8 @@ pub trait ExternalDurableStreams {
         url: String,
         auth: GuestSecretHandle,
     ) -> Result<Vec<String>, String>;
+    async fn open_authenticated_reader(&mut self, url: String, auth: GuestSecretHandle);
+    async fn read_authenticated_reader(&mut self) -> Result<Vec<String>, String>;
     async fn consume_json_delayed(
         &self,
         url: String,
@@ -61,8 +63,8 @@ pub trait ExternalDurableStreams {
         values: Vec<Vec<u8>>,
         close: bool,
     ) -> Result<Vec<Option<String>>, String>;
-    fn output_json(&self, url: String) -> AgentStream<String>;
-    fn output_bytes(&self, url: String) -> AgentStream<u8>;
+    async fn output_json(&self, url: String) -> AgentStream<String>;
+    async fn output_bytes(&self, url: String) -> AgentStream<u8>;
     async fn consume_forwarded_json(
         &self,
         source_id: String,
@@ -96,10 +98,73 @@ pub trait ExternalDurableStreams {
 #[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
 pub enum ReadFailure {
     Timeout,
+    PermissionDenied,
     Other { details: String },
 }
 
-struct ExternalDurableStreamsImpl;
+struct ExternalDurableStreamsImpl {
+    reader: Option<wire::DurableStreamReader>,
+}
+
+#[tool_definition(version = "1.0.0")]
+pub trait StreamAuthProbe {
+    async fn probe(&self, url: String, auth: GuestSecretHandle) -> Vec<String>;
+}
+
+struct StreamAuthProbeImpl;
+
+#[tool_implementation]
+impl StreamAuthProbe for StreamAuthProbeImpl {
+    async fn probe(&self, url: String, auth: GuestSecretHandle) -> Vec<String> {
+        let handle = auth.take().expect("secret capability is available");
+        let reader = wire::DurableStreamReader::open(
+            wire::DurableStreamReaderOptions {
+                url: url.clone(),
+                mode: wire::DurableStreamMode::Json,
+                timeout_ms: 30_000,
+            },
+            Some(&handle),
+        )
+        .await;
+        let read = reader
+            .read(wire::DurableStreamReadRequest {
+                checkpoint: Checkpoint {
+                    offset: "-1".into(),
+                    cursor: None,
+                },
+                transport: Transport::CatchUp,
+                content_type: None,
+            })
+            .await;
+        let writer = wire::DurableStreamWriter::open(
+            wire::DurableStreamWriterOptions {
+                url,
+                content_type: "application/json".into(),
+                producer_id: "auth-probe".into(),
+                producer_epoch: 0,
+                timeout_ms: 30_000,
+            },
+            Some(&handle),
+        )
+        .await;
+        let append = writer
+            .append(wire::DurableStreamAppendRequest {
+                payload: wire::DurableStreamAppendPayload::Json(vec!["1".into()]),
+                sequence: 0,
+                close: true,
+            })
+            .await;
+        vec![
+            read.err()
+                .map(|error| format!("{:?}: {}", error.kind, error.message))
+                .unwrap_or("read allowed".into()),
+            append
+                .err()
+                .map(|error| format!("{:?}: {}", error.kind, error.message))
+                .unwrap_or("append allowed".into()),
+        ]
+    }
+}
 
 #[derive(ConfigSchema)]
 pub struct AuthConfig {
@@ -107,21 +172,27 @@ pub struct AuthConfig {
     pub bearer: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait AuthenticatedDurableStreams {
     fn new(id: String, #[agent_config] config: Config<AuthConfig>) -> Self;
     async fn read(&self, url: String) -> Result<Vec<String>, String>;
     async fn append(&self, url: String) -> Result<Option<String>, String>;
-    fn open_reader(&mut self, url: String);
+    async fn open_reader(&mut self, url: String);
     async fn read_open_reader(&mut self) -> Result<Vec<String>, String>;
+    async fn open_writer(&mut self, url: String);
+    async fn append_open_writer(&mut self) -> Result<Option<String>, String>;
     fn open_reader_url(&self) -> Option<String>;
     fn snapshot_load_observations(&self) -> Vec<String>;
+    async fn create_gate(&self) -> PromiseId;
+    async fn overlapping_reads(&self, url: String, gate: PromiseId)
+    -> Result<Vec<Vec<u8>>, String>;
 }
 
 struct AuthenticatedDurableStreamsImpl {
     auth: Arc<golem_rust::schema::wit::wire::Secret>,
     reader_url: Option<String>,
     reader: Option<wire::DurableStreamReader>,
+    writer: Option<wire::DurableStreamWriter>,
     load_observations: Vec<String>,
 }
 
@@ -142,6 +213,7 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
             ),
             reader_url: None,
             reader: None,
+            writer: None,
             load_observations: Vec::new(),
         }
     }
@@ -168,6 +240,7 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
                 ..WriteOptions::default()
             },
         )
+        .await
         .map_err(|e| e.to_string())?;
         writer
             .append_json(&["authenticated"], true)
@@ -176,37 +249,54 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
             .map_err(|e| e.to_string())
     }
 
-    fn open_reader(&mut self, url: String) {
-        self.reader = Some(wire::DurableStreamReader::new(
-            &wire::DurableStreamReaderOptions {
-                url: url.clone(),
-                mode: wire::DurableStreamMode::Json,
-                timeout_ms: 30_000,
-            },
-            Some(self.auth.as_ref()),
-        ));
+    async fn open_reader(&mut self, url: String) {
+        self.reader = Some(
+            wire::DurableStreamReader::open(
+                wire::DurableStreamReaderOptions {
+                    url: url.clone(),
+                    mode: wire::DurableStreamMode::Json,
+                    timeout_ms: 30_000,
+                },
+                Some(self.auth.as_ref()),
+            )
+            .await,
+        );
         self.reader_url = Some(url);
     }
 
     async fn read_open_reader(&mut self) -> Result<Vec<String>, String> {
         let stream = self.reader.as_mut().ok_or("reader is not open")?;
-        let batch = stream
-            .read(wire::DurableStreamReadRequest {
-                checkpoint: Checkpoint {
-                    offset: "-1".into(),
-                    cursor: None,
+        read_json_reader(stream).await
+    }
+
+    async fn open_writer(&mut self, url: String) {
+        self.writer = Some(
+            wire::DurableStreamWriter::open(
+                wire::DurableStreamWriterOptions {
+                    url,
+                    content_type: "application/json".into(),
+                    producer_id: "retained-writer".into(),
+                    producer_epoch: 0,
+                    timeout_ms: 30_000,
                 },
-                transport: Transport::CatchUp,
-                content_type: None,
+                Some(self.auth.as_ref()),
+            )
+            .await,
+        );
+    }
+
+    async fn append_open_writer(&mut self) -> Result<Option<String>, String> {
+        self.writer
+            .as_ref()
+            .ok_or("writer is not open")?
+            .append(wire::DurableStreamAppendRequest {
+                payload: wire::DurableStreamAppendPayload::Json(vec!["17".into()]),
+                sequence: 0,
+                close: true,
             })
             .await
-            .map_err(|error| format!("{:?}: {}", error.kind, error.message))?;
-        let items: Vec<Box<RawValue>> =
-            serde_json::from_slice(&batch.payload).map_err(|error| error.to_string())?;
-        Ok(items
-            .into_iter()
-            .map(|value| value.get().to_string())
-            .collect())
+            .map(|receipt| receipt.next_offset)
+            .map_err(|error| format!("{:?}: {}", error.kind, error.message))
     }
 
     fn open_reader_url(&self) -> Option<String> {
@@ -215,6 +305,46 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
 
     fn snapshot_load_observations(&self) -> Vec<String> {
         self.load_observations.clone()
+    }
+
+    async fn create_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
+    }
+
+    async fn overlapping_reads(
+        &self,
+        url: String,
+        gate: PromiseId,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let reader = wire::DurableStreamReader::open(
+            wire::DurableStreamReaderOptions {
+                url,
+                mode: wire::DurableStreamMode::Json,
+                timeout_ms: 30_000,
+            },
+            Some(self.auth.as_ref()),
+        )
+        .await;
+        let request = || wire::DurableStreamReadRequest {
+            checkpoint: Checkpoint {
+                offset: "-1".into(),
+                cursor: None,
+            },
+            transport: Transport::CatchUp,
+            content_type: None,
+        };
+        let (first, second) = futures::join!(reader.read(request()), async {
+            golem_rust::await_promise(&gate).await;
+            reader.read(request()).await
+        });
+        Ok(vec![
+            first
+                .map_err(|error| format!("{:?}: {}", error.kind, error.message))?
+                .payload,
+            second
+                .map_err(|error| format!("{:?}: {}", error.kind, error.message))?
+                .payload,
+        ])
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
@@ -229,10 +359,10 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         let mut restored = Self::new(String::new(), Config::new());
         if let Some(url) = url {
-            restored.open_reader(url.clone());
+            restored.open_reader(url.clone()).await;
             if url.contains("load_writer=true") {
-                let writer = wire::DurableStreamWriter::new(
-                    &wire::DurableStreamWriterOptions {
+                let writer = wire::DurableStreamWriter::open(
+                    wire::DurableStreamWriterOptions {
                         url: url.clone(),
                         content_type: "application/json".into(),
                         producer_id: "snapshot-load".into(),
@@ -240,28 +370,51 @@ impl AuthenticatedDurableStreams for AuthenticatedDurableStreamsImpl {
                         timeout_ms: 30_000,
                     },
                     Some(restored.auth.as_ref()),
-                );
+                )
+                .await;
                 restored
                     .load_observations
                     .push("reader and writer constructed".into());
                 if url.contains("load_operations=true") {
                     let read = restored.read_open_reader().await;
                     restored.load_observations.push(format!("read: {read:?}"));
-                    let append = writer
-                        .append(wire::DurableStreamAppendRequest {
-                            payload: wire::DurableStreamAppendPayload::Json(vec!["1".into()]),
-                            sequence: 0,
-                            close: true,
-                        })
-                        .await;
-                    restored
-                        .load_observations
-                        .push(format!("append: {append:?}"));
+                    if !url.contains("load_read_only=true") {
+                        let append = writer
+                            .append(wire::DurableStreamAppendRequest {
+                                payload: wire::DurableStreamAppendPayload::Json(vec!["1".into()]),
+                                sequence: 0,
+                                close: true,
+                            })
+                            .await;
+                        restored
+                            .load_observations
+                            .push(format!("append: {append:?}"));
+                    }
                 }
             }
         }
         Ok(restored)
     }
+}
+
+async fn read_json_reader(stream: &wire::DurableStreamReader) -> Result<Vec<String>, String> {
+    let batch = stream
+        .read(wire::DurableStreamReadRequest {
+            checkpoint: Checkpoint {
+                offset: "-1".into(),
+                cursor: None,
+            },
+            transport: Transport::CatchUp,
+            content_type: None,
+        })
+        .await
+        .map_err(|error| format!("{:?}: {}", error.kind, error.message))?;
+    let items: Vec<Box<RawValue>> =
+        serde_json::from_slice(&batch.payload).map_err(|error| error.to_string())?;
+    Ok(items
+        .into_iter()
+        .map(|value| value.get().to_string())
+        .collect())
 }
 
 fn options(offset: String, transport: String) -> Result<ReadOptions, String> {
@@ -280,7 +433,7 @@ fn options(offset: String, transport: String) -> Result<ReadOptions, String> {
     })
 }
 
-fn writer(
+async fn writer(
     url: String,
     producer_id: String,
     content_type: &str,
@@ -293,6 +446,7 @@ fn writer(
             ..WriteOptions::default()
         },
     )
+    .await
     .map_err(|e| e.to_string())
 }
 
@@ -302,7 +456,7 @@ async fn consume_json(
     limit: u32,
     delay_ms: u64,
 ) -> Result<Vec<String>, String> {
-    let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+    let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options).await;
     let mut values = Vec::new();
     for _ in 0..limit {
         let Some(value) = stream.next().await.map_err(|e| e.to_string())? else {
@@ -322,7 +476,26 @@ async fn consume_json(
 #[agent_implementation]
 impl ExternalDurableStreams for ExternalDurableStreamsImpl {
     fn new(_id: String) -> Self {
-        Self
+        Self { reader: None }
+    }
+
+    async fn open_authenticated_reader(&mut self, url: String, auth: GuestSecretHandle) {
+        let auth = auth.take().expect("secret capability is available");
+        self.reader = Some(
+            wire::DurableStreamReader::open(
+                wire::DurableStreamReaderOptions {
+                    url,
+                    mode: wire::DurableStreamMode::Json,
+                    timeout_ms: 30_000,
+                },
+                Some(&auth),
+            )
+            .await,
+        );
+    }
+
+    async fn read_authenticated_reader(&mut self) -> Result<Vec<String>, String> {
+        read_json_reader(self.reader.as_ref().ok_or("reader is not open")?).await
     }
 
     async fn consume_json(
@@ -380,7 +553,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
             ..options("-1".into(), "catch-up".into())
                 .map_err(|details| ReadFailure::Other { details })?
         };
-        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options).await;
         let mut values = Vec::new();
         loop {
             match stream.next().await {
@@ -388,6 +561,9 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
                 Ok(None) => return Ok(values),
                 Err(error) if matches!(error.kind, ErrorKind::Timeout) => {
                     return Err(ReadFailure::Timeout);
+                }
+                Err(error) if matches!(error.kind, ErrorKind::PermissionDenied) => {
+                    return Err(ReadFailure::PermissionDenied);
                 }
                 Err(error) => {
                     return Err(ReadFailure::Other {
@@ -405,7 +581,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         transport: String,
         limit: u32,
     ) -> Result<Vec<u8>, String> {
-        let mut stream = ExternalDurableStream::bytes(url, options(offset, transport)?);
+        let mut stream = ExternalDurableStream::bytes(url, options(offset, transport)?).await;
         let mut values = Vec::new();
         for _ in 0..limit {
             let Some(value) = stream.next().await.map_err(|e| e.to_string())? else {
@@ -423,7 +599,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         values: Vec<String>,
         close: bool,
     ) -> Result<Vec<Option<String>>, String> {
-        let mut writer = writer(url, producer_id, "application/json")?;
+        let mut writer = writer(url, producer_id, "application/json").await?;
         let mut offsets = Vec::new();
         let count = values.len();
         for (index, value) in values.into_iter().enumerate() {
@@ -449,7 +625,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         values: Vec<Vec<u8>>,
         close: bool,
     ) -> Result<Vec<Option<String>>, String> {
-        let mut writer = writer(url, producer_id, "application/octet-stream")?;
+        let mut writer = writer(url, producer_id, "application/octet-stream").await?;
         let mut offsets = Vec::new();
         let count = values.len();
         for (index, value) in values.into_iter().enumerate() {
@@ -467,12 +643,16 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         Ok(offsets)
     }
 
-    fn output_json(&self, url: String) -> AgentStream<String> {
-        ExternalDurableStream::json(url, ReadOptions::default()).into_agent_stream()
+    async fn output_json(&self, url: String) -> AgentStream<String> {
+        ExternalDurableStream::json(url, ReadOptions::default())
+            .await
+            .into_agent_stream()
     }
 
-    fn output_bytes(&self, url: String) -> AgentStream<u8> {
-        ExternalDurableStream::bytes(url, ReadOptions::default()).into_agent_stream()
+    async fn output_bytes(&self, url: String) -> AgentStream<u8> {
+        ExternalDurableStream::bytes(url, ReadOptions::default())
+            .await
+            .into_agent_stream()
     }
 
     async fn consume_forwarded_json(
@@ -480,7 +660,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         source_id: String,
         url: String,
     ) -> Result<Vec<String>, String> {
-        let source = ExternalDurableStreamsClient::upsert(source_id);
+        let source = ExternalDurableStreamsClient::upsert(source_id).await;
         source
             .output_json(url)
             .await
@@ -494,7 +674,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         source_id: String,
         url: String,
     ) -> Result<Vec<u8>, String> {
-        let source = ExternalDurableStreamsClient::upsert(source_id);
+        let source = ExternalDurableStreamsClient::upsert(source_id).await;
         source
             .output_bytes(url)
             .await
@@ -522,8 +702,8 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         producer_a: String,
         producer_b: String,
     ) -> Result<Vec<Option<String>>, String> {
-        let mut a = writer(url_a, producer_a, "application/json")?;
-        let mut b = writer(url_b, producer_b, "application/json")?;
+        let mut a = writer(url_a, producer_a, "application/json").await?;
+        let mut b = writer(url_b, producer_b, "application/json").await?;
         let (a, b) = futures::join!(
             a.append_json(&["left"], true),
             b.append_json(&["right"], true)
@@ -540,7 +720,7 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         producer_id: String,
         cancel_after_ms: u64,
     ) -> Result<Vec<Option<String>>, String> {
-        let mut writer = writer(url, producer_id, "application/json")?;
+        let mut writer = writer(url, producer_id, "application/json").await?;
         let result = {
             let append = Box::pin(writer.append_json(&["original"], false));
             let timer = Box::pin(golem_rust::wasip3::clocks::monotonic_clock::wait_for(

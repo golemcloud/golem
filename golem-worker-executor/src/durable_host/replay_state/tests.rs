@@ -1,5 +1,7 @@
 use super::*;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::UnreadableOplog;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, OplogAddReceipt, OrderedOplogStart, PendingUpload};
 use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_fork::publication::write_guest_result;
@@ -11,6 +13,7 @@ use golem_common::model::card::{
     AgentCardHolder, Card, CardHolder, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use golem_common::model::component::ComponentId;
+use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::entity::EntityCallMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
@@ -25,20 +28,29 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
     HostStreamKind, OplogErrorKind, OplogPayload, PayloadId, RawOplogPayload,
 };
+use golem_common::model::oplog::{FinishedResult, ReturnedValue};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, ForkResult, Timestamp};
 use golem_common::schema::IntoTypedSchemaValue;
+use golem_common::schema::streaming::encode_recursive_stream_value;
+use golem_service_base::error::worker_executor::OplogFailure;
+use prost::Message;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use test_r::test;
+
+mod marked_completions;
+mod settlement_driver;
 
 type StoredExternalPayload = (PayloadId, Vec<u8>, Vec<u8>);
 
 /// Minimal in-memory `Oplog` used to drive a [`ReplayState`] over hand-built entries.
 struct InMemoryOplog {
+    retention: OplogRetention,
     entries: std::sync::Mutex<Vec<OplogEntry>>,
     /// Every index served by `read_exact`, in order.
     reads: std::sync::Mutex<Vec<OplogIndex>>,
+    payload_downloads: AtomicUsize,
     fail_next_read_at: std::sync::Mutex<Option<OplogIndex>>,
     external_payloads: tokio::sync::Mutex<Vec<StoredExternalPayload>>,
     tasks: crate::worker::tasks::WorkerTasks,
@@ -47,8 +59,10 @@ struct InMemoryOplog {
 impl InMemoryOplog {
     fn new() -> Self {
         Self {
+            retention: OplogRetention::FULL,
             entries: std::sync::Mutex::new(Vec::new()),
             reads: std::sync::Mutex::new(Vec::new()),
+            payload_downloads: AtomicUsize::new(0),
             fail_next_read_at: std::sync::Mutex::new(None),
             external_payloads: tokio::sync::Mutex::new(Vec::new()),
             tasks: Default::default(),
@@ -67,6 +81,23 @@ impl std::fmt::Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    fn retention(&self) -> OplogRetention {
+        self.retention
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     fn task_owner(&self) -> Option<&crate::worker::tasks::WorkerTasks> {
         Some(&self.tasks)
     }
@@ -80,10 +111,17 @@ impl Oplog for InMemoryOplog {
         Ok(OplogIndex::from_u64(entries.len() as u64))
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> OplogAddReceipt {
         let mut entries = self.entries.lock().unwrap();
         entries.push(entry);
         let index = OplogIndex::from_u64(entries.len() as u64);
+        if let Some(assigned) = assigned {
+            let _ = assigned.send(index);
+        }
         Box::pin(async move { Ok(index) })
     }
 
@@ -159,6 +197,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -203,6 +242,7 @@ impl Oplog for InMemoryOplog {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
+        self.payload_downloads.fetch_add(1, Ordering::Relaxed);
         self.external_payloads
             .lock()
             .await
@@ -228,6 +268,7 @@ async fn test_replay_state(
 ) -> Result<ReplayState, WorkerExecutorError> {
     let horizon = oplog.current_oplog_index().await;
     ReplayState::new_for_owner(
+        None,
         owned_agent_id,
         oplog,
         skipped_regions,
@@ -296,6 +337,7 @@ fn start_now() -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -305,7 +347,7 @@ fn start_resolution() -> OplogEntry {
 
 /// A `ReadLocal` `Start` of `name` with a no-input request; the recorded kind is what matters
 /// to the tests using it, not the durable function type the real host call would record.
-fn start_named(name: HostFunctionName) -> OplogEntry {
+pub fn start_named(name: HostFunctionName) -> OplogEntry {
     let mut entry = start_now();
     let OplogEntry::Start { function_name, .. } = &mut entry else {
         unreachable!();
@@ -338,6 +380,7 @@ fn rejected_tool_reconstruction_start(parent_start_index: OplogIndex) -> OplogEn
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -494,6 +537,7 @@ fn custom_start_with_request(
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -1150,7 +1194,22 @@ fn anchored_error(entity_parent_start_index: u64, retry_from: u64) -> OplogEntry
     )
 }
 
-fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
+fn persisted_entry(entry: &OplogEntry) -> OplogEntry {
+    use golem_common::serialization::{deserialize, serialize};
+    deserialize(&serialize(entry).unwrap()).unwrap()
+}
+
+fn inline_response(payload: OplogPayload<HostResponse>) -> HostResponse {
+    match payload {
+        OplogPayload::Inline(response) => *response,
+        OplogPayload::SerializedInline { bytes, .. } => {
+            golem_common::serialization::deserialize(&bytes).unwrap()
+        }
+        OplogPayload::External { .. } => panic!("expected an inline response"),
+    }
+}
+
+pub fn end_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::End {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
@@ -1177,10 +1236,11 @@ fn fork_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
-async fn replay_state_over(entries: Vec<OplogEntry>) -> ReplayState {
+pub async fn replay_state_over(entries: Vec<OplogEntry>) -> ReplayState {
     replay_state_and_oplog_over(entries).await.0
 }
 
@@ -1232,7 +1292,7 @@ async fn entity_replay_routes_retire_only_the_completed_entity_members() {
     let rs = replay_state_over(entries).await;
     while rs.last_replayed_index() < target {
         let mut tx = rs.cursor.tx().await.unwrap();
-        let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+        let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
         if index == sibling.next() {
             assert_eq!(
                 tx.st.entity_route_members[&sibling],
@@ -1549,13 +1609,13 @@ async fn refused_or_typed_loss_repair_keeps_a_completed_write_sibling() {
                 .await
                 .unwrap();
             let Resolution::Completed {
-                response: Some(OplogPayload::Inline(response)),
+                response: Some(response),
                 ..
             } = recovered.await_resolution(owner).await.unwrap()
             else {
                 panic!("typed loss must replay under the original Start");
             };
-            assert_eq!(*response, loss);
+            assert_eq!(inline_response(response), loss);
             let sibling = recovered
                 .claim_concurrent_start(&sibling_name, &DurableFunctionType::WriteRemote)
                 .await
@@ -1587,6 +1647,7 @@ async fn replay_state_with_overlap_over(
     }
     let horizon = oplog.current_oplog_index().await;
     ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog as Arc<dyn Oplog>,
         DeletedRegions::default(),
@@ -1599,6 +1660,70 @@ async fn replay_state_with_overlap_over(
     )
     .await
     .expect("failed to build replay state")
+}
+
+pub async fn pending_spill_fixture(observational_child: Option<bool>) -> (ReplayState, StartClaim) {
+    let oplog = Arc::new(InMemoryOplog::new());
+    let mut entries = vec![OplogEntry::RecoverySucceeded {
+        timestamp: Timestamp::now_utc(),
+    }];
+    let (target, claim) = if let Some(observational) = observational_child {
+        entries.extend([
+            unpinned_invocation_started(),
+            custom_start("outer", 1, None, 1),
+            start_resolution(),
+            if observational {
+                observational_start_now(3, None)
+            } else {
+                start_with_parent(3)
+            },
+            end_for(5, 41),
+            log_entry(),
+            remove_retry_policy(),
+        ]);
+        (
+            6,
+            StartClaim::custom_invocation(
+                &HostFunctionName::Custom("outer".into()),
+                &DurableFunctionType::ReadRemote,
+                None,
+                test_invocation_id(1),
+            ),
+        )
+    } else {
+        entries.extend([
+            start_now(),
+            remove_retry_policy(),
+            end_for(2, 41),
+            delivered_for(2),
+        ]);
+        (
+            3,
+            StartClaim::unowned(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            ),
+        )
+    };
+    *oplog.entries.lock().unwrap() = entries;
+    let replay = ReplayState::new_for_owner(
+        Some(crate::services::agent_filesystem::ReplayScratch::temporary().await),
+        test_agent_id(),
+        oplog,
+        DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        OplogIndex::from_u64(target),
+        None,
+        false,
+        ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    if observational_child.is_some() {
+        enter_invocation(&replay).await;
+    }
+    (replay, claim)
 }
 
 async fn replay_state_and_oplog_over(
@@ -1619,7 +1744,7 @@ async fn replay_state_and_oplog_over(
     (rs, oplog)
 }
 
-fn replay_linear_memory() -> crate::services::linear_memory::LinearMemoryTracker {
+pub fn replay_linear_memory() -> crate::services::linear_memory::LinearMemoryTracker {
     let now = std::time::Instant::now();
     let memory = crate::services::linear_memory::LinearMemoryTracker::new(
         2,
@@ -2332,6 +2457,7 @@ async fn owner_failure_wins_when_reconstruction_barrier_is_already_empty() {
     let owner_operations = crate::durable_host::tool::operation::OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2371,6 +2497,7 @@ async fn owner_lifecycle_change_during_reconstruction_remains_an_interrupt() {
     let owner_operations = crate::durable_host::tool::operation::OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2426,6 +2553,7 @@ async fn owner_restart_interrupts_claim_and_delivery_behind_an_unconsumed_marker
         let owner = OwnerToolOperations::new();
         let horizon = oplog.current_oplog_index().await;
         let replay = ReplayState::new_for_owner(
+            None,
             test_agent_id(),
             oplog,
             DeletedRegions::default(),
@@ -2515,6 +2643,7 @@ async fn owner_lifecycle_interrupts_scope_resolution_without_crossing_delivery()
             let owner = OwnerToolOperations::new();
             let horizon = oplog.current_oplog_index().await;
             let replay = ReplayState::new_for_owner(
+                None,
                 test_agent_id(),
                 oplog,
                 DeletedRegions::default(),
@@ -2585,6 +2714,7 @@ async fn cancelled_owner_failure_unregister_keeps_historical_fence() {
     let owner = OwnerToolOperations::new();
     let horizon = oplog.current_oplog_index().await;
     let replay = ReplayState::new_for_owner(
+        None,
         test_agent_id(),
         oplog,
         DeletedRegions::default(),
@@ -2837,10 +2967,8 @@ async fn recorded_success_replays_without_live_expiry_or_authority_inputs() {
     {
         ResolutionOutcome::Resolved(Resolution::Completed { response, .. }) => {
             assert_eq!(
-                response,
-                Some(OplogPayload::Inline(Box::new(HostResponse::Custom(
-                    42.into_typed_schema_value().unwrap(),
-                ))))
+                inline_response(response.unwrap()),
+                HostResponse::Custom(42.into_typed_schema_value().unwrap())
             );
         }
         other => panic!("expected the recorded successful result, got {other:?}"),
@@ -2947,7 +3075,7 @@ async fn snapshot_prefix_suppresses_replayed_permission_events() {
 }
 
 #[test]
-async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
+async fn snapshot_start_captures_retained_evidence_but_excludes_replaced_metadata() {
     // 1..=4: an attachment write and its observation, 5..=8: a delivered call and a guest
     // stream observation, 9: the snapshot. 10..=13 repeat the call and the observation.
     let mut entries = attachment_index_fixture(OplogPayload::Inline(Box::new(b"abc".to_vec())));
@@ -2981,9 +3109,35 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
     };
 
     let (from_snapshot, reads) = build(skipped_prefix(9), Some(snapshot)).await;
+    // Consumer re-observation needs the original session below the metadata floor.
+    // A retained Start is neither session evidence nor a returned invocation.
+    let history = &from_snapshot.cursor.history;
     assert!(
-        !reads_prefix(&reads),
-        "a snapshot start read the replaced prefix: {reads:?}"
+        history
+            .session(OplogIndex::from_u64(10))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        history
+            .returned(OplogIndex::from_u64(10))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reads,
+        (1..=13).map(OplogIndex::from_u64).collect::<Vec<_>>()
+    );
+    assert!(
+        from_snapshot
+            .cursor
+            .history
+            .session(OplogIndex::from_u64(8))
+            .await
+            .unwrap()
+            .is_some()
     );
     // Without a snapshot, and with a snapshot whose prefix is not fully skipped, the history
     // before it is replayed, so its metadata is scanned.
@@ -3155,8 +3309,12 @@ async fn resolution_readiness_preserves_positional_entries_and_retained_tails() 
                 ResolutionOutcome::Incomplete => assert!(!completed),
                 ResolutionOutcome::Resolved(Resolution::Completed { response, .. }) => {
                     assert!(completed);
-                    assert!(matches!(response, Some(OplogPayload::Inline(payload))
-                        if matches!(*payload, HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp { nanos: 37 }))));
+                    assert!(matches!(
+                        inline_response(response.unwrap()),
+                        HostResponse::MonotonicClockTimestamp(
+                            HostResponseMonotonicClockTimestamp { nanos: 37 }
+                        )
+                    ));
                     assert!(matches!(
                         rs.get_oplog_entry(None).await.unwrap().1,
                         OplogEntry::RemoveRetryPolicy { .. }
@@ -3247,7 +3405,7 @@ async fn accepted_start_notification_survives_cancelled_claim_waiter() {
     drop(lock);
     let (index, recorded) = rx.recv().await.unwrap();
     assert_eq!(index, OplogIndex::from_u64(2));
-    assert_eq!(recorded, entry);
+    assert_eq!(recorded, persisted_entry(&entry));
     rs.fence_owned_cursor_ops().await.unwrap();
     assert!(rx.try_recv().is_err());
 }
@@ -3390,9 +3548,7 @@ async fn start_claim_reads_a_skipped_region_from_the_retained_start() {
     let retained = RetainedOplog::new().await;
     retained
         .add([
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
+            retained.create_entry(),
             OplogEntry::RecoverySucceeded {
                 timestamp: Timestamp::now_utc(),
             },
@@ -3774,6 +3930,7 @@ async fn dropped_scan_ahead_claim_leaves_no_residue_once_cursor_passes() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         }
     }
 
@@ -3940,7 +4097,7 @@ async fn replay_resolves_cancelled_with_partial_result() {
         } => {
             assert_eq!(cancelled_idx, OplogIndex::from_u64(3));
             match partial {
-                Some(OplogPayload::Inline(response)) => match *response {
+                Some(response) => match inline_response(response) {
                     HostResponse::MonotonicClockTimestamp(
                         HostResponseMonotonicClockTimestamp { nanos },
                     ) => assert_eq!(nanos, 42),
@@ -3980,6 +4137,7 @@ fn start_with_parent(parent_start_index: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -4079,6 +4237,52 @@ async fn invocation_local_terminal_survives_the_final_host_call_and_replay_targe
             .is_some()
     );
     assert!(read_invocation_finished(&rs).await.unwrap().is_some());
+}
+
+/// The registry of cancel requests no longer holds an ended invocation, so a replayed guest
+/// `cancelled` matches either recorded form: the cancelled end, or the failure the live run
+/// recorded because no request existed. No other recorded error matches it.
+#[test]
+fn a_replayed_cancelled_matches_either_recorded_form() {
+    let anchor = OplogIndex::from_u64(2);
+    let terminal = OplogIndex::from_u64(5);
+    let failed = |error| {
+        (
+            terminal,
+            OplogEntry::agent_invocation_failed(
+                None,
+                replayed_invocation_id(),
+                error,
+                anchor,
+                false,
+            ),
+        )
+    };
+    let unrequested = crate::durable_host::invocation::unrequested_cancel_failure();
+    for recorded in [AgentError::Cancelled, unrequested.clone()] {
+        assert_eq!(
+            ReplayState::agent_method_failure(
+                failed(recorded),
+                anchor,
+                &AgentError::Cancelled,
+                None
+            )
+            .unwrap(),
+            terminal
+        );
+    }
+    for (recorded, returned) in [
+        (
+            AgentError::InternalError("other".to_string()),
+            AgentError::Cancelled,
+        ),
+        (AgentError::Cancelled, unrequested.clone()),
+        (unrequested, AgentError::InternalError("other".to_string())),
+    ] {
+        assert!(
+            ReplayState::agent_method_failure(failed(recorded), anchor, &returned, None).is_err()
+        );
+    }
 }
 
 #[test]
@@ -4206,12 +4410,63 @@ async fn read_invocation_finished(
 ) -> Result<Option<AgentInvocationResult>, WorkerExecutorError> {
     rs.get_oplog_entry_agent_invocation_finished(&replayed_invocation_id())
         .await
-        .map(|finished| finished.map(|(_, result)| result))
+        .map(|finished| finished.map(|terminal| terminal.result))
+}
+
+#[test]
+async fn invocation_result_replay_keeps_the_return_reference_without_reading_the_entry_again() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    let output = 73u32.into_typed_schema_value().unwrap();
+    let value = encode_recursive_stream_value(output.value(), |_, _| unreachable!())
+        .unwrap()
+        .encode_to_vec();
+    let returned = OplogIndex::from_u64(3);
+    let finished = OplogIndex::from_u64(4);
+    let terminal = OplogEntry::agent_invocation_finished(
+        replayed_invocation_id(),
+        FinishedResult::Returned(returned),
+        None,
+        0,
+        ComponentRevision::INITIAL,
+        false,
+    );
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        OplogEntry::agent_invocation_returned(
+            replayed_invocation_id(),
+            OplogPayload::Inline(Box::new(ReturnedValue {
+                value,
+                stream_bindings: vec![],
+            })),
+            None,
+            ComponentRevision::INITIAL,
+        ),
+        terminal.clone(),
+    ];
+    let replay = test_replay_state(test_agent_id(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    oplog.reads.lock().unwrap().clear();
+
+    let result = replay
+        .agent_invocation_finished((finished, terminal))
+        .await
+        .unwrap();
+
+    assert_eq!(result.finished_index, finished);
+    assert_eq!(result.returned_index, Some(returned));
+    assert_eq!(
+        result.result,
+        AgentInvocationResult::AgentMethod {
+            output: output.into_parts().1
+        }
+    );
+    assert!(oplog.reads.lock().unwrap().is_empty());
 }
 
 #[test]
 async fn invocation_result_replay_rejects_a_reference_to_another_invocation_or_kind() {
-    use golem_common::model::oplog::{FinishedResult, ReturnedValue};
     for wrong_kind in [false, true] {
         let source = if wrong_kind {
             OplogEntry::suspend()
@@ -4315,13 +4570,17 @@ async fn replayed_finished_naming_the_replayed_invocation_is_accepted() {
     ])
     .await;
 
-    let (finished_index, result) = rs
+    let terminal = rs
         .get_oplog_entry_agent_invocation_finished(&replayed_invocation_id())
         .await
         .unwrap()
         .expect("expected the matching invocation terminal");
-    assert_eq!(finished_index, OplogIndex::from_u64(2));
-    assert!(matches!(result, AgentInvocationResult::AgentInitialization));
+    assert_eq!(terminal.finished_index, OplogIndex::from_u64(2));
+    assert_eq!(terminal.returned_index, None);
+    assert!(matches!(
+        terminal.result,
+        AgentInvocationResult::AgentInitialization
+    ));
 }
 
 async fn replay_invocation_with_error(
@@ -4837,7 +5096,7 @@ async fn a_fork_copy_repeats_the_entity_parent_its_target_replay_claims() {
     })
     .await;
     assert!(matches!(
-        oplog.read(OplogIndex::from_u64(4)).await.unwrap(),
+        oplog.read(TEST_READ, OplogIndex::from_u64(4)).await.unwrap(),
         OplogEntry::Start {
             function_name: HostFunctionName::GolemApiFork,
             parent_start_index: Some(parent),
@@ -4911,6 +5170,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::Start {
             timestamp: Timestamp::now_utc(),
@@ -4924,6 +5184,7 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         },
         OplogEntry::End {
             timestamp: Timestamp::now_utc(),
@@ -5089,7 +5350,17 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+            ..
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(1));
     assert!(matches!(
@@ -5141,6 +5412,43 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn regrowth_preserves_registered_and_unregistered_ahead_claims() {
+    for unregister in [false, true] {
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start_with_parent(2),
+            start_with_parent(2),
+        ])
+        .await;
+        let parent = OplogIndex::from_u64(2);
+        let claim = || {
+            rs.claim_owned_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+                parent,
+            )
+        };
+        let first = claim().await.unwrap();
+        assert_eq!(first.start_idx(), OplogIndex::from_u64(3));
+        if unregister {
+            rs.cursor
+                .state
+                .lock()
+                .await
+                .starts
+                .unregister(first.start_idx());
+        }
+        rs.set_replay_target(parent).await.unwrap();
+        rs.set_replay_target(OplogIndex::from_u64(4)).await.unwrap();
+        assert_eq!(claim().await.unwrap().start_idx(), OplogIndex::from_u64(4));
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -5160,7 +5468,17 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+            ..
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     rs.cursor.state.lock().await.starts.unregister(start);
     drop(reconstruction);
@@ -5191,7 +5509,7 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
 
 #[test]
 #[test_r::timeout("10s")]
-async fn registration_lookahead_failure_preserves_committed_claim_effects() {
+async fn missing_marked_end_preserves_committed_claim_effects() {
     for path in ["head", "ahead", "retained"] {
         let retained = path == "retained";
         let start_index = OplogIndex::from_u64(if path == "head" { 2 } else { 3 });
@@ -5216,12 +5534,12 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
         }
         let positional_index = OplogIndex::from_u64(entries.len() as u64 + 1);
         entries.push(remove_retry_policy());
-        entries.push(end_for(start_index.into(), 73));
         entries.push(delivered_for(start_index.into()));
+        entries.push(end_for(start_index.into(), 73));
         if path != "head" {
             entries.push(end_for(2, 41));
         }
-        let (rs, oplog) = replay_state_and_oplog_over(entries).await;
+        let rs = replay_state_over(entries).await;
         let mut owner = if retained {
             let owner = rs
                 .claim_concurrent_start(
@@ -5242,9 +5560,7 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
             None
         };
 
-        // Identity scanning starts at 2. Registration alone scans from this Start's successor,
-        // so the injected read failure cannot be mistaken for a failed identity lookup.
-        *oplog.fail_next_read_at.lock().unwrap() = Some(start_index.next());
+        // The indexed End is after its marker. Only registration validates that ordering.
         let result = if path == "head" {
             rs.claim_concurrent_start(
                 &HostFunctionName::MonotonicClockNow,
@@ -5261,10 +5577,11 @@ async fn registration_lookahead_failure_preserves_committed_claim_effects() {
         };
         let error = result.unwrap_err();
         assert!(
-            error.to_string().contains("registration lookahead failed"),
+            error
+                .to_string()
+                .contains("without a matching End before the marker"),
             "{path}: {error}"
         );
-        assert!(oplog.fail_next_read_at.lock().unwrap().is_none(), "{path}");
         {
             let state = rs.cursor.state.lock().await;
             assert!(!state.starts.is_pending(start_index), "{path}");
@@ -5536,6 +5853,194 @@ fn consumer_observation_with_parent(
     };
     let summary = golem_common::model::oplog::DurableStreamEventSummary::session(&record);
     OplogEntry::stream_session(None, OplogPayload::Inline(Box::new(record)), summary)
+}
+
+fn reobserved_item(original: OplogIndex, slot: u32) -> OplogEntry {
+    let mut entry = consumer_observation(slot, true, false);
+    let OplogEntry::StreamSession {
+        record: OplogPayload::Inline(record),
+        ..
+    } = &mut entry
+    else {
+        unreachable!()
+    };
+    let StreamSessionRecord::ConsumerItemValue(item) = record.as_mut() else {
+        unreachable!()
+    };
+    item.reobserves = Some(original);
+    entry
+}
+
+#[test]
+async fn stream_reobservation_reports_an_expired_original_below_the_snapshot() {
+    let original = OplogIndex::from_u64(2);
+    let snapshot = original.next();
+    let retained = snapshot.next();
+    let oplog = Arc::new(InMemoryOplog {
+        retention: OplogRetention::at_boundary(retained, ComponentRevision::INITIAL),
+        ..InMemoryOplog::new()
+    });
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        consumer_observation(7, true, false),
+        remove_retry_policy(),
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=snapshot)]),
+        Some(snapshot),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, WorkerExecutorError::OplogFailed {
+        failure: OplogFailure::Expired { retained_start }, ..
+    } if retained_start == retained));
+    assert_eq!(*oplog.reads.lock().unwrap(), [retained]);
+}
+
+#[test]
+async fn stream_reobservation_rejects_an_original_of_another_kind_at_the_replacement() {
+    let original = OplogIndex::from_u64(2);
+    let replacement = original.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::suspend(),
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(test_agent_id(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { divergence }
+        if divergence.oplog_index == replacement)
+    );
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [OplogIndex::INITIAL, original, replacement]
+    );
+}
+
+#[test]
+async fn stream_reobservation_reports_an_unavailable_external_original_at_its_own_index() {
+    let original = OplogIndex::from_u64(2);
+    let mut source = consumer_observation(7, true, false);
+    let OplogEntry::StreamSession { record, .. } = &mut source else {
+        unreachable!()
+    };
+    *record = OplogPayload::External {
+        payload_id: PayloadId::new(),
+        md5_hash: vec![1; 16],
+        cached: None,
+    };
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        source,
+        reobserved_item(original, 7),
+    ];
+
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=original)]),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    // The transient error carries the payload index only in its diagnostic.
+    assert!(
+        matches!(error, WorkerExecutorError::RecoveryRequired { details, .. }
+        if details.contains(&format!("oplog index {original}")))
+    );
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [OplogIndex::INITIAL, original, original.next()]
+    );
+}
+
+#[test]
+async fn stream_reobservation_validates_against_the_replaced_snapshot_prefix_during_growth() {
+    let original = OplogIndex::from_u64(2);
+    let snapshot = OplogIndex::from_u64(3);
+    let target = OplogIndex::from_u64(4);
+    let replacement = target.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        consumer_observation(7, true, false),
+        remove_retry_policy(),
+        start_now(),
+    ];
+    let replay = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=snapshot)]),
+        Some(snapshot),
+    )
+    .await
+    .unwrap();
+    oplog.reads.lock().unwrap().clear();
+    oplog
+        .entries
+        .lock()
+        .unwrap()
+        .push(reobserved_item(original, 8));
+
+    let error = replay.set_replay_target(replacement).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } if divergence.oplog_index == replacement
+    ));
+    assert_eq!(replay.replay_target(), target);
+    assert_eq!(*oplog.reads.lock().unwrap(), [replacement]);
+
+    oplog.reads.lock().unwrap().clear();
+    *oplog.entries.lock().unwrap().last_mut().unwrap() = reobserved_item(original, 7);
+    replay.set_replay_target(replacement).await.unwrap();
+    assert_eq!(*oplog.reads.lock().unwrap(), [replacement]);
+    assert_eq!(replay.replay_target(), replacement);
+}
+
+#[test]
+async fn stream_reobservation_uses_the_reexposed_deleted_original_after_truncation() {
+    let original = OplogIndex::from_u64(3);
+    let replacement = original.next();
+    let oplog = Arc::new(InMemoryOplog::new());
+    *oplog.entries.lock().unwrap() = vec![
+        OplogEntry::recovery_succeeded(),
+        start_now(),
+        consumer_observation(7, true, false),
+        reobserved_item(original, 7),
+    ];
+    let replay = test_replay_state(
+        test_agent_id(),
+        oplog.clone(),
+        DeletedRegions::from_regions([OplogRegion::from_index_range(original..=original)]),
+        None,
+    )
+    .await
+    .unwrap();
+    replay
+        .set_replay_target(OplogIndex::from_u64(2))
+        .await
+        .unwrap();
+    oplog.entries.lock().unwrap()[2] = consumer_observation(9, true, false);
+    oplog.reads.lock().unwrap().clear();
+
+    let error = replay.set_replay_target(replacement).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } if divergence.oplog_index == replacement
+    ));
+    assert_eq!(*oplog.reads.lock().unwrap(), [original, replacement]);
 }
 
 fn attachment_terminal_observation(guest: bool, parent: Option<OplogIndex>) -> OplogEntry {
@@ -5976,7 +6481,7 @@ async fn attachment_index_crossed_acceptance_does_not_wait_for_cursor() {
         .await
         .unwrap();
     let _gate = replay.cursor.advance_gate.clone().lock_owned().await;
-    let mut acceptance = Box::pin(replay.await_tool_attachment_acceptance(start));
+    let mut acceptance = std::pin::pin!(replay.await_tool_attachment_acceptance(start));
     assert!(matches!(
         futures::poll!(acceptance.as_mut()),
         std::task::Poll::Ready(Ok(actual)) if actual == end
@@ -5989,6 +6494,7 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     let mut entries = attachment_index_fixture(OplogPayload::Inline(Box::new(b"abc".to_vec())));
     let mut reobservation = entries[3].clone();
     let OplogEntry::ToolAttachmentRead {
+        entity_parent_start_index,
         observation,
         payload,
         ..
@@ -5996,6 +6502,8 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     else {
         unreachable!()
     };
+    let replacement_parent = OplogIndex::from_u64(2);
+    *entity_parent_start_index = Some(replacement_parent);
     observation.reobserves = Some(OplogIndex::from_u64(4));
     observation.read_attempt_ordinal = 5;
     *payload = None;
@@ -6009,10 +6517,19 @@ async fn attachment_index_retains_deleted_original_for_reobservation() {
     )
     .await
     .unwrap();
+    oplog.reads.lock().unwrap().clear();
+    assert_eq!(
+        replay
+            .tool_attachment_parent(OplogIndex::from_u64(5))
+            .await
+            .unwrap(),
+        Some(replacement_parent)
+    );
     let (source, read, bytes) = replay
         .hydrate_tool_attachment_observation(OplogIndex::from_u64(5), 3)
         .await
         .unwrap();
+    assert!(oplog.reads.lock().unwrap().is_empty());
     assert_eq!(source, OplogIndex::from_u64(4));
     assert_eq!(bytes, Some(b"abc".to_vec()));
     assert_eq!(read.read_attempt_ordinal, 5);
@@ -6968,6 +7485,69 @@ async fn destructor_resolution_parks_only_after_owned_cursor_work() {
             "completion and cancellation restore activity"
         );
         drop(activity);
+        assert_eq!(tracker.active_count(), 0);
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn retained_resolution_survives_abandoning_its_ordinary_awaiter() {
+    use crate::durable_host::tail_work::TailWorkTracker;
+
+    for dropped_at in 0..3 {
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            remove_retry_policy(),
+            end_for(2, 73),
+        ])
+        .await;
+        let handle = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        let tracker = TailWorkTracker::new();
+        let (handle, mut cleanup) = handle.retain(rs.clone(), tracker.activity());
+        let lock = if dropped_at == 1 {
+            Some(rs.cursor.state.lock().await)
+        } else {
+            None
+        };
+        let mut ordinary = Box::pin(rs.await_resolution_outcome(handle));
+        if dropped_at != 0 {
+            assert!(futures::poll!(ordinary.as_mut()).is_pending());
+        }
+        drop(ordinary);
+        drop(lock);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut cleanup)
+                .await
+                .is_err()
+        );
+        assert_eq!(tracker.active_count(), 0, "sibling history stays passive");
+        let (_, entry) = rs.get_oplog_entry(None).await.unwrap();
+        assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+        let outcome = cleanup.await.unwrap();
+        let ResolutionOutcome::Resolved(Resolution::Completed {
+            end_idx,
+            response: Some(response),
+            ..
+        }) = outcome
+        else {
+            panic!("the retained resolver must preserve the original terminal");
+        };
+        assert_eq!(end_idx, OplogIndex::from_u64(4));
+        assert_eq!(
+            inline_response(response),
+            HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
+                nanos: 73
+            })
+        );
         assert_eq!(tracker.active_count(), 0);
     }
 }
@@ -9416,7 +9996,12 @@ async fn claim_of_a_call_cancelled_before_delivery_drains_its_host_internal_call
         (false, None, true, true, false),
         (true, None, false, true, true),
     ];
-    for (read_closed, wait_cancelled, host_internal_calls, abandoned, read_left) in cases {
+    for (read_closed, wait_cancelled, makes_calls, abandoned, read_left) in cases {
+        let host_internal_calls = if makes_calls {
+            HostInternalCalls::ClaimedAfterResolution
+        } else {
+            HostInternalCalls::None
+        };
         let mut entries = vec![
             OplogEntry::RecoverySucceeded {
                 timestamp: Timestamp::now_utc(),
@@ -9461,7 +10046,7 @@ async fn claim_of_a_call_cancelled_before_delivery_drains_its_host_internal_call
             rs.has_unclaimed_retained_starts(),
             read_left,
             "read closed: {read_closed}, wait cancelled: {wait_cancelled:?}, \
-             host-internal calls: {host_internal_calls}, abandoned: {abandoned}"
+             host-internal calls: {makes_calls}, abandoned: {abandoned}"
         );
     }
 }
@@ -10810,7 +11395,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
         "a later sibling must not be mistaken for historical entity-body work"
     );
 
-    let owned_child = replay_state_over(vec![
+    let (owned_child, oplog) = replay_state_and_oplog_over(vec![
         OplogEntry::RecoverySucceeded {
             timestamp: Timestamp::now_utc(),
         },
@@ -10819,6 +11404,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
         end_for(3, 41),
     ])
     .await;
+    let reads = oplog.reads.lock().unwrap().clone();
     assert!(
         owned_child
             .has_visible_scope_descendant(OplogIndex::from_u64(2))
@@ -10826,6 +11412,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
             .unwrap(),
         "a nested Start proves the historical entity body began execution"
     );
+    assert_eq!(*oplog.reads.lock().unwrap(), reads);
 
     let owned_session_read = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -10974,6 +11561,43 @@ async fn replay_finished_emitted_when_skipped_region_reaches_target() {
     );
 }
 
+#[test]
+async fn a_target_inside_a_skipped_region_defers_the_remaining_wallet_events() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        remove_retry_policy(),
+        remove_retry_policy(),
+        OplogEntry::card_installed(None, None, Box::new(stored_test_card(CardId::new())), 1),
+        log_entry(),
+        OplogEntry::card_installed(None, None, Box::new(stored_test_card(CardId::new())), 2),
+        log_entry(),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let skipped = DeletedRegions::from_regions([OplogRegion::from_range(3..=6)]);
+    let rs = test_replay_state(test_agent_id(), oplog, skipped, None)
+        .await
+        .unwrap();
+    rs.set_replay_target(OplogIndex::from_u64(4)).await.unwrap();
+    rs.get_oplog_entry(None).await.unwrap();
+    let generations = || {
+        rs.take_new_replay_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ReplayEvent::CardInstalled {
+                    wallet_generation, ..
+                } => Some(wallet_generation),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(rs.at_replay_tail());
+    assert_eq!(generations(), vec![1]);
+    rs.set_replay_target(OplogIndex::from_u64(6)).await.unwrap();
+    assert!(rs.at_replay_tail());
+    assert_eq!(generations(), vec![2]);
+}
+
 /// Regression guard for the moved transition detection: consuming the target entry directly
 /// (the common path) still emits exactly one `ReplayFinished`.
 #[test]
@@ -11029,12 +11653,13 @@ enum CallKind {
     Incomplete,
 }
 
-fn cancelled_for(start_index: u64) -> OplogEntry {
+pub fn cancelled_for(start_index: u64) -> OplogEntry {
     OplogEntry::Cancelled {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
         partial: None,
         span_finished: None,
+        awaited_rpc_binding: None,
     }
 }
 
@@ -11042,6 +11667,7 @@ fn cancelled_with_partial_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::Cancelled {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
+        awaited_rpc_binding: None,
         partial: Some(OplogPayload::Inline(Box::new(
             HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp { nanos }),
         ))),
@@ -11083,6 +11709,7 @@ fn transaction_scope_start(parent: Option<u64>) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -11140,13 +11767,13 @@ async fn transaction_failed_begin_cannot_steal_later_successful_begin() {
         .is_none()
     );
     let Resolution::Completed {
-        response: Some(OplogPayload::Inline(response)),
+        response: Some(response),
         ..
     } = rs.await_resolution(handle).await.unwrap()
     else {
         panic!("failed begin must resolve its own terminal");
     };
-    let HostResponse::GolemRdbmsTransactionTerminal(response) = *response else {
+    let HostResponse::GolemRdbmsTransactionTerminal(response) = inline_response(response) else {
         panic!("failed begin must preserve the terminal discriminator");
     };
     assert_eq!(response.outcome, failed);
@@ -11279,6 +11906,7 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
             durable_function_type: function_type.clone(),
             span_started: None,
             denial: None,
+            creation_record: None,
         },
     ])
     .await;
@@ -11339,13 +11967,16 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
         .unwrap();
     assert_eq!(handle.start_idx(), original);
     let Resolution::Completed {
-        response: Some(OplogPayload::Inline(response)),
+        response: Some(response),
         ..
     } = recovered.await_resolution(handle).await.unwrap()
     else {
         panic!("stream repair must persist its typed terminal");
     };
-    assert_eq!(*response, HostResponse::GolemRdbmsRequest(loss));
+    assert_eq!(
+        inline_response(response),
+        HostResponse::GolemRdbmsRequest(loss)
+    );
     recovered.await_resolution(scope_handle).await.unwrap();
     let entries = oplog.entries.lock().unwrap();
     assert_eq!(
@@ -12179,6 +12810,7 @@ fn batched_scope_start() -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -12227,6 +12859,7 @@ fn batched_child_start(parent: u64) -> OplogEntry {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -12291,8 +12924,8 @@ async fn pre_migration_adjacent_pair_oplog_replays_through_concurrent_resolver()
         } => {
             assert_eq!(end_idx, OplogIndex::from_u64(3));
             match response {
-                Some(OplogPayload::Inline(boxed)) => assert_eq!(
-                    *boxed,
+                Some(payload) => assert_eq!(
+                    inline_response(payload),
                     HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
                         nanos: 41
                     })
@@ -12413,11 +13046,10 @@ async fn wallet_replay_fixture(
             revisions: Default::default(),
         }),
         &metadata,
-        oplog.as_ref(),
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
@@ -12431,6 +13063,7 @@ async fn wallet_replay_fixture(
     .unwrap();
     wallet.activate_interest().await;
     let replay = ReplayState::new_for_owner(
+        None,
         owner_id,
         oplog.clone(),
         DeletedRegions::default(),
@@ -12508,11 +13141,10 @@ async fn standalone_wallet_registry_interest_excludes_only_its_exact_local_initi
                 revisions: Default::default(),
             }),
             None,
-            &InMemoryOplog::new(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let wallet = OwnerWallet::new(
@@ -12584,6 +13216,7 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
             if delayed_entity {
                 entries.push(rejected_tool_reconstruction_start(parent));
             }
+            let mut audits = Vec::with_capacity(count);
             for generation in 1..=count {
                 entries.push(OplogEntry::card_installed(
                     delayed_entity.then_some(start),
@@ -12591,10 +13224,12 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
                     Box::new(stored_test_card(CardId::new())),
                     generation as u64,
                 ));
+                let audit = stored_test_card(CardId::new());
+                audits.push(audit.clone());
                 entries.push(OplogEntry::CardDerived {
                     timestamp: Timestamp::now_utc(),
                     entity_parent_start_index: delayed_entity.then_some(start),
-                    card: Box::new(stored_test_card(CardId::new())),
+                    card: Box::new(audit),
                     wallet_generation: generation as u64,
                     transfer_id: None,
                 });
@@ -12686,8 +13321,9 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
             let weak = projections.iter().map(Arc::downgrade).collect::<Vec<_>>();
             drop(projections);
             drop(events);
-            // Audits retain their prefix independently of Store delivery, then retire with
-            // their invocation/body. Only the latest projection should survive settlement.
+            // Audits retain their prefix independently of Store delivery. A body's audits retire
+            // with the body; a parent-less audit retires at the first close after its
+            // consumption. Only the latest projection should survive settlement.
             if delayed_entity {
                 let mut handle = claim_rejected_tool_reconstruction(&rs, parent).await;
                 let mut reconstruction = handle.take_historical_reconstruction().unwrap();
@@ -12700,6 +13336,27 @@ async fn wallet_replay_batches_share_membership_and_release_retained_prefixes() 
                 assert!(wallet.entity_replay_wallet(start).is_err());
             } else {
                 wallet.finish_replayed_invocation();
+                assert!(
+                    weak.iter()
+                        .skip(1)
+                        .step_by(2)
+                        .all(|weak| weak.upgrade().is_some()),
+                    "a close released the prefix of an unconsumed audit"
+                );
+                for audit in &audits {
+                    assert!(
+                        wallet
+                            .recorded_derivation(parent, None, audit)
+                            .await
+                            .unwrap()
+                    );
+                }
+                wallet.finish_replayed_invocation();
+                assert!(
+                    audits
+                        .iter()
+                        .all(|audit| !wallet.has_recorded_derivation(audit.card_id()))
+                );
             }
             drop(rs.take_new_replay_events());
             assert!(
@@ -12942,7 +13599,7 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
         .unwrap();
     assert!(!wallet.has_recorded_derivation(card.card_id()));
     assert!(!rs.has_unclaimed_retained_starts());
-    rs.await_card_derivation(card.card_id(), None)
+    rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(4), None)
         .await
         .unwrap();
     assert!(rs.has_unclaimed_retained_starts());
@@ -12952,7 +13609,7 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
         Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(3)
     ));
     let reads = oplog.reads.lock().unwrap().clone();
-    rs.await_card_derivation(card.card_id(), None)
+    rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(4), None)
         .await
         .unwrap();
     assert!(
@@ -12978,6 +13635,59 @@ async fn card_audit_wait_drains_unclaimed_same_store_accessor_without_rescan() {
     assert!(!rs.has_unclaimed_retained_starts());
 }
 
+/// A retained task commits the audit of a runtime card after the persist `End`, so another
+/// invocation can start and finish between them. The audit wait leaves those records to the
+/// replay driver and waits for the audit, instead of reporting a missing audit.
+#[test]
+#[test_r::timeout("10s")]
+async fn card_audit_wait_leaves_another_invocations_records_between_end_and_audit() {
+    let card = stored_test_card(CardId::new());
+    let (rs, wallet, _oplog, _interest_index) = wallet_replay_fixture(
+        vec![
+            remove_retry_policy(),
+            start_now(),
+            end_for(2, 42),
+            unpinned_invocation_started(),
+            invocation_finished(),
+            OplogEntry::CardDerived {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                card: Box::new(card.clone()),
+                wallet_generation: 0,
+                transfer_id: None,
+            },
+            remove_retry_policy(),
+        ],
+        7,
+        Arc::new(tokio::sync::Mutex::new(())),
+    )
+    .await;
+    let persist = rs
+        .claim_concurrent_start(
+            &HostFunctionName::MonotonicClockNow,
+            &DurableFunctionType::ReadLocal,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rs.await_resolution(persist).await.unwrap(),
+        Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(3)
+    ));
+    let audit = rs.await_card_derivation(card.card_id(), OplogIndex::from_u64(2), None);
+    tokio::pin!(audit);
+    tokio::select! {
+        result = &mut audit => panic!(
+            "the audit wait ended while the other invocation's records were at the head: {result:?}"
+        ),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    assert!(!wallet.has_recorded_derivation(card.card_id()));
+    enter_invocation(&rs).await;
+    assert!(read_invocation_finished(&rs).await.unwrap().is_some());
+    audit.await.unwrap();
+    assert!(wallet.has_recorded_derivation(card.card_id()));
+}
+
 #[test]
 async fn custom_claim_rejects_invocation_id_collision() {
     let scope_name = HostFunctionName::Custom("invocation-id-collision".to_string());
@@ -12991,6 +13701,7 @@ async fn custom_claim_rejects_invocation_id_collision() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         remove_retry_policy(),
@@ -13041,6 +13752,7 @@ async fn entity_owned_scope_claim_requires_the_recorded_parent() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let rs = replay_state_over(vec![
         OplogEntry::RecoverySucceeded {
@@ -13094,6 +13806,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
 
     assert!(
@@ -13119,6 +13832,7 @@ fn start_claim_requires_the_recorded_observational_owner() {
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     assert!(
         StartClaim::unowned(
@@ -14377,7 +15091,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                 index,
                 OplogIndex::from_u64(6 + positional_records[0].0 as u64)
             );
-            assert_eq!(&entry, positional_records[0].1);
+            assert_eq!(entry, persisted_entry(positional_records[0].1));
             for (ordinal, expected) in positional_records.iter().skip(1) {
                 let crate::durable_host::PositionalRead::Entry(index, entry) = rs
                     .get_oplog_entry_or_replay_end_with_admission(
@@ -14394,7 +15108,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                     panic!("repeated positional event must win");
                 };
                 assert_eq!(index, OplogIndex::from_u64(6 + *ordinal as u64));
-                assert_eq!(&entry, *expected);
+                assert_eq!(entry, persisted_entry(expected));
             }
             // Only a later, absent demand can reproduce the refusal.
             assert_eq!(operation.observed_admission_refusal(), None);
@@ -15015,6 +15729,7 @@ fn wait_for_start(duration_in_nanos: u64, invocation_id: Option<u64>) -> OplogEn
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -15415,6 +16130,7 @@ fn scope_claim_requires_the_recorded_invocation_id() {
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let claim = |invocation_id: Option<u64>| {
         StartClaim::scope(&scope_name, &DurableFunctionType::WriteRemote, None)
@@ -15575,11 +16291,10 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
         ResolvedOwnerContext::OplogProcessor,
         components.clone(),
         &metadata,
-        oplog.as_ref(),
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
@@ -15595,6 +16310,7 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
     assert!(oplog.reads.lock().unwrap().is_empty());
     let canonical = wallet.snapshot();
     let replay = ReplayState::new_for_owner(
+        None,
         owner,
         oplog.clone(),
         DeletedRegions::from_regions([OplogRegion::from_range(4..=6)]),
@@ -15701,6 +16417,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
     let selected = stored_test_card(CardId::new());
     let audit = stored_test_card(CardId::new());
     let oplog = Arc::new(InMemoryOplog::new());
+    let mut status = golem_common::model::AgentStatusRecord::default();
     for entry in [
         remove_retry_policy(),
         OplogEntry::card_installed(None, None, Box::new(before.clone()), 1),
@@ -15723,6 +16440,16 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
         },
         remove_retry_policy(),
     ] {
+        if matches!(entry, OplogEntry::Snapshot { .. }) {
+            status = crate::worker::status::update_status_with_new_entries(
+                golem_common::model::agent::AgentMode::Durable,
+                status,
+                [(OplogIndex::from_u64(3), entry.clone())].into(),
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        }
         oplog.add(entry).await.unwrap();
     }
     let baseline = WalletBaseline::new(
@@ -15733,13 +16460,12 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
             revisions: Default::default(),
         }),
         &metadata,
-        oplog.as_ref(),
+        &status,
         Some(OplogIndex::from_u64(3)),
         Vec::new(),
     )
-    .await
     .unwrap();
-    assert_eq!(*oplog.reads.lock().unwrap(), [OplogIndex::from_u64(3)]);
+    assert!(oplog.reads.lock().unwrap().is_empty());
     let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
     let wallet = OwnerWallet::new(
         baseline,
@@ -15750,9 +16476,10 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
     )
     .await
     .unwrap();
-    assert_eq!(*oplog.reads.lock().unwrap(), [OplogIndex::from_u64(3)]);
+    assert!(oplog.reads.lock().unwrap().is_empty());
     wallet.activate_interest().await;
     let replay = ReplayState::new_for_owner(
+        None,
         owner_id,
         oplog.clone(),
         DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]),
@@ -15864,11 +16591,10 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
                 revisions: Default::default(),
             }),
             &metadata,
-            oplog.as_ref(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let wallet = OwnerWallet::new(
@@ -15883,6 +16609,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         wallet.activate_interest().await;
         let canonical = wallet.snapshot();
         let replay = ReplayState::new_for_owner(
+            None,
             owner_id,
             oplog.clone(),
             DeletedRegions::default(),
@@ -15902,7 +16629,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         let reconstruction_hold = reconstruction.clone();
         while replay.last_replayed_index() < OplogIndex::from_u64(22) {
             let mut tx = replay.cursor.tx().await.unwrap();
-            let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+            let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
             let result = tx.commit_consumed_entry(index, &entry).await;
             replay.cursor.finish_tx(tx);
             if let Err(error) = result {
@@ -15960,7 +16687,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
         }
         assert_eq!(*oplog.reads.lock().unwrap(), reads);
         let mut tx = replay.cursor.tx().await.unwrap();
-        let (index, entry) = tx.raw_read_next_oplog_entry().await.unwrap();
+        let (index, entry, _bytes) = tx.raw_read_next_oplog_entry().await.unwrap();
         assert!(matches!(entry, OplogEntry::AgentInvocationFinished { .. }));
         tx.commit_consumed_entry(index, &entry).await.unwrap();
         replay.cursor.finish_tx(tx);
@@ -15981,12 +16708,18 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
                 .await
                 .unwrap()
         );
-        assert!(
-            !wallet
+        // The end of an entity body removes all its audits. A close keeps a parent-less audit
+        // that was not consumed; it is consumed once and the next close removes it.
+        let second_kept = parent.is_none() && conflict <= -2;
+        assert_eq!(
+            wallet
                 .recorded_derivation(OplogIndex::from_u64(17), None, &second)
                 .await
-                .unwrap()
+                .unwrap(),
+            second_kept
         );
+        wallet.finish_replayed_invocation();
+        assert!(!wallet.has_recorded_derivation(second.card_id()));
     }
 }
 
@@ -16011,11 +16744,10 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
                 revisions: Default::default(),
             }),
             &metadata,
-            oplog.as_ref(),
+            &golem_common::model::AgentStatusRecord::default(),
             None,
             Vec::new(),
         )
-        .await
         .unwrap();
         let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
         let owner = OwnerWallet::new(
@@ -16085,6 +16817,7 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
         .unwrap();
         replacement.activate_interest().await;
         let replay = ReplayState::new_for_owner(
+            None,
             owner_id,
             oplog.clone(),
             DeletedRegions::default(),
@@ -16130,11 +16863,10 @@ async fn owner_boundary_admission_precedes_poll_and_drains_cancelled_acquisition
             revisions: Default::default(),
         }),
         &metadata,
-        &oplog,
+        &golem_common::model::AgentStatusRecord::default(),
         None,
         Vec::new(),
     )
-    .await
     .unwrap();
     for phase in 0..3 {
         let append_tasks = Arc::new(RuntimeAppendTasks::default());
@@ -16188,6 +16920,7 @@ async fn bootstrap_cursor_over(
     tail: BootstrapTail,
 ) -> ReplayState {
     ReplayState::new_for_bootstrap(
+        None,
         test_agent_id(),
         oplog.clone() as Arc<dyn Oplog>,
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
@@ -16250,10 +16983,15 @@ async fn strict_bootstrap_cursor_replays_its_block_after_history_that_the_main_c
     .await
     .unwrap();
     let main_position = main.last_replayed_index();
+    oplog.reads.lock().unwrap().clear();
     let bootstrap = bootstrap_cursor_over(&oplog, 3, 5, BootstrapTail::Strict).await;
 
     let claimed = claim_and_resolve(&bootstrap, HostFunctionName::MonotonicClockNow).await;
     bootstrap.ensure_bootstrap_consumed().await.unwrap();
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        [4, 5].map(OplogIndex::from_u64)
+    );
 
     assert_eq!(claimed, (4, 5));
     assert!(bootstrap.at_replay_tail());
@@ -16371,6 +17109,7 @@ async fn live_bootstrap_cursor_replays_a_partial_block_then_goes_live_locally() 
 async fn never_live_bootstrap_cursor_ends_at_its_tail_without_going_live() {
     let oplog = oplog_of(history_with_bootstrap_block()).await;
     let bootstrap = ReplayState::new_for_bootstrap(
+        None,
         test_agent_id(),
         oplog.clone() as Arc<dyn Oplog>,
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
@@ -16460,6 +17199,230 @@ fn anchored_start(anchor: u64, ordinal: u64) -> OplogEntry {
         ordinal,
     ));
     entry
+}
+
+#[test]
+async fn stopped_settlement_covers_buffered_work_before_tracker_installation() {
+    let (owner, oplog) = cursor::open_primary_oplog("stopped-installation-gap").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+        ],
+    )
+    .await;
+    let target = oplog.current_oplog_index().await;
+    oplog.add(anchored_start(2, 0)).await.unwrap();
+    let replay = ReplayState::new_for_owner(
+        None,
+        owner,
+        oplog.clone(),
+        DeletedRegions::new(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        target,
+        None,
+        false,
+        ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay.replay_target(), target);
+    assert!(
+        replay
+            .has_open_calls_of(target, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    oplog.add(end_for(3, 42)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(target, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert_eq!(replay.replay_target(), target);
+}
+
+#[test]
+async fn stopped_settlement_requires_terminals_of_the_exact_recorded_owner() {
+    let (owner, oplog) = cursor::open_primary_oplog("stopped-settlement").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+            custom_start("scope", 1, None, 0),
+            invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
+            anchored_start(4, 0),
+            custom_end(3, 1),
+            observational_start_now(3, None),
+        ],
+    )
+    .await;
+    let replay = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    let anchor = OplogIndex::from_u64(2);
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal on a custom scope does not end a call observationally owned by it"
+    );
+
+    oplog.add(custom_end(7, 0)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "the sibling's still-open call must not hold this invocation"
+    );
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(4), other_invocation_id())
+            .await
+            .unwrap()
+    );
+
+    oplog.add(owned_start_now(7)).await.unwrap();
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "new buffered work keeps its historical parent's owner"
+    );
+    oplog.add(cancelled_for(9)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        replay
+            .has_open_calls_of(anchor, other_invocation_id())
+            .await
+            .unwrap(),
+        "an anchor with the wrong invocation id is not a proof"
+    );
+
+    let replacement = test_replay_state(owner, oplog, DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        !replacement
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a replaced generation cannot certify the current horizon"
+    );
+}
+
+#[test]
+async fn stopped_settlement_fails_closed_on_an_unknown_owner() {
+    let (owner, oplog) = cursor::open_primary_oplog("unknown-owner").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started(unpinned_wallet_pin()),
+            owned_start_now(1),
+            custom_end(3, 0),
+        ],
+    )
+    .await;
+    let replay = test_replay_state(owner, oplog, DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(2), replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal does not make an unresolved owner safe"
+    );
+}
+
+#[test]
+async fn a_cancel_request_counts_for_late_work_only_when_it_precedes_the_settlement() {
+    let id = |n: u128| -> golem_common::model::InvocationId { uuid::Uuid::from_u128(n).into() };
+    let [before, after, never, terminal_only, reverted] = [11, 12, 13, 14, 15].map(id);
+    let request = |id| OplogEntry::invocation_cancel_requested(id, None);
+    let (owner, oplog) = cursor::open_primary_oplog("late-cancel-request").await;
+    cursor::append(
+        &oplog,
+        vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            invocation_started_for(before, unpinned_wallet_pin()),
+            invocation_started_for(after, unpinned_wallet_pin()),
+            invocation_started_for(never, unpinned_wallet_pin()),
+            invocation_started_for(terminal_only, unpinned_wallet_pin()),
+            invocation_started_for(reverted, unpinned_wallet_pin()),
+        ],
+    )
+    .await;
+    let live = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    for entry in [
+        // The request of an entity body is not a request of its invocation.
+        OplogEntry::invocation_cancel_requested(never, Some(OplogIndex::from_u64(4))),
+        request(before),
+        invocation_settled_for(before),
+        invocation_settled_for(after),
+        request(after),
+        invocation_settled_for(never),
+        invocation_finished_for(terminal_only),
+        request(terminal_only),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let reverted_request = oplog.add(request(reverted)).await.unwrap();
+    oplog.add(invocation_settled_for(reverted)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let requested = |replay: &ReplayState| {
+        [before, after, never, terminal_only, reverted]
+            .map(|id| replay.cancel_requested_before_settlement(id))
+    };
+    assert_eq!(requested(&live), [true, false, false, false, true]);
+
+    let rebuilt = test_replay_state(owner.clone(), oplog.clone(), DeletedRegions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(requested(&rebuilt), [true, false, false, false, true]);
+
+    let after_revert = test_replay_state(
+        owner,
+        oplog,
+        DeletedRegions::from_regions([OplogRegion {
+            start: reverted_request,
+            end: reverted_request,
+        }]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(requested(&after_revert), [true, false, false, false, false]);
 }
 
 fn anchored_claim(anchor: u64, ordinal: u64) -> StartClaim {
@@ -16927,6 +17890,314 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
     );
 }
 
+/// Entries of A (anchored at 2), which left background work and settled, and of B (anchored at
+/// 5), which recorded its result. `resumed`, from 7 on, is what A's work recorded when it resumed
+/// before B settled.
+fn resumed_work_before_the_settlement(resumed: Vec<OplogEntry>) -> Vec<OplogEntry> {
+    let mut entries = vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+    ];
+    entries.extend(resumed);
+    entries.push(invocation_settled_for(other_invocation_id()));
+    entries
+}
+
+/// Closes A and reads B's terminal over [`resumed_work_before_the_settlement`]. Returns the
+/// anchors of A and B.
+async fn replay_until_only_resumed_work_is_left(rs: &ReplayState) -> (OplogIndex, OplogIndex) {
+    let anchor_a = start_open_invocation(rs).await;
+    read_open_anchor_terminal(rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(4))
+    );
+    let anchor_b = start_open_invocation(rs).await;
+    read_open_anchor_terminal(rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    (anchor_a, anchor_b)
+}
+
+/// The guest consumes the delivery at `marker` of the claimed call at `start`.
+async fn consume_delivery(rs: &ReplayState, start: u64, marker: u64) {
+    rs.await_completion_delivery(
+        OplogIndex::from_u64(start),
+        OplogIndex::from_u64(marker),
+        None,
+    )
+    .await
+    .unwrap()
+    .acknowledge();
+}
+
+/// The resumed work of a closed invocation records a call that the guest received before B
+/// settled. B's close waits for that work to consume the delivery marker, on both kinds of agent,
+/// and whether or not the work claimed the call before the close looks.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_delivery_to_resumed_work_of_a_closed_invocation() {
+    for (overlap, claimed_first) in [
+        (InvocationOverlap::Overlapping, false),
+        (InvocationOverlap::Overlapping, true),
+        (InvocationOverlap::Serial, false),
+        (InvocationOverlap::Serial, true),
+    ] {
+        let rs = replay_state_with_overlap_over(
+            resumed_work_before_the_settlement(vec![
+                anchored_start(2, 0),
+                end_for(7, 41),
+                delivered_for(7),
+            ]),
+            ReplayOverlap::new(overlap, BTreeMap::new()),
+        )
+        .await;
+        let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+        let claimed = match claimed_first {
+            true => Some(claim_anchored(&rs, 2, 0).await),
+            false => None,
+        };
+
+        let invocation_b = other_invocation_id();
+        let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+        assert_pending(&mut close_b, "B's close at the delivery marker of A's work").await;
+
+        let call = match claimed {
+            Some(call) => call,
+            None => claim_anchored(&rs, 2, 0).await,
+        };
+        assert_eq!(call.start_idx(), OplogIndex::from_u64(7));
+        rs.await_resolution(call).await.unwrap();
+        consume_delivery(&rs, 7, 9).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), close_b)
+                .await
+                .expect("B's close is decided once A's work consumed its marker")
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(10)),
+            "{overlap:?}, claimed first: {claimed_first}"
+        );
+    }
+}
+
+/// The entries of A (anchored at 2), which runs, and of B (anchored at 3), which settles after
+/// the guest received the result of A's call.
+fn delivery_to_an_overlapping_invocation() -> Vec<OplogEntry> {
+    vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+        anchored_start(2, 0),
+        end_for(5, 41),
+        delivered_for(5),
+        invocation_settled_for(other_invocation_id()),
+    ]
+}
+
+/// A runs while B settles: the close of B waits for A to claim its call and to consume the
+/// delivery marker.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_delivery_to_an_overlapping_invocation() {
+    let rs = overlapping_replay_state_over(delivery_to_an_overlapping_invocation()).await;
+    start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let invocation_b = other_invocation_id();
+    let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+    assert_pending(&mut close_b, "B's close at the delivery marker of A").await;
+
+    let call = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 5, 7).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), close_b)
+            .await
+            .expect("B's close is decided once A consumed its marker")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+}
+
+/// The resumed work of a closed invocation records a retry-policy change, which its positional
+/// read consumes.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_a_positional_read_of_resumed_work_of_a_closed_invocation() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        invocation_remove_retry_policy(2, 0),
+    ]))
+    .await;
+    let (anchor_a, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let mut close_b = Box::pin(rs.close_invocation_anchor(anchor_b, &invocation_b));
+    assert_pending(
+        &mut close_b,
+        "B's close at the retry-policy change of A's work",
+    )
+    .await;
+
+    positional_read_of(&rs, anchor_a).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), close_b)
+            .await
+            .expect("B's close is decided once A's work read its entry")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+}
+
+/// No work claims the recorded call, so the agent becomes idle while the walk waits for it: the
+/// delivery marker is a divergence then.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_agent_ends_the_wait_of_a_settlement_walk_for_other_work() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        anchored_start(2, 0),
+        end_for(7, 41),
+        delivered_for(7),
+    ]))
+    .await;
+    let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    assert_eq!(park.index(), None);
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(&mut walk, "the walk at the delivery marker of other work").await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(9)));
+
+    let error = rs
+        .close_anchor_at_idle(anchor_b, &invocation_b, &park)
+        .await
+        .expect_err("nothing can consume the marker of an idle agent");
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. })
+            && error.to_string().contains("CompletionDelivered"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A runs but never claims its recorded call, so its delivery marker is a divergence once the
+/// agent is idle.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_agent_ends_the_wait_of_a_settlement_walk_for_an_overlapping_invocation() {
+    let rs = overlapping_replay_state_over(delivery_to_an_overlapping_invocation()).await;
+    start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(&mut walk, "the walk at the delivery marker of A").await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(7)));
+
+    let error = rs
+        .close_anchor_at_idle(anchor_b, &invocation_b, &park)
+        .await
+        .expect_err("A cannot consume the marker of an idle agent");
+    assert!(
+        matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. })
+            && error.to_string().contains("CompletionDelivered"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The idle decision applies only to the entry the walk waited at: the work moved the cursor to
+/// its next entry since, so the walk goes on.
+#[test]
+#[test_r::timeout("30s")]
+async fn an_idle_decision_does_not_reject_a_later_entry_of_other_work() {
+    let rs = overlapping_replay_state_over(resumed_work_before_the_settlement(vec![
+        anchored_start(2, 0),
+        end_for(7, 41),
+        delivered_for(7),
+        anchored_start(2, 1),
+        end_for(10, 42),
+        delivered_for(10),
+    ]))
+    .await;
+    let (_, anchor_b) = replay_until_only_resumed_work_is_left(&rs).await;
+    let invocation_b = other_invocation_id();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor_b, &invocation_b, &park));
+    assert_pending(
+        &mut walk,
+        "the walk at the first delivery marker of other work",
+    )
+    .await;
+    assert_eq!(park.index(), Some(OplogIndex::from_u64(9)));
+
+    let call = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 7, 9).await;
+    assert_eq!(
+        rs.close_anchor_at_idle(anchor_b, &invocation_b, &park)
+            .await
+            .expect("the marker at 12 is not the one the walk waited at"),
+        None
+    );
+
+    let call = claim_anchored(&rs, 2, 1).await;
+    rs.await_resolution(call).await.unwrap();
+    consume_delivery(&rs, 10, 12).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), walk)
+            .await
+            .expect("the walk goes on after the idle decision")
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(13))
+    );
+}
+
+/// The start of the next invocation at the head waits for the replay driver, not for other work,
+/// so the agent's idle does not decide the walk.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_settlement_walk_at_the_start_of_an_invocation_does_not_wait_for_other_work() {
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    let invocation = replayed_invocation_id();
+    read_open_anchor_terminal(&rs, invocation)
+        .await
+        .unwrap()
+        .unwrap();
+    let park = WalkPark::default();
+    let mut walk = Box::pin(rs.walk_to_settlement(anchor, &invocation, &park));
+    assert_pending(&mut walk, "the walk at the start of another invocation").await;
+    assert_eq!(park.index(), None);
+    assert_eq!(
+        rs.close_anchor_at_idle(anchor, &invocation, &park)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
 /// The entries of two invocations that overlap: B (anchored at 3) starts while A (anchored at
 /// 2) runs, and B ends and settles before A's terminal.
 fn overlapping_invocations_ending_out_of_order() -> Vec<OplogEntry> {
@@ -16985,6 +18256,209 @@ async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
             .unwrap(),
         SettledAt::Recorded(OplogIndex::from_u64(7))
     );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_runtime_card_audit_survives_the_close_of_an_overlapping_invocation() {
+    use crate::worker::owner_wallet::{OwnerWallet, WalletBaseline};
+    use crate::worker::tasks::{RuntimeAppendTasks, WorkerTasks};
+    use golem_common::model::agent::ResolvedOwnerContext;
+
+    let metadata = wallet_test_component(ComponentId::new(), EnvironmentId::new());
+    let owner_id = OwnedAgentId::new(metadata.environment_id, &AgentId::random_reserved());
+    let wallet_pin = InvocationWalletPin {
+        wallet_token: WalletVersionToken {
+            wallet_id_hash: CardHolder::Agent(AgentCardHolder {
+                environment_id: owner_id.environment_id,
+                agent_id: owner_id.agent_id,
+            })
+            .wallet_id_hash(),
+            generation: 0,
+        },
+        pinned_card_ids: Vec::new(),
+        scope_card_id: None,
+    };
+    let card = stored_test_card(CardId::new());
+    // A starts at 2 and B at 3. The parent-less audit at 4 belongs to A's runtime-card
+    // creation, B ends and settles before A consumes it, then A ends and settles.
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        invocation_started(wallet_pin.clone()),
+        invocation_started_for(other_invocation_id(), wallet_pin),
+        OplogEntry::CardDerived {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            card: Box::new(card.clone()),
+            wallet_generation: 0,
+            transfer_id: None,
+        },
+        invocation_finished_for(other_invocation_id()),
+        invocation_settled_for(other_invocation_id()),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let baseline = WalletBaseline::new(
+        owner_id.clone(),
+        ResolvedOwnerContext::OplogProcessor,
+        Arc::new(WalletComponentService {
+            metadata: metadata.clone(),
+            revisions: Default::default(),
+        }),
+        &metadata,
+        &golem_common::model::AgentStatusRecord::default(),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    let interest_index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
+    let wallet = OwnerWallet::new(
+        baseline,
+        Arc::new(RuntimeAppendTasks::default()),
+        WorkerTasks::default(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        interest_index.clone(),
+    )
+    .await
+    .unwrap();
+    wallet.activate_interest().await;
+    let rs = ReplayState::new_for_owner(
+        None,
+        owner_id,
+        oplog.clone(),
+        DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        OplogIndex::from_u64(8),
+        Some(wallet.clone()),
+        false,
+        ReplayOverlap::new(InvocationOverlap::Overlapping, BTreeMap::new()),
+    )
+    .await
+    .unwrap();
+
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    assert!(wallet.has_recorded_derivation(card.card_id()));
+    read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .expect("B's terminal is recorded");
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(6))
+    );
+    assert!(
+        wallet.has_recorded_derivation(card.card_id()),
+        "the close of B removed the unconsumed audit of A"
+    );
+    assert!(
+        wallet
+            .recorded_derivation(OplogIndex::from_u64(3), None, &card)
+            .await
+            .unwrap()
+    );
+
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .expect("A's terminal is recorded");
+    assert!(
+        wallet
+            .recorded_derivation(OplogIndex::from_u64(3), None, &card)
+            .await
+            .is_err(),
+        "a consumed audit refuses a second consumption until the next close"
+    );
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+    assert!(!wallet.has_recorded_derivation(card.card_id()));
+    drop(interest_index);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_settlement_walk_drains_retained_calls_after_another_invocation_settles() {
+    for prefetched in [false, true] {
+        let rs = overlapping_replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            anchored_start(2, 0),
+            invocation_finished(),
+            invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+            invocation_finished_for(other_invocation_id()),
+            invocation_settled_for(other_invocation_id()),
+            end_for(3, 41),
+            discarded_for(3),
+            invocation_settled_for(replayed_invocation_id()),
+        ])
+        .await;
+        let anchor_a = start_open_invocation(&rs).await;
+        if prefetched {
+            let call = claim_anchored(&rs, 2, 0).await;
+            assert!(matches!(
+                rs.await_resolution(call).await.unwrap(),
+                Resolution::CompletedButDiscarded { end_idx, marker_idx, .. }
+                    if end_idx == OplogIndex::from_u64(8)
+                        && marker_idx == OplogIndex::from_u64(9)
+            ));
+            assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(3));
+        }
+        read_open_anchor_terminal(&rs, replayed_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let anchor_b = start_open_invocation(&rs).await;
+        read_open_anchor_terminal(&rs, other_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(7))
+        );
+        assert_eq!(
+            rs.close_invocation_anchor(anchor_a, &replayed_invocation_id())
+                .await
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(10))
+        );
+        assert!(!rs.has_unclaimed_retained_starts());
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_serial_settlement_walk_rejects_a_passed_foreign_settlement() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(other_invocation_id()),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id()).await,
+        Err(WorkerExecutorError::UnexpectedOplogEntry { divergence })
+            if divergence.oplog_index == OplogIndex::from_u64(4)
+    ));
 }
 
 #[test]
@@ -19302,6 +20776,7 @@ fn transaction_scope_start_inside_custom_invocation(observer: Option<u64>) -> Op
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -19614,6 +21089,155 @@ async fn a_filesystem_ordering_point_without_a_marker_continues_live_at_the_natu
     assert!(matches!(next.await.unwrap(), OrderingPointReplay::Live));
 }
 
+/// The recorded history of a tool that removes its private directories: the body ended at
+/// `terminal`, the ordering point of the removal is anchored at the entity `Start`, and the
+/// invocation settled after it.
+async fn replay_of_an_entity_ordering_point(terminal: OplogEntry) -> ReplayState {
+    replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(2)),
+        terminal,
+        ordering_point(4, 0),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await
+}
+
+/// The ordering point of an entity `Start` follows the entity's terminal, so its body settled
+/// already. Closing the anchor waits for it while the reconstruction of the entity is held, and
+/// closes after the ordering point ended.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_waits_for_the_ordering_point_of_a_held_entity() {
+    for terminal in [end_for(4, 42), cancelled_with_partial_for(4, 42)] {
+        let rs = replay_of_an_entity_ordering_point(terminal).await;
+        let anchor = start_open_invocation(&rs).await;
+        read_open_anchor_terminal(&rs, replayed_invocation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let (body, mut reconstruction) = claim_replaying_body(&rs, 2).await;
+        reconstruction.body_settled();
+        rs.await_resolution(body).await.unwrap();
+
+        let invocation_id = replayed_invocation_id();
+        let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+        assert_pending(&mut close, "closing the anchor behind the ordering point").await;
+        let OrderingPointReplay::Recorded(point) = rs
+            .await_filesystem_ordering_point(OplogIndex::from_u64(4), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("the ordering point of the entity is recorded");
+        };
+        assert_pending(&mut close, "closing the anchor before the point ended").await;
+        point.acknowledge();
+        drop(reconstruction);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), close)
+                .await
+                .expect("the close is decided once the ordering point ended")
+                .unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(7))
+        );
+    }
+}
+
+/// Nothing consumes the ordering point of an entity whose reconstruction ended.
+#[test]
+#[test_r::timeout("30s")]
+async fn closing_an_anchor_rejects_the_ordering_point_of_a_released_entity() {
+    let rs = replay_of_an_entity_ordering_point(end_for(4, 42)).await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let (body, reconstruction) = claim_replaying_body(&rs, 2).await;
+    rs.await_resolution(body).await.unwrap();
+    drop(reconstruction);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        rs.close_invocation_anchor(anchor, &replayed_invocation_id()),
+    )
+    .await
+    .expect("the close must not wait for a released entity")
+    .expect_err("an ordering point nothing consumes is a divergence");
+    assert!(
+        error.to_string().contains("FilesystemOrderingPoint"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The release of an entity wakes a close that waits for its ordering point, and nothing consumes
+/// the ordering point any more.
+#[test]
+#[test_r::timeout("30s")]
+async fn releasing_an_entity_wakes_the_close_that_waits_for_its_ordering_point() {
+    let rs = replay_of_an_entity_ordering_point(end_for(4, 42)).await;
+    let anchor = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let (body, mut reconstruction) = claim_replaying_body(&rs, 2).await;
+    reconstruction.body_settled();
+    rs.await_resolution(body).await.unwrap();
+
+    let invocation_id = replayed_invocation_id();
+    let mut close = Box::pin(rs.close_invocation_anchor(anchor, &invocation_id));
+    assert_pending(&mut close, "closing the anchor behind the ordering point").await;
+    drop(reconstruction);
+    let error = tokio::time::timeout(Duration::from_secs(2), close)
+        .await
+        .expect("the release of the entity must wake the close")
+        .expect_err("an ordering point nothing consumes is a divergence");
+    assert!(
+        error.to_string().contains("FilesystemOrderingPoint"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A nested tool removes its private directories after its body settled and its terminal was
+/// consumed, while the outer body still waits for its own terminal. The ordering point at the
+/// head is not a record the outer body left behind.
+#[test]
+#[test_r::timeout("30s")]
+async fn the_ordering_point_of_a_held_nested_entity_is_not_an_unconsumed_scope_entry() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(2)),
+        rejected_tool_reconstruction_start(OplogIndex::from_u64(3)),
+        end_for(4, 42),
+        ordering_point(4, 0),
+        end_for(3, 1),
+        invocation_finished(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let (_outer, mut outer_reconstruction) = claim_replaying_body(&rs, 2).await;
+    let (nested, mut nested_reconstruction) = claim_replaying_body(&rs, 3).await;
+    nested_reconstruction.body_settled();
+    rs.await_resolution(nested).await.unwrap();
+    outer_reconstruction.body_settled();
+
+    let outer = OplogIndex::from_u64(3);
+    let unconsumed = async || {
+        rs.unconsumed_scope_head(
+            outer,
+            rs.historical_reconstruction_bodies().borrow().clone(),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(unconsumed().await, None);
+    drop(nested_reconstruction);
+    assert_eq!(unconsumed().await, Some(OplogIndex::from_u64(6)));
+}
+
 #[test]
 #[test_r::timeout("10s")]
 async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
@@ -19646,33 +21270,309 @@ async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
 
 #[test]
 #[test_r::timeout("30s")]
-async fn a_scan_that_ends_at_index_0_reads_nothing() {
-    let (rs, oplog) = replay_state_and_oplog_over(vec![start_now()]).await;
-    let reads = oplog.reads.lock().unwrap().clone();
+async fn quota_credit_follows_retained_end_order_before_and_after_materialization() {
+    use crate::durable_host::quota::types::QuotaTokenEntry;
+    use golem_common::model::oplog::payload::{
+        HostRequestQuotaReserveRequest, HostResponseQuotaReserveResult, QuotaTokenId,
+    };
+    use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
 
-    let result = rs
-        .cursor
-        .scan_oplog(
-            OplogIndex::INITIAL,
-            OplogIndex::NONE,
-            &DeletedRegions::default(),
-            None,
-            OplogIndex::INITIAL,
-            |_, _, _| true,
-            |_, _, _| true,
-        )
+    for late in [false, true] {
+        let id = QuotaTokenId::CreatedAt(OplogIndex::from_u64(91));
+        let start = |amount| OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: HostFunctionName::GolemQuotaTokenReserve,
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(OplogPayload::Inline(Box::new(
+                HostRequest::QuotaReserveRequest(HostRequestQuotaReserveRequest {
+                    token: Some(id),
+                    amount,
+                }),
+            ))),
+            durable_function_type: DurableFunctionType::WriteRemote,
+            span_started: None,
+            denial: None,
+            creation_record: None,
+        };
+        let end = |start_index, credit_after, seconds| OplogEntry::End {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(OplogPayload::Inline(Box::new(
+                HostResponse::QuotaReserveResult(HostResponseQuotaReserveResult {
+                    result: ReserveResult::Ok(Reservation::Unlimited),
+                    credit_after,
+                    credit_at_seconds: seconds,
+                    credit_at_nanos: 0,
+                }),
+            ))),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        };
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start(3),
+            start(5),
+            end(4, 29, 9),
+            end(3, 7, 8),
+            end_for(2, 42),
+        ])
+        .await;
+        let token = Arc::new(std::sync::Mutex::new(QuotaTokenEntry::pending(
+            EnvironmentId::new(),
+            ResourceName("calls".into()),
+            71,
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+        )));
+        if !late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        let clock = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        rs.await_resolution(clock).await.unwrap();
+        if late {
+            rs.register_quota_token(id, &token).unwrap();
+        }
+        assert_eq!(token.lock().unwrap().last_credit(), 7);
+        assert_eq!(
+            *token.lock().unwrap().last_credit_at(),
+            jiff::Timestamp::from_second(8).unwrap()
+        );
+        for _ in 0..2 {
+            let reserve = rs
+                .claim_concurrent_start(
+                    &HostFunctionName::GolemQuotaTokenReserve,
+                    &DurableFunctionType::WriteRemote,
+                )
+                .await
+                .unwrap();
+            rs.await_resolution(reserve).await.unwrap();
+            assert_eq!(
+                token.lock().unwrap().last_credit(),
+                7,
+                "late adoption must not apply the End twice"
+            );
+        }
+    }
+}
+
+fn cancel_delivered(
+    invocation_id: golem_common::model::InvocationId,
+    entity_parent_start_index: Option<u64>,
+) -> OplogEntry {
+    OplogEntry::InvocationCancelDelivered {
+        timestamp: Timestamp::now_utc(),
+        invocation_id,
+        entity_parent_start_index: entity_parent_start_index.map(OplogIndex::from_u64),
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_open_invocation_is_not_taken_by_a_positional_reader() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "the cancel delivery marker of an open invocation is reserved for its delivery"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_invocation_that_is_not_open_is_skipped() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        cancel_delivered(other_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), rs.get_oplog_entry(None))
+        .await
+        .expect("an inert marker does not hold the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(3));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_claim_with_an_invocation_id_does_not_pass_a_cancel_delivery_marker() {
+    // The recorded guest received the cancel request at 4, before it made the call at 5, so
+    // that call's Start cannot be claimed ahead of the delivery while the call at 3 holds the
+    // head.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        anchored_start(2, 0),
+        cancel_delivered(replayed_invocation_id(), None),
+        anchored_start(2, 1),
+        end_for(5, 42),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut claim = std::pin::pin!(rs.claim_start_or_replay_end(anchored_claim(2, 1)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), claim.as_mut())
+            .await
+            .is_err(),
+        "the claim waits for the cancel delivery recorded before its Start"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_recorded_cancel_delivery_holds_the_cursor_until_the_guest_receives_it() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), Some(OplogIndex::from_u64(2))),
+        None,
+        "a body Store has no marker of its own"
+    );
+    let marker = rs
+        .cancel_delivery_marker(replayed_invocation_id(), None)
+        .expect("the primary Store's marker is scanned");
+    assert_eq!(marker, OplogIndex::from_u64(3));
+    let barrier = rs
+        .await_cancel_delivery(replayed_invocation_id(), None, marker)
         .await
         .unwrap();
-
-    assert!(matches!(
-        result,
-        OplogEntryLookupResult::NotFound {
-            violates_for_all: false
-        }
-    ));
-    assert_eq!(
-        *oplog.reads.lock().unwrap(),
-        reads,
-        "a scan with no index before its end reads no entry"
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "no later entry replays before the guest received the request"
     );
+    barrier.acknowledge();
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), positional)
+        .await
+        .expect("the acknowledged delivery releases the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(4));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_live_cancel_delivery_marker_survives_a_shrink_and_regrow_of_the_replay_target() {
+    let (rs, oplog) = replay_state_and_oplog_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+    ])
+    .await;
+    let marker = oplog
+        .add(cancel_delivered(replayed_invocation_id(), None))
+        .await
+        .unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, marker);
+
+    // Growing over the marker this Store recorded live finds it at the same index.
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        None,
+        "a marker beyond the target is hidden"
+    );
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+
+    // A marker of the same delivery at another index is oplog corruption.
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, OplogIndex::from_u64(9));
+    assert!(rs.set_replay_target(marker).await.is_err());
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        cancel_delivered(replayed_invocation_id(), Some(9)),
+        cancel_delivered(replayed_invocation_id(), None),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::default(),
+        None,
+    )
+    .await
+    .expect_err("a second marker for the same invocation and Store is rejected");
+    assert!(
+        error.to_string().contains("is delivered at 3 and at 5"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A result recorded at the export's return awaits its settlement, so a cancel request can still
+/// reach the background work after it. Any other terminal settles the invocation.
+#[test]
+async fn a_terminal_settles_its_invocation_unless_it_awaits_the_settlement() {
+    let finished = |awaits| {
+        let mut entry = invocation_finished();
+        if let OplogEntry::AgentInvocationFinished {
+            awaits_settlement, ..
+        } = &mut entry
+        {
+            *awaits_settlement = awaits;
+        }
+        entry
+    };
+    let settled = invocation_settled_for(replayed_invocation_id());
+    for (history, settles) in [
+        (vec![], false),
+        (vec![finished(false)], true),
+        (vec![finished(true)], false),
+        (vec![finished(true), settled], true),
+    ] {
+        let mut entries = vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+        ];
+        entries.extend(history);
+        let rs = replay_state_over(entries).await;
+        assert_eq!(rs.settles_in_history(replayed_invocation_id()), settles);
+        assert!(!rs.settles_in_history(other_invocation_id()));
+    }
 }

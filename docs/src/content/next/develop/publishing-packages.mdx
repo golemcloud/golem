@@ -40,7 +40,7 @@ application root. Packing embeds its contents. Ordinary string defaults stay
 literal, even if they look like paths. To package a directory, point to a
 dedicated input directory, not the application root. Keep build outputs and the
 package archive outside that directory. File defaults are supported for
-component and agent config, not tool or middleware provisions.
+component and actor config, not function or middleware provisions.
 
 **Everything in a package is visible to anyone with `read` access.** This includes
 the WebAssembly, initial files, `File` contents, extracted metadata, config defaults, environment
@@ -124,8 +124,8 @@ Build and deploy do not change
 `golem.lock`. If a pin is missing or differs, run `golem install` with the
 intended source to repair it or accept a new digest.
 
-An installed agent keeps its published type name. To configure an installed
-agent, declare it under its published name with `package: <name>`:
+An installed actor keeps its published type name. To configure an installed
+actor, declare it under its published name with `package: <name>`:
 
 ```yaml
 agents:
@@ -133,23 +133,23 @@ agents:
     package: my-package
 ```
 
-After deployment, use `golem agent create` and `golem agent invoke` as for a
-local agent. A tool called by the agent sees the agent in the installer's
+After deployment, use `golem actor create` and `golem actor invoke` as for a
+local actor. A function called by the actor sees the actor in the installer's
 environment, not a publisher principal. If two installed packages export the
-same agent type, remove one from the application before deploying.
+same actor type, remove one from the application before deploying.
 
-If your package calls other agent types, list their published names in
+If your package calls other actor types, list their published names in
 `package.calls` in the publisher manifest (for example, `calls: [SupportCall]`).
 Packing records the list in the archive. Build can succeed without these types,
 but deploy rejects the application if any listed type is missing from the
 deployment. A local component or another installed package can supply the type.
 
 Deploying an installed package does not expose any of the publisher's HTTP
-routes or MCP endpoints by default. To expose an installed agent, declare the
+routes or MCP endpoints by default. To expose an installed actor, declare the
 HTTP API or MCP deployment in your own `golem.yaml` and deploy the application.
 
-To select tools from an archive, add declarations under `tools:` after
-`golem install`. Reference the same package entry for each tool. The declaration
+To select functions from an archive, add declarations under `tools:` after
+`golem install`. Reference the same package entry for each function. The declaration
 key is the local name used in bindings and calls:
 
 ```yaml
@@ -162,9 +162,9 @@ tools:
     tool: search
 ```
 
-If a package contains only one tool, you can omit `tool:`. If you do not declare
-any tools for a package, its tools keep their published names. Otherwise only the
-tools you declare are registered. Local names must be unique, and selecting tools
+If a package contains only one function, you can omit `tool:`. If you do not declare
+any functions for a package, its functions keep their published names. Otherwise only the
+functions you declare are registered. Local names must be unique, and selecting functions
 does not change the archive pin in `golem.lock`.
 
 ### Copy an embedded file default
@@ -204,7 +204,7 @@ Edit the files in that directory and rebuild; you do not need to pack or install
 the package after each edit. A development path has no entry in `golem.lock` and
 cannot be included in a published package.
 
-Development packages cannot select agents or tools from the consuming
+Development packages cannot select actors or functions from the consuming
 application's installed file packages.
 
 Scala and MoonBit builds use the producer's build files. Scala writes the final

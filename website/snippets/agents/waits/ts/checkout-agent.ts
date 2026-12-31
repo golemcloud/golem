@@ -13,11 +13,12 @@ export const Checkout = defineAgent({
   methods: {
     async pay({ amount }) {
       const paid = createWebhook()
-      await createPaymentLink(this.orderId, amount, paid.getUrl())
+      const url = await paid.getUrl()
+      await createPaymentLink(this.orderId, amount, url)
       // schedule a call on another agent for tomorrow:
-      const reminder = await Mailer.client //@
+      const mailer = await Mailer.client //@
         .upsert({ orderId: this.orderId }) //@
-        .remind.schedule(inDays(1)) //@
+      const reminder = await mailer.remind.schedule(inDays(1)) //@
       // it waits here for days if needed, using no CPU or memory:
       const event = PaymentEvent.parse((await paid).json()) //@
       await reminder.cancel().catch(() => false)

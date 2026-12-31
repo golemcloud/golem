@@ -15,6 +15,7 @@
 use super::index::registration_coordinate_depth;
 use super::registration::registration_record;
 use super::*;
+use crate::services::oplog::StreamFact;
 use futures::future::BoxFuture;
 use golem_common::model::durable_stream::SessionFailure;
 use golem_common::model::oplog::DurableStreamEventSummary;
@@ -76,40 +77,16 @@ impl PreparedConsumerObservation {
 }
 
 impl DurableStreamStore {
-    pub(crate) async fn validate_consumer_reobservation(
-        agent_id: &AgentId,
-        oplog: &dyn Oplog,
+    async fn check_reobservation(
+        &self,
         index: OplogIndex,
         record: &StreamSessionRecord,
     ) -> Result<(), StreamStoreError> {
-        let Some(original_index) = record.reobserves() else {
-            return Ok(());
-        };
-        if original_index >= index {
-            return Err(StreamStoreError::CorruptHistory(
-                "consumer re-observation does not reference an earlier record".into(),
-            ));
-        }
-        let OplogEntry::StreamSession {
-            record: original, ..
-        } = oplog.read(original_index).await?
-        else {
-            return Err(StreamStoreError::CorruptHistory(
-                "consumer re-observation does not reference a consumer record".into(),
-            ));
-        };
-        let original = oplog
-            .download_payload_classified(original)
-            .await
-            .map_err(|error| {
-                StreamStoreError::Unreadable(UnreadableOplog::of_payload(
-                    agent_id,
-                    "consumer re-observation original",
-                    original_index,
-                    error,
-                ))
-            })?;
-        if !record.has_supported_format() || !record.matches_reobserved(&original) {
+        if let Some(original_index) = record.reobserves()
+            && (original_index >= index
+                || !record.has_supported_format()
+                || !record.matches_reobserved(&self.read_session_record(original_index).await?))
+        {
             return Err(StreamStoreError::CorruptHistory(format!(
                 "consumer re-observation at {index} differs from original at {original_index}"
             )));
@@ -130,13 +107,8 @@ impl DurableStreamStore {
         // The oplog index only bounds a re-observation. Asking for it queues behind the oplog's
         // pending commits, which would hold every guest read behind the previous read's commit.
         if record.reobserves().is_some() {
-            Self::validate_consumer_reobservation(
-                &self.producer,
-                self.oplog.as_ref(),
-                self.oplog.current_oplog_index().await.next(),
-                &record,
-            )
-            .await?;
+            self.check_reobservation(self.oplog.current_oplog_index().await.next(), &record)
+                .await?;
         }
         let memory = golem_common::serialization::serialize(&record)
             .map_err(StreamStoreError::Oplog)?
@@ -182,6 +154,7 @@ impl DurableStreamStore {
             return Ok(());
         }
         let mut refreshed = ProducerStreamIndex::retained_by(self.producer, self.oplog.retention());
+        let tail = self.oplog.stream_tail().await;
         let mut covered = OplogIndex::NONE;
         if let Some((service, mode, fingerprint)) = self.control_metadata_provider.get() {
             let keys = keys.iter().cloned().collect::<Vec<_>>();
@@ -208,52 +181,41 @@ impl DurableStreamStore {
             }
             covered = horizon;
         }
-        let current = self.oplog.current_oplog_index().await;
-        let retention = self.oplog.retention();
-        while let Some(chunk) = retention.chunk(covered.next(), current, 1024) {
-            for (position, entry) in self.oplog.read_exact(chunk.start, chunk.count).await? {
-                covered = position;
-                if self
-                    .fork_lineage
-                    .deleted_regions()
-                    .is_in_deleted_region(position)
-                {
-                    continue;
-                }
-                let OplogEntry::StreamSession { record, .. } = entry else {
-                    continue;
-                };
-                let record = self
-                    .oplog
-                    .download_payload(record)
-                    .await
-                    .map_err(StreamStoreError::Oplog)?;
-                if !ProducerMetadataKey::session_record(
-                    &record,
-                    self.environment_id,
-                    &self.producer,
-                    self.producer_fingerprint,
-                )
-                .iter()
-                .any(|key| {
-                    keys.contains(key) && matches!(key, ProducerMetadataKey::ConsumerHead(_, _))
-                }) {
-                    continue;
-                }
-                Self::validate_consumer_reobservation(
-                    &self.producer,
-                    self.oplog.as_ref(),
-                    position,
-                    &record,
-                )
-                .await?;
-                refreshed.apply_consumer_journal_record(
-                    &record,
-                    self.environment_id,
-                    &self.producer,
-                    self.producer_fingerprint,
-                )?;
+        let mut facts = tail.after(self.oplog.as_ref(), covered);
+        while let Some((position, entry)) = facts.next().await? {
+            if self
+                .fork_lineage
+                .deleted_regions()
+                .is_in_deleted_region(position)
+            {
+                continue;
             }
+            let StreamFact::Session(record) = entry else {
+                continue;
+            };
+            let record = self
+                .oplog
+                .download_payload(record)
+                .await
+                .map_err(StreamStoreError::Oplog)?;
+            if !ProducerMetadataKey::session_record(
+                &record,
+                self.environment_id,
+                &self.producer,
+                self.producer_fingerprint,
+            )
+            .iter()
+            .any(|key| keys.contains(key) && matches!(key, ProducerMetadataKey::ConsumerHead(_, _)))
+            {
+                continue;
+            }
+            self.check_reobservation(position, &record).await?;
+            refreshed.apply_consumer_journal_record(
+                &record,
+                self.environment_id,
+                &self.producer,
+                self.producer_fingerprint,
+            )?;
         }
         for key in keys {
             let ProducerMetadataKey::ConsumerHead(session, reader) = key else {
@@ -392,75 +354,74 @@ impl DurableStreamStore {
         session_key: &StreamSessionKey,
         metadata: &mut SessionControlMetadata,
     ) -> Result<(), SessionError> {
-        if !metadata.is_loaded()
+        let tail = self.oplog.stream_tail().await;
+        if (!metadata.is_loaded()
+            || (self.control_metadata_provider.get().is_some()
+                && metadata.covered_through() < tail.committed))
             && let Some(persisted) = self.persisted_control_metadata(session_key).await?
+            && persisted.covered_through() >= metadata.covered_through()
         {
             *metadata = persisted;
         }
         metadata.ensure_valid()?;
-        let horizon = self.oplog.current_oplog_index().await;
-        let retention = self.oplog.retention();
-        while let Some(chunk) = retention.chunk(metadata.covered_through().next(), horizon, 1024) {
-            for (index, entry) in self.oplog.read_exact(chunk.start, chunk.count).await? {
-                if self
-                    .fork_lineage
-                    .deleted_regions()
-                    .is_in_deleted_region(index)
-                {
+        let horizon = tail.through.max(metadata.covered_through());
+        let mut facts = tail.after(self.oplog.as_ref(), metadata.covered_through());
+        while let Some((index, entry)) = facts.next().await? {
+            if self
+                .fork_lineage
+                .deleted_regions()
+                .is_in_deleted_region(index)
+            {
+                metadata.advance_coverage(index);
+                continue;
+            }
+            if let StreamFact::Returned(invocation_id, result) = &entry
+                && *invocation_id == session_key.idempotency_key
+                && self.qualify_session(&StreamRegistrationInvocation::Local(*invocation_id))
+                    == *session_key
+            {
+                let result = self.oplog.download_payload(result.clone()).await?;
+                metadata.apply_invocation_returned(index, &result.stream_bindings);
+            } else if let StreamFact::Finished(invocation_id) = &entry
+                && *invocation_id == session_key.idempotency_key
+                && self.qualify_session(&StreamRegistrationInvocation::Local(*invocation_id))
+                    == *session_key
+            {
+                metadata.apply_invocation_returned(index, &[]);
+            } else if let StreamFact::Session(record) = entry {
+                let record = self.oplog.download_payload(record).await?;
+                if !record.has_supported_format() {
+                    return Err(
+                        "unsupported or malformed durable Stream Session record version".into(),
+                    );
+                }
+                if self.fork_lineage.resets_control(index, &record) {
                     metadata.advance_coverage(index);
                     continue;
                 }
-                if let OplogEntry::AgentInvocationReturned {
-                    invocation_id,
-                    result,
-                    ..
-                } = &entry
-                    && *invocation_id == session_key.idempotency_key
-                    && self.qualify_session(&StreamRegistrationInvocation::Local(*invocation_id))
-                        == *session_key
-                {
-                    let result = self.oplog.download_payload(result.clone()).await?;
-                    metadata.apply_invocation_returned(index, &result.stream_bindings);
-                } else if let OplogEntry::AgentInvocationFinished { invocation_id, .. } = &entry
-                    && *invocation_id == session_key.idempotency_key
-                    && self.qualify_session(&StreamRegistrationInvocation::Local(*invocation_id))
-                        == *session_key
-                {
-                    metadata.apply_invocation_returned(index, &[]);
-                } else if let OplogEntry::StreamSession { record, .. } = entry {
-                    let record = self.oplog.download_payload(record).await?;
-                    if !record.has_supported_format() {
-                        return Err(
-                            "unsupported or malformed durable Stream Session record version".into(),
-                        );
+                if let StreamSessionRecord::ForkCut(cut) = &record {
+                    let (expected, _) = self
+                        .applied_fork_cut(index)
+                        .ok_or("fork marker requires worker reconstruction")?;
+                    if cut != expected {
+                        return Err("fork marker differs from the reconstructed lineage".into());
                     }
-                    if self.fork_lineage.resets_control(index, &record) {
-                        metadata.advance_coverage(index);
-                        continue;
-                    }
-                    if let StreamSessionRecord::ForkCut(cut) = &record {
-                        let (expected, _) = self
-                            .applied_fork_cut(index)
-                            .ok_or("fork marker requires worker reconstruction")?;
-                        if cut != expected {
-                            return Err("fork marker differs from the reconstructed lineage".into());
-                        }
-                        *metadata = metadata.for_fork(cut)?;
-                    } else {
-                        metadata.apply(
-                            index,
-                            session_key,
-                            &record,
-                            self.environment_id,
-                            &self.producer,
-                            self.producer_fingerprint,
-                        );
-                    }
+                    *metadata = metadata.for_fork(cut)?;
                 } else {
-                    metadata.advance_coverage(index);
+                    metadata.apply(
+                        index,
+                        session_key,
+                        &record,
+                        self.environment_id,
+                        &self.producer,
+                        self.producer_fingerprint,
+                    );
                 }
+            } else {
+                metadata.advance_coverage(index);
             }
         }
+        metadata.advance_coverage(horizon);
         metadata.ensure_valid().map_err(SessionError::from)
     }
 
@@ -469,7 +430,13 @@ impl DurableStreamStore {
         &self,
         key: &StreamSessionKey,
         reader: LocalStreamReaderId,
-    ) -> Result<Option<(OplogIndex, Vec<OplogIndex>)>, SessionError> {
+    ) -> Result<
+        Option<(
+            OplogIndex,
+            Vec<crate::services::stream_session_index::ConsumerPosition>,
+        )>,
+        SessionError,
+    > {
         self.ensure_healthy()?;
         let Some((service, mode, fingerprint)) = self.control_metadata_provider.get() else {
             return Ok(None);
@@ -490,7 +457,7 @@ impl DurableStreamStore {
                 let mut positions = Vec::new();
                 for page in 0..count.div_ceil(page_size) {
                     let records = service
-                        .read_durable_stream_consumer_page(
+                        .durable_stream_consumer_positions(
                             &owner,
                             *mode,
                             *fingerprint,
@@ -564,14 +531,12 @@ impl DurableStreamStore {
                 "unsupported or malformed durable Stream Session record".to_string(),
             ));
         }
-        for record in &records {
-            Self::validate_consumer_reobservation(
-                &self.producer,
-                self.oplog.as_ref(),
-                self.oplog.current_oplog_index().await.next(),
-                record,
-            )
-            .await?;
+        for record in records
+            .iter()
+            .filter(|record| record.reobserves().is_some())
+        {
+            self.check_reobservation(self.oplog.current_oplog_index().await.next(), record)
+                .await?;
         }
         if records
             .iter()
@@ -654,10 +619,12 @@ impl DurableStreamStore {
             .await
             .map_err(StreamStoreError::from)?;
         for (position, key) in result_keys {
-            staged
-                .invocation_results
-                .entry(key)
-                .or_insert(entries[position].0);
+            let (offset, OplogEntry::StreamSession { record, .. }) = &entries[position] else {
+                return Err(StreamStoreError::CorruptHistory(
+                    "expected a stream session result".into(),
+                ));
+            };
+            staged.index_result(key, *offset, ResultEvidence::Remote(record.clone()))?;
         }
         self.commit(context).await?;
         *index = staged;
@@ -750,16 +717,22 @@ impl DurableStreamStore {
     }
 
     /// Atomically persists bindings and topology with method start or tool acceptance.
+    ///
+    /// The bindings of the registered `requests`, if there are any, become the stream mappings and
+    /// the input handles of `prepared`.
+    ///
+    /// `accept` runs once every check of the request passed, right before the batch with
+    /// `pending_invocation` is written, and can still change that entry. Its error refuses the
+    /// invocation: nothing is stored, and the payload of the entry is deleted.
     pub async fn prepare_session(
         &self,
         context: Option<&StreamWriteContext>,
         requests: Vec<(u64, ProducerRegistrationRequest)>,
         foreign_topologies: Vec<StreamTopologyPreparedRecord>,
         pending_invocation: OplogEntry,
+        accept: impl FnOnce(&mut OplogEntry) -> Result<(), WorkerExecutorError> + Send + 'static,
         committed: oneshot::Sender<()>,
-        make_prepared: impl FnOnce(Vec<StreamBindingRecord>) -> StreamSessionPreparedRecord
-        + Send
-        + 'static,
+        prepared: StreamSessionPreparedRecord,
     ) -> Result<StreamSessionPreparedRecord, StreamStoreError> {
         let memory =
             golem_common::serialization::serialize(&(&pending_invocation, &foreign_topologies))
@@ -772,8 +745,9 @@ impl DurableStreamStore {
                     requests,
                     foreign_topologies,
                     pending_invocation,
+                    accept,
                     committed,
-                    make_prepared,
+                    prepared,
                 )
                 .await
         })
@@ -785,22 +759,16 @@ impl DurableStreamStore {
         context: &StreamWriteContext,
         requests: Vec<(u64, ProducerRegistrationRequest)>,
         foreign_topologies: Vec<StreamTopologyPreparedRecord>,
-        pending_invocation: OplogEntry,
+        mut pending_invocation: OplogEntry,
+        accept: impl FnOnce(&mut OplogEntry) -> Result<(), WorkerExecutorError> + Send + 'static,
         committed: oneshot::Sender<()>,
-        make_prepared: impl FnOnce(Vec<StreamBindingRecord>) -> StreamSessionPreparedRecord
-        + Send
-        + 'static,
+        mut prepared: StreamSessionPreparedRecord,
     ) -> Result<StreamSessionPreparedRecord, StreamStoreError> {
-        let (prepared_without_registrations, make_prepared) = if requests.is_empty() {
-            (Some(make_prepared(Vec::new())), None)
-        } else {
-            (None, Some(make_prepared))
-        };
         let mut keys = requests
             .iter()
             .flat_map(|(_, request)| ProducerMetadataKey::registration(request))
             .collect::<Vec<_>>();
-        if let Some(prepared) = &prepared_without_registrations {
+        if requests.is_empty() {
             keys.extend(ProducerMetadataKey::session_record(
                 &StreamSessionRecord::Prepared(prepared.clone()),
                 self.environment_id,
@@ -826,7 +794,7 @@ impl DurableStreamStore {
             .first()
             .and_then(|(_, request)| request.entity_parent_start_index);
         let mut staged = index.clone();
-        if let Some(prepared) = &prepared_without_registrations {
+        if requests.is_empty() {
             let record = StreamSessionRecord::Prepared(prepared.clone());
             if !record.has_supported_format() {
                 return Err(StreamStoreError::CorruptHistory(
@@ -856,6 +824,7 @@ impl DurableStreamStore {
                 self.producer_fingerprint,
             )?;
         }
+        let mut coordinates = HashSet::with_capacity(requests.len());
         for (_, request) in &requests {
             self.validate_registration_owner(request)?;
             if request.entity_parent_start_index != entity_parent_start_index {
@@ -870,6 +839,7 @@ impl DurableStreamStore {
                 request.coordinate,
                 StreamRegistrationCoordinate::Root { .. }
             ) || index.coordinates.contains_key(&request.coordinate)
+                || !coordinates.insert(&request.coordinate)
             {
                 return Err(StreamStoreError::RegistrationDivergence);
             }
@@ -899,70 +869,85 @@ impl DurableStreamStore {
             ));
         }
         let epoch = self.attachment_epoch_floor();
+        // Binds the registrations, whose entries start at `first_index`, to the session.
+        let register = move |first_index: OplogIndex,
+                             prepared: &mut StreamSessionPreparedRecord| {
+            let mut registered = Vec::with_capacity(records.len());
+            if records.is_empty() {
+                return registered;
+            }
+            let mut bindings = Vec::with_capacity(records.len());
+            let mut handles = Vec::with_capacity(records.len());
+            for (sub_index, (transport_stream_id, request)) in records.iter().cloned().enumerate() {
+                let oplog_index = OplogIndex::from_u64(
+                    first_index.as_u64()
+                        + u64::try_from(sub_index).expect("durable stream batch size fits in u64"),
+                );
+                let role = request
+                    .session_mapping
+                    .as_ref()
+                    .map_or(SessionStreamRole::Input, |mapping| mapping.role);
+                let record = registration_record(
+                    oplog_index,
+                    environment_id,
+                    producer,
+                    producer_fingerprint,
+                    request,
+                    None,
+                );
+                handles.push(
+                    RegisteredStream::resolve(
+                        record.clone(),
+                        oplog_index,
+                        environment_id,
+                        &producer,
+                        producer_fingerprint,
+                    )
+                    .expect("input registration identity was validated")
+                    .issue(generation),
+                );
+                bindings.push(StreamBindingRecord {
+                    transport_stream_id,
+                    source: StreamRecordReference::Local(LocalStreamId(oplog_index)),
+                    role,
+                });
+                registered.push(DurableStreamOplogRecord::Registered(
+                    entity_parent_start_index,
+                    Box::new(record),
+                ));
+            }
+            prepared.stream_mappings = bindings;
+            prepared.attempt.invocation.stream_handles = prepared
+                .stream_mappings
+                .iter()
+                .zip(handles)
+                .filter(|(binding, _)| binding.role.direction() == SessionStreamRole::Input)
+                .map(|(_, handle)| handle)
+                .collect();
+            registered
+        };
+        if !requests.is_empty() {
+            // The batch assigns the indices of the registrations, but the format of the record does
+            // not depend on them. So a malformed session never reaches `accept`.
+            register(OplogIndex::INITIAL, &mut prepared);
+            if !StreamSessionRecord::Prepared(prepared.clone()).has_supported_format() {
+                return Err(StreamStoreError::CorruptHistory(
+                    "unsupported or malformed durable Stream Session record".into(),
+                ));
+            }
+        }
+        if let Err(refused) = accept(&mut pending_invocation) {
+            self.oplog
+                .delete_unappended_payload(&self.producer, pending_invocation)
+                .await;
+            return Err(StreamStoreError::InvocationRefused(Box::new(refused)));
+        }
         context.begin_durable_effect();
         let entries = self
             .oplog
             .add_durable_stream_batch(Box::new(move |first_index| {
-                let mut result = Vec::with_capacity(records.len() + foreign_topologies.len() + 3);
-                let mut bindings = Vec::with_capacity(records.len());
-                let mut handles = Vec::with_capacity(records.len());
-                for (sub_index, (transport_stream_id, request)) in records.into_iter().enumerate() {
-                    let oplog_index = OplogIndex::from_u64(
-                        first_index.as_u64()
-                            + u64::try_from(sub_index)
-                                .expect("durable stream batch size fits in u64"),
-                    );
-                    let role = request
-                        .session_mapping
-                        .as_ref()
-                        .map_or(SessionStreamRole::Input, |mapping| mapping.role);
-                    let record = registration_record(
-                        oplog_index,
-                        environment_id,
-                        producer,
-                        producer_fingerprint,
-                        request,
-                        None,
-                    );
-                    handles.push(
-                        RegisteredStream::resolve(
-                            record.clone(),
-                            oplog_index,
-                            environment_id,
-                            &producer,
-                            producer_fingerprint,
-                        )
-                        .expect("input registration identity was validated")
-                        .issue(generation),
-                    );
-                    bindings.push(StreamBindingRecord {
-                        transport_stream_id,
-                        source: StreamRecordReference::Local(LocalStreamId(oplog_index)),
-                        role,
-                    });
-                    result.push(DurableStreamOplogRecord::Registered(
-                        entity_parent_start_index,
-                        Box::new(record),
-                    ));
-                }
-                let prepared = prepared_without_registrations.unwrap_or_else(|| {
-                    let mut prepared = make_prepared
-                        .expect("registered inputs require a descriptor builder")(
-                        bindings
-                    );
-                    prepared.attempt.invocation.stream_handles = prepared
-                        .stream_mappings
-                        .iter()
-                        .zip(handles)
-                        .filter(|(binding, _)| binding.role.direction() == SessionStreamRole::Input)
-                        .map(|(_, handle)| handle)
-                        .collect();
-                    prepared
-                });
+                let mut result = register(first_index, &mut prepared);
                 let prepared_record = StreamSessionRecord::Prepared(prepared);
-                if !prepared_record.has_supported_format() {
-                    return Vec::new();
-                }
                 let pending_invocation_oplog_index = OplogIndex::from_u64(
                     first_index.as_u64()
                         + u64::try_from(result.len() + 1)

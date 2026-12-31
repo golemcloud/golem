@@ -201,6 +201,8 @@ sealed trait Principal extends Product with Serializable {
 }
 
 object Principal {
+  type Actor = Agent
+  val Actor: Agent.type = Agent
 
   /** A person who signed in through an identity provider. */
   final case class User(pair: PrincipalRef, claimsJson: String, authenticatedAt: Instant) extends Principal {
@@ -270,51 +272,18 @@ object Caller {
  * `InvocationContext` parameter. It is not part of the input schema and callers
  * never supply it.
  *
- * The host is asked for the caller on first use only, and only during the call:
- * once the call has ended the host holds another invocation's caller, so a
- * context that has not read it by then refuses to, and a context that has keeps
- * the value it read.
+ * The SDK captures the caller at entry. It stays this invocation's caller when
+ * shared with a sibling or read by background work after the result.
  */
-final class InvocationContext private (read: () => Caller) {
-  private var value: Caller  = null
-  private var ended: Boolean = false
-
-  /**
-   * Who caused the running invocation. Read from the host on first use, during
-   * the call; a first read after the call has ended throws.
-   */
-  def caller: Caller = {
-    if (value == null) {
-      if (ended)
-        throw new IllegalStateException(
-          "this InvocationContext belongs to a call that has ended; store ctx.caller.original.ref instead"
-        )
-      value = read()
-    }
-    value
-  }
-
-  /**
-   * Marks the call as over: the SDK calls it when the invocation returns. A
-   * call that returned a stream ends with `returnedStream`: its producer runs
-   * after the return, so the caller is read now, while the call still holds it,
-   * and kept for the producer.
-   */
-  private[golem] def end(returnedStream: Boolean = false): Unit = {
-    if (returnedStream && value == null && !ended) value = read()
-    ended = true
-  }
-
+final class InvocationContext private (val caller: Caller, val signal: CancellationSignal) {
   override def toString: String = "InvocationContext"
 }
 
 object InvocationContext {
 
-  /** A context whose caller is produced on first use. */
-  def lazily(read: => Caller): InvocationContext = new InvocationContext(() => read)
-
   /** The context of an invocation made by `caller`. */
-  def of(caller: Caller): InvocationContext = new InvocationContext(() => caller)
+  def of(caller: Caller, signal: CancellationSignal = CancellationSignal.never): InvocationContext =
+    new InvocationContext(caller, signal)
 
   /** The context of an anonymous invocation. */
   def anonymous: InvocationContext = of(Caller.anonymous)

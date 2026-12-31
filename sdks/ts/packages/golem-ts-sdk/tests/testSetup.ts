@@ -32,19 +32,19 @@ function makeWasmRpc() {
 
 const MockWasmRpc = Object.assign(vi.fn(), {
   bindSelf: vi.fn(),
-  upsert: vi.fn(makeWasmRpc),
-  getById: vi.fn(makeWasmRpc),
+  upsert: vi.fn(async () => makeWasmRpc()),
+  getById: vi.fn(async () => makeWasmRpc()),
   create: vi.fn(async () => ({ client: makeWasmRpc(), agentId: MOCK_REMOTE_AGENT_ID })),
 });
 
 vi.mock('golem:agent/durable-streams@2.0.0', () => ({
-  DurableStreamReader: vi.fn(),
-  DurableStreamWriter: vi.fn(),
+  DurableStreamReader: { open: vi.fn() },
+  DurableStreamWriter: { open: vi.fn() },
 }));
 
 vi.mock('golem:agent/host@2.0.0', () => ({
-  getAllAgentTypes: vi.fn(() => []),
-  getAgentType: vi.fn((agentTypeName: string) => {
+  getAllAgentTypes: vi.fn(async () => []),
+  getAgentType: vi.fn(async (agentTypeName: string) => {
     if (agentTypeName === 'FooAgent') {
       const agentType = AgentTypeRegistry.get(new AgentClassName('FooAgent'));
       if (!agentType) {
@@ -54,7 +54,7 @@ vi.mock('golem:agent/host@2.0.0', () => ({
     }
     return undefined;
   }),
-  getAgentTypeByAgentId: vi.fn(() => undefined),
+  getAgentTypeByAgentId: vi.fn(async () => undefined),
   lookupAgentId: vi.fn(() => undefined),
   getConfigValue: vi.fn(() => {
     throw new Error('getConfigValue is not mocked in this test setup');
@@ -68,6 +68,10 @@ vi.mock('golem:agent/host@2.0.0', () => ({
 // specific caller override `caller` with `mockReturnValue`.
 vi.mock('golem:agent/invocation-context@2.0.0', () => ({
   invocationId: vi.fn(() => undefined),
+  cancelRequested: vi.fn(() => {
+    const promise = new Promise<void>(() => undefined);
+    return Object.assign(promise, { weak: () => promise });
+  }),
   caller: vi.fn(() => ({
     original: { tag: 'anonymous' },
     immediate: { tag: 'anonymous' },
@@ -79,8 +83,8 @@ vi.mock('golem:tool/host@0.1.0', () => {
   const rpc = vi.fn(function () {
     return {
       invokeAndAwait: vi.fn(),
-      invoke: vi.fn(),
-      asyncInvokeAndAwait: vi.fn(),
+      trigger: vi.fn(),
+      schedule: vi.fn(),
     };
   });
   return {
@@ -123,7 +127,7 @@ vi.mock('golem:core/types@2.0.0', () => ({
 }));
 
 vi.mock('golem:api/host@1.5.0', () => ({
-  getSelfMetadata: vi.fn(() => ({
+  getSelfMetadata: vi.fn(async () => ({
     agentId: { uuid: { highBits: 0x00000007_0000_8000n, lowBits: 0x8000_0000_0000_0001n } },
     agentTypeName: 'TestAgent',
     fingerprint: { highBits: 0n, lowBits: 3n },
@@ -154,6 +158,12 @@ vi.mock('golem:permissions/kernel-introspection@0.1.0', () => ({}));
 vi.mock('golem:secrets/reveal@0.1.0', () => ({
   reveal: vi.fn(() => {
     throw new Error('reveal is not mocked in this test setup');
+  }),
+}));
+
+vi.mock('golem:secrets/verify-mac@0.1.0', () => ({
+  verifyMac: vi.fn(() => {
+    throw new Error('verifyMac is not mocked in this test setup');
   }),
 }));
 

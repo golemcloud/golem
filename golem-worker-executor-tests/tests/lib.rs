@@ -34,11 +34,13 @@ pub mod archive_footprint;
 pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
+mod cancel_idiom;
 mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
 mod control_records;
+mod creation_records;
 pub mod custom_durability_scala;
 mod custom_durability_support;
 pub mod durability;
@@ -65,6 +67,7 @@ mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
 pub mod mcp_stdout;
+pub mod name_tables;
 pub mod namespace_routed_key_value_storage;
 pub mod never_live;
 pub mod non_serial;
@@ -98,6 +101,7 @@ pub mod scheduled_ephemeral;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+pub mod sdk_concurrency;
 mod snapshot_save_logs;
 pub mod socket_replay;
 pub mod stale_writer;
@@ -623,4 +627,16 @@ test_component!(
     "agent_sdk_moonbit_gc",
     "golem_it_agent_sdk_moonbit_gc",
     "golem-it:agent-sdk-moonbit"
+);
+test_component!(
+    agent_sdk_effect,
+    "agent_sdk_effect",
+    "golem_it_agent_sdk_effect",
+    "golem-it:agent-sdk-effect"
+);
+test_component!(
+    agent_sdk_scala,
+    "agent_sdk_scala",
+    "golem_it_agent_sdk_scala",
+    "golem-it:agent-sdk-scala"
 );

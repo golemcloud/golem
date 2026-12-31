@@ -1189,6 +1189,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                     durable_function_type: start_function_type,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 })
                 .await
                 .map_err(WorkerExecutorError::from)
@@ -1216,6 +1217,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                             start_index,
                             partial: None,
                             span_finished: None,
+                            awaited_rpc_binding: None,
                         })
                         .await?;
                     Ok(Some(start_index))

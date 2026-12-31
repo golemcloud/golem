@@ -31,6 +31,7 @@ import { QUOTA_INTERNAL, type QuotaInternal } from "./quotaInternal.js"
 interface QuotaTokenHandleState {
   raw: RawQuotaToken | undefined
   readonly tracked: boolean
+  borrows: number
   /** Set by release, including while the resource is on the wire, so a restore cannot revive it. */
   released?: boolean
 }
@@ -59,7 +60,7 @@ export class GuestQuotaTokenHandle {
     if (key !== QUOTA_INTERNAL) {
       throw new Error("GuestQuotaTokenHandle construction is an internal SDK operation")
     }
-    states.set(this, { raw, tracked })
+    states.set(this, { raw, tracked, borrows: 0 })
   }
 
   /**
@@ -131,14 +132,41 @@ export function peekGuestQuotaTokenHandle(
   return stateOf(handle).raw
 }
 
-export function takeGuestQuotaTokenHandle(
+export function peekGuestQuotaTokenHandleForTransfer(
   key: QuotaInternal,
   handle: GuestQuotaTokenHandle,
 ): RawQuotaToken | undefined {
   requireQuotaInternal(key)
+  const state = stateOf(handle)
+  if (state.borrows !== 0) throw new Error("quota token has a pending reservation")
+  return state.raw
+}
+
+export async function borrowGuestQuotaTokenHandle<T>(
+  key: QuotaInternal,
+  handle: GuestQuotaTokenHandle,
+  run: (raw: RawQuotaToken) => Promise<T>,
+): Promise<T> {
+  requireQuotaInternal(key)
   assertCapabilityReady(handle)
   const state = stateOf(handle)
   const raw = state.raw
+  if (raw === undefined) throw new Error("quota token has already been transferred")
+  state.borrows += 1
+  try {
+    return await run(raw)
+  } finally {
+    state.borrows -= 1
+  }
+}
+
+export function takeGuestQuotaTokenHandle(
+  key: QuotaInternal,
+  handle: GuestQuotaTokenHandle,
+): RawQuotaToken | undefined {
+  assertCapabilityReady(handle)
+  const raw = peekGuestQuotaTokenHandleForTransfer(key, handle)
+  const state = stateOf(handle)
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("quota-token handle ownership is invalid")
   }
@@ -152,10 +180,9 @@ export function takeGuestQuotaTokenHandleToWire(
   handle: GuestQuotaTokenHandle,
   wireOwner: object,
 ): RawQuotaToken | undefined {
-  requireQuotaInternal(key)
   assertCapabilityReady(handle)
+  const raw = peekGuestQuotaTokenHandleForTransfer(key, handle)
   const state = stateOf(handle)
-  const raw = state.raw
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("quota-token handle ownership is invalid")
   }
@@ -230,9 +257,8 @@ export function releaseGuestQuotaTokenHandle(
   key: QuotaInternal,
   handle: GuestQuotaTokenHandle,
 ): RawQuotaToken | undefined {
-  requireQuotaInternal(key)
+  const raw = peekGuestQuotaTokenHandleForTransfer(key, handle)
   const state = stateOf(handle)
-  const raw = state.raw
   if (raw !== undefined && state.tracked && owners.get(raw) !== handle) {
     throw new Error("quota-token handle ownership is invalid")
   }

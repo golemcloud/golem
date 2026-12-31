@@ -58,7 +58,7 @@ pub mod build_tool {
 // downloaded archive against these hashes before it unpacks it.
 pub mod go_toolchain {
     pub const REPO: &str = "golemcloud/go";
-    pub const TAG: &str = "go1.27.1-golem.6";
+    pub const TAG: &str = "go1.27.1-golem.8";
 
     /// The bootstrap archive the release publishes for each platform, as Go's
     /// os and arch, with its sha256 (the release's `.sha256` assets).
@@ -66,27 +66,27 @@ pub mod go_toolchain {
         (
             "linux",
             "amd64",
-            "c179447b00aa0a444ac811e710d734de3b09f7302aac6ebffe8c15a0a1d5c338",
+            "6d89a5ab26cb5b8f5f7e00d57ec1927a20f8eb4718067a0562da5396d9cb3b06",
         ),
         (
             "linux",
             "arm64",
-            "e9f2cfeab35c7388863dbf94e66f387e9f2953702ef987c4ff650d6baeeb748b",
+            "d3d687499f004dacd2221602794a78288571d454cb1ff9c290e6491998e6d03b",
         ),
         (
             "darwin",
             "amd64",
-            "21de094ce4d0bf3f5f0cd50ef1d6c12cd0c8243596da046ea83c416b8eb69fae",
+            "27a4af17201875f151e635adc06981e73594d4491c0d8ab311a0bdfdb400a3d2",
         ),
         (
             "darwin",
             "arm64",
-            "2fcd5d593968a4d91ac7a6ba571559cb30183d2b8297982014f92468cae16d53",
+            "e2f6a638595c0024d056b193836781e986cb38e41c86ca3e0e603d1fa3bd8dbb",
         ),
         (
             "windows",
             "amd64",
-            "9b494024acc44f171281124a2a35aa9fadc4e3be0aac6c09f4a842542a1d614c",
+            "4918bca304fb1af05e4e871233dcb09c37923fdf273d1e1a78123db82bd16032",
         ),
     ];
 }
@@ -104,7 +104,8 @@ pub mod go_dep {
     // component replaces the upstream module with it, since a `replace` in the
     // SDK's own go.mod does not reach the components that depend on it.
     pub const GO_PKG_MODULE: &str = "go.bytecodealliance.org/pkg";
-    pub const GO_PKG_FORK: &str = "github.com/golemcloud/go-pkg v0.2.3-golem.2";
+    pub const GO_PKG_FORK: &str =
+        "github.com/golemcloud/go-pkg v0.2.4-0.20261223165058-a37ac2bfa025";
 }
 
 pub mod effect_dep {

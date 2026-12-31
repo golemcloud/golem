@@ -24,6 +24,11 @@ export interface DynamicAgentClientSurface {
   method(name: string): DynamicAgentMethodSurface;
 }
 
+/** SDK-produced dynamic client with forwarding actor aliases. */
+export interface DynamicAgentClientView extends DynamicAgentClientSurface {
+  readonly actorId: AgentId;
+}
+
 export interface DynamicAgentMethodSurface {
   readonly name: string;
   /** Invoke and await. A `scopeCard` is borrowed for the call. */
@@ -45,19 +50,23 @@ export interface DynamicAgentMethodSurface {
 }
 
 /** Invokes an existing durable agent with schema values and no typed client definition. */
-export class DynamicAgentClient implements DynamicAgentClientSurface {
+export class DynamicAgentClient implements DynamicAgentClientView {
   private constructor(
     readonly agentId: AgentId,
     private readonly remote: RemoteAgentHandle,
   ) {}
+
+  get actorId(): AgentId {
+    return this.agentId;
+  }
 
   /**
    * Connects to the existing agent with this ID; its type comes from the ID's type tag. Never
    * creates the agent: an ID whose tag names no deployed agent type, or an unknown agent, throws
    * a `not-found` {@link RemoteCallError}.
    */
-  static getById(agentId: AgentId): DynamicAgentClient {
-    const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+  static async getById(agentId: AgentId): Promise<DynamicAgentClient> {
+    const registered = await getAgentTypeByAgentId(AgentId.toWit(agentId));
     if (registered === undefined) {
       throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
         tag: 'not-found',
@@ -66,7 +75,7 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
     }
     return new DynamicAgentClient(
       agentId,
-      getRemoteAgentById(registered.agentType.typeName, agentId),
+      await getRemoteAgentById(registered.agentType.typeName, agentId),
     );
   }
 

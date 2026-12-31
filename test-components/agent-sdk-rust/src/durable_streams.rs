@@ -1,4 +1,4 @@
-use golem_rust::agentic::{AgentStream, spawn_local};
+use golem_rust::agentic::{AgentStream, StreamError, spawn_local};
 use golem_rust::schema::{FromSchema, IntoSchema};
 use golem_rust::{
     FromWire, IntoWire, WireSchema, agent_definition, agent_implementation, endpoint,
@@ -13,6 +13,7 @@ static OUTPUT_WRITES: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static CONTINUATIONS: AtomicU64 = AtomicU64::new(0);
 static MARKERS: AtomicU64 = AtomicU64::new(0);
+static SSE_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
 pub struct EchoOutput {
@@ -25,7 +26,14 @@ pub struct FramedRecord {
     pub number: u32,
 }
 
-#[agent_definition(mount = "/durable-stream-agents/{id}")]
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct SseReport {
+    pub model: String,
+    pub items: AgentStream<String>,
+    pub count: u32,
+}
+
+#[agent_definition(serial = true, mount = "/durable-stream-agents/{id}")]
 pub trait DurableStreamAgent {
     fn new(id: String) -> Self;
 
@@ -37,6 +45,9 @@ pub trait DurableStreamAgent {
 
     #[endpoint(put = "/bytes/{count}?delay_ms={delay_ms}")]
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8>;
+
+    /// Streams `count` items in its `Ok` case, or returns `Err` without a stream when `refuse`.
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String>;
 
     #[endpoint(put = "/trapped-output")]
     fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
@@ -50,7 +61,7 @@ pub trait DurableStreamAgent {
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
     #[endpoint(put = "/create-output-gate")]
-    fn create_output_gate(&mut self) -> u64;
+    async fn create_output_gate(&mut self) -> u64;
 
     #[endpoint(put = "/gated-output")]
     async fn gated_output(&self) -> AgentStream<String>;
@@ -137,6 +148,27 @@ pub trait DurableStreamAgent {
 
     #[endpoint(put = "/isolated-b/{count}")]
     fn isolated_b(&self, count: u32) -> AgentStream<String>;
+
+    #[endpoint(get = "/sse-report?count={count}&delay_ms={delay_ms}", mode = "sse")]
+    fn sse_report(&self, count: u32, delay_ms: u64) -> SseReport;
+
+    /// Closes its output at once and keeps working for `work_ms`.
+    #[endpoint(get = "/sse-working?work_ms={work_ms}", mode = "sse")]
+    fn sse_working(&self, work_ms: u64) -> SseReport;
+
+    /// Writes `fail_after` items and then fails its output.
+    #[endpoint(get = "/sse-failing?fail_after={fail_after}", mode = "sse")]
+    fn sse_failing(&self, fail_after: u32) -> AgentStream<String>;
+
+    /// Like `sse_failing`, with other result fields and a failure of `reason_bytes` bytes.
+    #[endpoint(
+        get = "/sse-failing-report?fail_after={fail_after}&reason_bytes={reason_bytes}",
+        mode = "sse"
+    )]
+    fn sse_failing_report(&self, fail_after: u32, reason_bytes: u32) -> SseReport;
+
+    #[endpoint(get = "/sse-invocations")]
+    fn sse_invocations(&self) -> u64;
 }
 
 struct DurableStreamAgentImpl {
@@ -155,6 +187,17 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     fn json(&self, count: u32, delay_ms: u64) -> AgentStream<String> {
         stream_with_delay((0..count).map(|i| format!("message-{i:04}")), delay_ms)
+    }
+
+    fn guarded_json(&self, count: u32, refuse: bool) -> Result<AgentStream<String>, String> {
+        if refuse {
+            Err("refused".to_string())
+        } else {
+            Ok(stream_with_delay(
+                (0..count).map(|i| format!("message-{i:04}")),
+                0,
+            ))
+        }
     }
 
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8> {
@@ -177,11 +220,10 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             let _ = writer.write_one("trap".to_string()).await;
             let _ = writer.close().await;
         });
-        spawn_local(async move {
-            while let Some(Ok(_)) = input.next().await {}
-        });
+        spawn_local(async move { while let Some(Ok(_)) = input.next().await {} });
         let callee = format!("{}-callee", golem_rust::agentic::get_agent_id().uuid);
         DurableStreamAgentClient::upsert(callee)
+            .await
             .trapped_output(callee_input)
             .await
     }
@@ -206,8 +248,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         stream
     }
 
-    fn create_output_gate(&mut self) -> u64 {
-        let gate = golem_rust::create_promise();
+    async fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise().await;
         let index = gate.oplog_idx;
         self.output_gate = Some(gate);
         index
@@ -344,6 +386,40 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
     fn isolated_b(&self, count: u32) -> AgentStream<String> {
         stream_with_delay((0..count).map(|i| format!("b-{i}")), 0)
     }
+
+    fn sse_report(&self, count: u32, delay_ms: u64) -> SseReport {
+        SSE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        SseReport {
+            model: "reporter".to_string(),
+            items: stream_with_delay((1..=count).map(|i| format!("item-{i}")), delay_ms),
+            count,
+        }
+    }
+
+    fn sse_working(&self, work_ms: u64) -> SseReport {
+        spawn_local(golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+            work_ms.saturating_mul(1_000_000),
+        ));
+        self.sse_report(1, 0)
+    }
+
+    fn sse_failing(&self, fail_after: u32) -> AgentStream<String> {
+        SSE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        failing_stream(fail_after, "out of paper".to_string())
+    }
+
+    fn sse_failing_report(&self, fail_after: u32, reason_bytes: u32) -> SseReport {
+        SSE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        SseReport {
+            model: "reporter".to_string(),
+            items: failing_stream(fail_after, "x".repeat(reason_bytes as usize)),
+            count: fail_after,
+        }
+    }
+
+    fn sse_invocations(&self) -> u64 {
+        SSE_INVOCATIONS.load(Ordering::Relaxed)
+    }
 }
 
 fn stream_with_delay<T: IntoWire + FromWire + 'static>(
@@ -393,7 +469,7 @@ where
     output
 }
 
-#[agent_definition(mount = "/invalid-durable-stream-agent")]
+#[agent_definition(mount = "/invalid-durable-stream-agent", serial = true)]
 pub trait InvalidDurableStreamAgent {
     fn new() -> Self;
 
@@ -417,7 +493,7 @@ impl InvalidDurableStreamAgent for InvalidDurableStreamAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents")]
+#[agent_definition(ephemeral, mount = "/ephemeral-stream-agents", serial = true)]
 pub trait EphemeralStreamAgent {
     fn new() -> Self;
 
@@ -426,6 +502,8 @@ pub trait EphemeralStreamAgent {
 
     #[endpoint(put = "/identity/{label}")]
     fn identity(&self, label: String) -> AgentStream<String>;
+
+    async fn reserve_quota(&self, resource: String);
 }
 
 struct EphemeralStreamAgentImpl;
@@ -446,9 +524,19 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
             0,
         )
     }
+
+    async fn reserve_quota(&self, resource: String) {
+        let token = golem_rust::quota::QuotaToken::new(&resource, 1);
+        token
+            .reserve(1)
+            .await
+            .expect("reserve one unit")
+            .commit(1)
+            .await;
+    }
 }
 
-#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true)]
+#[agent_definition(mount = "/phantom-stream-agents", phantom_agent = true, serial = true)]
 pub trait PhantomStreamAgent {
     fn new() -> Self;
 
@@ -477,4 +565,24 @@ impl PhantomStreamAgent for PhantomStreamAgentImpl {
             0,
         )
     }
+}
+
+/// Writes `fail_after` items and then fails with `reason`.
+fn failing_stream(fail_after: u32, reason: String) -> AgentStream<String> {
+    let (mut writer, output) = AgentStream::new();
+    spawn_local(async move {
+        for i in 1..=fail_after {
+            if writer.write_one(format!("item-{i}")).await.is_err() {
+                return;
+            }
+        }
+        // An accepted item can still be unpublished, and a failure would drop it.
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(500_000_000).await;
+        let error = golem_rust::schema::try_into_typed_schema_value(&reason)
+            .expect("a string has a schema");
+        let _ = writer
+            .finish(Err(StreamError::Failed(Box::new(error))))
+            .await;
+    });
+    output
 }

@@ -15,20 +15,19 @@
 use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, Arc, AsContextMut, AtomicBool, AttachmentMemory, DurableWorkerCtx,
-    EntityCallMode, EntityInvocationDescriptor, FutureInvokeResultEntry, FutureToolInvokeGet,
-    FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, InterruptKind,
-    InvocationExecutionMode, InvocationResult, Mutex, Notify, Ordering, OwnedToolEndpoints,
+    EntityCallMode, EntityInvocationDescriptor, FutureToolInvokeGet, HasActiveAgents, HasSelf,
+    HasWorker, InterruptKind, InvocationExecutionMode, Mutex, Notify, Ordering, OwnedToolEndpoints,
     Resource, SerializableToolRpcError, ToolBodyStdin, ToolCallStdin, ToolCaller, ToolExecution,
     ToolExecutionGetGuard, ToolExecutionState, ToolInvokeResponse, ToolOutputEntry,
-    ToolOutputWriterEntry, ToolRpcError, WorkerCtx, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, durability, materialize_output_writer, oneshot,
-    operation, project_tool_response, register_tool_admission,
+    ToolOutputWriterEntry, WorkerCtx, WorkerExecutorError, anyhow, durability,
+    materialize_output_writer, oneshot, operation, register_tool_admission,
 };
 use super::{Future, execute_accepted_tool_call};
 
 impl ToolExecution {
     pub(super) fn new(
         operation: operation::OwnerToolOperation,
+        cancel_scope: Option<golem_common::model::InvocationCancelScope>,
         cancellable: bool,
         producer: Option<std::sync::Weak<crate::worker::suspension::ExternalActivity>>,
     ) -> Arc<Self> {
@@ -39,6 +38,7 @@ impl ToolExecution {
             parent: operation.context().parent.clone(),
             start: invocation.start_index(),
             invocation,
+            cancel_scope,
             operation,
             cancellable,
             state: Mutex::new(ToolExecutionState {
@@ -93,6 +93,40 @@ impl ToolExecution {
         }
     }
 
+    pub async fn request_cancel<Ctx: WorkerCtx>(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+    ) -> anyhow::Result<()> {
+        use golem_common::model::oplog::{
+            HostRequestGolemToolCancel, HostResponseGolemToolCancel,
+            host_functions::GolemToolCancel,
+        };
+        let Some(scope) = self.cancel_scope else {
+            return Ok(());
+        };
+        let handle = super::DurableCallSession::<GolemToolCancel, super::NotCancellable>::start(
+            ctx,
+            HostRequestGolemToolCancel {
+                invocation: self.start,
+            },
+            super::DurableFunctionType::WriteLocal,
+        )
+        .await?;
+        handle
+            .run(ctx, async |ctx| -> wasmtime::Result<_> {
+                ctx.owner_execution
+                    .request_entity_cancel(
+                        scope,
+                        ctx.public_state.worker().cancel_requests().clone(),
+                    )
+                    .await
+                    .map_err(|error| wasmtime::Error::from_anyhow(error.into()))?;
+                Ok(HostResponseGolemToolCancel {})
+            })
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn cancel(&self) {
         if self.cancel_body() {
             self.operation.cancel_children();
@@ -101,9 +135,9 @@ impl ToolExecution {
 
     pub(super) fn cancel_body(&self) -> bool {
         if !self.cancellable {
-            // Reproduce the caller's transient stdin closure without selecting a new
-            // outcome or interrupting a completed historical body. Its recorded calls
-            // after that closure still have to replay before the terminal can resolve.
+            // Reproduce the transient stdin closure of a structural cancellation without
+            // selecting a new outcome or interrupting a completed historical body. Its recorded
+            // calls after that closure still have to replay before the terminal can resolve.
             self.operation.cancel_unrecorded_stdin();
             return false;
         }
@@ -137,55 +171,51 @@ pub(crate) async fn settle_tool_children_owned(
     Ok(())
 }
 
-pub(super) async fn get_tool_invoke_results<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    futures: &[Resource<FutureInvokeResultEntry>],
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let plans = accessor.with(|mut access| -> anyhow::Result<Vec<_>> {
-        futures
-            .iter()
-            .map(|future| {
-                let entry = access.get().table().get(future)?;
-                Ok(match &entry.state {
-                    FutureToolInvokeState::Ready(response) => {
-                        FutureToolInvokeGet::Ready(response.clone())
-                    }
-                    FutureToolInvokeState::Active(execution) => execution.get_plan(),
-                })
-            })
-            .collect()
-    })?;
+pub(super) type ToolResultCall = crate::durable_host::concurrent::DurableCallSession<
+    golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults,
+    crate::durable_host::concurrent::Cancellable,
+>;
 
-    get_tool_invoke_plans(accessor, plans).await
+/// Owns the observer while its host future waits for tool results. Guest cancellation must
+/// resolve a replaying observer asynchronously; abandoning the whole Store must not cancel it.
+struct ToolResultWait<'a, U: Send + 'static, Ctx: WorkerCtx> {
+    call: Option<ToolResultCall>,
+    accessor: &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    attribution: crate::durable_host::attribution::CapturedAttribution,
+    teardown: crate::durable_host::concurrent::TeardownProbe,
+    tool_trap_disposal: Arc<AtomicBool>,
 }
 
-pub(super) async fn get_tool_invoke_plans<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    plans: Vec<FutureToolInvokeGet>,
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    observe_tool_invoke_plans(accessor, plans, async |responses| {
-        let mut projected = Vec::with_capacity(responses.len());
-        for response in responses {
-            let response = admit_tool_response_secret_holds(
-                accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
-            .await?;
-            projected.push(project_tool_response(accessor, response));
+impl<U: Send + 'static, Ctx: WorkerCtx> Drop for ToolResultWait<'_, U, Ctx> {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        if call.is_live()
+            || self.teardown.is_tearing_down()
+            || self.tool_trap_disposal.load(Ordering::Acquire)
+            || std::thread::panicking()
+        {
+            return;
         }
-        Ok(projected)
-    })
-    .await
+        let attribution = self.attribution.clone();
+        let teardown = self.teardown.clone();
+        let tool_trap_disposal = self.tool_trap_disposal.clone();
+        self.accessor
+            .spawn(async move |accessor| {
+                attribution
+                    .run(async move {
+                        if teardown.is_tearing_down() || tool_trap_disposal.load(Ordering::Acquire)
+                        {
+                            return Ok(());
+                        }
+                        drop(call.start_tool_observer_replay_owned(accessor, accessor.getter())?);
+                        Ok(())
+                    })
+                    .await
+            })
+            .expect("tool result observer cancellation must spawn in its host scope");
+    }
 }
 
 /// Awaits accepted tool results as one guest-facing durable call and finishes them with
@@ -193,24 +223,90 @@ where
 /// received that result: a body terminal is selected by host tasks whose timing replay does not
 /// reproduce. This call records the guest's receipt as its own `CompletionDelivered` marker, so
 /// live and replay release the result at the same guest boundary. `finish` may make durable
-/// calls; they complete before the delivery, which stays the tail operation.
+/// calls under the supplied host-internal owner; they must not register their own guest
+/// delivery observer. The outer delivery stays the tail operation.
 pub(super) async fn observe_tool_invoke_plans<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: Vec<FutureToolInvokeGet>,
-    finish: impl AsyncFnOnce(Vec<ToolInvokeResponse>) -> anyhow::Result<R>,
+    finish: impl AsyncFnOnce(
+        Vec<ToolInvokeResponse>,
+        Option<(&ToolResultCall, bool)>,
+    ) -> anyhow::Result<R>,
 ) -> anyhow::Result<R>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    use crate::durable_host::concurrent::{
-        AccessClaimOptions, Cancellable, DeferredCallReplayOutcome, DurableCallSession,
-    };
-    use crate::services::oplog::OplogOps;
+    let observer = open_tool_result_observer(
+        accessor,
+        &plans,
+        crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+        None,
+    )
+    .await?;
+    observe_opened_tool_invoke_plans(accessor, plans, observer, finish).await
+}
+
+/// The guest-facing durable call that observes accepted tool results, opened but not yet
+/// awaited. Whoever holds it must either pass it to [`observe_opened_tool_invoke_plans`] or
+/// [`Self::abandon`] it, as a guest import that drops its wait does.
+pub struct ToolResultObserver {
+    call: ToolResultCall,
+    expected: golem_common::model::oplog::HostRequest,
+    attribution: crate::durable_host::attribution::CapturedAttribution,
+    tool_trap_disposal: Arc<AtomicBool>,
+}
+
+impl ToolResultObserver {
+    fn into_wait<U: Send + 'static, Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    ) -> (
+        ToolResultWait<'_, U, Ctx>,
+        golem_common::model::oplog::HostRequest,
+    ) {
+        (
+            ToolResultWait {
+                teardown: self.call.teardown_probe(),
+                call: Some(self.call),
+                accessor,
+                attribution: self.attribution,
+                tool_trap_disposal: self.tool_trap_disposal,
+            },
+            self.expected,
+        )
+    }
+
+    /// Drops the observer as the guest's drop of its wait does: live, it ends the call;
+    /// in replay, it resolves the call from its recorded terminal.
+    pub fn abandon<U: Send + 'static, Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    ) {
+        drop(self.into_wait(accessor));
+    }
+}
+
+/// Opens the observer of `plans`: records its `Start` live, or claims it in replay. Gives `None`
+/// when no plan is active or durability is suppressed, which records no observer.
+///
+/// A task that opens it for a guest import passes the import's reserved `invocation_id` and the
+/// `attribution` it captured from the import; the import itself passes neither.
+pub async fn open_tool_result_observer<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    plans: &[FutureToolInvokeGet],
+    invocation_id: crate::durable_host::concurrent::InvocationIdSource,
+    attribution: Option<crate::durable_host::attribution::CapturedAttribution>,
+) -> anyhow::Result<Option<ToolResultObserver>>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    use crate::durable_host::concurrent::{AccessClaimOptions, Cancellable, DurableCallSession};
+    use crate::durable_host::replay_state::HostInternalCalls;
     use golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults;
     use golem_common::model::oplog::{
         DurableFunctionType, HostRequest, HostRequestGolemToolAwaitInvokeResults,
-        HostResponseGolemToolAwaitInvokeResults, OplogEntry,
     };
 
     let invocations = plans
@@ -223,44 +319,94 @@ where
     if invocations.is_empty()
         || accessor.with(|mut access| access.get().state.durability_is_suppressed())
     {
-        let responses = await_tool_invoke_plans(accessor, plans).await?;
-        return finish(responses).await;
+        return Ok(None);
     }
     let request = HostRequestGolemToolAwaitInvokeResults { invocations };
     let expected: HostRequest = request.clone().into();
-    let mut call =
+    let call =
         DurableCallSession::<GolemToolAwaitInvokeResults, Cancellable>::start_access_with_options(
             accessor,
             accessor.getter(),
             DurableFunctionType::ReadLocal,
-            AccessClaimOptions::default(),
+            AccessClaimOptions {
+                host_internal_calls: HostInternalCalls::ClaimedBeforeResolution,
+                invocation_id,
+                ..Default::default()
+            },
             request,
         )
         .await?;
-    if !call.is_live() {
+    let (attribution, tool_trap_disposal) = match attribution {
+        Some(attribution) => (
+            attribution,
+            accessor.with(|mut access| access.get().tool_trap_disposal.clone()),
+        ),
+        None => crate::durable_host::attribution::with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (ctx.attribution.capture(), ctx.tool_trap_disposal.clone())
+        }),
+    };
+    Ok(Some(ToolResultObserver {
+        call,
+        expected,
+        attribution,
+        tool_trap_disposal,
+    }))
+}
+
+/// Awaits `plans` with an observer that [`open_tool_result_observer`] opened for them.
+pub async fn observe_opened_tool_invoke_plans<U, Ctx, R>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    plans: Vec<FutureToolInvokeGet>,
+    observer: Option<ToolResultObserver>,
+    finish: impl AsyncFnOnce(
+        Vec<ToolInvokeResponse>,
+        Option<(&ToolResultCall, bool)>,
+    ) -> anyhow::Result<R>,
+) -> anyhow::Result<R>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    use crate::durable_host::concurrent::DeferredCallReplayOutcome;
+    use crate::services::oplog::OplogOps;
+    use golem_common::model::oplog::HostResponseGolemToolAwaitInvokeResults;
+
+    let Some(observer) = observer else {
+        let responses = await_tool_invoke_plans(accessor, plans).await?;
+        return finish(responses, None).await;
+    };
+    let (mut wait, expected) = observer.into_wait(accessor);
+    let completed: anyhow::Result<bool> = async {
+        let call = wait.call.as_ref().unwrap();
+        if call.is_live() {
+            return Ok(false);
+        }
         let start = call.start_index();
         let oplog = accessor.with(|mut access| access.get().state.oplog.clone());
-        let OplogEntry::Start {
-            request: Some(recorded),
-            ..
-        } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
-        else {
-            return Err(call.trap(anyhow!("tool result await has no recorded request")));
-        };
+        let recorded = call.recorded_request_ref()?.payload()?;
         let recorded = oplog
             .download_payload(recorded)
             .await
             .map_err(anyhow::Error::msg)?;
         if recorded != expected {
-            return Err(call.trap(anyhow!(
+            return Err(anyhow!(
                 "tool result await awaits different invocations at {start}"
-            )));
+            ));
         }
+        let replay = accessor.with(|mut access| access.get().state.replay_state.clone());
+        Ok(replay.has_visible_terminal(start).await?)
     }
+    .await;
+    let completed = match completed {
+        Ok(completed) => completed,
+        Err(error) => return Err(wait.call.take().unwrap().trap(error)),
+    };
     let output = match await_tool_invoke_plans(accessor, plans).await {
-        Ok(responses) => finish(responses).await,
+        Ok(responses) => finish(responses, Some((wait.call.as_ref().unwrap(), completed))).await,
         Err(error) => Err(error),
     };
+    let mut call = wait.call.take().unwrap();
     let output = match output {
         Ok(output) => output,
         Err(error) => return Err(call.trap(error)),
@@ -268,7 +414,8 @@ where
     let delivery = 'delivery: {
         if !call.is_live() {
             match call
-                .replay_access_deferred(accessor, accessor.getter())
+                .start_tool_observer_replay_owned(accessor, accessor.getter())?
+                .wait()
                 .await?
             {
                 DeferredCallReplayOutcome::Replayed(_, delivery) => break 'delivery delivery,
@@ -437,7 +584,10 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     drive_tool_finalization(
@@ -445,6 +595,7 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
         async { Ok(()) },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -469,7 +620,10 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
     match drained {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => errors.push(error),
-        Err(error) => errors.push(error.into()),
+        Err(error) => {
+            stop_guest(store.data());
+            errors.push(error.into());
+        }
     }
 
     let execution = store.data().durable_ctx().owner_execution.clone();
@@ -484,6 +638,7 @@ pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
         },
         errors,
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
 }
@@ -513,8 +668,17 @@ pub(crate) async fn settle_tool_children<Ctx: WorkerCtx>(
         settlement,
         Vec::new(),
         classify_driver_failure::<Ctx>,
+        stop_guest::<Ctx>,
     )
     .await
+}
+
+/// Records that a run of the Store's event loop failed (see
+/// [`crate::worker::suspension::RuntimeStore::guest_stopped`]).
+pub(super) fn stop_guest<Ctx: WorkerCtx>(ctx: &Ctx) {
+    if let Some(runtime) = &ctx.durable_ctx().runtime_suspension {
+        runtime.stop_guest();
+    }
 }
 
 fn classify_driver_failure<Ctx: WorkerCtx>(
@@ -532,6 +696,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
     finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
     mut errors: Vec<anyhow::Error>,
     mut classify: impl FnMut(&T, &anyhow::Error) -> futures::future::BoxFuture<'static, ()> + Send,
+    run_failed: impl Fn(&T) + Send,
 ) -> Vec<anyhow::Error> {
     use futures::FutureExt;
 
@@ -567,6 +732,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
             // Cancelling an entity interrupts its guest; its accepted children still have to
             // resolve their own cancellation inside this Store before the parent settles.
             Err(error) => {
+                run_failed(store.data());
                 let error = error.into();
                 classifications.push(classify(store.data(), &error).shared());
                 errors.push(error);
@@ -577,14 +743,111 @@ async fn drive_tool_finalization<T: Send + 'static>(
 
 pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<Arc<ToolExecution>> {
+    spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |_| {}).await
+}
+
+/// The synchronous import owns cancellation until its result is returned. Future-resource
+/// gets are only observers and must not acquire this ownership.
+///
+/// Dropping the import requests cancellation of the running body; it never stops the body
+/// (1.2 Rule 10). The owner's state actor checks that the body is still open, deduplicates the
+/// request and publishes it, so a replayed drop delivers it once. Completed replay delivers the
+/// recorded request at its marker, so its drop changes nothing: the live drop did not close the
+/// body's stdin either. A body without a cancellation scope keeps the host cancellation.
+pub(super) struct SynchronousToolExecution {
+    execution: Option<Arc<ToolExecution>>,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+    request_cancel: Box<dyn Fn(golem_common::model::InvocationCancelScope) + Send + Sync>,
+}
+
+impl SynchronousToolExecution {
+    pub(super) fn disarm(mut self) {
+        self.execution.take();
+    }
+}
+
+impl Drop for SynchronousToolExecution {
+    fn drop(&mut self) {
+        if (self.teardown)() {
+            return;
+        }
+        let Some(execution) = self.execution.take() else {
+            return;
+        };
+        match execution.cancel_scope {
+            Some(scope) if execution.cancellable => (self.request_cancel)(scope),
+            Some(_) => {}
+            None => execution.cancel(),
+        }
+    }
+}
+
+pub(super) async fn spawn_synchronous_tool_execution<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<(Arc<ToolExecution>, SynchronousToolExecution)> {
+    let (teardown, worker) = accessor.with_tool(|mut access| {
+        let ctx = access.get();
+        (
+            ctx.stream_runtime_teardown_probe(),
+            Arc::downgrade(&ctx.public_state.worker()),
+        )
+    });
+    let request_cancel = Box::new(move |scope| {
+        let Some(worker) = worker.upgrade() else {
+            return;
+        };
+        let owner = worker.owner_execution();
+        let requests = worker.cancel_requests().clone();
+        worker.spawn_rpc_cleanup(async move {
+            if let Err(error) = owner.request_entity_cancel(scope, requests).await {
+                tracing::info!(%error, "Cancellation request of a dropped tool call failed");
+            }
+        });
+    });
+    let mut cancellation = None;
+    let execution =
+        spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |execution| {
+            cancellation = Some(SynchronousToolExecution {
+                execution: Some(execution.clone()),
+                teardown,
+                request_cancel,
+            });
+        })
+        .await?;
+    Ok((
+        execution,
+        cancellation.expect("execution ownership transferred"),
+    ))
+}
+
+async fn spawn_tool_execution_with_transfer<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     mut accepted: AcceptedToolCall,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
+    transferred: impl FnOnce(&Arc<ToolExecution>),
 ) -> anyhow::Result<Arc<ToolExecution>> {
     register_tool_admission(accessor, &mut accepted)?;
     let caller = ToolCaller::capture(accessor)?;
     let execution = ToolExecution::new(
         accepted.operation.clone(),
+        accepted
+            .durability
+            .scope()
+            .enclosing_invocation_id()
+            .map(|id| golem_common::model::InvocationCancelScope {
+                invocation_id: id.id(),
+                entity_parent_start_index: Some(
+                    accepted.durability.scope().invocation_id().start_index(),
+                ),
+            }),
         accepted.durability.scope().mode() != InvocationExecutionMode::ReplayingCompleted,
         caller
             .settlement
@@ -630,12 +893,34 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
             .transpose()?;
         let discard = accepted.durability.call_mode() == EntityCallMode::FireAndForget;
         let EntityInvocationDescriptor::Tool(descriptor) = accepted.durability.operation();
-        let stdout = stdout
-            .map(|output| ctx.table().delete(output))
-            .transpose()?;
-        let stderr = stderr
-            .map(|output| ctx.table().delete(output))
-            .transpose()?;
+        let mut take_output = |output: Option<Resource<ToolOutputEntry>>,
+                               slot|
+         -> anyhow::Result<_> {
+            let output = output
+                .map(|output| ctx.table().delete(output))
+                .transpose()?;
+            if let Some(output) = &output {
+                let writer = output
+                    .producer
+                    .as_ref()
+                    .expect("owned tool output")
+                    .writer();
+                if writer.identity().is_none() {
+                    let identity = golem_common::model::oplog::attachment::ToolAttachmentId {
+                        creation_start: accepted.durability.scope().invocation_id().start_index(),
+                        slot,
+                    };
+                    writer.set_identity(identity);
+                    ctx.state
+                        .replay_state
+                        .register_tool_attachment(identity, &writer.controller())?;
+                }
+            }
+            Ok(output)
+        };
+        use golem_common::model::oplog::attachment::ToolAttachmentSlot;
+        let stdout = take_output(stdout, ToolAttachmentSlot::Stdout)?;
+        let stderr = take_output(stderr, ToolAttachmentSlot::Stderr)?;
         let memory = || {
             AttachmentMemory::for_store(
                 ctx.public_state.worker().active_agents(),
@@ -695,6 +980,7 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
         owned_execution.complete(result);
     });
     accessor.retain_supervisor_join(supervisor);
+    transferred(&execution);
     if let Some(ready) = completed_supervisor_ready
         && ready.await.is_err()
     {
@@ -774,6 +1060,7 @@ mod finalization_tests {
                             classified.await;
                         })
                     },
+                    |_| {},
                 )
                 .await;
                 assert_eq!(errors.len(), 3);
@@ -970,6 +1257,7 @@ mod finalization_tests {
                         }
                     })
                 },
+                |_| {},
             )
             .await;
             assert_eq!(
@@ -1033,6 +1321,7 @@ mod finalization_tests {
             ),
             DurableCallTrapContext { retry_from: child },
         );
+        let failed_runs = std::sync::atomic::AtomicUsize::new(0);
         let errors = drive_tool_finalization(
             &mut store.as_context_mut(),
             async move {
@@ -1062,9 +1351,17 @@ mod finalization_tests {
                     classified.await;
                 })
             },
+            |_| {
+                failed_runs.fetch_add(1, Ordering::Relaxed);
+            },
         )
         .await;
         assert_eq!(errors.len(), 2);
+        assert_eq!(
+            failed_runs.load(Ordering::Relaxed),
+            1,
+            "only the Store task failed a run; the drain error came from before"
+        );
         assert!(matches!(
             errors[0].root_cause().downcast_ref::<WorkerExecutorError>(),
             Some(WorkerExecutorError::UnexpectedOplogEntry { .. })

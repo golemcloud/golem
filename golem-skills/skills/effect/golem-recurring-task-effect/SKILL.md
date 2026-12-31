@@ -1,12 +1,12 @@
 ---
 name: golem-recurring-task-effect
-description: "Implementing durable recurring, cron-like, polling, cleanup, and heartbeat tasks by self-scheduling Effect Golem agent methods. Use for periodic jobs, exponential backoff, cancelable schedules, or self-scheduling agents with @golemcloud/effect-golem."
+description: "Implementing durable recurring, cron-like, polling, cleanup, and heartbeat tasks by self-scheduling Effect Golem actor (agent) methods. Use for periodic jobs, exponential backoff, cancelable schedules, or self-scheduling actors with @golemcloud/effect-golem."
 ---
 
 # Recurring Tasks via Self-Scheduling in Effect
 
-An Effect Golem agent can schedule a future invocation of one of its own methods after each run.
-The scheduled invocation is durable and survives agent suspension or recovery; the agent does not
+An Effect Golem actor can schedule a future invocation of one of its own methods after each run.
+The scheduled invocation is durable and survives actor suspension or recovery; the actor does not
 need an in-process timer, sleeping fiber, or external cron service.
 
 ## The Scheduling API
@@ -64,6 +64,7 @@ import { defineAgent, method } from "@golemcloud/effect-golem";
 
 const TickerDefinition = defineAgent({
   name: "Ticker",
+  serial: true,
   mode: "durable",
   id: {
     name: Schema.String,
@@ -156,8 +157,8 @@ An invocation handle is a live scoped host resource, not schema-serializable sta
 in a `Ref` for a later invocation after `Effect.scoped` has closed. To also withdraw the pending
 tick, store its ID text (`InvocationId.format(scheduled.id)`) in state, and in `cancel` rebuild the
 handle with `InvocationId.get(id, TickerDefinition.methods.tick)` and yield its `cancel`. It
-succeeds with `true` when it withdrew the tick and `false` when the tick already finished, and
-fails with `RpcCannotCancelRunning` for a running invocation. Keep the generation check as well: a
+succeeds with `true` when it withdrew the tick and `false` when the tick already finished; for a
+running invocation it records a cancel request, which the tick's code observes. Keep the generation check as well: a
 tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing
 work. Logical generation cancellation alone needs no stored ID.
 
@@ -182,19 +183,19 @@ for an unexpectedly long time.
 
 ## Operational Constraints
 
-- Agent invocations are sequential, so two methods on the same agent do not mutate recurrence
-  state concurrently.
+- Invocations overlap by default. This ticker sets `serial: true` so only one method at a time can update the recurrence state.
 - Keep the scheduled method idempotent because durable recovery can retry an invocation.
-- Use `schedule`, not `trigger`, for a self-loop, even to run the next step at once. Every step of
-  a trigger chain carries the full list of its predecessors in its call tree, so the list grows with
-  every step; a scheduled invocation starts a new call tree.
+- Use `schedule`, not `trigger`, for a self-loop, even to run the next step at once. A trigger
+  chain stays in the call tree of the call that started it, so a serial actor above the loop
+  refuses an awaited call from any step with `reentrant-call`; a scheduled invocation starts a new
+  call tree.
 - Schedule the next occurrence after the current work finishes. Scheduling first can create
   overlapping intent if the current work fails and retries.
 - Treat the scheduled datetime as a lower bound, not an exact timer. The host scheduler polls for
-  due work, and the invocation may also wait behind queued work on the same agent. Tests should
+  due work, and the invocation may also wait behind queued work on the same actor. Tests should
   poll observable state or allow scheduler latency beyond the requested delay.
 - Repeated `start` calls must not create parallel scheduling chains; check the running state first.
-- Each tick grows the durable agent's oplog. For frequent or long-running recurrences, use
+- Each tick grows the durable actor's oplog. For frequent or long-running recurrences, use
   [`golem-custom-snapshot-effect`](../golem-custom-snapshot-effect/SKILL.md) and snapshot only
   schema-serializable logical state.
 - Use Effect HTTP route metadata when a poll count or status must be observable over HTTP; the
@@ -206,8 +207,8 @@ CLI method names and values use TypeScript casing and syntax for Effect applicat
 idempotency key can identify a CLI-scheduled invocation for later cancellation:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
   'PollerAgent("my-poller")' poll
 
-golem invocation cancel --agent 'PollerAgent("my-poller")' --idempotency-key 'poll-next'
+golem invocation cancel --actor 'PollerAgent("my-poller")' --idempotency-key 'poll-next'
 ```

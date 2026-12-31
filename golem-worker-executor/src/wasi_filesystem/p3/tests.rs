@@ -628,6 +628,31 @@ fn p2_p3_cross_project_link_mapping_is_identical() {
     assert!(matches!(p3, types::ErrorCode::CrossDevice));
 }
 
+#[test]
+fn p2_p3_path_errors_without_an_errno_keep_their_kind() {
+    use std::io::ErrorKind;
+    use wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode as P2ErrorCode;
+
+    let codes = |kind: ErrorKind| {
+        let error =
+            || AgentFilesystemError::Sandbox(FilesystemStorageError::io("open", None, kind.into()));
+        let p2: P2ErrorCode = p2_agent_error(error()).downcast().unwrap();
+        (p2, p3_agent_error(error()).downcast().unwrap())
+    };
+    assert!(matches!(
+        codes(ErrorKind::NotADirectory),
+        (P2ErrorCode::NotDirectory, types::ErrorCode::NotDirectory)
+    ));
+    assert!(matches!(
+        codes(ErrorKind::IsADirectory),
+        (P2ErrorCode::IsDirectory, types::ErrorCode::IsDirectory)
+    ));
+    assert!(matches!(
+        codes(ErrorKind::InvalidFilename),
+        (P2ErrorCode::NameTooLong, types::ErrorCode::NameTooLong)
+    ));
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

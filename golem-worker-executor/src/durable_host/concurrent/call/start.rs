@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::oplog::ReplayStep;
-use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Begins a durable call.
     ///
@@ -52,7 +50,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         mut options: AccessClaimOptions,
         authorize: impl AsyncFnOnce(&mut DurableWorkerCtx<Ctx>) -> Result<Option<String>, E>,
     ) -> Result<Self, E> {
-        let mut begun = Self::begin_inner(ctx, function_type, false)
+        let mut begun = Self::begin_inner(ctx, function_type)
             .await
             .map_err(|error| E::from_durable_call_trap(error.into()))?;
         let started_replaying = !begun.is_live();
@@ -91,51 +89,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 session.scope_replay_recovery = options.scope_replay_recovery.into();
                 Ok(session)
             }
-        }
-    }
-
-    pub(crate) async fn start_with_agent_authority<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-    ) -> wasmtime::Result<Self> {
-        Self::start_inner(ctx, request, function_type, true).await
-    }
-
-    pub(crate) async fn start_with_agent_authority_capture<Ctx: WorkerCtx, T>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-        mut capture: impl FnMut(&mut DurableWorkerCtx<Ctx>) -> T,
-    ) -> wasmtime::Result<(Self, Option<T>)> {
-        let (begun, mut captured) =
-            Self::begin_with_agent_authority_capture(ctx, function_type, &mut capture).await?;
-        let handle = match begun.resolve(ctx).await? {
-            ResolvedCall::Live(begun) => {
-                if captured.is_none() {
-                    captured = Some(ctx.with_agent_authority_at_boundary(capture).await?);
-                }
-                begun.start_live(ctx, request).await?
-            }
-            ResolvedCall::Replay(handle) => handle,
-        };
-        Ok((handle, captured))
-    }
-
-    async fn start_inner<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        request: Pair::Req,
-        function_type: DurableFunctionType,
-        requires_agent_authority: bool,
-    ) -> wasmtime::Result<Self> {
-        let begun = Self::begin_inner(ctx, function_type, requires_agent_authority).await?;
-        let resolved = match begun.resolve(ctx).await {
-            Ok(resolved) => resolved,
-            Err(error) => return Err(with_actual_request(error, request.into()).into()),
-        };
-        match resolved {
-            ResolvedCall::Live(begun) => Ok(begun.start_live(ctx, request).await?),
-            ResolvedCall::Replay(handle) => Ok(handle),
         }
     }
 
@@ -183,7 +136,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         E: DurableCallTrapError,
     {
         let PreparedContextStart { prepared } = prepared;
-        let host_internal_calls = prepared.claim_options.host_internal_calls;
+        let host_internal_calls = prepared.claim_options.host_internal_calls.are_made();
         if let Err(err) = drain_dropped_call_events_context(store, get_ctx).await {
             return Err(E::from_durable_call_trap(err.into_marked_anyhow()));
         }
@@ -286,7 +239,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         };
         let observational_owner = resolve_observational_owner(
             ctx,
-            claim_options.observational_owner,
+            claim_options
+                .observational_owner
+                .or(claim_options.invocation_id.observational_owner()),
             custom_invocation_scope,
         )?;
         let is_live = durable_execution_state.is_live;
@@ -503,8 +458,31 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             let decision = if is_live
                 && !(prepared.unpersisted && access.window(|ctx| !ctx.state.is_live()).await?)
             {
-                Some(match check.targets {
-                    Ok(targets) => {
+                let targets = match check.targets {
+                    super::PermissionTargets::Ready(targets) => targets,
+                    super::PermissionTargets::Deferred(lookup) => {
+                        lookup
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .await?
+                    }
+                };
+                // A lent scope card is decided first, at a synchronized card-event boundary, so a
+                // refused lend is the call's denial whatever its targets.
+                let lend = match check.lend {
+                    Some(lent) => {
+                        crate::durable_host::call_coordinator::lock_synchronized_card_event_boundary_initiation(access).await?;
+                        access
+                            .window(move |ctx| {
+                                crate::durable_host::permissions::decide_scope_card_lend(ctx, &lent)
+                            })
+                            .await?
+                    }
+                    None => Ok(()),
+                };
+                Some(match (lend, targets) {
+                    (Err(denial), _) => Err(denial),
+                    (Ok(()), Ok(targets)) => {
                         let describe_denial = check.describe_denial;
                         crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
                             .await?
@@ -516,7 +494,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 }
                             })
                     }
-                    Err(denial) => Err(denial),
+                    (Ok(()), Err(denial)) => Err(denial),
                 })
             } else {
                 None
@@ -558,7 +536,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let start_idx = prepared.oplog.current_oplog_index().await;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: None,
                     state: SessionState::executing(CallRecording::Unrecorded, live_call_permit),
+                    replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
                     agent_auth_ctx,
                     execution_scope: execution_scope.finish(start_idx),
@@ -580,6 +560,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
+                let creation_record = prepared.claim_options.creation_record.take();
                 let function_name = prepared.claim_options.function_name::<Pair>();
                 let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
@@ -686,6 +667,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 observational_owner,
                                 durable_function_type: function_type,
                                 denial,
+                                creation_record,
                             },
                             move |start_index| match request {
                                 StartRequest::Ready(request) => {
@@ -712,7 +694,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .await;
                         drop(boundary);
                         let result = result?;
-                        if custom {
+                        // The body of a tool must not run under a creation record that a crash
+                        // can still lose. An ephemeral agent stores it only at `Always`.
+                        if custom || result.0.has_creation_record() {
                             worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
                         } else if initiation_type == DurableFunctionType::WriteRemote {
                             worker
@@ -723,11 +707,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     }
                     .await;
                     let result =
-                        result.map(|(start_idx, request_upload)| AcceptedAccessStart::<P> {
+                        result.map(|(start, request_upload)| AcceptedAccessStart::<P> {
                             call: Some(DroppedCall {
-                                start_idx,
+                                start_idx: start.index,
+                                start_span_id: start.span().map(|span| span.span_id.clone()),
                                 function_type: initiation_type,
                                 request_upload: request_upload.clone(),
+                                cancellation_recorder: None,
                                 entity_admission: Pair::HOST_FUNCTION_NAME
                                     == golem_common::model::oplog::host_functions::GolemEntityInvoke::HOST_FUNCTION_NAME,
                                 close_start_span,
@@ -735,12 +721,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 span_observer: None,
                                 trap_context: DurableCallTrapContext {
                                     retry_from: initiation_scope
-                                        .finish(start_idx)
+                                        .finish(start.index)
                                         .trap_retry_point(),
                                 },
                                 live_call_permit: initiation_permit,
                             }),
-                            result: Some((start_idx, request_upload)),
+                            result: Some((start, request_upload)),
                             marker,
                             sink,
                             cleanup_sink,
@@ -770,10 +756,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 if let Some(cleanup) = &mut cleanup {
                     cleanup.disarm();
                 }
-                let (start_idx, state) = accepted?.into_executing(live_call_permit);
+                let (start, state) = accepted?.into_executing(live_call_permit);
+                let start_idx = start.index;
                 Ok(ExecutedAccessStart {
                     start_idx,
+                    start: Some(start),
                     state,
+                    replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: prepared.requires_agent_authority,
                     agent_auth_ctx,
                     execution_scope: execution_scope.finish(start_idx),
@@ -785,11 +774,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 })
             }
         } else {
-            let replay = replay.expect("a replaying accessor start must claim a recorded Start");
+            let (replay, start) =
+                replay.expect("a replaying accessor start must claim a recorded Start");
             let start_idx = replay.start_idx();
             Ok(ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
+                replay_drop: prepared.claim_options.replay_drop,
                 requires_agent_authority: prepared.requires_agent_authority,
                 agent_auth_ctx,
                 execution_scope: execution_scope.finish(start_idx),
@@ -811,11 +803,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         if executed.state.has_recorded_start() {
             ctx.state.observe_bootstrap_start(executed.start_idx);
         }
-        DurableCallSession {
+        let mut session = DurableCallSession {
             start_idx: executed.start_idx,
+            start: executed.start,
             state: executed.state,
             cancellation_span_id: None,
             span_observer: None,
+            cancellation_recorder: None,
             host_internal_calls: false,
             execution_scope: executed.execution_scope,
             retry: executed.retry,
@@ -830,7 +824,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             drop_sink: executed.drop_sink,
             cleanup_sink: executed.cleanup_sink,
             _phantom: PhantomData,
+        };
+        if let Some(registration) = executed.replay_drop {
+            registration.attach(ctx, &mut session);
         }
+        session
     }
 
     /// First phase of a durable call: run `begin_durable_function` (read-only guard, pending replay
@@ -846,14 +844,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         ctx: &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
     ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
-        Self::begin_inner(ctx, function_type, false).await
-    }
-
-    pub(crate) async fn begin_with_agent_authority<Ctx: WorkerCtx>(
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        function_type: DurableFunctionType,
-    ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
-        Self::begin_inner(ctx, function_type, true).await
+        Self::begin_inner(ctx, function_type).await
     }
 
     pub(crate) async fn begin_with_agent_authority_capture<Ctx: WorkerCtx, T>(
@@ -893,7 +884,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     async fn begin_inner<Ctx: WorkerCtx>(
         ctx: &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
-        requires_agent_authority: bool,
     ) -> wasmtime::Result<BegunCall<Pair, P, Ctx>> {
         // Capture and validate the host task's immutable initiation-time context before the first
         // await. Calls already in flight retain this owner after the guest leaves the lexical scope.
@@ -912,19 +902,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         // durable-call coordinator.
         let admission =
             DurableCallAdmission::new(&function_type, Pair::FQFN).with_invocation_id(invocation_id);
-        let agent_auth_ctx = if requires_agent_authority {
-            DurableCallCoordinator::new(ctx)
-                .admit_with_agent_authority(admission)
-                .await?
-        } else {
-            DurableCallCoordinator::new(ctx).admit(admission).await?;
-            None
-        };
+        DurableCallCoordinator::new(ctx).admit(admission).await?;
         Ok(Self::finish_begin(
             ctx,
             function_type,
-            requires_agent_authority,
-            agent_auth_ctx,
+            false,
+            None,
             observational_owner,
             invocation_id,
         ))
@@ -963,14 +946,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         self.is_live
     }
 
-    /// The inputs of this call's idempotency key.
-    pub(crate) fn idempotency_key_position(
-        &self,
-        ctx: &DurableWorkerCtx<Ctx>,
-    ) -> IdempotencyKeyPosition {
-        ctx.idempotency_key_position(self.execution_scope.logical_key_position)
-    }
-
     /// Second phase on the live path: upload the request and append the eager host-call `Start`
     /// (or, while snapshotting, persist nothing).
     pub(crate) async fn start_live(
@@ -981,23 +956,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let request: HostRequest = request.into();
         self.start_live_with_host_request_index(ctx, None, move |_| Ok((request, None)))
             .await
-    }
-
-    /// Second phase on the live path for a request whose durable identity, such as a derived
-    /// idempotency key, depends on the call's own `Start` index. `build` runs in the oplog's
-    /// serialized writer step after the index is assigned.
-    pub(crate) async fn start_live_at_index(
-        self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        build: impl FnOnce(OplogIndex) -> Result<Pair::Req, WorkerExecutorError> + Send + 'static,
-    ) -> Result<DurableCallSession<Pair, P>, WorkerExecutorError>
-    where
-        Pair::Req: Send + 'static,
-    {
-        self.start_live_with_host_request_index(ctx, None, move |start_index| {
-            build(start_index).map(|request| (request.into(), None))
-        })
-        .await
     }
 
     /// Records a call that the host denied before it ran: a `Start` that holds the denial and an
@@ -1091,7 +1049,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     }
 
     async fn start_live_with_host_request_index(
-        self,
+        mut self,
         ctx: &mut DurableWorkerCtx<Ctx>,
         denial: Option<String>,
         build_request: impl FnOnce(
@@ -1106,15 +1064,15 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let snapshotting = self.retry.durable_execution_state().snapshotting_mode;
         // The parent is captured explicitly at initiation, never from temporally-open siblings.
         let parent_start_index = self.execution_scope.parent_start_index;
-        let (start_idx, recording) = if snapshotting {
+        let (start_idx, start, recording) = if snapshotting {
             // Snapshotting persists no durable call records, but the request builder still runs so
             // callers can derive the same in-memory identity shape as a persisted call.
             let oplog = ctx.state.oplog.clone();
             let start_idx = oplog.current_oplog_index().await;
             let _ = build_request(start_idx)?;
-            (start_idx, CallRecording::Unrecorded)
+            (start_idx, None, CallRecording::Unrecorded)
         } else {
-            let (idx, request_upload) = append_start(
+            let (start, request_upload) = append_start(
                 &ctx.state.oplog,
                 StartHeader {
                     parent_start_index,
@@ -1123,6 +1081,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     observational_owner: self.execution_scope.observational_owner,
                     durable_function_type: self.retry.function_type().clone(),
                     denial,
+                    creation_record: self.claim_options.creation_record.take(),
                 },
                 build_request,
                 |_, _| {},
@@ -1134,14 +1093,20 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                     .await?;
             }
-            (idx, CallRecording::Recorded { request_upload })
+            (
+                start.index,
+                Some(start),
+                CallRecording::Recorded { request_upload },
+            )
         };
         let permit = LiveCallPermit::new(ctx.state.live_host_call_counter());
         Ok(DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start,
                 state: SessionState::executing(recording, permit),
+                replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
                 agent_auth_ctx: self.agent_auth_ctx,
                 execution_scope: self.execution_scope.finish(start_idx),
@@ -1195,14 +1160,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     fn finish_replay(
         self,
         ctx: &mut DurableWorkerCtx<Ctx>,
-        replay: ReplayCallHandle,
+        (replay, start): (ReplayCallHandle, RecordedRequest),
     ) -> DurableCallSession<Pair, P> {
         let start_idx = replay.start_idx();
         DurableCallSession::finish_access_start(
             ctx,
             ExecutedAccessStart {
                 start_idx,
+                start: Some(start),
                 state: SessionState::replaying(replay),
+                replay_drop: self.claim_options.replay_drop,
                 requires_agent_authority: self.requires_agent_authority,
                 agent_auth_ctx: self.agent_auth_ctx,
                 execution_scope: self.execution_scope.finish(start_idx),
@@ -1224,13 +1191,15 @@ pub(super) struct StartHeader {
     pub(super) observational_owner: Option<OplogIndex>,
     pub(super) durable_function_type: DurableFunctionType,
     pub(super) denial: Option<String>,
+    pub(super) creation_record: Option<CreationRecordSource>,
 }
 
 /// Appends a call's host-call `Start` in one serialized writer step. `build` runs after the
 /// `Start` index is assigned and returns the request and the span the `Start` records;
 /// `on_appended` sees the entry before the writer pushes it. A big request blob's upload is
 /// begun but not awaited, so concurrent calls' `Start`s stay in initiation order; the returned
-/// upload is awaited before the call's terminal.
+/// upload is awaited before the call's terminal. An error of the creation record's source refuses
+/// the call: nothing is appended, and the error keeps its type.
 pub(super) async fn append_start(
     oplog: &Arc<dyn Oplog>,
     header: StartHeader,
@@ -1242,22 +1211,33 @@ pub(super) async fn append_start(
     > + Send
     + 'static,
     on_appended: impl FnOnce(OplogIndex, &OplogEntry) + Send + 'static,
-) -> Result<(OplogIndex, PendingUpload), WorkerExecutorError> {
-    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None)));
-    let span = built.clone();
-    oplog
+) -> Result<(RecordedRequest, PendingUpload), WorkerExecutorError> {
+    let built = Arc::new(std::sync::Mutex::new((OplogIndex::INITIAL, None, None)));
+    let taken = built.clone();
+    let record_source = header.creation_record;
+    let refusal = Arc::new(std::sync::Mutex::new(None));
+    let refused = refusal.clone();
+    let ordered = oplog
         .add_start_with_indexed_reserved_payload(
             move |start_index| {
                 let (request, span_started) =
                     build(start_index).map_err(|error| error.to_string())?;
-                *built.lock().unwrap() = (start_index, span_started.map(Box::new));
+                let creation_record = record_source
+                    .map(|source| source(start_index))
+                    .transpose()
+                    .map_err(|error| {
+                        let details = error.to_string();
+                        *refused.lock().unwrap() = Some(error);
+                        details
+                    })?
+                    .flatten()
+                    .map(Box::new);
+                *built.lock().unwrap() = (start_index, span_started.map(Box::new), creation_record);
                 Ok(request)
             },
             move |request_payload| {
-                let (start_index, span_started) = {
-                    let mut built = span.lock().unwrap();
-                    (built.0, built.1.take())
-                };
+                let (start_index, span_started, creation_record) =
+                    std::mem::take(&mut *taken.lock().unwrap());
                 let entry = OplogEntry::Start {
                     timestamp: Timestamp::now_utc(),
                     parent_start_index: header.parent_start_index,
@@ -1268,13 +1248,21 @@ pub(super) async fn append_start(
                     durable_function_type: header.durable_function_type,
                     span_started,
                     denial: header.denial,
+                    creation_record,
                 };
                 on_appended(start_index, &entry);
                 entry
             },
         )
         .await
-        .map_err(start_write_error)
+        .map_err(|error| {
+            let refusal = refusal.lock().unwrap().take();
+            refusal.unwrap_or_else(|| start_write_error(error))
+        })?;
+    Ok((
+        RecordedRequest::new(ordered.index, ordered.entry),
+        ordered.pending_upload,
+    ))
 }
 
 /// A durable call's `Start` that could not be written: a refusal keeps its type, so the call traps
@@ -1286,86 +1274,4 @@ fn start_write_error(err: crate::services::oplog::OplogError) -> WorkerExecutorE
             "failed to serialize and store durable call request: {err}"
         )),
     }
-}
-
-/// `error` with `request` as the request of the call that the replay made, when `error` is a
-/// replay divergence whose actual step is a host call without a request. The direct path builds
-/// its request before it claims the recorded `Start`.
-fn with_actual_request(error: WorkerExecutorError, request: HostRequest) -> WorkerExecutorError {
-    match error {
-        WorkerExecutorError::UnexpectedOplogEntry { mut divergence } => {
-            if let ReplayStep::HostCall(call) = &mut divergence.actual
-                && call.request.is_none()
-                && call.carries_request
-            {
-                call.request = host_request_to_public_value(request).ok().map(Box::new);
-            }
-            WorkerExecutorError::UnexpectedOplogEntry { divergence }
-        }
-        error => error,
-    }
-}
-
-#[cfg(test)]
-#[test_r::test]
-fn actual_replay_request_redacts_substitution_metadata() {
-    use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::oplog::payload::types::{
-        SecretSubstitution, SecretSubstitutionLocation, SerializableWebsocketReconstructionPolicy,
-    };
-    use golem_common::model::oplog::{
-        HostRequestWebsocketConnect, ReplayDivergence, ReplayHostCall,
-    };
-    use golem_common::schema::SchemaValue;
-    use golem_common::schema::schema_value::SecretOwner;
-
-    let request = HostRequestWebsocketConnect {
-        url: "wss://example.com/socket".into(),
-        headers: None,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy::ReportConnectionLoss,
-        substitutions: vec![SecretSubstitution {
-            environment_id: EnvironmentId::new(),
-            owner: SecretOwner::Tool {
-                tool_name: "not-public".into(),
-            },
-            secret_id: uuid::Uuid::from_u128(90),
-            path: vec!["github".into(), "u1".into()],
-            revision: 7_u64.try_into().unwrap(),
-            location: SecretSubstitutionLocation::Header("authorization".into()),
-            auth: None,
-            deployment_revision: Some(12_u64.try_into().unwrap()),
-        }],
-    };
-    let error = WorkerExecutorError::UnexpectedOplogEntry {
-        divergence: Box::new(ReplayDivergence {
-            oplog_index: OplogIndex::INITIAL,
-            expected: ReplayStep::described("other call"),
-            actual: ReplayStep::HostCall(ReplayHostCall {
-                function_name: HostFunctionName::WebsocketClientConnect.to_string(),
-                durable_function_type: DurableFunctionType::WriteRemote.into(),
-                parent_start_index: None,
-                invocation_id: None,
-                observational_owner: None,
-                carries_request: true,
-                request: None,
-            }),
-            mismatched: Vec::new(),
-            replay_start: None,
-        }),
-    };
-    let WorkerExecutorError::UnexpectedOplogEntry { divergence } =
-        with_actual_request(error, request.into())
-    else {
-        panic!("expected a replay divergence")
-    };
-    let ReplayStep::HostCall(call) = divergence.actual else {
-        panic!("expected actual host call")
-    };
-    let actual = call.request.unwrap();
-    assert!(
-        matches!(actual.value(), SchemaValue::Record { fields } if fields.len() == 4
-        && fields[0] == SchemaValue::String("wss://example.com/socket".into())
-        && fields[3] == SchemaValue::List { elements: vec![SchemaValue::String("‹secret github.u1 r7›".into())] })
-    );
-    assert!(!format!("{:?}", actual.graph()).contains("SecretSubstitution"));
 }

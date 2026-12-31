@@ -206,9 +206,15 @@ route, another method, an agent fork and an agent deleted and re-created at the 
 another invocation ID, so a source agent's inherited sessions are unreachable on a fork. A fork
 export target derives its key the same way, from the public session ID on the fork agent.
 
-An expired session stays expired. Every request for it, a creating `PUT` included, answers as for
-an unknown session, and nothing starts a second invocation under the same derived key, apart from
+An expired session stays expired. `begin_stream_session_creation` refuses a creating request for it
+with `IdempotencyKeyExpired`, also after a cold reopen, because the `Expired` record is in the oplog.
+The HTTP edge answers `409 idempotency-key-expired`. Every other request answers as for an unknown
+session, and nothing starts a second invocation under the same derived key, apart from
 a revert that removes the original invocation.
+
+The worker service repeats a creation whose answer it lost with the same attempt ID. The retained
+attachment holds the attempt ID of the creating request, so `create_stream_session` reports
+`replayed` only when another request created the session, also after a restart.
 
 `ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the
 status whose deadline it expected and triggers stream cancellation. Every scheduled
@@ -373,11 +379,12 @@ Native guest reads record one `ConsumerItemValue` or `ConsumerTerminal` at Wasmt
 consumption observer. The observer synchronously reserves the oplog position with `enqueue_add`,
 then owned work commits the record under producer admission. Persisted metadata folds the record
 from the oplog; the native continuation does not apply it again to a resident consumer head.
-Before a host observation append or source-loss overlay validates an affected reader, it replaces
-that reader's head from fresh persisted metadata at its returned coverage horizon plus the local
-oplog suffix through a fixed current horizon. This includes native observations whose positions
+Before validating a host observation or source-loss overlay, capture `StreamTail` from the open oplog **before** loading the committed projection. Rebuild the affected head with `StreamTail::after`: discard overlap with the returned coverage and apply only uncovered facts through the captured horizon. A standalone store without covering metadata folds the missing committed range in batches. This includes native observations whose positions
 are reserved but whose continuations have not entered the mutation lane. Re-observations retain
 their original logical progress; prospective host records apply only after reconciliation.
+
+Use `StreamSessionIndexService` for committed evidence. Consumer journal pages name visible positions per reader; `guest_last_ordinal` is inclusive so a partially consumed packed read still blocks disposal. `session_payloads` can resolve retained originals of re-observations even when a revert removed them from those pages. Use the indexed lifecycle proof for the initial pending invocation and producer coordinates for exact item reads. Extend the session fold when evidence is missing; do not add a probe or reader scan.
+
 No history scan or additional metadata lookup is added to native reads. The record's position is the
 guest boundary: replay retains the reconstructed item there until the observer acknowledges
 waitable delivery or callback. After source/cursor readiness, `InputObservationDelivery::prepare`
@@ -409,6 +416,11 @@ observation, replay checks retained Starts before it in the consuming invocation
 Every such Start must be claimed, including host-internal descendants that share the import's
 invocation id, or adopted as replay-inert by a cancelled parent's claim. Reserving an import's
 ordinal is not enough: live host-internal calls run eagerly before the guest can observe the read.
+The exception is an import that starts with `HostInternalCalls::ClaimedAfterResolution` (P3
+`wait-for` and RPC to an ephemeral target) and is claimed but has no result at the read. It claims its
+host-internal calls only after it resolves, and its terminal lies behind the read or was never
+recorded, so waiting for those calls would block replay forever. The tool-result observer claims
+its host-internal calls before it resolves, so they still hold the read.
 The waiter releases the cursor transaction and advance gate while blocked. Existing retained
 claims and ready host results remain accessible under a delivery barrier.
 
@@ -566,6 +578,8 @@ producer-less empty close remains idempotent. No resident dedupe state or new re
 
 ### Mutation ownership
 
+The committed status fold borrows the decoded stream-session record retained by a live append, whether its payload is `Inline`, `SerializedInline` or cached `External`. Cancellation intents and exact applied receipts fold in order, and initial `Attached` evidence joins the pending request retained by the forward history fold under the same bounds and identity checks as reconstruction. The live fold does not normalize or download stream-session payloads. Receipts with missing decoded records use bounded reconstruction that reuses the supplied entries and hydrates only missing session records. Cached records stay decoded even in a mixed receipt, and deleted records require no payloads.
+
 Each resident `DurableStreamStore` retains one local mutation task and request channel; this is the
 existing store, not a new actor or wrapper. `StreamWriteAdmission` reserves count and bytes for a
 detached operation across local writes and remote waits. The same task polls these operations
@@ -620,6 +634,9 @@ materialization, then atomically commits its cancellation intent and `Tombstoned
 tombstone records input/output role so a same-named input does not cancel a later output. The
 URL subsequently returns 410 for GET/HEAD/POST/DELETE and 409 for PUT. Oplog history is retained;
 recreating a stream requires a new session. Session inspection still lists deleted slots.
+A slot control names the invocation and the slot direction of the caller's access decision, both
+from the executor's own read. When either differs, it changes nothing and answers not found; a slot
+control without one of them is refused. A session control names neither.
 
 `ConsumerCancelApplied` acknowledges the exact persisted intent after local producer commit or
 an acknowledged remote cancellation. Each intent also records the consumer's owner-local
@@ -641,10 +658,10 @@ When changing stream shutdown, keep the write body and its commit callbacks unde
 `durable-stream-writer` resources in `golem:agent/durable-streams@2.0.0`. Their serialized,
 non-cancellable `ReadLocal` constructors authorize before selecting Current+Live authentication. The internal revision read may include plaintext, which selection discards. Constructors record immutable options and a stable secret identity with the selected revision or typed refusal, never plaintext. A refusal remains authenticated-but-refused, not anonymous. Infrastructure errors propagate without a fabricated selection. Completed constructor replay validates the guest descriptor and restores the recorded auth without another lookup. Resource identity is a role-separated hash of options, secret identity and selection outcome, including config key and category but excluding diagnostic `resolved_at`. Drop only deletes the table entry.
 
-Recovery snapshot loads recreate resources with deferred auth, without owner or revision lookups. `is_recovery_snapshot_load` includes both non-live recovery and the explicit recovery-load marker when the cursor is already live. Read/append during that load return typed `InvalidRequest` with no effect. Replaying a completed operation returns its result with zero secret fetch. Incomplete repair validates stable identity, options and operation inputs against the recorded request, then uses its recorded auth revision. Replayed suffix auth does not initialize the deferred resource: its first new live operation authorizes and selects Current before Start. Concurrent first calls retain one winning successful selection; a refusal does not initialize that selection. Manual-update snapshot loads are different: their constructors still authorize/select Current, and their operations run live. This preserves the existing authorization bypass, which applies only while durability is suppressed and the cursor is not live.
+Recovery snapshot loads recreate resources with deferred auth, without owner or revision lookups. `is_recovery_snapshot_load` includes both non-live recovery and the explicit recovery-load marker when the cursor is already live. Read/append during that load return typed `InvalidRequest` with no effect. Completed operation replay returns its recorded result without authorization, secret lookup or HTTP. Incomplete repair validates stable identity, options, operation inputs and substitutions against the recorded auth, then uses its recorded revision. Each new live read/append independently authorizes and selects Current before Start, including on a retained or snapshot-restored resource. Neither replay nor a concurrent operation changes the constructor's selection. A constructor refusal does not prevent a later new operation from selecting again. Manual-update snapshot loads still authorize/select at construction, and their reads run live; append remains forbidden by the load's read-only guard. The suppressed-and-not-live authorization bypass never bypasses secret destinations.
 
 The finite async `reader.read` (`ReadRemote`) and `writer.append` (`WriteRemote`) methods use
-cancellable `DurableCallSession`s with exact request-payload identity. Their requests contain the resource ID, immutable options, selected auth and operation-specific fields. The operation-local descriptor makes repair independent of a native handle or constructor skipped by snapshot recovery.
+cancellable `DurableCallSession`s with exact request-payload identity. Their requests contain the resource ID, immutable options, operation-local auth and operation-specific fields. A successful auth selection records one Authorization-header substitution with secret identity, path and revision, never material; anonymous and refused selections record none. Replay derives the expected substitution from recorded auth and rejects inconsistent metadata. The resource ID hashes the operation's options and auth, so rotation can give successive operations on one resource different IDs. The operation-local descriptor makes repair independent of a native handle or constructor skipped by snapshot recovery.
 Resources hold no cursor or producer progress. There is no new session journal, background
 ingestion task, or top-level oplog entry. External reads are positional host inputs; forwarding
 their values into native agent streams uses the ordinary stream machinery above.
@@ -676,10 +693,7 @@ HTTP. Incomplete writes repair with the same tuple under the existing `Start`.
 An acknowledgment ahead of the submitted sequence is a producer-diverged error for these
 non-pipelined writers, not permission to renumber data.
 
-Both methods resolve replay before current authorization, secret lookup or network I/O.
-Constructors retain the borrowed secret's stable identity and their selected revision independently of the secret handle's lifetime. The live send path still requires
-network permission, secret Reveal permission and any entity `secret_keys_revealable` restriction;
-it fetches the selected string revision in Historical mode and sends it as Bearer without exposing it to the SDK. This does not adopt the new resolver's Hold/destination policy. HTTP
+Both methods resolve replay before current authorization, secret lookup or network I/O. Constructors retain the borrowed secret's stable identity and their own selection independently of the secret handle's lifetime. Both initial selection and every physical send use `EgressHolder::resolve` with `HostClient`: Hold and network authority, plus the selected revision's destinations, replace Reveal and entity revealable-key checks. Tool/entity egress fails closed before secret lookup. A send uses the operation's fixed revision through Live resolution, using the cache only for an exact revision match; it never uses Historical material. Rotation does not change a repair's credential. Rotation and deletion become visible through cache invalidation or refresh, not necessarily at registry acknowledgement; once deletion is visible, the resend is refused. The resolver validates stored material against its stored schema; the stream requires a string and sends it as Bearer without exposing it to the SDK. Canonical egress refusals and unsupported network targets return non-retryable `PermissionDenied` stream errors; infrastructure failures trap. One absolute deadline covers Current selection, send admission and HTTP. A selection timeout is recorded as a typed result, and incomplete repair gets a new budget without changing its recorded inputs. The authorization permit stays alive through the send. HTTP
 is restricted to literal loopback IPs and case-insensitive `localhost` names or dot-delimited
 subdomains, with at most one terminal DNS dot. A reusable local HTTP client bypasses proxies and
 resolves localhost names to IPv4/IPv6 loopback candidates without rewriting the URL authority.

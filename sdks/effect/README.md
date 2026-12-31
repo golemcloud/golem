@@ -131,10 +131,11 @@ the invocation. The handle has the invocation `id` and the Effects `status`, `aw
   invocation, or a caller with the applicable management permission, can observe or cancel it.
   Rebuild a handle from a stored ID with `InvocationId.get(id, Counter.methods.add)`.
 - Closing the scope, or interrupting `awaitResult`, only detaches: the invocation keeps running.
-- `cancel` withdraws an invocation that has not started and succeeds with `true`; it succeeds with
-  `false` when the invocation already finished or was already cancelled. Cancelling a running
-  invocation is not supported and fails with `RpcCannotCancelRunning`. `awaitResult` of a
-  withdrawn invocation fails with `RpcCancelled`.
+- `cancel` withdraws an invocation that has not started, and records a cancel request for a
+  running one, which its code observes; both succeed with `true`. It succeeds with `false` when
+  the invocation already finished and its background work ended, or was already withdrawn.
+  `awaitResult` of a withdrawn invocation, or of one that ended early because of the request,
+  fails with `RpcCancelled`.
 - `trigger` and `schedule` never send a scope card. Methods whose schema contains a live stream
   cannot be triggered or scheduled, because streams require an awaited invocation.
 
@@ -861,9 +862,15 @@ const program = Effect.gen(function* () {
   accepts durations in days and time units (`PnDTnHnMnS`) and rejects calendar units.
   `fromDuration` rejects infinite, zero, and negative durations and sends whole and fractional
   seconds.
-- `id`, `parents`, `expiresAt`, `inspect`, `derive`, and `deriveScope` borrow the card. `revoke`,
-  `install`, and `release` move the card before the host call, because the host drops the
-  handle even when the call fails. Any later use fails with `PermissionsHostError`.
+- `id`, `parents`, `expiresAt`, `inspect`, `derive`, and `deriveScope` borrow the card until the
+  host call settles; while it is pending, `revoke`, `install`, `release` and sending the card fail
+  with `PermissionsHostError`. `revoke`, `install`, and `release` move the card before the host
+  call, because the host drops the handle even when the call fails. Any later use fails with
+  `PermissionsHostError`.
+- Every operation except `release`, `listModules` and `validateGrant` is an asynchronous host
+  call: while it waits, the other tasks of a non-serial agent keep running. A started `derive`,
+  `deriveFromWallet`, `install` or `revoke` completes and keeps its effect even when its fiber is
+  interrupted.
 - `CardId` is opaque. Compare IDs with `Equal.equals` or use them in Effect collections. Printing,
   logging, and JSON serialization show `CardId(<redacted>)`.
 - `wallet` returns owned cards; release the ones that you do not keep with `release`, or use

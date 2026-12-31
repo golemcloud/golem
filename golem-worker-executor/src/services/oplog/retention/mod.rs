@@ -425,6 +425,7 @@ async fn try_advance_oplog_retention(
             |revision, start| async move {
                 let entries = oplog
                     .read_exact(
+                        &super::ReadPermit(()),
                         owned_agent_id,
                         agent_mode,
                         OplogIndex::from_u64(start),

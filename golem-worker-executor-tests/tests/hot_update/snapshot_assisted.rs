@@ -988,6 +988,8 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
         .await?;
     executor.fail_snapshot_download_once(&worker_id.agent_id, snapshot_index);
+    let attempts_before =
+        executor.oplog_service_call_count(&worker_id.agent_id, "read_automatic_snapshot");
 
     let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
@@ -1000,8 +1002,20 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         .next()
         .expect("the update succeeds");
 
+    assert!(
+        executor.oplog_service_call_count(&worker_id.agent_id, "read_automatic_snapshot")
+            >= attempts_before + 2,
+        "the assisted update must retry the failed snapshot download"
+    );
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert!(success.snapshot_assisted_details.is_some());
+    assert_eq!(
+        success
+            .snapshot_assisted_details
+            .as_ref()
+            .unwrap()
+            .snapshot_index,
+        snapshot_index
+    );
     executor
         .invoke_and_await_agent(
             &component,

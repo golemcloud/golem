@@ -14,7 +14,7 @@ pub struct CreateTaskRequest {
     title: String,
 }
 
-#[agent_definition(mount = "/task-agents/{name}", cors = [ "*" ])]
+#[agent_definition(serial = true, mount = "/task-agents/{name}", cors = [ "*" ])]
 #[description("An agent managing a named set of tasks")]
 pub trait TaskAgent {
     fn new(name: String) -> Self;

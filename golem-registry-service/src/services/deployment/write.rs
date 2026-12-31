@@ -579,6 +579,7 @@ impl DeploymentWriteService {
         let mut warnings: Vec<super::DeployValidationWarning> = Vec::new();
 
         deployment_context.validate_static_config(&mut errors);
+        deployment_context.validate_agent_initial_files(&mut errors);
 
         if data.replace_incompatible_agent_secrets && compatibility_check_enabled {
             errors.push(DeployValidationError::ResetOverrideRequiresCompatibilityCheckDisabled);
@@ -643,12 +644,6 @@ impl DeploymentWriteService {
             })
             .collect();
 
-        let mut compiled_routes = deployment_context.compile_http_api_routes(
-            &security_schemes_map,
-            &mut errors,
-            &mut warnings,
-            &self.stream_limits,
-        );
         for (index, import, _) in &mcp_imports {
             if let Some(security_scheme) = &import.security_scheme
                 && !security_schemes_map.contains_key(security_scheme)
@@ -760,6 +755,14 @@ impl DeploymentWriteService {
                 },
             ));
         }
+
+        let mut compiled_routes = deployment_context.compile_http_api_routes(
+            &compiled_middleware.declaration_chains,
+            &security_schemes_map,
+            &mut errors,
+            &mut warnings,
+            &self.stream_limits,
+        );
 
         let compiled_mcps = deployment_context.compile_mcp_deployments(
             account_id,

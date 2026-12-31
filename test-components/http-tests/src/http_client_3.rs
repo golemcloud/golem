@@ -15,7 +15,7 @@ struct ExampleResponse {
     message: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait HttpClient3 {
     fn new() -> Self;
 

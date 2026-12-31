@@ -18,11 +18,12 @@ use crate::agentic::{
 };
 use crate::load_snapshot::exports::golem::api::load_snapshot::Guest as LoadSnapshotGuest;
 use crate::save_snapshot::exports::golem::api::save_snapshot::Guest as SaveSnapshotGuest;
+use crate::schema::wit::wire::AgentError;
 use crate::{
     agentic::{
         AgentTypeName, with_agent_initiator, with_agent_instance, with_agent_instance_async,
     },
-    golem_agentic::exports::golem::agent::guest::{AgentError, AgentType, Guest},
+    golem_agentic::exports::golem::agent::guest::{AgentType, Guest},
 };
 
 /// The binary snapshot version that 2.0 writes: a tag byte, then the agent's own state.
@@ -323,9 +324,8 @@ mod tests {
         register_agent_initiator, with_agent_instance_async,
     };
     use crate::golem_agentic::exports::golem::agent::guest::AgentType;
-    use crate::golem_agentic::golem::agent::common::AgentError;
     use crate::load_snapshot;
-    use crate::schema::wit::wire::{SchemaValueNode, SchemaValueTree};
+    use crate::schema::wit::wire::{AgentError, SchemaValueNode, SchemaValueTree};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_r::test;
 

@@ -172,14 +172,14 @@ export const ConfigAgent = defineAgent({
 export const ConfigAgentImpl = ConfigAgent.implement({
   init: () => ({}),
   methods: {
-    echoLocalConfig() {
+    async echoLocalConfig() {
       const config = this.config;
       return JSON.stringify({
         foo: config.foo,
         bar: config.bar,
-        secret: config.secret.get(),
+        secret: await config.secret.get(),
         nested: {
-          nestedSecret: config.nested.nestedSecret.get(),
+          nestedSecret: await config.nested.nestedSecret.get(),
           a: config.nested.a,
           b: config.nested.b,
         },
@@ -254,15 +254,15 @@ export const SharedConfigAgent = defineAgent({
 export const SharedConfigAgentImpl = SharedConfigAgent.implement({
   init: () => ({}),
   methods: {
-    echoLocalConfig() {
+    async echoLocalConfig() {
       const config = this.config;
       return JSON.stringify({
-        secret: config.secret.get(),
-        complexSecret: config.complexSecret.get(),
+        secret: await config.secret.get(),
+        complexSecret: await config.complexSecret.get(),
       });
     },
-    createReplayGate() {
-      const promiseId = createPromise();
+    async createReplayGate() {
+      const promiseId = await createPromise();
       return {
         ...promiseId,
         agentId: {
@@ -274,7 +274,7 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
     },
     async revealSecretThenAwaitReplayGate({ promiseId }) {
       const config = this.config;
-      const secret = config.secret.get();
+      const secret = await config.secret.get();
       await awaitPromise({
         ...promiseId,
         agentId: {
@@ -295,11 +295,11 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
       const handle = node.val;
       try {
         const before = codec.fromValue(
-          schemaValueFromWit(reveal(handle, schemaGraphToWit(codec.graph))),
+          schemaValueFromWit(await reveal(handle, schemaGraphToWit(codec.graph))),
         );
         await awaitPromise(beforeDelete as PromiseId);
         try {
-          reveal(handle, schemaGraphToWit(codec.graph));
+          await reveal(handle, schemaGraphToWit(codec.graph));
           throw new Error('held handle must fail after deletion');
         } catch (error) {
           const failure = (
@@ -330,10 +330,10 @@ export const LocalCasingSharedConfigAgent = defineAgent({
 export const LocalCasingSharedConfigAgentImpl = LocalCasingSharedConfigAgent.implement({
   init: () => ({}),
   methods: {
-    echoLocalConfig() {
+    async echoLocalConfig() {
       const config = this.config;
       return JSON.stringify({
-        secretPath: config.secretPath.get(),
+        secretPath: await config.secretPath.get(),
       });
     },
   },
@@ -472,7 +472,7 @@ export const RpcLocalConfigAgentImpl = RpcLocalConfigAgent.implement({
         if (!isRemoteCallError(error) || error.cause.tag !== 'conflict') {
           throw error;
         }
-        client = LocalConfigAgent.client.upsert({ _name: this.name });
+        client = await LocalConfigAgent.client.upsert({ _name: this.name });
       }
       return await client.echoLocalConfig();
     },

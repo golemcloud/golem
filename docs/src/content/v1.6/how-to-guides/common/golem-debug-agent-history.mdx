@@ -1,10 +1,12 @@
 # Debugging Actor History
 
+Use the operation log to reconstruct an earlier invocation, including its inputs and the results of calls it made. See [Fix a failed request](/v1.6/debug#fix-a-failed-request) to turn the evidence into a regression test and verify a repair.
+
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
-To check actor metadata and status, see the guide to [actor metadata](/v1.6/how-to-guides/common/golem-get-agent-metadata). To revert actor state, see the guide to [reverting actor state](/v1.6/how-to-guides/common/golem-undo-agent-state).
+To check actor metadata and status, see the guide to [actor metadata](/v1.6/how-to-guides/common/golem-get-agent-metadata). If you need to discard recent state changes, first review the consequences of [reverting an actor](/v1.6/how-to-guides/common/golem-undo-agent-state).
 
 ## `actor oplog` — Query the Operation Log
 

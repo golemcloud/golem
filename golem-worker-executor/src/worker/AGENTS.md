@@ -66,25 +66,39 @@ rewinding a cursor.
   caller does not wait (`caller_waits` false: a trigger, `requires_own_record`) is appended on
   every agent and waits for its turn; it counts against the pending bound only when no listed
   invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
-  serial agent. A request that lists an invocation held in a synchronous import
-  (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
+  serial agent. A request that lists an invocation held in an import
+  (`ResidentWork::hold`, by the creating `upsert` while the target's constructor runs) is also
   a `reentrant-call`.
-  On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
-  settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
-  the due entries ahead; otherwise it is appended and never counts against the pending bound.
+  On an agent that is not serial it is a `reentrant-call` only when its call tree occupies the
+  agent (`ResidentWork::occupied_by`) and `would_wait` holds it behind the due entries ahead;
+  otherwise it is appended and never counts against the pending bound. A listed invocation
+  occupies the agent while it runs or settles here, and after its settlement while its background
+  work has a host call, a timer or a host transfer in progress (`ResidentWork::begin_host_call`,
+  from the Store's runtime observer). Work that waits only on in-guest state, or
+  only for its own cancel request, does not occupy it
+  (`RuntimeStore::next_transfer_waits_for_cancel`).
+  A host call that replay repeats does not occupy it either: the marks are hidden from the
+  installation of a replay generation until the primary cursor publishes live, which shows the
+  calls that go on live and wakes the waits as a new call does. A never-live owner never shows
+  them. Listed agent work occupies the agent while it runs (`ResidentWork::begin_agent_work`).
   Every other request gets `PendingBoundFull` when the due pending invocations reach
   `limits.max_pending_invocations_per_agent`; a schedule is never refused and accepted work is
   never removed. `Worker::await_reenters` applies the same rule to `await()` on a pending handle.
+  An `await()` marks itself and checks in each generation that `observe_invocation_result` follows.
   The decision is made once, live, and stored as a refusal or an entry; replay never makes it
   again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
   loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
   rejection `Error` pair, only when its own caller waits for it (the persisted `caller_waits` of
   the entry). An `await()` on its handle is a cycle only through the awaiter's call tree: the
   await is marked with that call tree before its own check (`AwaitedInvocations`), and the guard
-  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters. The
-  call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the marked awaits with
-  their call trees are the only inputs; do not add another resident input or decide admission
-  elsewhere.
+  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters.
+  Background work can start a host call after a call from its tree is already pending: the busy
+  period then stops for a new selection (`ResidentWork::next_host_call`), and an `await()` checks
+  again. The call tree, `caller_waits`, `ResidentWork` and the marked
+  awaits with their call trees are the only inputs; do not add another resident input or decide
+  admission elsewhere. The loop's guard (`end_reentrant_waits`) reads no entry when none of them
+  lists the agent (`PendingInvocations::any_lists_own_agent`) and no await is marked; the bound
+  reads the due count from the pending list's summary (`PendingInvocations::due_count_reaches`).
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows
@@ -224,8 +238,37 @@ replay tail with the anchor open and settles it live. A revert of the last N inv
 resolved to a cut before it stops the agent; after the stop, `append_revert` recomputes the cut
 from the stopped oplog, skipping regions that earlier reverts dropped, and rejects the revert as
 stale unless it equals the authorized one. A repeated dispatch of a resolution that already
-applied (the last `Revert` drops everything after the cut, and no invocation started after it)
-succeeds without writing.
+applied (the last `Revert` drops everything after the cut, and no invocation that was queued
+after it has started) succeeds without writing. An invocation that was queued before the `Revert`
+and started after it is progress of the applied revert, not a new request.
+
+A revert stops and retires the generation, also when it then rejects the cut, and only the
+invocation loop runs durable pending work. So after the retirement the revert starts the
+generation that replaces it when the status after the revert leaves work for it
+(`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, a promise
+value sent or a cancel request recorded after the `Suspend` of a suspended agent, or an invocation
+that is running or retrying at the cut. A failed or exited agent does not start for a webhook
+delivery alone (`has_pending_work_to_recover`). Assignment recovery uses the same rule and
+also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
+`Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
+agent only when the revert stopped execution that was active or starting, or when a cancel request
+was recorded after the agent's `Suspend` (`has_undelivered_cancel_request`), because the retiring
+generation can have refused the start that the request asked for. Any other unloaded agent stays
+unloaded. A revert refused before it stops the agent starts nothing.
+
+A retired generation refuses to reserve or cancel an awaited call and to cancel an invocation,
+because nothing starts it. An external cancel moves to the generation that replaces it
+(`cancel_invocation_in_current_generation`), and the source sends a relayed one again.
+
+The revert does not wait for the start. It first schedules a `ScheduledAction::StartPendingWork`
+of the incarnation, then starts the successor in a background task and cancels the scheduled
+start once the start request is decided. When that request fails, for example because the
+successor's component metadata cannot be loaded or a later revert retired the successor first,
+the scheduled start retries it. A deletion or a lost shard decides the start instead, and the
+task logs that at debug level. Both starts use `Worker::start_for_pending_work`, which checks
+`needs_start` under the startup instance lock with the status that the start reads. So neither
+start resumes an agent that an interrupt stopped after the revert; do not schedule a plain
+`ScheduledAction::Resume` for this, because its delivery resumes an `Interrupted` agent.
 
 ## Never-live agents
 

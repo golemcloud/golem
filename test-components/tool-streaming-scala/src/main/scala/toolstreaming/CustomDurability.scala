@@ -1,14 +1,22 @@
 package toolstreaming
 
-import golem.{BaseAgent, FutureInterop}
+import golem.{BaseAgent, FutureInterop, InvocationContext}
 import golem.concurrent.Implicits.global
-import golem.host.DurabilityApi
+import golem.host.{ContextApi, DurabilityApi}
 import golem.host.DurabilityApi.DurableFunctionType
 import golem.runtime.annotations.*
+import golem.schema.{AgentStream, StreamError}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.scalajs.js
 import scala.scalajs.js.Thenable.Implicits.*
+import scala.scalajs.js.annotation.JSImport
+
+@js.native
+@JSImport("golem:agent/invocation-context@2.0.0", "invocationId")
+private object ProbeInvocationId extends js.Function0[js.Dynamic] {
+  def apply(): js.Dynamic = js.native
+}
 
 /** Custom durable operations whose bodies run concurrently within one invocation. */
 @agentDefinition()
@@ -44,16 +52,84 @@ trait ScalaCustomDurability extends BaseAgent {
 
   /** An ordinary root-level host call. */
   def callback(payload: String): Future[String]
+
+  def waitForCancellation(outcome: String, context: InvocationContext): Future[String]
+
+  def produceOnCancellation(outcome: String, context: InvocationContext): AgentStream[String]
+
+  def readCancellingStream(target: String, outcome: String): Future[String]
+
+  def completedCount(): Int
 }
 
 @agentImplementation()
 final class ScalaCustomDurabilityImpl(name: String) extends ScalaCustomDurability {
+  private var completed = 0
 
-  override def nestedNoInput(): Future[List[String]] =
+  override def waitForCancellation(outcome: String, context: InvocationContext): Future[String] = {
+    val delivered = Promise[Unit]()
+    context.signal.onAbort(() => { delivered.trySuccess(()); () })
+    delivered.future.flatMap { _ =>
+      outcome match {
+        case "completed" => completed += 1; Future.successful("ignored")
+        case "failed" => Future.failed(new IllegalStateException("unrelated cancellation failure"))
+        case _ => Future.failed(context.signal.reason)
+      }
+    }
+  }
+
+  override def produceOnCancellation(outcome: String, context: InvocationContext): AgentStream[String] = {
+    val delivered = Promise[Unit]()
+    context.signal.onAbort(() => { delivered.trySuccess(()); () })
+    var stage = 0
+    AgentStream.fromPull[String](
+      () => {
+        stage += 1
+        if (stage == 1) Future.successful(Some("31"))
+        else if (stage > 2) Future.successful(None)
+        else delivered.future.flatMap { _ => outcome match {
+          case "completed" => Future.successful(Some("79"))
+          case "failed" => Future.failed(new IllegalStateException("unrelated producer failure"))
+          case _ => Future.failed(context.signal.reason)
+        }}
+      },
+      () => { completed += 1; Future.successful(()) }
+    )
+  }
+
+  override def readCancellingStream(target: String, outcome: String): Future[String] = {
+    val values = scala.collection.mutable.ListBuffer.empty[String]
+    def consume(source: AgentStream[String]): Future[String] =
+      source.pull().flatMap {
+        case Some(value) => values += value; consume(source)
+        case None => Future.successful(s"${values.mkString(",")}|completed")
+      }
+    ScalaCustomDurabilityClient.upsert(target).flatMap(_.produceOnCancellation(outcome)).flatMap { source =>
+      consume(source).recover {
+        case StreamError.Cancelled => s"${values.mkString(",")}|cancelled"
+        case _: StreamError.Failed => s"${values.mkString(",")}|failed"
+      }
+    }
+  }
+
+  override def completedCount(): Int = completed
+
+  override def nestedNoInput(): Future[List[String]] = {
+    val owner = ProbeInvocationId().id
+    val identity = s"${owner.highBits.asInstanceOf[js.BigInt]}:${owner.lowBits.asInstanceOf[js.BigInt]}"
+    val ownSpan = ContextApi.currentContext().spanId()
     for {
       outer       <- operation("test-generator-parent")(generator("nested"))
       rootSibling <- generator("root-sibling")
-    } yield List(outer, rootSibling)
+    } yield {
+      val after = ProbeInvocationId().id
+      require(s"${after.highBits.asInstanceOf[js.BigInt]}:${after.lowBits.asInstanceOf[js.BigInt]}" == identity,
+        "the continuation changed invocation identity")
+      require(ContextApi.currentContext().spanId() == ownSpan,
+        "the continuation changed tracing span")
+      List(outer, rootSibling)
+    }
+  }
 
   override def concurrentNoInput(): Future[List[String]] = {
     val slow = generator("slow")

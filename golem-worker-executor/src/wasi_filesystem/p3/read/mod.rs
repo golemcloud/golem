@@ -83,8 +83,8 @@ pub struct ReadDemand {
 /// The read task's answer to a demand.
 pub enum ReadReply {
     Data(Bytes),
-    /// The stream ended: at the end of the file or at a failed read. The stream's result says
-    /// which.
+    /// The stream ended: at the end of the file or at a read that gave the guest an error code. The
+    /// stream's result says which.
     End,
     /// The read trapped.
     Failed(wasmtime::Error),
@@ -315,14 +315,9 @@ impl<Ctx: WorkerCtx> FilesystemReadTask<Ctx> {
                 Ok(bytes) => (ReadReply::Data(bytes), None),
                 Err(error) => match error.downcast() {
                     Ok(code) => (ReadReply::End, Some(Ok(Err(code)))),
-                    Err(error) => {
-                        if let Some(kind) = error.downcast_ref::<InterruptKind>().copied() {
-                            let _ = result_tx.send(Err(wasmtime::Error::from(kind)));
-                            let _ = demand.reply.send(ReadReply::Failed(error));
-                        } else {
-                            let _ = result_tx.send(Err(error));
-                            let _ = demand.reply.send(ReadReply::End);
-                        }
+                    Err(trap) => {
+                        let _ = result_tx.send(Err(copy_stream_trap(&trap)));
+                        let _ = demand.reply.send(ReadReply::Failed(trap));
                         return Ok(());
                     }
                 },

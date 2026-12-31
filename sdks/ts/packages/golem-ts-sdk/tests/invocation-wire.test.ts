@@ -29,8 +29,8 @@ describe('invocation-equivalent RPC wire codecs', () => {
         echo: method({ input: { value: schema }, returns: schema }),
       },
     });
-    const client = definition.client.upsert({});
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await definition.client.upsert({});
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const arenas = [];
     for (const bytes of [[7, 31, 255], [9]]) {
       const value = { bytes, label: 'ready!', rounded: 1.1, extra: 'ignored' };
@@ -58,8 +58,8 @@ describe('invocation-equivalent RPC wire codecs', () => {
         echo: method({ input: { value: z.string() }, returns: z.string() }),
       },
     });
-    const client = definition.client.upsert({});
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const client = await definition.client.upsert({});
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     rpc.invokeAndAwait.mockResolvedValue(
       hostInvocationResult({
         valueNodes: [{ tag: 'string-value', val: 'valid root' }, null as never],

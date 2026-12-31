@@ -34,7 +34,9 @@ use golem_service_support::config::DbSqliteConfig;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::within;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
-use golem_worker_executor::services::oplog::{CommitLevel, OplogService, PrimaryOplogService};
+use golem_worker_executor::services::oplog::{
+    CommitLevel, OplogService, PrimaryOplogService, TEST_READ,
+};
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
@@ -1551,7 +1553,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
     .await;
     assert_eq!(
         primary
-            .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(TEST_READ, &id, AgentMode::Durable, OplogIndex::INITIAL, 1)
             .await?
             .get(&OplogIndex::INITIAL),
         Some(&entry)
@@ -1574,7 +1576,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
                 .execute(pool)
                 .await?;
             let error: WorkerExecutorError = primary
-                .read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .read_exact(TEST_READ, id, AgentMode::Durable, OplogIndex::INITIAL, 1)
                 .await
                 .unwrap_err()
                 .into();
@@ -1608,7 +1610,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
         Err(IndexedStorageError::Other(_))
     ));
     let error: WorkerExecutorError = primary
-        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(TEST_READ, &id, AgentMode::Durable, OplogIndex::INITIAL, 1)
         .await
         .unwrap_err()
         .into();

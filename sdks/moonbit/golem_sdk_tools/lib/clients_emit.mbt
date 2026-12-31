@@ -6,7 +6,7 @@
 // Awaited methods use `@agents.encode_invocation_input_async` and decode results
 // via `@agents.decode_output`, allowing native streams at any nesting depth.
 // Synchronous setup, trigger, and scheduling methods use
-// `@agents.encode_invocation_input` and keep the SDK's `@common.AgentError`
+// `@agents.encode_invocation_input` and keep the SDK's `@types.AgentError`
 // contract.
 //
 // Built as a MoonBit-source string and parsed back via `parse_generated_impls`
@@ -51,6 +51,8 @@ fn param_type_contains_agent_stream(
     Parameterized(name, params) =>
       name == "AgentStream" ||
       name == "@schema.AgentStream" ||
+      name == "ActorStream" ||
+      name == "@schema.ActorStream" ||
       params
       .iter()
       .any(fn(param) {
@@ -301,7 +303,7 @@ fn emit_client(
       "/// Binds the current durable incarnation without creating it or waiting for initialization.\n///\n/// Use this to schedule work on self from inside the constructor. `upsert` reuses\n/// an initialized agent without rerunning its constructor, but waits for an unfinished\n/// constructor. Calling `upsert` on self from that constructor would therefore deadlock.\n///\n/// Scheduled work runs after construction finishes. This does not make awaited\n/// self-calls reentrant or bypass method permissions. A different client type raises\n/// an error. Replay preserves the recorded incarnation.\n",
     )
     buf.write_string(
-      "pub fn \{client}::bind_self() -> \{client} raise {\n  { client: @rpc.AgentClient::bind_self(\"\{type_name}\"), }\n}\n\n",
+      "pub async fn \{client}::bind_self() -> \{client} {\n  { client: @rpc.AgentClient::bind_self(\"\{type_name}\"), }\n}\n\n",
     )
   }
   // upsert
@@ -316,7 +318,7 @@ fn emit_client(
     )
   }
   buf.write_string(
-    "pub fn \{client}::upsert(\{ctor_sig}) -> \{client} raise {\n",
+    "pub async fn \{client}::upsert(\{ctor_sig}) -> \{client} {\n",
   )
   buf.write_string("  let constructor_input = \{ctor_input}\n")
   buf.write_string(
@@ -335,7 +337,7 @@ fn emit_client(
       "/// Connects to the existing agent with the given ID. Never creates an agent: an\n/// unknown ID, or the ID of an agent of another type, raises `RpcError::NotFound`.\n",
     )
     buf.write_string(
-      "pub fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} raise @agentHost.RpcError {\n",
+      "pub async fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} {\n",
     )
     buf.write_string(
       "  let client = @rpc.AgentClient::get_by_id(\"\{type_name}\", agent_id)\n",
@@ -349,6 +351,21 @@ fn emit_client(
     )
     buf.write_string(
       "pub async fn \{client}::\{AGENT_ID_METHOD}(self : \{client}) -> @schema.AgentId {\n  self.client.agent_id()\n}\n\n",
+    )
+    let mut actor_id = "actor_id"
+    let mut suffix = 2
+    while agent.methods.any(meth => {
+            meth.name == actor_id ||
+            "trigger_" + meth.name == actor_id ||
+            "schedule_" + meth.name == actor_id ||
+            "get_" + meth.name + "_invocation" == actor_id
+          }) {
+      actor_id = "actor_id_\{suffix}"
+      suffix += 1
+    }
+    buf.write_string("///|\n")
+    buf.write_string(
+      "pub async fn \{client}::\{actor_id}(self : \{client}) -> @schema.AgentId {\n  self.\{AGENT_ID_METHOD}()\n}\n\n",
     )
   }
   // drop
@@ -562,7 +579,7 @@ fn emit_client_method(
         },
       )
       buf.write_string(
-        "    None => raise @common.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n",
+        "    None => raise @types.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n",
       )
       buf.write_string("  }\n")
     }
@@ -575,7 +592,7 @@ fn emit_client_method(
   let decode = match meth.return_type {
     None => "output => @agents.discard_optional_wire_value(output)"
     Some(_) =>
-      "output => match output {\n    Some(tree) => @agents.decode_wire_output(tree, \"\{ctx}\")\n    None => raise @common.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n  }"
+      "output => match output {\n    Some(tree) => @agents.decode_wire_output(tree, \"\{ctx}\")\n    None => raise @types.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n  }"
   }
   let method_name_lit = escape_string_lit(meth.name)
   // trigger

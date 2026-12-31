@@ -661,7 +661,7 @@ async fn a_cancelled_invocation_wakes_its_waiter(
     f.suspended(&manager).await?;
 
     let cancelled: HandleAnswer = f.call(&starter_key, "cancel", data_value!(queued)).await?;
-    assert_eq!(cancelled, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(cancelled, HandleAnswer::Cancel { cancelled: true });
     let answer: HandleAnswer = woken(waiting, WOKEN_WITHIN).await?;
 
     assert!(

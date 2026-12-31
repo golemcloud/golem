@@ -1351,6 +1351,7 @@ mod tests {
             durable_function_type: WrappedFunctionType::ReadLocal,
             span_started: span,
             denial: None,
+            creation_record: None,
         })
     }
 
@@ -2018,6 +2019,7 @@ mod tests {
                 start_index: 80,
                 partial: None,
                 span_finished: Some(close("cancelled", SpanOutcome::Cancelled)),
+                awaited_rpc_binding: None,
             })],
         );
         assert_eq!(output.spans.len(), 1);
@@ -2117,6 +2119,7 @@ mod tests {
                     durable_function_type: WrappedFunctionType::ReadLocal,
                     span_started: Some(opening("reverted")),
                     denial: None,
+                    creation_record: None,
                 }),
                 OplogEntry::Revert(RawRevertParameters {
                     timestamp: instant(12, 0),
@@ -2179,6 +2182,7 @@ mod tests {
                     durable_function_type: WrappedFunctionType::ReadLocal,
                     span_started: Some(opening("explicit-a")),
                     denial: None,
+                    creation_record: None,
                 }),
                 invocation_started(
                     "trace-b",

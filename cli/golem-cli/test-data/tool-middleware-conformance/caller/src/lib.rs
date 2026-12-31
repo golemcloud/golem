@@ -2,7 +2,7 @@ use compat_leaf_tool_guest_client::{CompatInput, PresentedAdapterClient};
 use golem_rust::{agent_definition, agent_implementation};
 use manifest_probe_tool_guest_client::ManifestProbeClient;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait MiddlewareConformanceAgent {
     fn new(name: String) -> Self;
     async fn invoke(&self, value: String) -> String;
@@ -56,7 +56,7 @@ impl MiddlewareConformanceAgent for MiddlewareConformanceAgentImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait AdapterConformanceAgent {
     fn new(name: String) -> Self;
     async fn invoke(&self, kept: String) -> String;

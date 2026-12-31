@@ -53,6 +53,7 @@ print_stderr = "deny"
 license-file = "LICENSE"
 
 [workspace.dependencies]
+golem-a2a = { path = "golem-a2a" }
 golem-api-grpc = { version = "=0.0.0", path = "golem-api-grpc" }
 golem-async-trait = { version = "=0.0.0", path = "golem-async-trait" }
 golem-cli = { version = "=0.0.0", path = "cli/golem-cli" }
@@ -119,6 +120,7 @@ camino = "1.1.10"
 cap-fs-ext = "3.4.5"
 cap-std = "3.4.5"
 cap-time-ext = "3.4.5"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4.5.60", features = ["derive", "suggestions", "color", "help", ] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
 clap_complete = "4.5.66"
@@ -274,6 +276,7 @@ serde_derive = "1.0.219"
 serde_json = { version = "1.0", features = ["raw_value"] }
 serde_with = "3.24.0"
 serde_yaml = { version = "0.9.34" }
+sha1 = "0.10.6"
 sha2 = { version = "0.10.8", features = ["compress"] }
 shadow-rs = { version = "1.2.0", default-features = false, features = ["build"] }
 shlex = "2.0.1"
@@ -348,7 +351,7 @@ walkdir = "2.5.0"
 wasip2 = "1.0.2"
 wasm-encoder = "0.251.0"
 wasm-metadata = { version = "0.251.0", features = ["oci"] }
-wasm-rquickjs = { version = "0.5.7", features = ["optimize", "use-golem-wasmtime"] }
+wasm-rquickjs = { version = "0.5.9", features = ["optimize", "use-golem-wasmtime"] }
 wasmparser = "0.251.0"
 wasmprinter = "0.251.0"
 wasmtime = { version = "=50.0.1", features = ["component-model", "component-model-async", "component-model-bytes", "anyhow"] }

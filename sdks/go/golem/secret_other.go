@@ -27,12 +27,17 @@ import (
 
 var errSecretOutsideComponent = errors.New("golem: secrets are only available inside a component")
 
+// verifyMacHost is a variable so that a native test can stand in for the host.
+var verifyMacHost = func([]string, *types.Secret, MacAlgorithm, []byte, MacSignature) (bool, error) {
+	return false, errSecretOutsideComponent
+}
+
 func (s *Secret[T]) secretBindPath([]string) {
 	s.read = func() (T, error) {
 		var zero T
 		return zero, errSecretOutsideComponent
 	}
-	s.take = func() (*types.Secret, error) { return nil, errSecretOutsideComponent }
+	s.take = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 	s.borrow = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 }
 
@@ -41,6 +46,6 @@ func (s *Secret[T]) secretAdopt(*types.Secret) {
 		var zero T
 		return zero, errSecretOutsideComponent
 	}
-	s.take = func() (*types.Secret, error) { return nil, errSecretOutsideComponent }
+	s.take = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 	s.borrow = func() (*types.Secret, func(), error) { return nil, nil, errSecretOutsideComponent }
 }

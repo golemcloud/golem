@@ -25,6 +25,23 @@ object SecretSchemaSpec extends ZIOSpecDefault {
   override def spec: Spec[TestEnvironment, Any] =
     suite("SecretSchemaSpec")(
       suite("Secret[String]")(
+        test("synchronous schema encoding refuses plaintext without starting reveal") {
+          var reveals = 0
+          val secret  = new Secret[String](
+            List("secret"),
+            () => {
+              reveals += 1
+              scala.concurrent.Future.successful("must-not-encode")
+            },
+            () => throw new IllegalStateException("unexpected handle acquisition"),
+            (_, _, _) => throw new IllegalStateException("unexpected signature check")
+          )
+          val result = scala.util.Try(Schema[Secret[String]].toDynamicValue(secret))
+          assertTrue(
+            result.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),
+            reveals == 0
+          )
+        },
         test("typeId normalized name contains golem.config.Secret") {
           val tid = TypeId.normalize(Schema[Secret[String]].reflect.typeId)
           assertTrue(tid.fullName.contains("golem.config.Secret"))

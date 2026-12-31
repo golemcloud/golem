@@ -89,6 +89,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
             trace_states: vec![],
             invocation_context: vec![],
             caller_waits: true,
+            creation_record: None,
         };
         let encoded = oplog::OplogEntry::try_from(raw.clone()).unwrap();
         assert_eq!(
@@ -179,6 +180,14 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: Some(Box::new(started.clone())),
             denial: None,
+            creation_record: Some(Box::new(
+                golem_common::model::entity::EntityCreationRecord {
+                    entity: golem_common::model::entity::AgentEntity::Tool(
+                        golem_common::model::tool::ToolName::try_from("summarize").unwrap(),
+                    ),
+                    record: golem_common::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+                },
+            )),
         },
         OplogEntry::End {
             timestamp: finished_at,
@@ -193,6 +202,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             start_index: golem_common::base_model::OplogIndex::INITIAL,
             partial: None,
             span_finished: Some(cancelled.clone()),
+            awaited_rpc_binding: Some(golem_common::base_model::OplogIndex::from_u64(2)),
         },
     ];
     for entry in raw_entries {
@@ -1629,6 +1639,57 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
         panic!("expected rpc-waiters-woken");
     };
     assert_eq!(Uuid::from(woken.invocation_id), invocation_id.0);
+}
+
+#[test]
+fn public_tool_failures_use_shared_rpc_errors() {
+    use golem_common::model::oplog::public_oplog_entry::ExternalToolResultParameters;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
+    };
+    use golem_common::model::oplog::{PublicAgentInvocationResult, PublicExternalToolResult};
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_schema::schema::wit::{decode_typed, wire};
+
+    let payload = (21_u32, "missing-record".to_string())
+        .into_typed_schema_value()
+        .unwrap();
+    for error in [
+        SerializableToolRpcError::Cancelled,
+        SerializableToolRpcError::NotFound("missing tool".into()),
+        SerializableToolRpcError::RemoteToolError(Box::new(SerializableToolError::CustomError(
+            Box::new(SerializableCustomToolError {
+                name: "lookup-failed".into(),
+                payload: payload.clone(),
+            }),
+        ))),
+    ] {
+        let result = PublicAgentInvocationResult::ExternalTool(ExternalToolResultParameters {
+            result: PublicExternalToolResult::Failure(error.clone()),
+        });
+        let oplog::AgentInvocationResult::ExternalTool(result) = result.try_into().unwrap() else {
+            panic!("expected an external tool result");
+        };
+        match (error, result.result) {
+            (SerializableToolRpcError::Cancelled, Err(wire::RpcError::Cancelled(details))) => {
+                assert_eq!(details, "tool invocation was cancelled");
+            }
+            (
+                SerializableToolRpcError::NotFound(expected),
+                Err(wire::RpcError::NotFound(details)),
+            ) => {
+                assert_eq!(details, expected);
+            }
+            (
+                SerializableToolRpcError::RemoteToolError(_),
+                Err(wire::RpcError::RemoteToolError(wire::ToolError::CustomError(error))),
+            ) => {
+                assert_eq!(error.name, "lookup-failed");
+                assert_eq!(decode_typed(&error.payload).unwrap(), payload);
+            }
+            other => panic!("the public projection changed the error category: {other:?}"),
+        }
+    }
 }
 
 /// The raw WIT forms of the records of a control's effect carry their requester as the oplog's

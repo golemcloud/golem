@@ -19,13 +19,17 @@ use super::{
     InvocationExecutionMode, Mutex, OwnedToolEndpoints, RecordedEntityTerminal,
     SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
     SessionError, ToolBodyStdin, ToolCaller, ToolExecution, ToolInvokeResponse,
-    ToolOutputWriterEntry, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx, WorkerExecutorError,
-    anyhow, attachment, decode_tool_terminal, encode_tool_terminal, invoke_native_tool, oneshot,
-    operation, publish_output_completions, resource_exhausted_after_body,
-    resource_exhausted_terminal, resource_exhausted_without_body, streams, terminal_from_response,
+    ToolOutputWriterEntry, ToolResultLookup, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx,
+    WorkerExecutorError, anyhow, attachment, decode_tool_terminal, encode_tool_terminal,
+    invoke_native_tool, oneshot, operation, publish_output_completions,
+    resource_exhausted_after_body, resource_exhausted_terminal, streams, terminal_from_response,
 };
 #[cfg(test)]
 use super::{SkippedToolAttachmentEndpoints, ToolStdinEntry};
+use crate::durable_host::concurrent::HistoricalReconstruction;
+use crate::durable_host::filesystem::{EffectHistory, FilesystemOrder};
+use crate::services::agent_filesystem;
+use crate::worker::tool_result_cache::ToolResultCacheEntry;
 use operation::TerminalResolution;
 
 pub(super) fn recorded_tool_body_is_skipped(
@@ -229,8 +233,6 @@ pub(super) async fn complete_resource_exhausted_without_body<Ctx>(
 where
     Ctx: WorkerCtx,
 {
-    let start = durability.scope().invocation_id().start_index();
-    let _reconstruction = durability.historical_reconstruction_hold();
     let admission_rejection_preselected = operation
         .take_live_attachment_admission_rejection()
         .await
@@ -240,10 +242,36 @@ where
             "tool invocation was fenced before no-body completion"
         ));
     }
-    let fallback_terminal = Arc::new(resource_exhausted_terminal(
-        SerializableEntityBodyExecution::Skipped,
-    ));
-    let response = match resource_exhausted_without_body().await {
+    complete_reserved_without_body(
+        accessor,
+        durability,
+        operation,
+        resource_exhausted_terminal(SerializableEntityBodyExecution::Skipped),
+        stdin,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+/// Records `terminal` as the result of an operation whose body does not start. The operation has
+/// reserved its ordinary terminal.
+async fn complete_reserved_without_body<Ctx>(
+    accessor: &ToolCaller<Ctx>,
+    durability: EntityInvocationDurability,
+    operation: operation::OwnerToolOperation,
+    terminal: SerializableToolOperationTerminal,
+    stdin: Option<&AttachmentController>,
+    stdout: Option<&AttachmentController>,
+    stderr: Option<&AttachmentController>,
+) -> anyhow::Result<ToolInvokeResponse>
+where
+    Ctx: WorkerCtx,
+{
+    let start = durability.scope().invocation_id().start_index();
+    let _reconstruction = durability.historical_reconstruction_hold();
+    let fallback_terminal = Arc::new(terminal.clone());
+    let response = match encode_tool_terminal(terminal, "failed to encode a tool terminal").await {
         Ok(response) => response,
         Err(error) => {
             operation
@@ -453,6 +481,42 @@ where
     Ok(response)
 }
 
+/// Settles a tool call whose body has not started with the reused result of an earlier call.
+async fn complete_with_reused_result<Ctx>(
+    accessor: &ToolCaller<Ctx>,
+    durability: EntityInvocationDurability,
+    operation: operation::OwnerToolOperation,
+    entry: &ToolResultCacheEntry,
+) -> anyhow::Result<ToolInvokeResponse>
+where
+    Ctx: WorkerCtx,
+{
+    if !operation.begin_ordinary() {
+        return cancel_tool_before_body(accessor, durability, operation, None, None, None).await;
+    }
+    let caching = operation.context().caching.clone();
+    let terminal = SerializableToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Skipped,
+        admission_refusal: None,
+        result: Ok(entry.result.clone()).into(),
+    };
+    if !operation.settle_without_body() {
+        operation
+            .resolve_ordinary(Arc::new(terminal), TerminalResolution::RolledBack)
+            .await?;
+        return Err(anyhow!(
+            "tool invocation was fenced before its result was reused"
+        ));
+    }
+    let response =
+        complete_reserved_without_body(accessor, durability, operation, terminal, None, None, None)
+            .await?;
+    if response.is_ok() {
+        caching.report_reusable(entry.expires_at);
+    }
+    Ok(response)
+}
+
 /// Settles a tool operation whose body has not started as cancelled.
 pub(super) async fn cancel_tool_before_body<Ctx>(
     accessor: &ToolCaller<Ctx>,
@@ -546,6 +610,7 @@ where
     let owner_execution = accessor.execution.clone();
     let owner_operations = owner_execution.tool_operations();
     let failed_resources = Arc::new(Mutex::new(None));
+    let discard_hold = Arc::new(Mutex::new(None));
     let execution_future = Box::pin(execute_accepted_tool_call_inner(
         accessor,
         accepted,
@@ -553,6 +618,7 @@ where
         input_recordings,
         execution,
         failed_resources.clone(),
+        discard_hold.clone(),
         inner_supervisor_started,
     ));
     let execution_future = async {
@@ -697,7 +763,71 @@ where
         }
     }
     drop(reconstruction_hold);
+    drop(discard_hold);
     result
+}
+
+/// The ordering point of the removal of a tool's private directories, anchored at the entity
+/// `Start`.
+const DISCARD_POINT: u64 = 0;
+
+/// Removes the private directories of the tool body `invocation`, after its terminal is recorded
+/// and before the caller has the result.
+///
+/// The removal frees space that the effects of other bodies then use, so it takes a place in the
+/// order of the file effects. Without a file effect of the body there is nothing to remove, and
+/// the removal takes no place. `effects_can_follow` tells that a replay of the body can run file
+/// effects that this run did not reach; the removal then takes its place in any case.
+///
+/// A failed removal does not change the terminal. It invalidates the filesystem before the next
+/// effect in the order, and the agent recovers on a new one.
+async fn discard_private_directories<Ctx: WorkerCtx>(
+    accessor: &ToolCaller<Ctx>,
+    invocation: &golem_common::model::entity::EntityInvocationId,
+    body: SerializableEntityBodyExecution,
+    effects_can_follow: bool,
+    history: EffectHistory,
+) -> Result<(), WorkerExecutorError> {
+    let replay = &accessor.settlement.replay;
+    let start = invocation.start_index();
+    let filesystem = accessor
+        .primary
+        .owner_runtime_resources()
+        .filesystem_generation_handle()?;
+    let view = filesystem.take_tool_view(invocation);
+    let ran_effect = view.as_ref().is_some_and(|view| view.ran_effect());
+    let handle = filesystem.clone();
+    let removal = async move {
+        let Some(view) = view.filter(|view| view.ran_effect()) else {
+            return;
+        };
+        if let Err(error) = handle
+            .call_when_ready(|handle| {
+                agent_filesystem::remove_private_directories(handle, view.clone())
+            })
+            .await
+        {
+            tracing::warn!(%start, %error, "Failed to remove the private directories of a tool");
+        }
+    };
+    if body == SerializableEntityBodyExecution::Skipped {
+        // Replay runs no body for this terminal, so it has nothing to remove at a recorded place.
+        removal.await;
+        return Ok(());
+    }
+    let recorded = matches!(history, EffectHistory::Recorded)
+        && replay.has_filesystem_ordering_point(start, DISCARD_POINT);
+    if !(ran_effect || effects_can_follow || recorded) {
+        return Ok(());
+    }
+    let order = FilesystemOrder::outside_stores(
+        accessor.settlement.oplog.clone(),
+        replay.clone(),
+        filesystem,
+    );
+    replay
+        .unless_owner_ended(order.run(start, DISCARD_POINT, history, removal))
+        .await
 }
 
 pub(super) async fn execute_accepted_tool_call_inner<Ctx>(
@@ -707,6 +837,7 @@ pub(super) async fn execute_accepted_tool_call_inner<Ctx>(
     input_recordings: Vec<tokio_util::task::task_tracker::TaskTrackerToken>,
     execution: Option<&ToolExecution>,
     failed_resources: Arc<Mutex<Option<FailedRetainedEntityResources>>>,
+    discard_hold: Arc<Mutex<Option<HistoricalReconstruction>>>,
     mut completed_supervisor_started: Option<oneshot::Sender<()>>,
 ) -> anyhow::Result<ToolInvokeResponse>
 where
@@ -718,17 +849,35 @@ where
         stdin: _,
         mut graph_registration,
     } = accepted;
-    let start = durability.scope().invocation_id().start_index();
+    let invocation_id = durability.scope().invocation_id().clone();
+    let start = invocation_id.start_index();
     let call_mode = durability.call_mode();
     if let Some(recorded) = durability
         .recorded_terminal_owned(&accessor.settlement)
         .await?
     {
         if recorded_tool_body_is_skipped(&recorded)? {
-            return execute_recorded_skipped_tool_call(
+            // Keep the reconstruction fence until the owner has failed, so that a failed replay
+            // cannot publish live.
+            let _reconstruction = durability.historical_reconstruction_hold();
+            // No body starts. The caller must go on, because the recorded `End` can come after
+            // later calls of that caller.
+            if let Some(started) = completed_supervisor_started.take() {
+                let _ = started.send(());
+            }
+            let failed_operation = operation.clone();
+            let result = execute_recorded_skipped_tool_call(
                 accessor, durability, operation, endpoints, recorded,
             )
             .await;
+            if let Err(error) = &result {
+                let error = error
+                    .downcast_ref::<WorkerExecutorError>()
+                    .cloned()
+                    .unwrap_or_else(|| WorkerExecutorError::runtime(error.to_string()));
+                let _ = failed_operation.select_infrastructure(error).await;
+            }
+            return result;
         }
         if let RecordedEntityTerminal::Completed(response) = &recorded
             && let Some(refusal) = terminal_from_response(response)?.admission_refusal.clone()
@@ -836,6 +985,18 @@ where
             }
         }
     }
+
+    let caching = operation.context().caching.clone();
+    let missing_result = match caching.look_up(&accessor.primary, &accessor.wallet).await {
+        ToolResultLookup::Reused(entry) => {
+            return Box::pin(complete_with_reused_result(
+                accessor, durability, operation, &entry,
+            ))
+            .await;
+        }
+        ToolResultLookup::Missing(freshness) => Some(freshness),
+        ToolResultLookup::NotCached => None,
+    };
 
     if let Some(stdin) = &stdin_controller {
         stdin.configure_live();
@@ -1069,6 +1230,27 @@ where
     if replaying_incomplete && let Some(started) = completed_supervisor_started.take() {
         let _ = started.send(());
     }
+    let replaying_completed = execution_mode == InvocationExecutionMode::ReplayingCompleted;
+    let discard_history = if accessor.suppressed {
+        EffectHistory::Unpersisted
+    } else if replaying_completed {
+        EffectHistory::Recorded
+    } else {
+        EffectHistory::Live
+    };
+    // The recorded ordering point of the discard follows the terminal that ends the
+    // reconstruction. The hold keeps the point consumable until the discard ends. Without a
+    // recorded point the discard waits for the replay tail, which a hold would never let end.
+    // After an error the caller of this function drops the hold, once the owner failure is
+    // selected, so that no reader reports the unconsumed point as a divergence first.
+    if replaying_completed
+        && accessor
+            .settlement
+            .replay
+            .has_filesystem_ordering_point(start, DISCARD_POINT)
+    {
+        *discard_hold.lock().unwrap() = durability.historical_reconstruction_hold();
+    }
     let outcome = durability
         .drive_owned(
             &accessor.settlement,
@@ -1113,7 +1295,9 @@ where
             let terminal = terminal.lock().unwrap().take().ok_or_else(|| {
                 anyhow!("completed tool body did not select an operation terminal")
             })?;
-            let trapped = terminal.body_execution == SerializableEntityBodyExecution::Trapped;
+            let recorded_terminal = terminal.clone();
+            let body_execution = terminal.body_execution;
+            let trapped = body_execution == SerializableEntityBodyExecution::Trapped;
             let failure = skipped_attachment_failure(&terminal);
             let resources = match resources {
                 Some(mut retained) => {
@@ -1165,6 +1349,15 @@ where
             if let Some(resources) = resources {
                 resources.settle_after_parent_end().await?;
             }
+            discard_private_directories(
+                accessor,
+                &invocation_id,
+                body_execution,
+                false,
+                discard_history,
+            )
+            .await?;
+            drop(discard_hold.lock().unwrap().take());
             if has_input_streams
                 || result_streams
                     .persisted_result()
@@ -1183,6 +1376,16 @@ where
                 stdout_controller.as_ref(),
                 stderr_controller.as_ref(),
             );
+            if let Some(freshness) = missing_result {
+                caching
+                    .store(
+                        &accessor.primary,
+                        &accessor.wallet,
+                        freshness,
+                        &recorded_terminal,
+                    )
+                    .await;
+            }
             let response = streams::restore_response(
                 &result_streams,
                 terminal_from_response(&response)?.result.clone(),
@@ -1230,6 +1433,15 @@ where
             if let Some(resources) = resources {
                 resources.settle_after_parent_end().await?;
             }
+            discard_private_directories(
+                accessor,
+                &invocation_id,
+                response_terminal.body_execution,
+                replaying_incomplete,
+                discard_history,
+            )
+            .await?;
+            drop(discard_hold.lock().unwrap().take());
             if live_admission_rejected {
                 let failure = skipped_attachment_failure(&response_terminal);
                 complete_owner_attachment_terminals(

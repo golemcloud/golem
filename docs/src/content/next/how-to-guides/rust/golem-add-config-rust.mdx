@@ -1,6 +1,6 @@
-# Adding Typed Configuration to an Agent (Rust)
+# Adding Typed Configuration to an Actor (Rust)
 
-Golem agents can receive typed configuration via `Config<T>` from `golem_rust::agentic::Config`. Configuration values are validated against a schema derived from your Rust struct.
+Golem actors can receive typed configuration via `Config<T>` from `golem_rust::agentic::Config`. Configuration values are validated against a schema derived from your Rust struct.
 
 ## 1. Define a Config Struct
 
@@ -36,7 +36,7 @@ pub struct NestedConfig {
 - `#[config_schema(default = "...")]` contains canonical JSON text for one whole static value. Discovery validates and exports the default. It does not call a factory, Serde or Rust's `Default` implementation. Do not put a default on a `secret` or `nested` field; a group can declare defaults on its static leaves.
 - An omitted optional default differs from `default = "null"`. If neither a fill nor a code default supplies an `Option<T>` field, the host resolves it to `None`.
 
-## 2. Add `Config<T>` to the Agent Constructor
+## 2. Add `Config<T>` to the Actor Constructor
 
 Annotate the config parameter with `#[agent_config]`:
 
@@ -94,10 +94,10 @@ Within a config value, record fields and Enum/Variant cases use lowerCamelCase a
 
 ## 4. Pass Config via CLI
 
-Override or supply config when creating an agent instance:
+Override or supply config when creating an actor instance:
 
 ```shell
-golem agent create --keyed 'MyAgent("agent-1")' \
+golem actor create --keyed 'MyAgent("agent-1")' \
   --config foo=42 \
   --config 'bar="hello"' \
   --config 'settings={"maxChars":120}' \
@@ -105,11 +105,11 @@ golem agent create --keyed 'MyAgent("agent-1")' \
   --config nested.b="[1, 2, 3]"
 ```
 
-Dot-separated keys address explicit nested config groups. Supply a whole data record at its declared path, as with `settings` above. With `--keyed`, the command creates the keyed agent of the constructor parameters, so later `golem agent invoke 'MyAgent("agent-1")' ...` calls reach it; it fails when that agent already exists. Without `--keyed`, each call creates a new agent without a key, reachable only by the agent ID that the command prints.
+Dot-separated keys address explicit nested config groups. Supply a whole data record at its declared path, as with `settings` above. With `--keyed`, the command creates the keyed actor of the constructor parameters, so later `golem actor invoke 'MyAgent("agent-1")' ...` calls reach it; it fails when that actor already exists. Without `--keyed`, each call creates a new actor without a key, reachable only by the actor ID that the command prints.
 
 ## 5. RPC Config Overrides
 
-When creating an agent via RPC, pass the generated `*ConfigRpc` type as the `config` of the async `create`. `upsert` takes no overrides:
+When creating an actor via RPC, pass the generated `*ConfigRpc` type as the `config` of the async `create`. `upsert` takes no overrides:
 
 ```rust
 let agent = MyAgentClient::create(
@@ -131,10 +131,10 @@ let agent = MyAgentClient::create(
 
 Config values follow the same cascade as environment variables:
 
-**componentTemplates → components → agents**, with presets resolved within each template,
-component, and agent layer, not as one final global layer.
+**componentTemplates → components → actors**, with presets resolved within each template,
+component, and actor layer, not as one final global layer.
 
 - Values in `golem.yaml` act as defaults.
-- Values passed via `golem agent create --config` or the `config` of an RPC `create` override those defaults.
+- Values passed via `golem actor create --config` or the `config` of an RPC `create` override those defaults.
 - Portable code defaults complete absent static values below deployment and creation fills. They do not repair an invalid supplied value or a broken catalog selector. A supplied `null` clears an optional default; false, zero, empty strings and empty lists are supplied values, not absence. Optional tuple elements retain their positions.
 - If the config includes `Secret<T>` fields, also use [`golem-add-secret-rust`](/next/how-to-guides/rust/golem-add-secret-rust) for secret-specific declaration and CLI guidance.

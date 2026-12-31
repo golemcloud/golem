@@ -184,19 +184,23 @@ impl WorkerTasks {
         for stop in live.iter().flatten() {
             stop.request_stop();
         }
-        let mut result = Ok(());
+        let mut failures = Vec::new();
         for (owner, stop) in owners.iter().zip(live) {
             let completed = match stop {
                 Some(stop) => stop.stop_and_wait().await,
                 // Dropping the handle requested the stop.
                 None => owner.completion.clone().await,
             };
-            result = result.and(completed);
+            failures.extend(completed.err());
         }
         // Every actor has exited and its failure is in this result. A retried stop reports
         // nothing again, and no actor registers after the close.
         self.0.actors.lock().unwrap().owners.clear();
-        result
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
     /// Describes the tasks that still keep [`Self::stop_and_wait`] pending, if any.
@@ -446,6 +450,51 @@ mod tests {
         release_cleanup.send(()).unwrap();
         retirement.await.unwrap();
         runtime.await.unwrap();
+    }
+
+    #[test]
+    #[timeout("30s")]
+    async fn metadata_work_outlives_its_waiter_and_finishes_before_retirement() {
+        let shared = WorkerTasks::default();
+        let worker = Arc::new(());
+        let weak_worker = Arc::downgrade(&worker);
+        let owner = shared.for_worker(worker.clone());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let task = owner
+            .spawn_metadata({
+                let completed = completed.clone();
+                async move {
+                    started.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+        started_rx.await.unwrap();
+        drop(task);
+        drop(worker);
+
+        owner.stop_roots_and_wait().await;
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(weak_worker.upgrade().is_some());
+
+        let retirement = owner.stop_and_wait();
+        tokio::pin!(retirement);
+        assert!(futures::poll!(retirement.as_mut()).is_pending());
+        let rejected_completion = completed.clone();
+        assert!(
+            owner
+                .spawn_metadata(async move {
+                    rejected_completion.fetch_add(100, Ordering::SeqCst);
+                })
+                .is_err()
+        );
+        release.send(()).unwrap();
+        retirement.await.unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert!(weak_worker.upgrade().is_none());
     }
 
     #[test]

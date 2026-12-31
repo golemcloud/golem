@@ -15,6 +15,59 @@
 use super::*;
 use crate::durable_host::tail_work::TailActivity;
 
+/// Prepared before initiation; construction installs the original replay claim before handoff.
+pub struct ReplayDropRegistration {
+    claim: oneshot::Sender<(oneshot::Receiver<DroppedCall>, RetainedReplayResolution)>,
+}
+
+impl ReplayDropRegistration {
+    pub async fn wait_for_incomplete_drop(
+        claimed: oneshot::Receiver<(oneshot::Receiver<DroppedCall>, RetainedReplayResolution)>,
+        activity: &TailActivity,
+        teardown: &TeardownProbe,
+    ) -> Result<Option<DroppedCall>, TerminalCallError> {
+        let Ok((dropped, resolution)) = activity.park(claimed).await else {
+            return Ok(None);
+        };
+        let Ok(call) = activity.park(dropped).await else {
+            return Ok(None);
+        };
+        if teardown.is_tearing_down() {
+            return Ok(None);
+        }
+        let outcome = activity
+            .park(resolution)
+            .await
+            .map_err(|source| TerminalCallError::new(source, call.trap_context()))?;
+        Ok(
+            (matches!(outcome, ResolutionOutcome::Incomplete) && !teardown.is_tearing_down())
+                .then_some(call),
+        )
+    }
+
+    pub fn attach<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx>(
+        self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        session: &mut DurableCallSession<Pair, P>,
+    ) {
+        if session.is_live() {
+            return;
+        }
+        session
+            .set_cancellation_recorder(ctx.public_state.worker().rpc_cancellation_recorder(None));
+        let (send, dropped) = oneshot::channel();
+        let resolution = session
+            .state
+            .retain_replay_resolution(
+                ctx.state.replay_state.clone(),
+                ctx.tail_work_tracker().activity(),
+                send,
+            )
+            .expect("a constructed replay session owns its unresolved claim");
+        let _ = self.claim.send((dropped, resolution));
+    }
+}
+
 impl DropPolicy for Cancellable {
     const CANCEL_ON_TOOL_TRAP: bool = true;
 
@@ -46,7 +99,11 @@ impl DropPolicy for LeaveIncompleteOnDrop {
         sink
     }
 
-    fn unfinished_drop(call: DroppedCall, _sink: Option<&UnboundedSender<DropEvent>>) {
+    fn unfinished_drop(call: DroppedCall, sink: Option<&UnboundedSender<DropEvent>>) {
+        if call.entity_admission {
+            Cancellable::unfinished_drop(call, sink);
+            return;
+        }
         tracing::debug!(
             start_idx = %call.start_idx(),
             "durable call dropped unfinished; leaving committed Start incomplete for replay"
@@ -73,6 +130,60 @@ impl DropPolicy for NotCancellable {
 }
 
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
+    pub fn set_cancellation_recorder(&mut self, recorder: Arc<CancellationRecorder>) {
+        self.cancellation_recorder = Some(recorder);
+        if self.is_live() {
+            self.state.release_replay_drop();
+        }
+    }
+
+    /// Prepares Store-owned cleanup before an owned Start can outlive its opening future.
+    pub fn prepare_replay_drop<T, D, Ctx>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<ReplayDropRegistration, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        let (replay, activity, captured, teardown) = store.with(|mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (
+                ctx.state.replay_state.clone(),
+                ctx.tail_work_tracker().activity(),
+                ctx.attribution.capture(),
+                TeardownProbe::new(
+                    ctx.public_state.worker().shutdown_token(),
+                    ctx.stream_runtime_teardown_probe(),
+                ),
+            )
+        });
+        let (claim, claimed) =
+            oneshot::channel::<(oneshot::Receiver<DroppedCall>, RetainedReplayResolution)>();
+        let spawn = store.spawn(async move |store| {
+            captured
+                .run(async move {
+                    let Some(call) = ReplayDropRegistration::wait_for_incomplete_drop(
+                        claimed, &activity, &teardown,
+                    )
+                    .await?
+                    else {
+                        return Ok(());
+                    };
+                    let context = call.trap_context();
+                    cancel_known_incomplete_access(store, get_ctx, &replay, &activity, call, None)
+                        .await
+                        .map_err(|source| TerminalCallError::new(source, context).into())
+                })
+                .await
+        });
+        if let Err(error) = spawn {
+            return Err(WorkerExecutorError::runtime(error.to_string()));
+        }
+        Ok(ReplayDropRegistration { claim })
+    }
+
     /// Drops a session whose owned start finished after the guest dropped the call. A live
     /// session runs its drop policy. A replayed session is dropped at the point the guest
     /// dropped the call in the recorded run, which is expected.
@@ -105,8 +216,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     ) -> DroppedCall {
         DroppedCall {
             start_idx: self.start_idx,
+            start_span_id: self
+                .start
+                .as_ref()
+                .and_then(RecordedRequest::span)
+                .map(|span| span.span_id.clone()),
             function_type: self.retry.function_type().clone(),
             request_upload: self.state.request_upload(),
+            cancellation_recorder: self.cancellation_recorder.clone(),
             entity_admission: self.entity_admission,
             close_start_span: false,
             trap_context: self.trap_context(),
@@ -120,63 +237,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 }
             }),
         }
-    }
-
-    /// Cancels a call.
-    ///
-    /// Live: append a `Cancelled` entry. Replay: expect the call to resolve as `Cancelled`. This
-    /// call's own retry grouping stays with its call-owned `execution_scope` (and the semantic-trap
-    /// error marker); the cancel path no longer touches the ambient/global retry-point fallback.
-    pub async fn cancel<Ctx: WorkerCtx>(
-        mut self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        partial: Option<Pair::Resp>,
-    ) -> Result<(), TerminalCallError> {
-        let context = self.trap_context();
-        if let Err(err) = drain_queued_dropped_call_events(ctx).await {
-            self.abandon_for_trap();
-            return Err(err);
-        }
-        self.cancel_impl(ctx, partial)
-            .await
-            .map_err(|source| TerminalCallError::new(source, context))
-    }
-
-    async fn cancel_impl<Ctx: WorkerCtx>(
-        mut self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        partial: Option<Pair::Resp>,
-    ) -> Result<(), WorkerExecutorError> {
-        if self.is_live() {
-            self.state = self
-                .take_executing_call()?
-                .enter_direct_terminal()
-                .into_session();
-            if self.state.is_recorded_execution() {
-                let oplog = ctx.state.oplog.clone();
-                let dropped_call = self.dropped_call_snapshot(self.state.clone_permit());
-                // As in `complete`: surface a deferred request-upload failure at the call site before
-                // recording the `Cancelled` that references the request. A no-op when the request was
-                // inline or eagerly uploaded.
-                dropped_call.wait_request_upload().await?;
-                let partial_payload = upload_partial_response(&oplog, partial).await?;
-                dropped_call
-                    .append_cancelled_with_oplog(oplog, partial_payload)
-                    .await?;
-                DurableCallCoordinator::new(ctx)
-                    .finish(self.retry.function_type(), false)
-                    .await?;
-            }
-        } else {
-            let (replay, released) = self.take_replay_call()?.begin_cancellation();
-            self.state = released.into_session();
-            let resolution = ctx.state.replay_state.await_resolution(replay).await?;
-            expect_cancelled_resolution(&resolution)?;
-            DurableCallCoordinator::new(ctx)
-                .finish(self.retry.function_type(), false)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Accessor-window cancellation for p3 durable calls.
@@ -313,8 +373,15 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             start_index: call.start_idx,
             partial,
             span_finished: call.span_finished.clone(),
+            awaited_rpc_binding: None,
         };
         call.notify_span_closed();
+        if let Some(recorder) = &call.cancellation_recorder {
+            // Submission and receipt publication are synchronous, before the first wait.
+            let receipt = recorder.record(cancelled);
+            guard.cleanup_after_terminal(tokio::spawn(receipt), None);
+            return guard.wait_terminal().await;
+        }
         // Reserve in oplog order before spawning the waiter; the guard retains the permit.
         let append = oplog.enqueue_add(cancelled);
         guard.cleanup_after_terminal(
@@ -356,7 +423,7 @@ impl<T: 'static, Ctx: WorkerCtx> ReplayCancelWaiter<T, Ctx> {
         let Self {
             replay_state,
             replay,
-            mut call,
+            call,
             get_ctx,
             activity,
         } = self;
@@ -368,49 +435,93 @@ impl<T: 'static, Ctx: WorkerCtx> ReplayCancelWaiter<T, Ctx> {
                 expect_cancelled_resolution(&resolution)?;
             }
             ResolutionOutcome::Incomplete => {
-                let (live, rejected, oplog) = store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    (
-                        ctx.is_live(),
-                        ctx.rejects_live_continuation_at_replay_tail(),
-                        ctx.state.oplog.clone(),
-                    )
-                });
-                if !live {
-                    if rejected {
-                        // This check runs only after the shared cursor reaches its tail. A
-                        // completed entity can dispose its Store earlier, cancelling this
-                        // parked waiter; it is not a fence that keeps that Store alive.
-                        return Err(WorkerExecutorError::unexpected_oplog_entry(
-                            call.start_idx(),
-                            format!(
-                                "no recorded cancellation for Start {} during completed entity replay",
-                                call.start_idx()
-                            ),
-                            "Cancelled for a dropped future",
-                        ));
-                    }
-                    continue_live_at_natural_tail_end_access(
-                        store,
-                        get_ctx,
-                        &replay_state,
-                        &activity,
-                        "dropped future cancellation",
-                        None,
-                    )
-                    .await?;
-                }
-                call.live_call_permit = Some(store.with(|mut access| {
-                    LiveCallPermit::new(get_ctx(access.data_mut()).state.live_host_call_counter())
-                }));
-                call.wait_request_upload().await?;
-                call.append_cancelled_with_oplog(oplog, None).await?;
+                return cancel_known_incomplete_access(
+                    store,
+                    get_ctx,
+                    &replay_state,
+                    &activity,
+                    call,
+                    None,
+                )
+                .await;
             }
         }
         end_durable_function_access(store, get_ctx, call.function_type.clone(), false).await?;
         drop(activity);
         Ok(())
     }
+}
+
+/// Settles a dropped call already classified as incomplete. The unique replay claim has
+/// already been consumed; this path must not register another resolver.
+pub(super) async fn cancel_known_incomplete_access<
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+>(
+    store: &Accessor<T, D>,
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    replay_state: &ReplayState,
+    activity: &TailActivity,
+    mut call: DroppedCall,
+    abandonment: Option<(TeardownProbe, Arc<AtomicBool>)>,
+) -> Result<(), WorkerExecutorError> {
+    let abandoned = || {
+        abandonment.as_ref().is_some_and(|(teardown, trap)| {
+            teardown.is_tearing_down() || trap.load(Ordering::Acquire)
+        })
+    };
+    if abandoned() {
+        return Ok(());
+    }
+    let (live, rejected, oplog) = store.with(|mut access| {
+        let ctx = get_ctx(access.data_mut());
+        (
+            ctx.is_live(),
+            ctx.rejects_live_continuation_at_replay_tail(),
+            ctx.state.oplog.clone(),
+        )
+    });
+    if !live {
+        // A readiness permit cannot prevent the replay-to-live boundary that authorizes cleanup.
+        call.live_call_permit.take();
+        if rejected {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                call.start_idx(),
+                format!(
+                    "no recorded cancellation for Start {} during completed entity replay",
+                    call.start_idx()
+                ),
+                "Cancelled for a dropped future",
+            ));
+        }
+        continue_live_at_natural_tail_end_access(
+            store,
+            get_ctx,
+            replay_state,
+            activity,
+            "dropped future cancellation",
+            None,
+        )
+        .await?;
+    }
+    if abandoned() {
+        return Ok(());
+    }
+    if call.live_call_permit.is_none() {
+        call.live_call_permit = Some(store.with(|mut access| {
+            LiveCallPermit::new(get_ctx(access.data_mut()).state.live_host_call_counter())
+        }));
+    }
+    call.wait_request_upload().await?;
+    if abandoned() {
+        return Ok(());
+    }
+    call.append_cancelled_with_oplog(oplog, None).await?;
+    if !abandoned() {
+        end_durable_function_access(store, get_ctx, call.function_type.clone(), false).await?;
+    }
+    Ok(())
 }
 
 /// Serializes and uploads a cancellation's optional partial response payload, shared by the

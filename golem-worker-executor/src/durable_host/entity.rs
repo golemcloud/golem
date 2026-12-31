@@ -27,6 +27,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durable_session::strip_typed_streams;
 use crate::durable_host::replay_state::ReplayState;
+use crate::services::HasWorker;
 use crate::services::oplog::{OplogOps, OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::worker::entity_invocation::{
@@ -37,9 +38,10 @@ use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
-    AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
-    EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
-    EntityInvocationScope, EnvOverlay, InvocationExecutionMode, OwnedAgentEntityId,
+    AgentEntity, EntityCallMode, EntityCreationRecord, EntityInvocationDescriptor,
+    EntityInvocationId, EntityInvocationPlan, EntityInvocationPlanReference,
+    EntityInvocationRequest, EntityInvocationScope, EnvOverlay, InvocationExecutionMode,
+    OwnedAgentEntityId,
 };
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::{GolemEntityInvoke, GolemToolInvocationRejected};
@@ -325,6 +327,7 @@ impl EntityInvocationDurability {
         call_mode: EntityCallMode,
         operation: EntityInvocationDescriptor,
         plan: EntityInvocationPlanReference,
+        parent_position: Option<ResolvedEntityInvocationPosition>,
         input: TypedSchemaValue,
         env_overlay: EnvOverlay,
         invocation_id: InvocationIdSource,
@@ -362,6 +365,15 @@ impl EntityInvocationDurability {
             stream_session_idempotency_key: key_context.stream_session_idempotency_key,
         };
         let started_input = request.input.clone();
+        let (worker, owner) = store.with(|mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (ctx.public_state.worker(), ctx.state.owned_agent_id.clone())
+        });
+        let entity_id = OwnedAgentEntityId {
+            owner,
+            entity: entity.clone(),
+        };
+        let caller = metadata.caller.clone();
         let (trace_id, trace_states, parent_span_id) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
             (
@@ -393,6 +405,15 @@ impl EntityInvocationDurability {
                 parent_start_index: Some(parent_start_index),
                 incomplete_repair_authorized_by_scope: true,
                 invocation_id,
+                creation_record: Some(Box::new(move |start_index| {
+                    let invocation = EntityInvocationId::new(entity_id, start_index)
+                        .map_err(WorkerExecutorError::runtime)?;
+                    let record = worker.accept_tool_invocation(&invocation, &caller)?;
+                    Ok(record.map(|record| EntityCreationRecord {
+                        entity: invocation.entity().clone(),
+                        record,
+                    }))
+                })),
                 ..AccessClaimOptions::default()
             },
             request,
@@ -409,6 +430,7 @@ impl EntityInvocationDurability {
             metadata,
             started_input,
             Some(span_started),
+            parent_position,
         )
         .await?)
     }
@@ -465,7 +487,14 @@ impl EntityInvocationDurability {
             // parent's live admission. Reconstruct and validate that child here as well.
         }
         let start_index = handle.start_index();
-        match load_recorded_request(store, get_ctx, start_index).await? {
+        match load_recorded_request(
+            store,
+            get_ctx,
+            start_index,
+            handle.recorded_request_ref()?.payload()?,
+        )
+        .await?
+        {
             HostRequest::EntityInvocation(request) => {
                 let owner = store
                     .with(|mut access| get_ctx(access.data_mut()).state.owned_agent_id.agent_id);
@@ -483,6 +512,7 @@ impl EntityInvocationDurability {
                         metadata,
                         request.input,
                         None,
+                        None,
                     )
                     .await?,
                 )))
@@ -491,12 +521,9 @@ impl EntityInvocationDurability {
                 // This shared claim path can repair a rejection, not only an accepted body.
                 // A rejection must complete with its recorded error, never an entity cancellation.
                 handle.accept_entity_execution_ownership();
-                let span_started = handle
-                    .recorded_span_started_access(store, get_ctx)
-                    .await?
-                    .ok_or_else(|| {
-                        WorkerExecutorError::runtime("tool rejection Start has no span metadata")
-                    })?;
+                let span_started = handle.recorded_span_started().ok_or_else(|| {
+                    WorkerExecutorError::runtime("tool rejection Start has no span metadata")
+                })?;
                 let mut historical_reconstruction = handle
                     .take_historical_reconstruction()
                     .expect("replayed tool rejection claim must own a reconstruction claim");
@@ -549,6 +576,7 @@ impl EntityInvocationDurability {
         metadata: EntityInvocationRequest,
         input: TypedSchemaValue,
         span_started: Option<SpanStarted>,
+        parent_position: Option<ResolvedEntityInvocationPosition>,
     ) -> Result<Self, WorkerExecutorError>
     where
         T: 'static,
@@ -607,6 +635,7 @@ impl EntityInvocationDurability {
             handle.start_index(),
             &metadata.entity,
             metadata.plan,
+            parent_position,
         )
         .await?;
         let historical_reconstruction = if handle.is_live() {
@@ -633,12 +662,9 @@ impl EntityInvocationDurability {
         };
         let span_started = match span_started {
             Some(span_started) => span_started,
-            None => handle
-                .recorded_span_started_access(store, get_ctx)
-                .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::runtime("entity invocation Start has no span metadata")
-                })?,
+            None => handle.recorded_span_started().ok_or_else(|| {
+                WorkerExecutorError::runtime("entity invocation Start has no span metadata")
+            })?,
         };
         handle.close_span_on_cancellation(span_started.span_id.clone());
         let scope = EntityInvocationScope::new(
@@ -1476,18 +1502,38 @@ async fn resolve_recorded_plan<T, D, Ctx>(
     current_start_index: OplogIndex,
     entity: &AgentEntity,
     reference: EntityInvocationPlanReference,
+    parent_position: Option<ResolvedEntityInvocationPosition>,
 ) -> Result<ResolvedEntityInvocationPosition, WorkerExecutorError>
 where
     T: 'static,
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
+    if let Some(mut parent) = parent_position {
+        if parent.root_start_index >= current_start_index
+            || parent.next_reference().as_ref() != Some(&reference)
+        {
+            return Err(WorkerExecutorError::runtime(
+                "invalid descendant entity invocation plan reference",
+            ));
+        }
+        parent.position += 1;
+        if &parent.layer().activation().entity() != entity {
+            return Err(WorkerExecutorError::runtime(
+                "entity invocation selector does not match its recorded plan position",
+            ));
+        }
+        return Ok(parent);
+    }
     let root_metadata = match &reference {
         EntityInvocationPlanReference::Root { .. } => None,
         EntityInvocationPlanReference::Descendant {
             root_start_index, ..
         } => {
-            let request = load_recorded_request(store, get_ctx, *root_start_index).await?;
+            let replay =
+                store.with(|mut access| get_ctx(access.data_mut()).state.replay_state.clone());
+            let payload = replay.entity_root_request(*root_start_index).await?;
+            let request = load_recorded_request(store, get_ctx, *root_start_index, payload).await?;
             let HostRequest::EntityInvocation(request) = request else {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     *root_start_index,
@@ -1573,6 +1619,7 @@ async fn load_recorded_request<T, D, Ctx>(
     store: &impl DurableAccess<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
+    request: golem_common::model::oplog::OplogPayload<HostRequest>,
 ) -> Result<HostRequest, WorkerExecutorError>
 where
     T: 'static,
@@ -1580,18 +1627,6 @@ where
     Ctx: WorkerCtx,
 {
     let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
-    let entry = oplog.read(start_index).await?;
-    let OplogEntry::Start {
-        request: Some(request),
-        ..
-    } = entry
-    else {
-        return Err(WorkerExecutorError::unexpected_oplog_entry(
-            start_index,
-            format!("{entry:?}"),
-            format!("entity invocation Start with request at {start_index}"),
-        ));
-    };
     oplog.download_payload(request).await.map_err(|error| {
         WorkerExecutorError::runtime(format!(
             "failed to load entity invocation request at {start_index}: {error}"
@@ -2156,6 +2191,7 @@ pub(crate) mod tests {
                     SchemaGraph::anonymous(SchemaType::string()),
                     SchemaValue::String("outer".to_string()),
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: tool_definition(),
@@ -2167,6 +2203,7 @@ pub(crate) mod tests {
                     SchemaGraph::anonymous(SchemaType::u64()),
                     SchemaValue::U64(7),
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: tool_definition(),

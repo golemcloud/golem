@@ -25,6 +25,7 @@ use golem_common::model::oplog::{
     HostRequestNoInput, HostResponseMonotonicClockTimestamp, LogLevel, ReplayDivergence, ReplayStep,
 };
 use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy, RetryPolicyState};
+use std::sync::Weak;
 use std::time::Duration;
 use test_r::test;
 use tokio::sync::mpsc;
@@ -47,7 +48,6 @@ fn completed(end_idx: u64) -> Resolution {
         end_idx: idx(end_idx),
         response: None,
         delivery_marker: None,
-        forced_commit: false,
     }
 }
 
@@ -57,8 +57,8 @@ fn completed(end_idx: u64) -> Resolution {
 fn resolver_out_of_order_completion() {
     // [S1, S2, E2, E1]: claim both, then resolve E2 before E1.
     let mut resolver = ReplayStarts::default();
-    let mut rx1 = resolver.register(idx(1), None).unwrap();
-    let mut rx2 = resolver.register(idx(2), None).unwrap();
+    let mut rx1 = resolver.register(idx(1), None, Weak::new()).unwrap();
+    let mut rx2 = resolver.register(idx(2), None, Weak::new()).unwrap();
     assert!(rx1.try_recv().is_err());
     assert!(rx2.try_recv().is_err());
 
@@ -84,7 +84,7 @@ fn resolver_out_of_order_completion() {
 fn resolver_cancelled() {
     // [S1, Cancelled1]
     let mut resolver = ReplayStarts::default();
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(
         idx(1),
         idx(2),
@@ -106,7 +106,7 @@ fn resolver_missing_pending_is_dropped_not_buffered() {
     let mut resolver = ReplayStarts::default();
     // No registration: resolve_if_pending must not buffer (this is the unregistered-End case).
     assert!(!resolver.resolve_if_pending(idx(1), idx(2), completed(2)));
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(rx.try_recv().is_err());
 }
 
@@ -115,8 +115,8 @@ fn resolver_fail_all_pending_incomplete_wakes_everyone() {
     // End-of-replay must wake every still-suspended awaiter as Incomplete, not leave them
     // hanging. A resolved awaiter is already gone and is unaffected.
     let mut resolver = ReplayStarts::default();
-    let mut rx1 = resolver.register(idx(1), None).unwrap();
-    let mut rx2 = resolver.register(idx(2), None).unwrap();
+    let mut rx1 = resolver.register(idx(1), None, Weak::new()).unwrap();
+    let mut rx2 = resolver.register(idx(2), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(idx(1), idx(3), completed(3)));
 
     resolver.fail_all_pending_incomplete();
@@ -137,7 +137,7 @@ fn resolver_fail_all_pending_incomplete_wakes_everyone() {
 #[test]
 fn resolver_duplicate_resolution_is_ignored() {
     let mut resolver = ReplayStarts::default();
-    let mut rx = resolver.register(idx(1), None).unwrap();
+    let mut rx = resolver.register(idx(1), None, Weak::new()).unwrap();
     assert!(resolver.resolve_if_pending(idx(1), idx(2), completed(2)));
     // Second resolution: no longer pending.
     assert!(!resolver.resolve_if_pending(idx(1), idx(3), completed(3)));
@@ -211,8 +211,10 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
                 start_idx: idx(5),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadRemote,
                 request_upload: PendingUpload::already_durable(),
+                cancellation_recorder: None,
                 span_finished: None,
                 span_observer: None,
                 trap_context: DurableCallTrapContext { retry_from: idx(4) },
@@ -254,7 +256,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
 /// Builds a live-armed [`CompletionDelivery`] over the given oplog, exactly as
 /// [`AccessTerminalGuard::take_completion_delivery`] produces one for a persisted live call
 /// whose `End` is already durable.
-async fn live_delivery_token(
+pub(in crate::durable_host) async fn live_delivery_token(
     oplog: Arc<InMemoryOplog>,
     permit_counter: Arc<AtomicUsize>,
     cleanup_tx: mpsc::UnboundedSender<DropEvent>,
@@ -301,6 +303,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -317,6 +320,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),
@@ -363,7 +367,7 @@ async fn completion_delivery_continuation_error_records_no_discard() {
     let oplog = Arc::new(InMemoryOplog::new());
     let counter = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx.clone()).await;
     let result = delivery
         .continue_with(async {
             Err::<(), _>("injected post-acquire failure")?;
@@ -371,6 +375,46 @@ async fn completion_delivery_continuation_error_records_no_discard() {
         })
         .await;
     assert!(matches!(result, Err("injected post-acquire failure")));
+    if let Ok(DropEvent::AwaitCompletionMarker { receipt, .. }) = rx.try_recv() {
+        await_marker_receipt(&mut receipt.unwrap()).await.unwrap();
+    }
+    assert!(oplog.entries.lock().await.is_empty());
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+
+    let mut config = wasmtime::Config::new();
+    config.concurrency_support(true);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let (guard, mut guard_dropped) = oneshot::channel::<()>();
+    store
+        .run_concurrent(async |accessor| -> wasmtime::Result<()> {
+            let result = delivery
+                .deliver_at_accessor_terminal_with_owned_result(
+                    accessor,
+                    || Err::<(), _>(WorkerExecutorError::runtime("result construction failed")),
+                    Box::new(|_| panic!("a failed construction must not deliver")),
+                    Some(Box::new(move || {
+                        drop(guard);
+                        panic!("a failed construction must not transfer ownership");
+                    })),
+                )
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("result construction failed")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        guard_dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
     if let Ok(DropEvent::AwaitCompletionMarker { receipt, .. }) = rx.try_recv() {
         await_marker_receipt(&mut receipt.unwrap()).await.unwrap();
     }
@@ -391,7 +435,14 @@ async fn replay_discarded_accessor_delivery_waits_for_cancellation_after_restora
             // The caller restores its taken resource before reaching the delivery boundary.
             let token = CompletionDelivery::replay_discarded();
             accessor.with(|mut store| *store.data_mut() = Some(42));
-            let mut delivery = Box::pin(token.deliver_at_accessor_terminal(accessor));
+            let mut delivery = Box::pin(token.deliver_at_accessor_terminal_with_result(
+                accessor,
+                || {
+                    accessor.with(|mut store| *store.data_mut() = Some(99));
+                    Ok::<_, WorkerExecutorError>(17)
+                },
+                Box::new(|_| {}),
+            ));
             assert!(
                 futures::poll!(&mut delivery).is_pending(),
                 "a discarded completion must not return its result to the guest"
@@ -467,6 +518,7 @@ async fn a_fenced_completion_marker_is_reported_rather_than_panicked() {
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id,
@@ -512,6 +564,7 @@ async fn completion_delivery_markers_preserve_handoff_order() {
         .unwrap();
     let seed_oplog_dyn: Arc<dyn Oplog> = seed_oplog;
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 3),
@@ -770,8 +823,10 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
                 start_idx: idx(1),
                 entity_admission: false,
                 close_start_span: false,
+                start_span_id: None,
                 function_type: DurableFunctionType::ReadLocal,
                 request_upload: PendingUpload::already_durable(),
+                cancellation_recorder: None,
                 span_finished: None,
                 span_observer: None,
                 trap_context: DurableCallTrapContext { retry_from: idx(1) },
@@ -837,6 +892,7 @@ async fn the_delivered_hook_runs_only_when_the_guest_receives_the_terminal() {
             on_delivered: Some(Box::new(move |delivery| {
                 *hook_ran.lock().unwrap() = Some(delivery)
             })),
+            on_consumed: None,
         };
         guard.consume(consumption);
         assert_eq!(*ran.lock().unwrap(), expected_hook, "{expected_marker}");
@@ -856,6 +912,29 @@ async fn the_delivered_hook_runs_only_when_the_guest_receives_the_terminal() {
             other => panic!("expected one completion marker, got {other:?}"),
         };
         assert_eq!(marker, expected_marker);
+    }
+}
+
+#[test]
+fn an_unconsumed_terminal_releases_its_ownership_hook_without_transferring() {
+    for superseded in [false, true] {
+        let (transferred, mut receiver) = oneshot::channel::<()>();
+        let guard = AccessorDeliveryGuard {
+            delivery: Some(CompletionDelivery::unarmed()),
+            on_delivered: None,
+            on_consumed: Some(Box::new(move || {
+                transferred.send(()).unwrap();
+            })),
+        };
+        if superseded {
+            guard.consume(TerminalConsumption::Superseded);
+        } else {
+            drop(guard);
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 }
 
@@ -898,6 +977,7 @@ async fn the_delivered_hook_runs_at_the_recorded_marker_on_replay() {
             on_delivered: Some(Box::new(move |delivery| {
                 *hook_ran.lock().unwrap() = Some(delivery)
             })),
+            on_consumed: None,
         }
         .consume(consumption);
         assert_eq!(*ran.lock().unwrap(), expected_hook, "{consumption:?}");
@@ -940,13 +1020,15 @@ async fn the_delivered_hook_runs_without_an_observer_only_for_a_settled_delivery
             ] {
                 let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
                 let hook_ran = ran.clone();
-                token
-                    .deliver_at_accessor_terminal_with_delivered(
+                let result = token
+                    .deliver_at_accessor_terminal_with_result(
                         accessor,
+                        || Ok::<_, WorkerExecutorError>(17),
                         Box::new(move |delivery| *hook_ran.lock().unwrap() = Some(delivery)),
                     )
                     .await
                     .unwrap();
+                assert_eq!(result, 17, "{name}");
                 assert_eq!(*ran.lock().unwrap(), expected_hook, "{name}");
             }
 
@@ -1106,6 +1188,7 @@ async fn tail_gated_token_over_crash_tail(
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1129,6 +1212,7 @@ async fn tail_gated_token_over_crash_tail(
     }
     let oplog_dyn: Arc<dyn Oplog> = oplog.clone();
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 4),
@@ -1222,7 +1306,7 @@ async fn a_never_live_owner_withholds_a_markerless_completion_for_good() {
     let recorded = oplog.entries.lock().await.len();
 
     {
-        let mut preparation = Box::pin(token.prepare_delivery(None));
+        let mut preparation = std::pin::pin!(token.prepare_delivery(None));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), preparation.as_mut())
                 .await
@@ -1387,7 +1471,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
 /// permit, so a test can hold the terminal or marker append open and observe what is (not) visible
 /// meanwhile.
 #[derive(Debug)]
-pub(super) struct InMemoryOplog {
+pub(in crate::durable_host) struct InMemoryOplog {
     entries: Arc<tokio::sync::Mutex<Vec<OplogEntry>>>,
     end_gate: Option<(mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>)>,
     next_reserved: Arc<std::sync::atomic::AtomicU64>,
@@ -1399,7 +1483,7 @@ pub(super) struct InMemoryOplog {
 }
 
 impl InMemoryOplog {
-    pub(super) fn new() -> Self {
+    pub(in crate::durable_host) fn new() -> Self {
         Self {
             entries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             end_gate: None,
@@ -1436,6 +1520,19 @@ impl InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     async fn add(
         &self,
         entry: OplogEntry,
@@ -1443,7 +1540,11 @@ impl Oplog for InMemoryOplog {
         self.enqueue_add(entry).await
     }
 
-    fn enqueue_add(&self, entry: OplogEntry) -> crate::services::oplog::OplogAddReceipt {
+    fn enqueue_add_with_assignment(
+        &self,
+        entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
+    ) -> crate::services::oplog::OplogAddReceipt {
         if let Some(fence) = self.fence.clone() {
             return Box::pin(async move { Err(crate::services::oplog::OplogError::Fenced(fence)) });
         }
@@ -1476,6 +1577,9 @@ impl Oplog for InMemoryOplog {
                             .forget();
                     }
                     entries.lock().await.push(entry);
+                    if let Some(assigned) = assigned {
+                        let _ = assigned.send(OplogIndex::from_u64(index));
+                    }
                     *next += 1;
                     drop(next);
                     append_progress.notify_waiters();
@@ -1615,6 +1719,7 @@ impl Oplog for InMemoryOplog {
 
     async fn read_exact(
         &self,
+        _permit: &crate::services::oplog::ReadPermit,
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
@@ -1675,6 +1780,7 @@ async fn dropped_cancellable_call_records_cancelled_at_next_drain_point() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1802,6 +1908,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1814,8 +1921,10 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             start_idx,
             entity_admission: false,
             close_start_span: false,
+            start_span_id: None,
             function_type: DurableFunctionType::ReadRemote,
             request_upload: PendingUpload::already_durable(),
+            cancellation_recorder: None,
             span_finished: None,
             span_observer: Some(span_observer.clone()),
             trap_context: DurableCallTrapContext {
@@ -1831,6 +1940,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
 
     let persist_oplog: Arc<dyn Oplog> = oplog.clone();
     let persist_replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 5),
@@ -2429,8 +2539,10 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(5),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
+        cancellation_recorder: None,
         span_finished: None,
         span_observer: None,
         trap_context: DurableCallTrapContext { retry_from: idx(4) },
@@ -2440,8 +2552,10 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
         start_idx: idx(8),
         entity_admission: false,
         close_start_span: false,
+        start_span_id: None,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
+        cancellation_recorder: None,
         span_finished: None,
         span_observer: None,
         trap_context: DurableCallTrapContext { retry_from: idx(8) },
@@ -2585,7 +2699,6 @@ fn classify_completed_is_delivered() {
         end_idx: idx(3),
         response: Some(payload(vec![1, 2, 3])),
         delivery_marker: None,
-        forced_commit: false,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(
@@ -2606,7 +2719,6 @@ fn classify_completed_without_response_payload_is_delivered() {
         end_idx: idx(3),
         response: None,
         delivery_marker: None,
-        forced_commit: false,
     });
     match classify_replay_resolution(outcome) {
         ReplayedResolution::Delivered(
@@ -2712,6 +2824,7 @@ async fn access_terminal_effect_acceptance_rechecks_before_enqueue() {
         let accepted = accept_access_terminal_effect(
             &42,
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),
@@ -2808,6 +2921,7 @@ async fn access_terminal_effect_survives_waiter_drop_and_requires_commit() {
         let (publication, append) = accept_access_terminal_effect(
             &(),
             &erased,
+            None,
             OplogEntry::End {
                 timestamp: Timestamp::now_utc(),
                 start_index: idx(23),
@@ -2953,4 +3067,65 @@ fn undelivered_discarded_completion_direct_divergence_error() {
         }
         other => panic!("expected UnexpectedOplogEntry, got {other:?}"),
     }
+}
+
+#[test]
+async fn an_effect_whose_terminal_cannot_be_resolved_is_forfeited() {
+    /// An effect that a persisted terminal may already have assigned. Dropping it would refund it.
+    struct Effect;
+
+    let worker = Arc::new(());
+    let tasks = crate::worker::tasks::WorkerTasks::default().for_worker(worker.clone());
+    let recordings = crate::worker::tasks::RuntimeAppendTasks::default();
+    let published = Arc::new(AtomicUsize::new(0));
+    let (forfeited_tx, forfeited_rx) = oneshot::channel();
+    let (handoff, terminal) = prepare_access_terminal_effect_with_recovery(
+        &tasks,
+        recordings.register().unwrap(),
+        async { Ok(()) },
+        {
+            let published = published.clone();
+            move |_: Effect, _| {
+                published.fetch_add(1, Ordering::AcqRel);
+            }
+        },
+        |_| async {},
+        Some(TerminalEffectRecovery {
+            resolve: Box::pin(async { Err("the stored history is unreadable".to_string()) }),
+            forfeit: Box::new(move |effect: Effect| {
+                let _ = forfeited_tx.send(effect);
+            }),
+        }),
+    )
+    .unwrap();
+    assert!(
+        handoff
+            .send((
+                Effect,
+                Box::pin(async {
+                    Err(crate::services::oplog::OplogError::Payload(
+                        "the End acknowledgement failed".to_string(),
+                    ))
+                }),
+            ))
+            .is_ok()
+    );
+
+    let OrderedAppend::Receipt(completed) = terminal else {
+        panic!("a terminal effect completes through its receipt");
+    };
+    assert!(
+        completed.await.unwrap().is_err(),
+        "the call fails with the persistence error"
+    );
+    tokio::time::timeout(Duration::from_secs(5), forfeited_rx)
+        .await
+        .expect("the coordinator settles the effect")
+        .expect("an unresolved terminal hands the effect to forfeit instead of dropping it");
+    assert_eq!(
+        published.load(Ordering::Acquire),
+        0,
+        "an unresolved terminal does not publish the effect"
+    );
+    recordings.seal_and_wait().await;
 }

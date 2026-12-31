@@ -61,7 +61,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         activation: Arc<golem_common::model::entity::EntityActivation>,
         owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         authority_wallet: Vec<StoredCard>,
-        entity_start_index: Option<OplogIndex>,
+        entity_invocation: Option<EntityInvocationId>,
         filesystem_generation: crate::services::agent_filesystem::FilesystemGenerationHandle,
     ) -> Result<Ctx, WorkerExecutorError> {
         if !matches!(runtime, OwnerRuntime::Entity(_)) {
@@ -165,7 +165,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         }
-        let filesystem_context = create_filesystem_context(filesystem_generation).await?;
+        let filesystem_context = match (activation.policy(), &entity_invocation) {
+            (EntityActivationPolicy::Tool { binding, .. }, Some(invocation)) => {
+                let (generation_handle, root) = open_tool_view(
+                    filesystem_generation,
+                    invocation.clone(),
+                    binding.tool_name.to_string(),
+                    filesystem == FilesystemCapability::Capable,
+                )
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                .await
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                WorkerFilesystemContext::new(generation_handle, root)
+            }
+            _ => create_filesystem_context(filesystem_generation).await?,
+        };
         let initial_linear_memory = match &executable {
             WorkerCtxExecutable::Component(component) => {
                 component.metadata.initial_linear_memory_bytes()
@@ -250,7 +264,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 filesystem_snapshots::ReplayBaseline::initial_files(),
                 agent_effective_surface,
                 Some(authority_wallet),
-                entity_start_index,
+                entity_invocation.map(|invocation| invocation.start_index()),
                 owner_component_metadata,
             ),
             self.execution_status.clone(),
@@ -279,20 +293,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 impl RunningWorker {
     /// Gives the component revision of the agent just before the oplog index `before`: the target
     /// of the last successful update before it, or the revision of the `Create` entry.
-    pub(in crate::worker) async fn revision_before<Ctx: WorkerCtx>(
-        parent: &Arc<Worker<Ctx>>,
-        status: &AgentStatusRecord,
-        before: OplogIndex,
-    ) -> Result<ComponentRevision, UnreadableOplog> {
-        Ok(
-            match filesystem_snapshots::revision_before(&status.successful_updates, before) {
-                Some(revision) => revision,
-                None => match parent.oplog.read(OplogIndex::INITIAL).await? {
-                    OplogEntry::Create { parameters, .. } => parameters.component_revision,
-                    _ => status.component_revision_for_replay,
-                },
-            },
-        )
+    pub fn revision_before(status: &AgentStatusRecord, before: OplogIndex) -> ComponentRevision {
+        filesystem_snapshots::revision_before(&status.successful_updates, before)
+            .or_else(|| {
+                status
+                    .component_revision_switches
+                    .first()
+                    .filter(|(index, _)| *index == OplogIndex::INITIAL)
+                    .map(|(_, revision)| *revision)
+            })
+            .unwrap_or(status.component_revision_for_replay)
     }
     /// Gives the initial files of the agent in the component revision `revision`.
     pub(in crate::worker) async fn initial_files_of<Ctx: WorkerCtx>(
@@ -472,7 +482,10 @@ impl RunningWorker {
             admission_index,
         } = decision
         {
-            let requester = parent.requester_of_admission(admission_index).await?;
+            let requester = parent
+                .update_record(&worker_metadata.last_known_status, admission_index)?
+                .1
+                .clone();
             parent
                 .add_and_commit_oplog(OplogEntry::pending_update(
                     description,
@@ -489,7 +502,10 @@ impl RunningWorker {
                 description,
                 admission_index,
             } => {
-                let requester = parent.requester_of_admission(admission_index).await?;
+                let requester = parent
+                    .update_record(&worker_metadata.last_known_status, admission_index)?
+                    .1
+                    .clone();
                 parent
                     .add_and_commit_oplog(OplogEntry::pending_update(
                         description,
@@ -635,13 +651,17 @@ impl RunningWorker {
                         .await;
                     }
 
-                    // The status record only keeps a lightweight reference to the pending update;
-                    // hydrate the full description (including any snapshot payload) from the oplog
-                    // before handing it to the worker context.
                     let pending_update = match &pending_update_ref {
-                        Some(pending_update_ref) => {
-                            Some(parent.hydrate_pending_update(pending_update_ref).await?)
-                        }
+                        Some(pending_update_ref) => Some(HydratedUpdate {
+                            reference: pending_update_ref.clone(),
+                            description: parent
+                                .update_record(
+                                    &worker_metadata.last_known_status,
+                                    pending_update_ref.oplog_index,
+                                )?
+                                .0
+                                .clone(),
+                        }),
                         None => None,
                     };
                     (pending_update, component, component_metadata)
@@ -1030,16 +1050,21 @@ impl RunningWorker {
                 main_regions.add(attempt);
             }
             let snapshot_index = replay.snapshot.map(|(index, _)| index);
+            if let Some(index) = snapshot_index {
+                parent
+                    .oplog
+                    .retention()
+                    .check_agent_from(&parent.agent_id(), index)?;
+            }
             let baseline = owner_wallet::WalletBaseline::new(
                 parent.owned_agent_id.clone(),
                 parent.owner_context.clone(),
                 parent.component_service(),
                 component_metadata_for_replay.as_ref(),
-                parent.oplog.as_ref(),
+                &status,
                 snapshot_index,
                 worker_metadata.config.clone(),
-            )
-            .await?;
+            )?;
             parent
                 .owner_execution
                 .install_replay_generation_locked(
@@ -1203,6 +1228,7 @@ impl RunningWorker {
                 target,
                 tail,
             } => match ReplayState::new_for_bootstrap(
+                Some(filesystems.replay_scratch()),
                 parent.owned_agent_id.clone(),
                 parent.oplog.clone(),
                 parent.owner_execution().tool_operations(),

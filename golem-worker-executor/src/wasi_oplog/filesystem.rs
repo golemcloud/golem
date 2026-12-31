@@ -21,13 +21,8 @@ use golem_common::model::oplog::types::{
     SerializableP3FsErrorCode,
 };
 
-pub(crate) fn record_fs_error(
-    result: Result<filesystem::types::ErrorCode, String>,
-) -> FileSystemError {
-    match result {
-        Ok(error_code) => FileSystemError::ErrorCode(record_fs_code(error_code)),
-        Err(msg) => FileSystemError::Generic(msg),
-    }
+pub(crate) fn record_fs_error(error_code: filesystem::types::ErrorCode) -> FileSystemError {
+    FileSystemError::ErrorCode(record_fs_code(error_code))
 }
 
 pub(crate) fn replay_fs_error(value: FileSystemError) -> FsError {
@@ -38,12 +33,9 @@ pub(crate) fn replay_fs_error(value: FileSystemError) -> FsError {
 }
 
 pub(crate) fn record_p3_fs_error(
-    result: Result<p3_filesystem::types::ErrorCode, String>,
+    error_code: p3_filesystem::types::ErrorCode,
 ) -> SerializableP3FileSystemError {
-    match result {
-        Ok(error_code) => SerializableP3FileSystemError::ErrorCode(record_p3_fs_code(error_code)),
-        Err(msg) => SerializableP3FileSystemError::Generic(msg),
-    }
+    SerializableP3FileSystemError::ErrorCode(record_p3_fs_code(error_code))
 }
 
 fn record_p3_fs_code(value: p3_filesystem::types::ErrorCode) -> SerializableP3FsErrorCode {

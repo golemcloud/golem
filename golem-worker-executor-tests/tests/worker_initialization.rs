@@ -42,11 +42,11 @@ use golem_service_base::storage::blob::agent_path_segment;
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor::services::agent_types::local_type_id;
-use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::services::oplog::{OplogOps, TEST_READ};
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::services::{
-    HasActiveAgents, HasOplog, HasOplogService, HasRpc, HasShardService, HasWorkerService,
-    UsesAllDeps,
+    HasActiveAgents, HasEnvironmentStateService, HasOplog, HasOplogService, HasRpc,
+    HasShardService, HasWorkerService, UsesAllDeps,
 };
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
@@ -709,7 +709,10 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
     );
     let rpc_target = rpc_resolved.owned_agent_id.agent_id;
     let metadata = seed.get_initial_worker_metadata();
-    let remote = worker_service.remote_rpc(seed.all().shard_service());
+    let remote = worker_service.remote_rpc(
+        seed.all().shard_service(),
+        seed.all().environment_state_service(),
+    );
     remote
         .create_demand(
             rpc_resolved,
@@ -2435,6 +2438,7 @@ async fn late_initialization_storage_failure_is_shared_then_retried(
     let entries = retry
         .oplog()
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             retry.oplog().current_oplog_index().await.as_u64(),
         )
@@ -2645,6 +2649,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
         let oplog = worker.oplog();
         let entries = oplog
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 oplog.current_oplog_index().await.as_u64(),
             )
@@ -2767,6 +2772,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
         let entries = worker
             .oplog()
             .read_exact(
+                TEST_READ,
                 OplogIndex::INITIAL,
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
@@ -2938,6 +2944,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     let oplog = worker.oplog();
     let entries = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -3027,6 +3034,7 @@ async fn session_records(
     let oplog = worker.oplog();
     let entries = oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             oplog.current_oplog_index().await.as_u64(),
         )
@@ -3224,6 +3232,7 @@ async fn prepare_session(
                 invocation_context.clone(),
                 Default::default(),
                 true,
+                None,
             ))
             .await?,
         pending_index
@@ -3332,6 +3341,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
             invocation_context.clone(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -3395,6 +3405,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
     let persisted = worker
         .oplog_service()
         .read_exact(
+            TEST_READ,
             &OwnedAgentId::new(metadata.environment_id, &metadata.agent_id),
             AgentMode::Durable,
             finished_index,
@@ -3830,7 +3841,7 @@ async fn failure_handler_status_read_follows_concurrent_revert(
             .await?;
             let error_index = worker.oplog().current_oplog_index().await;
             assert!(matches!(
-                worker.oplog().read(error_index).await.unwrap(),
+                worker.oplog().read(TEST_READ, error_index).await.unwrap(),
                 OplogEntry::Error { .. }
             ));
             let revert_index = worker

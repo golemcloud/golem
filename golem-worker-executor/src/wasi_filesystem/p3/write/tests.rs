@@ -77,6 +77,6 @@ async fn finishing_a_native_writer_observes_a_cancelled_writes_acknowledgement()
     tokio::pin!(finish);
     assert!(futures::poll!(&mut finish).is_pending());
     assert!(chunks_rx.recv().await.is_none());
-    assert!(chunk.result_tx.send((7, Ok(()))).is_ok());
+    assert!(chunk.result_tx.send(Ok((7, Ok(())))).is_ok());
     finish.await.unwrap();
 }

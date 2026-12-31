@@ -154,7 +154,7 @@ declare module 'agent-guest' {
      */
     export function discoverAgentTypes(): AgentType[];
     export type SchemaValueTree = golemCore200Types.SchemaValueTree;
-    export type AgentError = golemAgent200Common.AgentError;
+    export type AgentError = golemCore200Types.AgentError;
     export type AgentType = golemAgent200Common.AgentType;
     export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
   }

@@ -7,7 +7,7 @@ import {
 }
 
 // Values
-pub fn[T] with_reservation(QuotaToken, UInt64, (Reservation) -> (UInt64, T)) -> Result[T, FailedReservation]
+pub async fn[T] with_reservation(QuotaToken, UInt64, (Reservation) -> (UInt64, T)) -> Result[T, FailedReservation]
 
 // Errors
 
@@ -32,7 +32,7 @@ pub fn QuotaToken::read_result_payload(@schema.WireReader, Int32?) -> Self raise
 pub fn QuotaToken::read_wire(@schema.WireReader, Int32) -> Self raise @schema.WireError
 pub fn QuotaToken::register_in(@schema_model.SchemaBuilder) -> @schema_model.SchemaType
 pub fn QuotaToken::release_wire(Self, @schema.WireReleaser) -> Unit
-pub fn QuotaToken::reserve(Self, UInt64) -> Result[Reservation, FailedReservation]
+pub async fn QuotaToken::reserve(Self, UInt64) -> Result[Reservation, FailedReservation]
 pub fn QuotaToken::split(Self, UInt64) -> Self
 pub fn QuotaToken::to_value(Self) -> @schema_model.SchemaValue
 pub fn QuotaToken::type_id() -> String
@@ -45,7 +45,7 @@ pub impl @schema.WireSchema for QuotaToken
 pub(all) struct Reservation {
   // private fields
 }
-pub fn Reservation::commit(Self, UInt64) -> Unit
+pub async fn Reservation::commit(Self, UInt64) -> Unit
 pub fn Reservation::drop(Self) -> Unit
 
 // Type aliases

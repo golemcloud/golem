@@ -286,7 +286,7 @@ impl AgentStreamEvent {
 }
 
 /// The writes to one output stream of an agent, stdout or stderr, assembled into the lines that
-/// `golem agent stream` and `golem agent log` show.
+/// `golem actor stream` and `golem actor log` show.
 pub struct OutputLines {
     pending: String,
     pending_invocation_id: Option<String>,

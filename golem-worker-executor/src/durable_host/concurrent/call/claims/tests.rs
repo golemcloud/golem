@@ -76,7 +76,9 @@ fn replaying_call(
         LeaveIncompleteOnDrop,
     > {
         start_idx: index,
+        start: None,
         state,
+        cancellation_recorder: None,
         cancellation_span_id: None,
         span_observer: None,
         host_internal_calls: false,
@@ -208,6 +210,7 @@ async fn failed_parent_replay_resolution_does_not_warn_on_drop() {
         .await
         .unwrap();
     let replay_state = ReplayState::new_for_owner(
+        None,
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: golem_common::model::AgentId::from_parts(7, 1),

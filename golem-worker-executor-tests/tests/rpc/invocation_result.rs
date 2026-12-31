@@ -730,7 +730,8 @@ async fn background_input_reading_replays_after_the_scalar_terminal_and_before_s
     .await?;
     assert_eq!(read_result(&mut responses).await?, SchemaValue::U64(1));
     let invocation = accepted.idempotency_key.unwrap().into();
-    assert!(!executor.cancel_invocation(&agent, &invocation).await?);
+    // The invocation settles while its background work runs, so it takes a cancel request.
+    assert!(executor.cancel_invocation(&agent, &invocation).await?);
     send_input(&requests, &accepted, 0, 17).await?;
     send_input(&requests, &accepted, 1, 29).await?;
     executor
@@ -798,7 +799,7 @@ async fn background_input_reading_replays_after_the_scalar_terminal_and_before_s
     };
     let accepted = await_session_readiness(&mut responses, None, accepted).await?;
     assert_eq!(read_result(&mut responses).await?, SchemaValue::U64(1));
-    assert!(!executor.cancel_invocation(&agent, &invocation).await?);
+    assert!(executor.cancel_invocation(&agent, &invocation).await?);
     let next = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -999,6 +1000,7 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
                 kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
             }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     &agent,
                 )),
@@ -1070,6 +1072,8 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
                 expected_method: "cancellation_output".into(),
                 route_scope: route.into(),
                 caller: Some(executor.requester().into()),
+                invocation_key: None,
+                slot_writable: None,
             }),
             ..Default::default()
         })
@@ -1200,6 +1204,7 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                     kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
                 }),
                 invocation: Some(InvocationStart {
+                    attempt_id: Some(uuid::Uuid::new_v4().into()),
                     target: Some(golem_test_framework::dsl::invocation_session::id_target(
                         &agent,
                     )),
@@ -1299,6 +1304,8 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                         expected_method: "retain_input".into(),
                         route_scope: route.into(),
                         caller: Some(executor.requester().into()),
+                        invocation_key: created.invocation_key,
+                        slot_writable: Some(true),
                     }),
                     ..Default::default()
                 })
@@ -1383,6 +1390,7 @@ async fn create_route_session(
             route_scope: route_scope.into(),
             expiry_policy: Some(StreamSessionExpiryPolicy { kind: Some(expiry) }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     agent,
                 )),
@@ -1554,8 +1562,8 @@ async fn a_route_session_resolves_from_its_route_and_session_id_after_restart(
     Ok(())
 }
 
-/// An expired session answers as unknown to every request, a creating request included, and no
-/// request starts a second invocation under its key.
+/// An expired session answers a creating request as expired and every other request as unknown, and
+/// no request starts a second invocation under its key.
 #[test]
 #[timeout("3 minutes")]
 async fn an_expired_route_session_is_not_created_again(
@@ -1621,9 +1629,10 @@ async fn an_expired_route_session_is_not_created_again(
     let Created::Failure(failure) = recreated else {
         anyhow::bail!("an expired session was created again: {recreated:?}")
     };
-    // The worker service maps an `InvalidRequest` whose details start with `NotFound:` to 404.
+    // The worker service maps an `InvalidRequest` whose details start with
+    // `IdempotencyKeyExpired:` to `409 idempotency-key-expired`.
     assert!(
-        matches!(&failure.error, Some(ExecutionError::InvalidRequest(error)) if error.details.starts_with("NotFound:")),
+        matches!(&failure.error, Some(ExecutionError::InvalidRequest(error)) if error.details.starts_with("IdempotencyKeyExpired:")),
         "{failure:?}"
     );
     let raw = executor.stored_oplog(&agent.agent_id).await;
@@ -1684,6 +1693,7 @@ async fn a_route_session_slot_read_reports_its_terminal_and_the_invocation_outco
                 kind: Some(stream_session_expiry_policy::Kind::None(Default::default())),
             }),
             invocation: Some(InvocationStart {
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
                 target: Some(golem_test_framework::dsl::invocation_session::id_target(
                     &agent,
                 )),

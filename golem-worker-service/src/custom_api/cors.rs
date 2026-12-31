@@ -52,6 +52,9 @@ pub fn handle_selected_preflight(
     };
     let mut allowed_headers =
         golem_service_base::custom_api::cors_allowed_request_headers(body, parameters, session);
+    if matches!(selected.route.behavior, RichRouteBehaviour::CallTool(_)) {
+        allowed_headers.insert("content-type".to_owned());
+    }
     if matches!(selected.route.behavior, RichRouteBehaviour::CallAgent(_)) {
         allowed_headers.insert("idempotency-key".to_owned());
     }
@@ -84,6 +87,11 @@ pub fn handle_selected_preflight(
                     .iter()
                     .map(|header| (*header).to_owned()),
             );
+        }
+        RichRouteBehaviour::CallAgent(agent)
+            if agent.route_mode == golem_service_base::custom_api::AgentRouteMode::Sse =>
+        {
+            allowed_headers.insert("last-event-id".to_owned());
         }
         RichRouteBehaviour::Mount(mount)
             if matches!(mount.files, MountFileSource::Router { .. }) =>
@@ -331,6 +339,11 @@ pub fn apply_cors_outgoing_middleware(
             _ => {}
         }
     }
+    if let super::RichRouteBehaviour::CallAgent(behaviour) = &resolved_route.route.behavior
+        && behaviour.route_mode == golem_service_base::custom_api::AgentRouteMode::Sse
+    {
+        exposed.push("Retry-After");
+    }
     if !exposed.is_empty() {
         response.headers_mut().insert(
             http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -576,6 +589,13 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (AgentRouteMode::Plain, "Producer-Id", StatusCode::FORBIDDEN),
+            (
+                AgentRouteMode::Plain,
+                "Last-Event-ID",
+                StatusCode::FORBIDDEN,
+            ),
+            (AgentRouteMode::Sse, "Last-Event-ID", StatusCode::NO_CONTENT),
+            (AgentRouteMode::Sse, "Producer-Id", StatusCode::FORBIDDEN),
             (
                 AgentRouteMode::DurableStreams,
                 "X-Unexpected",

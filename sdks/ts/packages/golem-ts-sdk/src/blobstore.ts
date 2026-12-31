@@ -64,6 +64,15 @@ const wrap = <A>(operation: string, fn: () => A): A => {
   }
 };
 
+const wrapAsync = async <A>(operation: string, fn: () => A | Promise<A>): Promise<A> => {
+  try {
+    return await fn();
+  } catch (cause) {
+    if (cause instanceof BlobstoreError) throw cause;
+    throw new BlobstoreError(cause, operation);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Schema codec — UTF-8 JSON over a Standard Schema
 // ---------------------------------------------------------------------------
@@ -190,22 +199,34 @@ const CHUNK_SIZE = 4096;
 const consumeIncoming = (iv: Types.IncomingValue): Uint8Array =>
   wrap('incomingValueConsumeSync', () => iv.incomingValueConsumeSync());
 
-const buildOutgoingValue = (bytes: Uint8Array): Types.OutgoingValue =>
-  wrap('outgoingValueWriteBody', () => {
+const buildOutgoingValue = (bytes: Uint8Array): Promise<Types.OutgoingValue> =>
+  wrapAsync('outgoingValueWriteBody', async () => {
     const ov = Types.OutgoingValue.newOutgoingValue();
+    let complete!: () => void;
+    let fail!: (cause: unknown) => void;
+    const consumed = new Promise<void>((resolve, reject) => {
+      complete = resolve;
+      fail = reject;
+    });
     const chunks: AsyncIterable<number> & Iterable<number> = {
       *[Symbol.iterator]() {
-        for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) {
-          yield* bytes.subarray(offset, offset + CHUNK_SIZE);
+        let finished = false;
+        try {
+          for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) {
+            yield* bytes.subarray(offset, offset + CHUNK_SIZE);
+          }
+          finished = true;
+          complete();
+        } finally {
+          if (!finished) fail(new Error('blob body consumer closed before all bytes were written'));
         }
       },
       async *[Symbol.asyncIterator]() {
-        for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) {
-          for (const byte of bytes.subarray(offset, offset + CHUNK_SIZE)) yield byte;
-        }
+        for (const byte of chunks) yield byte;
       },
     };
     ov.outgoingValueWriteBody(chunks);
+    await consumed;
     return ov;
   });
 
@@ -230,9 +251,9 @@ const readRange = (
   name: string,
   start: bigint,
   end: bigint,
-): Uint8Array =>
-  wrap('container.getData', () => {
-    const iv = handle.getData(name, start, end);
+): Promise<Uint8Array> =>
+  wrapAsync('container.getData', async () => {
+    const iv = await handle.getData(name, start, end);
     return consumeIncoming(iv);
   });
 
@@ -268,7 +289,7 @@ const makeSchemaContainer = <T>(
 
 const makeContainer = (name: string, handle: ContainerNS.Container): Container => {
   const objectInfo = async (objectName: string): Promise<ObjectMetadata> => {
-    const m = wrap('container.objectInfo', () => handle.objectInfo(objectName));
+    const m = await wrapAsync('container.objectInfo', () => handle.objectInfo(objectName));
     return toObjectMetadata(m);
   };
 
@@ -279,7 +300,7 @@ const makeContainer = (name: string, handle: ContainerNS.Container): Container =
       return toContainerMetadata(m);
     },
     async clear() {
-      wrap('container.clear', () => handle.clear());
+      await wrapAsync('container.clear', () => handle.clear());
     },
     async getData(objectName, start, end) {
       if (start !== undefined && end !== undefined) {
@@ -292,21 +313,21 @@ const makeContainer = (name: string, handle: ContainerNS.Container): Container =
       return readRange(handle, objectName, 0n, size - 1n);
     },
     async writeData(objectName, data) {
-      const ov = buildOutgoingValue(data);
-      wrap('container.writeData', () => handle.writeData(objectName, ov));
+      const ov = await buildOutgoingValue(data);
+      await wrapAsync('container.writeData', () => handle.writeData(objectName, ov));
     },
     async has(objectName) {
-      return wrap('container.hasObject', () => handle.hasObject(objectName));
+      return wrapAsync('container.hasObject', () => handle.hasObject(objectName));
     },
     objectInfo,
     async delete(objectName) {
-      wrap('container.deleteObject', () => handle.deleteObject(objectName));
+      await wrapAsync('container.deleteObject', () => handle.deleteObject(objectName));
     },
     async deleteMany(names) {
-      wrap('container.deleteObjects', () => handle.deleteObjects([...names]));
+      await wrapAsync('container.deleteObjects', () => handle.deleteObjects([...names]));
     },
     async listObjects() {
-      const iter = wrap('container.listObjects', () => handle.listObjects());
+      const iter = await wrapAsync('container.listObjects', () => handle.listObjects());
       const out: string[] = [];
       try {
         for await (const name of iter) out.push(name);
@@ -329,19 +350,19 @@ const makeContainer = (name: string, handle: ContainerNS.Container): Container =
 
 /** Create a container if it does not exist, or open the existing container. */
 export async function createContainer(name: string): Promise<Container> {
-  const handle = wrap('createContainer', () => Blob.createContainer(name));
+  const handle = await wrapAsync('createContainer', () => Blob.createContainer(name));
   return makeContainer(name, handle);
 }
 
 /** Open an existing container by name. Gives an error if it does not exist. */
 export async function getContainer(name: string): Promise<Container> {
-  const handle = wrap('getContainer', () => Blob.getContainer(name));
+  const handle = await wrapAsync('getContainer', () => Blob.getContainer(name));
   return makeContainer(name, handle);
 }
 
 /** True if a container with the given name exists. */
 export async function containerExists(name: string): Promise<boolean> {
-  return wrap('containerExists', () => Blob.containerExists(name));
+  return wrapAsync('containerExists', () => Blob.containerExists(name));
 }
 
 /**
@@ -355,15 +376,15 @@ export async function getOrCreateContainer(name: string): Promise<Container> {
 
 /** Delete a container and all of its objects. */
 export async function deleteContainer(name: string): Promise<void> {
-  wrap('deleteContainer', () => Blob.deleteContainer(name));
+  await wrapAsync('deleteContainer', () => Blob.deleteContainer(name));
 }
 
 /** Copy an object to the same or a different container. Overwrites the destination. */
 export async function copyObject(src: ObjectId, dest: ObjectId): Promise<void> {
-  wrap('copyObject', () => Blob.copyObject(src, dest));
+  await wrapAsync('copyObject', () => Blob.copyObject(src, dest));
 }
 
 /** Move (rename) an object. Overwrites the destination. */
 export async function moveObject(src: ObjectId, dest: ObjectId): Promise<void> {
-  wrap('moveObject', () => Blob.moveObject(src, dest));
+  await wrapAsync('moveObject', () => Blob.moveObject(src, dest));
 }

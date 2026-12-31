@@ -156,6 +156,7 @@ fn __golem_middleware_tool_def_raw_Messages() -> @tool.ToolDef {
               destructive: true,
               idempotent: false,
               open_world: true,
+              cache_ttl_nanos: None,
             }),
             prompt_hint: None,
           }),
@@ -299,6 +300,7 @@ fn __golem_middleware_tool_def_raw_PublicFiles() -> @tool.ToolDef {
               destructive: true,
               idempotent: false,
               open_world: true,
+              cache_ttl_nanos: None,
             }),
             prompt_hint: None,
           }),
@@ -442,6 +444,7 @@ fn __golem_middleware_tool_def_raw_Storage() -> @tool.ToolDef {
               destructive: true,
               idempotent: false,
               open_world: true,
+              cache_ttl_nanos: None,
             }),
             prompt_hint: None,
           }),
@@ -533,6 +536,12 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
       Err(@toolMiddleware.ToolInvokeError::ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) =>
       Err(@toolMiddleware.ToolInvokeError::InvalidResult(message))
+    @types.ToolError::Cancelled =>
+      Err(
+        @toolMiddleware.ToolInvokeError::Cancelled(
+          "tool invocation was cancelled",
+        ),
+      )
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(
@@ -548,8 +557,8 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
 
 ///|
 ///
-pub struct MessagesUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct MessagesUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|
@@ -648,8 +657,8 @@ pub async fn MessagesUnderlying::start_send(
 
 ///|
 ///
-pub struct StorageUnderlying {
-  priv underlying : @toolMiddleware.UnderlyingTool
+struct StorageUnderlying {
+  underlying : @toolMiddleware.UnderlyingTool
 }
 
 ///|
@@ -892,6 +901,7 @@ fn __golem_register_tool_middlewares() -> Unit raise {
         examples: [],
       },
       scope: @toolMiddleware.ToolMiddlewareScope::Universal,
+      skip_on_cache_hit: false,
       parameter_schema: @toolMiddleware.empty_parameter_schema(),
     },
     __golem_universal_tool_middleware_invoke_audit,
@@ -910,6 +920,7 @@ fn __golem_register_tool_middlewares() -> Unit raise {
         presented: __golem_middleware_tool_def_Messages().to_tool(),
         expected: Some(__golem_middleware_tool_def_Messages().to_tool()),
       }),
+      skip_on_cache_hit: false,
       parameter_schema: @toolMiddleware.empty_parameter_schema(),
     },
     __golem_monomorphic_tool_middleware_invoke_MessagePolicy,
@@ -928,6 +939,7 @@ fn __golem_register_tool_middlewares() -> Unit raise {
         presented: __golem_middleware_tool_def_PublicFiles().to_tool(),
         expected: Some(__golem_middleware_tool_def_Storage().to_tool()),
       }),
+      skip_on_cache_hit: false,
       parameter_schema: @toolMiddleware.empty_parameter_schema(),
     },
     __golem_monomorphic_tool_middleware_invoke_FileAdapter,

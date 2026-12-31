@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/identity"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Client addresses one agent instance for remote calls. It is produced by
@@ -148,7 +150,7 @@ func encodeID[Id any](d *definitions, op, name string, id Id) (*agentEntry, type
 	if e == nil {
 		panic(fmt.Errorf("golem: %s: unknown agent %s", op, name))
 	}
-	ctor, err := tryEncodeParams(e.idFields, reflect.ValueOf(&id).Elem())
+	ctor, err := tryEncodeParams(&engine.ValBuilder{}, e.idFields, reflect.ValueOf(&id).Elem())
 	if err != nil {
 		return e, ctor, fmt.Errorf("golem: %s %s: the id does not encode: %w", op, name, err)
 	}
@@ -319,6 +321,9 @@ const (
 	AgentInvalidAgentID
 	// AgentCustomError means the agent reported a custom error.
 	AgentCustomError
+	// AgentCancelled means the invocation ended early because a cancel request
+	// reached it.
+	AgentCancelled
 )
 
 // AgentError is a typed error from invoking an agent. Its Kind lets callers
@@ -340,6 +345,8 @@ func (e *AgentError) Error() string {
 		return "invalid agent id: " + e.Message
 	case AgentCustomError:
 		return "custom error: " + e.Message
+	case AgentCancelled:
+		return "cancelled"
 	default:
 		return e.Message
 	}
@@ -347,18 +354,20 @@ func (e *AgentError) Error() string {
 
 // agentErrorToGo converts a host agent-error into a typed [AgentError], keeping
 // the case inspectable rather than flattening everything to a string.
-func agentErrorToGo(e common.AgentError) error {
+func agentErrorToGo(e types.AgentError) error {
 	switch e.Tag() {
-	case common.AgentErrorInvalidInput:
+	case types.AgentErrorInvalidInput:
 		return &AgentError{Kind: AgentInvalidInput, Message: e.InvalidInput()}
-	case common.AgentErrorInvalidMethod:
+	case types.AgentErrorInvalidMethod:
 		return &AgentError{Kind: AgentInvalidMethod, Message: e.InvalidMethod()}
-	case common.AgentErrorInvalidType:
+	case types.AgentErrorInvalidType:
 		return &AgentError{Kind: AgentInvalidType, Message: e.InvalidType()}
-	case common.AgentErrorInvalidAgentId:
+	case types.AgentErrorInvalidAgentId:
 		return &AgentError{Kind: AgentInvalidAgentID, Message: e.InvalidAgentId()}
-	case common.AgentErrorCustomError:
+	case types.AgentErrorCustomError:
 		return &AgentError{Kind: AgentCustomError, Message: customErrorMessage(e.CustomError())}
+	case types.AgentErrorCancelled:
+		return &AgentError{Kind: AgentCancelled}
 	default:
 		panic(fmt.Sprintf("golem: unhandled agent-error case %d", e.Tag()))
 	}
@@ -369,7 +378,15 @@ func agentErrorToGo(e common.AgentError) error {
 // render as a struct dump, and — on the RPC path — a remote agent's error message
 // would reach the caller as that dump. Non-string payloads fall back to %v.
 func customErrorMessage(tsv types.TypedSchemaValue) string {
+	defer witschema.ReleaseTree(tsv.Value)
 	nodes := tsv.Value.ValueNodes
+	for _, node := range nodes {
+		switch node.Tag() {
+		case types.SchemaValueNodeSecretValue, types.SchemaValueNodeQuotaTokenHandle,
+			types.SchemaValueNodePermissionCardHandle, types.SchemaValueNodeStreamValue:
+			return "agent error payload cannot contain capabilities"
+		}
+	}
 	root := int(tsv.Value.Root)
 	if root >= 0 && root < len(nodes) && nodes[root].Tag() == types.SchemaValueNodeStringValue {
 		return nodes[root].StringValue()

@@ -33,7 +33,7 @@ test "parameter failure rolls back an earlier decoded stream" {
   catch {
     e => Err(e)
   }
-  guard result is Err(@common.AgentError::InvalidInput(_)) else {
+  guard result is Err(@types.AgentError::InvalidInput(_)) else {
     fail("decoding the second stream as Int must fail")
   }
   assert_false(first_owned.is_present())

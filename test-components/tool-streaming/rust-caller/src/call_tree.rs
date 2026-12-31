@@ -6,7 +6,7 @@ use golem_rust::{agent_definition, agent_implementation};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use streaming_tool_guest_client::StreamingClient;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait TraceChat {
     fn new(name: String) -> Self;
     async fn ask(&self, billing: String, receipt: String) -> String;
@@ -21,11 +21,14 @@ impl TraceChat for TraceChatImpl {
     }
 
     async fn ask(&self, billing: String, receipt: String) -> String {
-        TraceBillingClient::upsert(billing).charge(receipt).await
+        TraceBillingClient::upsert(billing)
+            .await
+            .charge(receipt)
+            .await
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait TraceBilling {
     fn new(name: String) -> Self;
     async fn charge(&self, receipt: String) -> String;
@@ -46,6 +49,7 @@ impl TraceBilling for TraceBillingImpl {
             .expect("call the streaming tool");
         let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_millis(200);
         TraceReceiptClient::upsert(receipt)
+            .await
             .schedule_send(
                 charged.clone(),
                 Datetime {
@@ -59,7 +63,7 @@ impl TraceBilling for TraceBillingImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait TraceReceipt {
     fn new(name: String) -> Self;
     fn send(&self, text: String) -> String;

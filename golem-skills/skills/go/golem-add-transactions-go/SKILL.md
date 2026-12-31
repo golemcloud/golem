@@ -1,6 +1,6 @@
 ---
 name: golem-add-transactions-go
-description: "Adding saga-pattern transactions with compensation to a Go Golem agent. Use when the user asks about transactions, sagas, compensation, rollback, Operation/Step, transaction.Fallible, transaction.Infallible, or multi-step operations that need undo logic in a Go Golem project."
+description: "Adding saga-pattern transactions with compensation to a Go Golem actor (agent). Use when the user asks about transactions, sagas, compensation, rollback, Operation/Step, transaction.Fallible, transaction.Infallible, or multi-step operations that need undo logic in a Go Golem project."
 ---
 
 # Saga-Pattern Transactions (Go)
@@ -127,9 +127,9 @@ if result.IsErr() {
 On a step failure, the completed steps are compensated in reverse and the helper
 starts a new guest-code attempt. Each attempt appends new durable calls and keeps the
 earlier attempts and compensations in history. After each completely compensated failure,
-resolve verb `saga`, noun the agent URN, with `attempt`/`error-kind`. `next-retry-delay` uses
+resolve verb `saga`, noun the actor URN, with `attempt`/`error-kind`. `next-retry-delay` uses
 the existing host evaluator and opaque binary continuation; the SDK uses durable clocks and
-timers. No matching policy selects the agent default. Unbounded policies are rejected rather
+timers. No matching policy selects the actor default. Unbounded policies are rejected rather
 than silently capped. Count/time/never exhaustion and selector/evaluator errors return typed
 failures retaining the original failure. The helper returns a Result:
 
@@ -180,6 +180,6 @@ so the error type comes from the transaction itself.
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-call-another-agent-go` | Steps that call other agents via RPC |
+| `golem-call-another-agent-go` | Steps that call other actors via RPC |
 | `golem-make-http-request-go` | Steps that call external HTTP APIs |
 | `golem-retry-policies-go` | Tune how failing steps/operations are retried |

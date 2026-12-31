@@ -21,6 +21,7 @@ use crate::durable_host::schema_value_stream::ExecutorProjectionStreams;
 use crate::durable_host::stream_bus::LiveStreamEventPayload;
 use crate::durable_host::stream_transport::{output_stream_pair, test_output_stream_pair};
 use crate::grpc::InvocationSessionSender;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord};
 use crate::services::rpc::{DurableStreamRemoteError, RpcDemand, RpcError};
 use crate::worker::target::ResolvedTarget;
@@ -33,6 +34,7 @@ use golem_common::base_model::durable_stream::{
     StreamSessionFinishedRecord, StreamSessionMapping, StreamSessionPreparedRecord,
 };
 use golem_common::base_model::environment::EnvironmentId;
+use golem_common::base_model::oplog::OplogEntry;
 use golem_common::base_model::{AgentFingerprint, AgentId, IdempotencyKey};
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
@@ -367,11 +369,11 @@ async fn quiet_durable_source_stop_preserves_journal_and_same_key_continuation()
     );
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(17)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(17), ..))
     ));
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), ..))
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
     assert!(matches!(
@@ -497,7 +499,7 @@ async fn source_selected_item_finishes_consumer_commit_before_later_stop() {
     journal.release.add_permits(1);
     assert!(matches!(
         input.finish_receive(receive.await).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
     assert_eq!(input.input.consumer_read_ordinal, 1);
@@ -534,11 +536,11 @@ async fn source_selected_item_finishes_consumer_commit_before_later_stop() {
     assert_eq!(read.event.as_ref().unwrap().offset, first_offset);
     assert!(matches!(
         resumed.finish_receive(Ok(read)).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), ..))
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
 }
@@ -575,7 +577,7 @@ fn receive_guard_covers_post_receive_work() {
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
 
     let (guard, live_calls) = receive_guard_counts();
-    let mut failed = Box::pin(async move {
+    let mut failed = std::pin::pin!(async move {
         let _guard = guard;
         Err::<(), _>("journal commit failed")
     });
@@ -654,6 +656,7 @@ async fn recorded_input_observation() -> (
         .await
         .unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -680,9 +683,10 @@ async fn recorded_input_observation() -> (
     (
         PrepareInputObservation {
             observation: PendingConsumerObservation {
-                record,
+                record: record.clone(),
                 recorded: Some(ConsumerObservations {
                     original_index: OplogIndex::from_u64(3),
+                    original: Arc::new(record),
                     boundaries: vec![(
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
@@ -738,6 +742,57 @@ async fn cancelled_stream_read_reports_divergence_before_and_after_preparation()
         assert!(error.to_string().contains("cancelled native stream read"));
         assert!(replay.get_oplog_entry(None).await.is_err());
     }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn replayed_consumer_observation_rejects_changed_input() {
+    let (mut task, _receiver) = recorded_input_observation().await;
+    let StreamSessionRecord::ConsumerItemValue(record) = &mut task.observation.record else {
+        panic!("expected a consumer byte observation");
+    };
+    record.value[0] = 43;
+
+    let error = task
+        .prepare()
+        .await
+        .unwrap_err()
+        .downcast::<WorkerExecutorError>()
+        .unwrap();
+
+    assert!(matches!(
+        &error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence }
+            if divergence.oplog_index == OplogIndex::from_u64(3)
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains("read differs from original observation")
+    );
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn cached_consumer_observation_below_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, expired, retained_handle};
+
+    let (mut task, _receiver) = recorded_input_observation().await;
+    let agent_id = *task.streams.producer.agent_id();
+    task.streams.oplog = retained_handle(task.streams.oplog.clone(), agent_id, at(4));
+
+    let error = task
+        .prepare()
+        .await
+        .unwrap_err()
+        .downcast::<SessionError>()
+        .unwrap();
+
+    assert_eq!(
+        error,
+        SessionError::Unreadable(UnreadableOplog::new(&agent_id, expired(4)))
+    );
 }
 
 #[test]
@@ -815,7 +870,8 @@ async fn durable_read_wait_explicit_interrupt_wins_committed_suspension() {
         recheck: Duration::from_secs(30),
         interrupt: Box::pin(async move { rx.await.unwrap() }),
     };
-    let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
+    let mut future =
+        std::pin::pin!(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(future.as_mut().poll(&mut cx).is_pending());
     assert!(commit_now(&owner));
@@ -1873,7 +1929,7 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         .unwrap();
     let reference = streams.remote_result_reference().await.unwrap().unwrap();
     assert!(matches!(
-        oplog.read(reference.index).await.unwrap(),
+        oplog.read(TEST_READ, reference.index).await.unwrap(),
         OplogEntry::StreamSession {
             entity_parent_start_index: None,
             ..
@@ -1890,7 +1946,8 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         value
     );
     // Session completion reads the result through the session's result position.
-    let OplogEntry::StreamSession { record, .. } = oplog.read(reference.index).await.unwrap()
+    let OplogEntry::StreamSession { record, .. } =
+        oplog.read(TEST_READ, reference.index).await.unwrap()
     else {
         panic!("the remote result reference must name a session record");
     };
@@ -1997,6 +2054,7 @@ async fn append_prepared_pending(
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .expect("oplog write")
@@ -2575,6 +2633,7 @@ async fn guest_byte_drain_after_partial_fork_replays_prefix_and_resumes_suffix()
     let fork_oplog = Arc::new(TestOplog::default());
     for (_, entry) in source_oplog
         .read_exact(
+            TEST_READ,
             OplogIndex::INITIAL,
             cut_index.as_u64() - OplogIndex::INITIAL.as_u64() + 1,
         )
@@ -3548,6 +3607,16 @@ impl Rpc for AttachedProducerRpc {
         Ok(())
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        unreachable!("test RPC only serves attached stream segments")
+    }
+
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
@@ -3687,6 +3756,7 @@ impl Rpc for AttachedProducerRpc {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<golem_common::base_model::card::ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         unreachable!("test RPC only serves attached stream segments")
     }
@@ -5307,7 +5377,8 @@ async fn foreign_cancellation_recovery_applies_persisted_intent_without_delete_r
             .unwrap();
         let after = remote_oplog.current_oplog_index().await;
         assert_eq!(after, before.next());
-        let OplogEntry::StreamTerminal { record, .. } = remote_oplog.read(after).await.unwrap()
+        let OplogEntry::StreamTerminal { record, .. } =
+            remote_oplog.read(TEST_READ, after).await.unwrap()
         else {
             panic!("remote cancellation was not committed");
         };
@@ -5981,7 +6052,8 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
             after.as_u64(),
             before.as_u64() + u64::from(!already_ended) + 1
         );
-        let OplogEntry::StreamSession { record, .. } = oplog.read(after).await.unwrap() else {
+        let OplogEntry::StreamSession { record, .. } = oplog.read(TEST_READ, after).await.unwrap()
+        else {
             panic!("missing cancellation applied receipt");
         };
         let StreamSessionRecord::ConsumerCancelApplied(receipt) =
@@ -5999,7 +6071,7 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
         );
         if !already_ended {
             let OplogEntry::StreamTerminal { record, .. } =
-                oplog.read(before.next()).await.unwrap()
+                oplog.read(TEST_READ, before.next()).await.unwrap()
             else {
                 panic!("missing recovered cancellation terminal");
             };
@@ -6023,21 +6095,12 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
 
 /// Reads an item and a terminal through the observer-enabled tool input path.
 async fn producer_cancel_observed_at_the_end_of_input(
-    failure: Option<StreamError>,
+    terminal: StreamTerminal,
 ) -> Option<StreamError> {
     let (producer, streams, reader, handle) = backpressured_session_input().await;
     drop(reader);
-    match failure {
-        Some(error) => producer
-            .cancel_open(
-                None,
-                handle.stream_id,
-                StreamTerminalAuthor::Host,
-                StreamTerminal::Failed(error),
-            )
-            .await
-            .unwrap(),
-        None => {
+    match terminal {
+        StreamTerminal::Finished => {
             producer
                 .end(
                     None,
@@ -6049,6 +6112,10 @@ async fn producer_cancel_observed_at_the_end_of_input(
                 .await
                 .unwrap();
         }
+        terminal => producer
+            .cancel_open(None, handle.stream_id, StreamTerminalAuthor::Host, terminal)
+            .await
+            .unwrap(),
     }
     let observed = Arc::new(OnceLock::new());
     let mut consumer = DurableInputProducer::new(
@@ -6060,7 +6127,7 @@ async fn producer_cancel_observed_at_the_end_of_input(
     .with_producer_cancel_observer(observed.clone());
     assert!(matches!(
         consumer.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
     ));
     assert_eq!(observed.get(), None);
     // Tools receive the error from the observer, not as a trap in the byte source.
@@ -6089,12 +6156,20 @@ async fn a_producer_cancel_ends_the_input_and_reports_its_reason() {
         ))),
     ] {
         assert_eq!(
-            producer_cancel_observed_at_the_end_of_input(Some(error.clone())).await,
+            producer_cancel_observed_at_the_end_of_input(StreamTerminal::Failed(error.clone()))
+                .await,
             Some(error),
         );
     }
     assert_eq!(
-        producer_cancel_observed_at_the_end_of_input(None).await,
+        producer_cancel_observed_at_the_end_of_input(StreamTerminal::ConsumerCancelled {
+            details: Some("session completed with unread input".into()),
+        })
+        .await,
+        Some(StreamError::Cancelled),
+    );
+    assert_eq!(
+        producer_cancel_observed_at_the_end_of_input(StreamTerminal::Finished).await,
         None
     );
 }
@@ -6102,12 +6177,15 @@ async fn a_producer_cancel_ends_the_input_and_reports_its_reason() {
 #[test]
 #[test_r::timeout("15s")]
 async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
-    for error in [
-        StreamError::Interrupted("input deleted".into()),
-        StreamError::Trapped("producer trapped".into()),
-        StreamError::ResourceExhausted("memory limit".into()),
-        StreamError::Abandoned,
-        StreamError::Cancelled,
+    for terminal in [
+        StreamTerminal::Failed(StreamError::Interrupted("input deleted".into())),
+        StreamTerminal::Failed(StreamError::Trapped("producer trapped".into())),
+        StreamTerminal::Failed(StreamError::ResourceExhausted("memory limit".into())),
+        StreamTerminal::Failed(StreamError::Abandoned),
+        StreamTerminal::Failed(StreamError::Cancelled),
+        StreamTerminal::ConsumerCancelled {
+            details: Some("session completed with unread input".into()),
+        },
     ] {
         let (producer, streams, reader, handle) = backpressured_session_input().await;
         drop(reader);
@@ -6116,7 +6194,7 @@ async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
                 None,
                 handle.stream_id,
                 StreamTerminalAuthor::Host,
-                StreamTerminal::Failed(error.clone()),
+                terminal.clone(),
             )
             .await
             .unwrap();
@@ -6128,14 +6206,14 @@ async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
         );
         assert!(matches!(
             consumer.receive_value(None).await.unwrap(),
-            Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+            Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
         ));
         assert!(matches!(
             consumer.receive_value(None).await.unwrap(),
             Some(DurableInputEvent::Terminal {
                 authored_by: StreamTerminalAuthor::Host,
-                terminal: StreamTerminal::Failed(ref failure),
-            }) if failure == &error
+                terminal: ref actual,
+            }) if actual == &terminal
         ));
     }
 }
@@ -6204,7 +6282,7 @@ async fn protocol_failure_preserves_author_and_terminal_after_cold_reconstructio
     let committed = oplog.current_oplog_index().await;
     let mut terminal_records = Vec::new();
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, committed.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, committed.as_u64())
         .await
         .unwrap()
     {
@@ -7307,7 +7385,8 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
         .take_host_endpoint::<LiveStreamEndpoint>()
         .unwrap();
     let mut first = first.activate();
-    assert!(matches!(first.recv().await.unwrap().payload,
+    let first_item = first.recv().await.unwrap();
+    assert!(matches!(first_item.payload,
         LiveStreamEventPayload::Item(SchemaValue::Record { fields })
             if fields == vec![SchemaValue::String("seven".into()), SchemaValue::U64(7)]));
     assert_eq!(commits.load(Ordering::Relaxed), 1);
@@ -7318,6 +7397,8 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
+    let item_position = Some((replay_input.reader_id.clone().await.unwrap(), 0));
+    assert_eq!(first_item.durable_item_position, item_position);
     assert!(
         replay_input.reader.is_none(),
         "a recorded nonterminal prefix must not eagerly reopen its source"
@@ -7336,7 +7417,9 @@ async fn consumer_value_is_committed_before_delivery_and_replay_is_a_no_op() {
     assert_eq!(request.ordinal, 0);
     let (guard, live_calls) = receive_guard_counts();
     assert!(request.result.send(Ok(guard)).is_ok());
-    assert!(matches!(replay.recv().await.unwrap().payload,
+    let replay_item = replay.recv().await.unwrap();
+    assert_eq!(replay_item.durable_item_position, item_position);
+    assert!(matches!(replay_item.payload,
         LiveStreamEventPayload::Item(SchemaValue::Record { fields })
             if fields == vec![SchemaValue::String("seven".into()), SchemaValue::U64(7)]));
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
@@ -8088,6 +8171,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     endpoint.complete_receive(&mut read);
     let observation = read.observation.take().unwrap();
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: identity.environment_id,
             agent_id: identity.agent_id,
@@ -8160,6 +8244,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
+    let original = Arc::downgrade(&recovered.observations[&0].original);
     let mut recorded = recovered
         .receive_observed(None, None, guest.clone(), 3)
         .await
@@ -8176,6 +8261,57 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     );
     assert_eq!(recorded.guest_bytes.as_deref(), Some(&[17, 23, 91][..]));
     recovered.complete_receive(&mut recorded);
+    let recovered_replay = ReplayState::new_for_owner(
+        None,
+        OwnedAgentId {
+            environment_id: identity.environment_id,
+            agent_id: identity.agent_id,
+        },
+        oplog.clone(),
+        golem_common::model::regions::DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        oplog.current_oplog_index().await,
+        None,
+        false,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    let (result, receiver) = oneshot::channel();
+    let reads_before_prepare = oplog.point_read_count();
+    let settled = PrepareInputObservation {
+        observation: recorded.observation.take().unwrap(),
+        recorded_delivery: RecordedDelivery::default(),
+        streams: streams.clone(),
+        replay: recovered_replay,
+        guest_order: None,
+        runtime: None,
+        activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
+        result,
+        runtime_teardown: Arc::new(|| false),
+        cleanup_sink: cleanup_sink.clone(),
+        trap_context: DurableCallTrapContext {
+            retry_from: OplogIndex::INITIAL,
+        },
+        live_call_permit: LiveCallPermit::new(live_calls.clone()),
+    }
+    .prepare()
+    .await
+    .unwrap();
+    assert_eq!(
+        oplog.point_read_count(),
+        reads_before_prepare,
+        "preparing reconstructed packed input must use its cached original"
+    );
+    receiver.await.unwrap().unwrap()(TerminalConsumption::Delivered).unwrap();
+    let _ = settled.await;
+    drop(recorded);
+    assert!(
+        original.upgrade().is_none(),
+        "consumed packed history must release its payload before the endpoint drops"
+    );
     let mut remainder = recovered
         .receive_observed(None, None, guest, 3)
         .await
@@ -8223,6 +8359,219 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     assert_eq!(record.value, vec![44, 60]);
     assert_eq!(record.source_offset.sub_index(), 3);
     assert_eq!(record.consumer_read_ordinal, 3);
+}
+
+#[test]
+async fn consumer_history_recovers_interleaved_records_across_oplog_windows() {
+    let (streams, input) = external_inline_source_for_test().await;
+    let handle = input.input.handle.clone();
+    let binding = streams.binding(input.input.transport_stream_id).unwrap();
+    let reader_id = input.input.reader_id.clone().await.unwrap();
+    for ordinal in 0..1100_u64 {
+        // A long gap must not make a batch span an unbounded number of unrelated entries.
+        let gap = if ordinal == 1099 { 2050 } else { 1 };
+        for _ in 0..gap {
+            streams
+                .oplog
+                .add(OplogEntry::grow_memory(17))
+                .await
+                .unwrap();
+        }
+        let record = StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
+            format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+            observation: StreamConsumerObservation::Host,
+            reobserves: None,
+            session_key: streams.session_reference.clone(),
+            reader_id,
+            source_offset: StreamOffset::new(OplogIndex::from_u64(23), ordinal as u32),
+            consumer_read_ordinal: ordinal,
+            value: vec![(ordinal % 251) as u8],
+            packed_u8: true,
+            recursive_mappings: vec![],
+        });
+        streams
+            .producer
+            .append_session_record(None, record)
+            .await
+            .unwrap();
+    }
+    streams.oplog.commit(CommitLevel::Always).await.unwrap();
+    drop(input);
+
+    let producer = DurableStreamStore::load(
+        streams.oplog.clone(),
+        handle.producer_environment_id,
+        handle.producer,
+        handle.expected_producer_fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let resumed = StreamSession::open(
+        producer,
+        streams.oplog.clone(),
+        streams.session_reference.clone(),
+        [binding],
+    )
+    .await
+    .unwrap();
+    let mut replay = DurableInputProducer::new(
+        resumed
+            .endpoint(handle, 0, SessionStreamRole::Input)
+            .await
+            .unwrap(),
+    );
+    for ordinal in 0..1100 {
+        assert!(
+            matches!(
+                replay.receive_value(None).await.unwrap(),
+                Some(DurableInputEvent::Item(SchemaValue::U8(byte), ..))
+                    if byte == (ordinal % 251) as u8
+            ),
+            "wrong byte at ordinal {ordinal} after reconstruction"
+        );
+    }
+}
+
+#[test]
+async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads() {
+    for (positions, expected_reads) in [
+        (
+            (20..1120).collect::<Vec<u64>>(),
+            vec![(20, 1024), (1044, 76)],
+        ),
+        (
+            (0..8).map(|ordinal| 20 + ordinal * 2048).collect(),
+            vec![
+                (20, 1),
+                (2068, 1),
+                (4116, 1),
+                (6164, 1),
+                (8212, 1),
+                (10260, 1),
+                (12308, 1),
+                (14356, 1),
+            ],
+        ),
+        (
+            vec![20, 21, 24, 25, 26, 32, 2080, 2081],
+            vec![(20, 2), (24, 3), (32, 1), (2080, 2)],
+        ),
+    ] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let producer = DurableStreamStore::load(
+            oplog.clone(),
+            identity.environment_id,
+            identity.agent_id,
+            identity.fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+        let handle = producer
+            .register(
+                None,
+                registration(
+                    &identity,
+                    StreamRegistrationCoordinate::Root {
+                        invocation_id: identity.invocation.clone(),
+                        root_kind: StreamRootKind::MethodInput,
+                        recursive_value_path: vec![],
+                    },
+                    StreamSourceKind::ExternalInlineInput,
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let key = StreamRegistrationInvocation::Local(identity.invocation.idempotency_key);
+        let binding = persist_local_mapping(
+            &producer,
+            key.clone(),
+            &StreamSessionMappingRecord {
+                transport_stream_id: 1,
+                handle,
+                role: SessionStreamRole::Input,
+            },
+        )
+        .await;
+        let streams = StreamSession::open(producer, oplog.clone(), key, [binding.clone()])
+            .await
+            .unwrap();
+        let reader_id = streams
+            .current_control_metadata()
+            .await
+            .unwrap()
+            .reader_id(&binding)
+            .unwrap();
+        let item_count = positions.len() as u64;
+        for (ordinal, position) in positions.into_iter().enumerate() {
+            let ordinal = ordinal as u64;
+            while oplog.current_oplog_index().await.next().as_u64() < position {
+                oplog.add(OplogEntry::grow_memory(17)).await.unwrap();
+            }
+            streams
+                .producer
+                .append_session_record(
+                    None,
+                    StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
+                        format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+                        observation: StreamConsumerObservation::Host,
+                        reobserves: None,
+                        session_key: streams.session_reference.clone(),
+                        reader_id,
+                        source_offset: StreamOffset::new(OplogIndex::from_u64(23), ordinal as u32),
+                        consumer_read_ordinal: ordinal,
+                        value: vec![(ordinal % 251) as u8],
+                        packed_u8: true,
+                        recursive_mappings: vec![],
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(oplog.current_oplog_index().await.as_u64(), position);
+        }
+        drop(streams.current_control_metadata().await.unwrap());
+        oplog.take_read_ranges();
+        streams.consumer_history_positions(reader_id).await.unwrap();
+        let scan = oplog.take_read_ranges();
+
+        let history = streams.consumer_history(reader_id).await.unwrap();
+        let reads = oplog.take_read_ranges();
+        assert!(
+            reads.starts_with(&scan),
+            "the index catch-up reads are unchanged"
+        );
+        let journal_reads = &reads[scan.len()..];
+        assert_eq!(
+            journal_reads,
+            expected_reads
+                .into_iter()
+                .map(|(index, count)| (OplogIndex::from_u64(index), count))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            journal_reads.iter().map(|(_, count)| count).sum::<u64>(),
+            item_count,
+            "no unrelated entries are fetched"
+        );
+        assert!(journal_reads.iter().all(|(_, count)| *count <= 1024));
+        let bytes = history
+            .events
+            .into_iter()
+            .map(|event| match event.payload {
+                CommittedProducerStreamEventPayload::PackedU8(byte) => byte,
+                other => panic!("expected a packed byte, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bytes,
+            (0..item_count)
+                .map(|ordinal| (ordinal % 251) as u8)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
@@ -8745,6 +9094,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
     let before = oplog.current_oplog_index().await;
     let replay_at = |horizon, skipped| {
         ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: identity.environment_id,
                 agent_id: identity.agent_id,
@@ -9042,7 +9392,7 @@ async fn check_dropped_input_cancellation(dropped: DroppedInput) {
     let mut intents = 0;
     let mut cancellations = 0;
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -9325,7 +9675,7 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
     let current = oplog.current_oplog_index().await;
     let mut intents = Vec::new();
     for (_, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -11098,6 +11448,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -11382,7 +11733,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
     let mut intent_indexes = HashMap::new();
     let mut terminal_indexes = HashMap::new();
     for (index, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -11557,7 +11908,7 @@ async fn nested_consumer_mappings_preserve_the_parent_input_or_output_role() {
     let mut mapping_records = 0;
     let current = oplog.current_oplog_index().await;
     for (index, entry) in oplog
-        .read_exact(OplogIndex::INITIAL, current.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, current.as_u64())
         .await
         .unwrap()
     {
@@ -11781,6 +12132,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -12328,6 +12680,7 @@ async fn local_topology_cannot_activate_before_exact_session_attachment() {
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -12814,6 +13167,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -13049,6 +13403,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -13599,6 +13954,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -14179,7 +14535,7 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
             reads: AtomicU64::new(0),
         };
         let proof = StreamSession::has_committed_finished_for(
-            oplog.as_ref(),
+            producer.as_ref(),
             &proof_journal,
             &identity.invocation,
             &StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
@@ -14358,7 +14714,7 @@ async fn session_failure_cause_survives_reconstruction_and_late_start_failure() 
         assert_eq!(oplog.current_oplog_index().await, finished_index);
         let mut finished_count = 0;
         for (_, entry) in oplog
-            .read_exact(OplogIndex::INITIAL, finished_index.as_u64())
+            .read_exact(TEST_READ, OplogIndex::INITIAL, finished_index.as_u64())
             .await
             .unwrap()
         {
@@ -14835,7 +15191,7 @@ async fn local_reader_forwarding_reuses_only_retained_destinations_after_fork_an
                 } else {
                     let copied = Arc::new(TestOplog::default());
                     for (_, entry) in oplog
-                        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+                        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
                         .await
                         .unwrap()
                     {
@@ -15198,7 +15554,7 @@ async fn forwarded_output_intents_survive_result_and_nested_publication_cuts() {
                 } else {
                     let copied = Arc::new(TestOplog::default());
                     for (_, entry) in oplog
-                        .read_exact(OplogIndex::INITIAL, cut_index.as_u64())
+                        .read_exact(TEST_READ, OplogIndex::INITIAL, cut_index.as_u64())
                         .await
                         .unwrap()
                     {
@@ -16888,7 +17244,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     );
     let entries = streams
         .oplog
-        .read_exact(OplogIndex::INITIAL, before.as_u64())
+        .read_exact(TEST_READ, OplogIndex::INITIAL, before.as_u64())
         .await
         .unwrap();
     assert!(!entries.values().any(|entry| matches!(
@@ -16944,12 +17300,12 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(resumed.input.reader_id.clone().await.unwrap(), reader_id);
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(17)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(17), id, 0)) if id == reader_id
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 1);
     assert!(matches!(
         resumed.receive_value(None).await.unwrap(),
-        Some(DurableInputEvent::Item(SchemaValue::U8(255)))
+        Some(DurableInputEvent::Item(SchemaValue::U8(255), id, 1)) if id == reader_id
     ));
     assert_eq!(resumed.input.consumer_read_ordinal, 2);
     assert!(matches!(
@@ -17056,7 +17412,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     journal.release.add_permits(1);
     assert!(matches!(
         input.finish_receive(receive.await).unwrap(),
-        DurableInputEvent::Item(SchemaValue::U8(17))
+        DurableInputEvent::Item(SchemaValue::U8(17), ..)
     ));
     assert_eq!(input.input.consumer_read_ordinal, 1);
     assert_eq!(live_calls.load(Ordering::Acquire), 0);

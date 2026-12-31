@@ -15,12 +15,12 @@ to the consumer manifest:
 bash-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/bash-tool-guest-client" }
 ```
 
-Inside an async actor method, call the built-in `bash` release `0.2.1`:
+Inside an async actor method, call the built-in `bash` release `0.3.3`:
 
 ```rust
 use bash_tool_guest_client::BashClient;
 
-match BashClient::new().run("printf 'hello\\n'".into(), "".into(), 600).await {
+match BashClient::new().run("printf 'hello\\n'".into(), "".into(), 600, None).await {
     Ok(result) => println!("{}", result.stdout),
     Err(error) => eprintln!("tool invocation failed: {error}"),
 }

@@ -25,8 +25,8 @@ use crate::workerctx::WorkerCtx;
 use golem_common::model::card::PermissionTarget;
 use golem_common::model::oplog::host_functions::WasiCliEnvironmentGetEnvironment;
 use golem_common::model::oplog::{
-    DurableFunctionType, HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
-    HostResponseCliEnvironmentGetEnvironment, OplogEntry, OplogIndex,
+    DurableFunctionType, HostRequest, HostRequestCliEnvironmentGetEnvironment,
+    HostResponseCliEnvironmentGetEnvironment,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use wasmtime_wasi::cli::WasiCliView as _;
@@ -81,6 +81,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// by the `env:read` authority, and then the env overlay of the entity invocation that runs
     /// in this Store. The overlay comes from the invocation's starter, not from the owner, so it
     /// is not filtered; it never replaces a Golem variable. The primary Store has no overlay.
+    /// Last, a tool gets the variables that name its private directories, whatever the owner's
+    /// environment and its `env:read` authority hold.
     fn build_filtered_environment(&self) -> wasmtime::Result<FilteredEnvironment> {
         if matches!(
             self.owner_context(),
@@ -89,9 +91,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // A standalone declaration has no hosting agent environment to borrow. Its
             // environment is the provisioning pinned when the invocation was accepted.
             let mut environment = self.build_unfiltered_environment()?;
-            if let Some(scope) = self.entity_invocation_scope() {
-                AgentConfig::apply_env_overlay(&mut environment, scope.env_overlay());
-            }
+            self.apply_entity_environment(&mut environment);
             return Ok((environment, Vec::new()));
         }
         let owner = agent_owner(self)?;
@@ -121,38 +121,33 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .zip(&decisions)
             .filter_map(|((name, value, _), (_, allowed))| allowed.then_some((name, value)))
             .collect();
-        if let Some(scope) = self.entity_invocation_scope() {
-            AgentConfig::apply_env_overlay(&mut filtered, scope.env_overlay());
-        }
+        self.apply_entity_environment(&mut filtered);
         Ok((filtered, decisions))
+    }
+
+    fn apply_entity_environment(&self, environment: &mut Vec<(String, String)>) {
+        if let Some(scope) = self.entity_invocation_scope() {
+            AgentConfig::apply_env_overlay(environment, scope.env_overlay());
+        }
+        if let Some(view) = self.filesystem_generation_handle.tool_view() {
+            let variables = view.environment();
+            environment.retain(|(name, _)| variables.iter().all(|(own, _)| own != name));
+            environment.extend(variables.map(|(name, value)| (name.to_string(), value)));
+        }
     }
 
     fn load_recorded_environment_request(
         &self,
-        start_index: OplogIndex,
+        call: &DurableCallSession<WasiCliEnvironmentGetEnvironment, NotCancellable>,
     ) -> impl Future<Output = Result<HostRequestCliEnvironmentGetEnvironment, WorkerExecutorError>>
     + Send
     + 'static
     + use<Ctx> {
         let oplog = self.state.oplog.clone();
+        let start_index = call.start_index();
+        let start = call.recorded_request_ref();
         async move {
-            let entry = oplog.read(start_index).await?;
-            let request = match entry {
-                OplogEntry::Start {
-                    function_name,
-                    request: Some(request),
-                    ..
-                } if function_name == WasiCliEnvironmentGetEnvironment::HOST_FUNCTION_NAME => {
-                    request
-                }
-                other => {
-                    return Err(WorkerExecutorError::unexpected_oplog_entry(
-                        start_index,
-                        format!("{other:?}"),
-                        "cli::environment.get-environment Start with a request",
-                    ));
-                }
-            };
+            let request = start?.payload_for::<WasiCliEnvironmentGetEnvironment>()?;
             let request: HostRequest = oplog.download_payload(request).await.map_err(|error| {
                 WorkerExecutorError::runtime(format!(
                     "failed to load durable environment request: {error}"
@@ -216,7 +211,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let environment = match live_environment {
             Some(environment) => environment,
             None => {
-                self.load_recorded_environment_request(call.start_index())
+                self.load_recorded_environment_request(&call)
                     .await?
                     .environment
             }
@@ -261,7 +256,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
         let environment = match admitted {
             Some(environment) => environment,
             None => {
-                self.with_ctx(|ctx| ctx.load_recorded_environment_request(call.start_index()))
+                self.with_ctx(|ctx| ctx.load_recorded_environment_request(&call))
                     .await?
                     .environment
             }

@@ -51,6 +51,8 @@ use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
     SecuritySchemeAgentSecurity, TestSessionHeaderAgentSecurity,
 };
+use golem_common::model::path::CanonicalFilePath;
+use golem_common::model::security_scheme::SecuritySchemeName;
 use golem_common::model::tool::DEFAULT_TOOLS;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
@@ -582,6 +584,17 @@ impl AppBuilder {
                     let unique_key = UniqueSourceCheckedEntityKey::Agent(agent_type_name.clone());
                     if self.add_entity_source(unique_key, &app.source) {
                         self.record_selectable_presets(agent_properties.presets.keys());
+                        Self::validate_reserved_file_targets(
+                            validation,
+                            &agent_type_name.0,
+                            agent_properties.files.iter().chain(
+                                agent_properties
+                                    .presets
+                                    .values()
+                                    .filter_map(|preset| preset.files.as_ref()),
+                            ),
+                            CanonicalFilePath::is_in_config_directory_of,
+                        );
                         self.agents.insert(
                             agent_type_name,
                             WithSource::new(app.source.clone(), agent_properties),
@@ -653,6 +666,17 @@ impl AppBuilder {
 
                     if is_first_source {
                         self.record_selectable_presets(declaration.presets.keys());
+                        Self::validate_reserved_file_targets(
+                            validation,
+                            tool_name.as_str(),
+                            declaration.files.iter().chain(
+                                declaration
+                                    .presets
+                                    .values()
+                                    .filter_map(|preset| preset.files.as_ref()),
+                            ),
+                            CanonicalFilePath::is_in_private_directory_of,
+                        );
                         self.tool_declarations.insert(
                             tool_name,
                             WithSource::new(app.source.clone(), declaration),
@@ -729,6 +753,15 @@ impl AppBuilder {
                                 ),
                                 openapi_prefix: HttpApiDeploymentCreation::normalize_openapi_endpoint_prefix(api_deployment.openapi_endpoint.unwrap_or(HttpApiDeploymentCreation::default_openapi_endpoint_prefix())),
                                 agents,
+                                tools: api_deployment.tools.into_iter().map(|(name, options)| (name,
+                                    golem_common::model::http_api_deployment::HttpApiDeploymentToolOptions {
+                                        security_scheme: options.security_scheme.map(SecuritySchemeName),
+                                        include: options.include,
+                                        exclude: options.exclude,
+                                        routes: options.routes.map(|routes| routes.into_keys().map(|id| (id,
+                                            golem_common::model::http_api_deployment::HttpApiDeploymentToolRouteOptions {})).collect()),
+                                    }
+                                )).collect(),
                             };
                             match deployments.entry(domain) {
                                 btree_map::Entry::Vacant(entry) => {
@@ -1732,6 +1765,25 @@ impl AppBuilder {
         }
     }
 
+    // Manifest-time check of the files that an agent type or a tool declares itself. The registry
+    // checks the final files, including those from components, templates and directory sources.
+    fn validate_reserved_file_targets<'a>(
+        validation: &mut ValidationBuilder,
+        owner: &str,
+        files: impl Iterator<Item = &'a Vec<app_raw::InitialComponentFile>>,
+        is_reserved: impl Fn(&CanonicalFilePath, &str) -> bool,
+    ) {
+        for file in files.flatten() {
+            if is_reserved(&file.target_path, owner) {
+                validation.add_error(format!(
+                    "{} cannot have the initial file {}: Golem supplies this directory to {owner}",
+                    owner.log_color_highlight(),
+                    file.target_path.to_string().log_color_error_highlight(),
+                ));
+            }
+        }
+    }
+
     fn validate_component_dependencies(
         &self,
         validation: &mut ValidationBuilder,
@@ -1925,6 +1977,20 @@ fn merge_http_api_deployment(
             source.display(),
         ));
         return;
+    }
+    for (tool, options) in properties.tools {
+        match existing.value.tools.entry(tool) {
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(options);
+            }
+            btree_map::Entry::Occupied(entry) if entry.get() != &options => {
+                validation.add_error(format!(
+                    "Tool {} in HTTP API deployment {} in environment {} has different options in {} and {}",
+                    entry.key(), domain.0, environment.0, existing.source.display(), source.display(),
+                ));
+            }
+            _ => {}
+        }
     }
     for (agent, options) in properties.agents {
         match existing.value.agents.entry(agent) {

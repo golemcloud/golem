@@ -20,7 +20,7 @@
 -      return JSON.stringify({ months: [...this.rows.keys()], october, total });
 +      return JSON.stringify({ months: [...this.rows.keys()], october, total, budget: this.budget });
      },
-@@ -72,3 +76,4 @@
+@@ -76,3 +80,4 @@
      ['Groceries','Travel','Home','Other'][i] + ' $' + amount).join(' · ');
 -  document.querySelector('#total').textContent = '$' + data.total;
 +  document.querySelector('#total').textContent = '$' + data.total +

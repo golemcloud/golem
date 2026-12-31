@@ -20,6 +20,9 @@ use super::publication::{STREAM_SEGMENT_MAX_EVENTS, STREAM_SEGMENT_TARGET_BYTES}
 use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
+use prost::Message;
+
+pub struct StreamDataRead(());
 
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
@@ -148,7 +151,7 @@ impl DurableStreamStore {
                 head_offset: head,
                 closed,
                 cancelled,
-                terminal,
+                terminal: terminal.map(deliverable_terminal).transpose()?,
             });
         }
         if request.max_bytes == 0 {
@@ -208,6 +211,17 @@ impl DurableStreamStore {
         }
         events.truncate(count);
         let next_offset = events.last().map(|event| event.offset).or(request.after);
+        // The terminal event carries the whole failure, and `terminal` reports it.
+        events.retain(|event| {
+            !matches!(
+                event.payload,
+                CommittedProducerStreamEventPayload::Terminal(_)
+            )
+        });
+        let terminal = terminal
+            .filter(|_| events.is_empty())
+            .map(deliverable_terminal)
+            .transpose()?;
         Ok(StreamHandleReadResult {
             events,
             next_offset,
@@ -261,19 +275,63 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        Self::read_session_record_from_oplog(self.oplog.as_ref(), &self.producer, oplog_index).await
+        let Some((service, mode, fingerprint)) = self.control_metadata_provider.get() else {
+            return Self::decode_session_record(
+                self.oplog.as_ref(),
+                &self.producer,
+                oplog_index,
+                self.oplog
+                    .read(&StreamDataRead(()).into(), oplog_index)
+                    .await?,
+            )
+            .await;
+        };
+        self.oplog
+            .retention()
+            .check_agent_from(&self.producer, oplog_index)?;
+        let tail = self.oplog.stream_tail().await;
+        let payload = if oplog_index > tail.committed {
+            tail.session(oplog_index)
+        } else {
+            service
+                .durable_stream_session_payloads(
+                    &OwnedAgentId::new(self.environment_id, &self.producer),
+                    *mode,
+                    *fingerprint,
+                    &[oplog_index],
+                )
+                .await?
+                .pop()
+        }
+        .ok_or_else(|| {
+            StreamStoreError::CorruptHistory(
+                "session metadata points at a non-session record".into(),
+            )
+        })?;
+        Self::decode_session_payload(self.oplog.as_ref(), &self.producer, oplog_index, payload)
+            .await
     }
 
-    pub async fn read_session_record_from_oplog(
+    pub(crate) async fn decode_session_record(
         oplog: &dyn Oplog,
         producer: &AgentId,
         oplog_index: OplogIndex,
+        entry: OplogEntry,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        let OplogEntry::StreamSession { record, .. } = oplog.read(oplog_index).await? else {
+        let OplogEntry::StreamSession { record, .. } = entry else {
             return Err(StreamStoreError::CorruptHistory(
                 "session metadata points at a non-session record".into(),
             ));
         };
+        Self::decode_session_payload(oplog, producer, oplog_index, record).await
+    }
+
+    async fn decode_session_payload(
+        oplog: &dyn Oplog,
+        producer: &AgentId,
+        oplog_index: OplogIndex,
+        record: OplogPayload<StreamSessionRecord>,
+    ) -> Result<StreamSessionRecord, StreamStoreError> {
         let record = Self::download_history_payload(oplog, producer, oplog_index, record).await?;
         if !record.has_supported_format() {
             return Err(StreamStoreError::CorruptHistory(
@@ -287,7 +345,11 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<MaterializedStreamItemsRecord, StreamStoreError> {
-        let OplogEntry::StreamItems { record, .. } = self.oplog.read(oplog_index).await? else {
+        let OplogEntry::StreamItems { record, .. } = self
+            .oplog
+            .read(&StreamDataRead(()).into(), oplog_index)
+            .await?
+        else {
             return Err(StreamStoreError::CorruptHistory(
                 "stream batch index points at a non-item record".into(),
             ));
@@ -1349,4 +1411,27 @@ impl DurableStreamStore {
             newly_registered_stream_count: count,
         })
     }
+}
+
+/// `terminal`, or a `ResourceExhausted` failure in place of a declared failure that is larger than
+/// an item may be in one of the encodings that carry it. Nothing bounds a declared failure when the
+/// guest writes it.
+fn deliverable_terminal(terminal: StreamTerminal) -> Result<StreamTerminal, StreamStoreError> {
+    let StreamTerminal::Failed(StreamError::Failed(value)) = &terminal else {
+        return Ok(terminal);
+    };
+    let stored = golem_common::serialization::serialize(value.as_ref())
+        .map_err(StreamStoreError::CorruptHistory)?;
+    let message =
+        golem_schema::proto::golem::schema::TypedSchemaValue::try_from(value.as_ref().clone())
+            .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))?;
+    Ok(
+        if stored.len().max(message.encoded_len()) > MAX_DURABLE_STREAM_ITEM_SIZE {
+            StreamTerminal::Failed(StreamError::ResourceExhausted(format!(
+                "the declared failure is larger than {MAX_DURABLE_STREAM_ITEM_SIZE} bytes"
+            )))
+        } else {
+            terminal
+        },
+    )
 }

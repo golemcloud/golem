@@ -31,12 +31,11 @@
 //!
 //! Calls that never reach `decide` write no record:
 //! - system calls;
-//! - calls on an agent that has no type (the owner agent of a standalone tool call, an oplog
-//!   processor), and the lookup of a standalone tool, which `authorize_typeless_owner_with_1_6_check`
-//!   and the new owner agent's check answer with the 1.6 card model;
-//! - the lookup of a standalone tool's invocations by tool name, and the read or cancel of a
-//!   standalone tool invocation by its ID, which run the environment check
-//!   (`authorize_environment`) and then the 1.6 check on the standalone owner's address;
+//! - calls on an oplog processor, which `authorize_typeless_owner_with_1_6_check` answers with the
+//!   1.6 card model;
+//! - a request that names the owner of a standalone tool invocation by its agent ID, other than a
+//!   lookup of one of its invocations: the check of the invocation's starter hides an existing
+//!   owner and then refuses it, and a missing owner denies every caller;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
 //! - the description of a component's tool, and tool calls, whose tool name is not a valid tool
@@ -303,6 +302,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | SendInvocationInput | SendToolInput | SendHostedExecInput | ListInvocations
         | ReadTask | CancelTask | SendTaskInput | ReadStream | AppendStream | SendToPromise
         | SendToWebhook | ReadArtifact | ReadToolFiles | ReadAgentOutput => false,
+        CreateExpiringSession => false,
         // Host calls.
         FilesystemRead
         | FilesystemWrite
@@ -393,32 +393,24 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
 }
 
 /// The index of the part whose denial the decision answers, from the shape of the denial: a
-/// denial that looks like an unknown ID belongs to the part with that kind of target, and a
-/// `403` to the only part whose target is not such a kind, and a self-target refusal to the part
-/// whose target is the agent. `None` when the shape fits several parts.
+/// denial that looks like an unknown ID belongs to the part with that kind of target, a `403` to
+/// the part whose target is not such a kind, and a self-target refusal to the part whose target
+/// is the agent. `None` unless the shape fits exactly one part.
 pub fn failed_part(operation: &Operation, denial: &Denial) -> Option<usize> {
     let parts = operation.parts();
     if parts.len() == 1 {
         return Some(0);
     }
-    match denial {
-        Denial::LooksUnknown { kind } => parts
-            .iter()
-            .position(|part| part.target.kind().designated_kind() == Some(*kind)),
-        Denial::Forbidden { .. } => {
-            let mut candidates = parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.target.kind().designated_kind().is_none());
-            match (candidates.next(), candidates.next()) {
-                (Some((index, _)), None) => Some(index),
-                _ => None,
-            }
-        }
-        Denial::SignInRequired { .. } => None,
-        Denial::SelfTarget => parts
-            .iter()
-            .position(|part| matches!(part.target, Target::Agent(_))),
+    let fits = |part: &OperationPart| match denial {
+        Denial::LooksUnknown { kind } => part.target.kind().designated_kind() == Some(*kind),
+        Denial::Forbidden { .. } => part.target.kind().designated_kind().is_none(),
+        Denial::SignInRequired { .. } => false,
+        Denial::SelfTarget => matches!(part.target, Target::Agent(_)),
+    };
+    let mut candidates = (0..parts.len()).filter(|index| fits(&parts[*index]));
+    match (candidates.next(), candidates.next()) {
+        (Some(index), None) => Some(index),
+        _ => None,
     }
 }
 

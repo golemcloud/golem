@@ -161,6 +161,7 @@ pub(all) struct AgentInfo {
   name : String
   description : String
   mode : AgentMode
+  serial : Bool
   snapshotting : AgentSnapshotting
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
@@ -293,7 +294,7 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
   let mut result = Durable
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
             Expr(String(s)) =>
@@ -312,24 +313,43 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
 }
 
 ///|
+/// Extracts the serial admission flag from `#derive.agent` attributes.
+fn extract_agent_serial(
+  attrs : @list.List[@attribute.Attribute],
+) -> Bool raise AgentParseError {
+  let mut serial = false
+  for attr in attrs {
+    if attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) {
+      for prop in props {
+        match prop {
+          Expr(Ident({ name: "serial", qual: None, })) => serial = true
+          Labeled("serial", Bool(value)) => serial = value
+          Labeled("serial", _) =>
+            raise AgentParseError("The serial option must be a Bool")
+          _ => ()
+        }
+      }
+    }
+  }
+  serial
+}
+
+///|
 /// Extracts the snapshotting configuration from `#derive.agent` attributes.
 /// Recognized labeled prop: `snapshotting="disabled"`, `snapshotting="default"`,
 /// `snapshotting="periodic(N)"`, `snapshotting="every_n(N)"`.
 fn extract_agent_snapshotting(
   attrs : @list.List[@attribute.Attribute],
-) -> AgentSnapshotting {
+) -> AgentSnapshotting raise AgentParseError {
   let mut result = Disabled
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
-            Labeled("snapshotting", String(s)) => {
-              let parsed = parse_snapshotting_value(s) catch {
-                e => abort(@debug.to_string(e))
-              }
-              result = parsed
-            }
+            Labeled("snapshotting", String(s)) =>
+              result = parse_snapshotting_value(s)
             _ => ()
           }
         })
@@ -338,6 +358,9 @@ fn extract_agent_snapshotting(
   })
   result
 }
+
+///|
+let max_uint64 : UInt64 = 18446744073709551615
 
 ///|
 /// Parses a snapshotting value string like "disabled", "default",
@@ -356,6 +379,11 @@ fn parse_snapshotting_value(
     )
     let seconds = parse_duration_seconds(inner) catch {
       e => raise AgentParseError(@debug.to_string(e))
+    }
+    if seconds > max_uint64 / 1_000_000_000 {
+      raise AgentParseError(
+        "Invalid periodic snapshot interval '\{inner}': too long in nanoseconds",
+      )
     }
     Periodic(seconds)
   } else if s.has_prefix("every_n(") && s.has_suffix(")") {
@@ -422,6 +450,9 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     let multiplier = duration_unit_to_seconds(unit_str) catch {
       e => raise AgentParseError(@debug.to_string(e))
     }
+    if num > (max_uint64 - total) / multiplier {
+      raise AgentParseError("Invalid duration '\{trimmed}': too long")
+    }
     total = total + num * multiplier
     i = i + 2
   }
@@ -480,7 +511,8 @@ fn split_whitespace(s : String) -> Array[String] {
 }
 
 ///|
-/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains non-digits.
+/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains
+/// non-digits, or if the number does not fit.
 fn parse_uint64(s : String) -> UInt64? {
   if s.length() == 0 {
     return None
@@ -488,7 +520,11 @@ fn parse_uint64(s : String) -> UInt64? {
   let mut result : UInt64 = 0
   for ch in s {
     if ch >= '0' && ch <= '9' {
-      result = result * 10 + (ch.to_int() - '0'.to_int()).to_uint64()
+      let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      if result > (max_uint64 - digit) / 10 {
+        return None
+      }
+      result = result * 10 + digit
     } else {
       return None
     }
@@ -598,6 +634,9 @@ fn parse_uint64_str(s : String) -> UInt64? {
   for ch in s.iter() {
     if ch >= '0' && ch <= '9' {
       let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      if result > (0xFFFFFFFFFFFFFFFFUL - digit) / 10 {
+        return None
+      }
       result = result * 10 + digit
     } else {
       return None
@@ -642,8 +681,10 @@ pub fn is_invocation_context_type(pt : ParamType) -> Bool {
     Simple(name) =>
       name == "InvocationContext" ||
       name == "@agents.InvocationContext" ||
+      name == "@actors.InvocationContext" ||
       name == "@caller.InvocationContext" ||
-      name == "@tool.InvocationContext"
+      name == "@tool.InvocationContext" ||
+      name == "@function.InvocationContext"
     _ => false
   }
 }
@@ -654,7 +695,7 @@ pub let live_value_message : String = "Principal and Caller cannot appear in a m
 
 ///|
 /// Returns true if the type is, or contains, a `Principal`, a `Caller` or a `TokenProvenance`
-/// (bare, or qualified with `@common.`, `@agentCommon.`, `@tool.`, `@agents.` or `@caller.`).
+/// (bare, or qualified with `@common.`, `@agentCommon.`, `@actorCommon.`, `@tool.`, `@function.`, `@agents.`, `@actors.` or `@caller.`).
 pub fn contains_live_value_type(pt : ParamType) -> Bool {
   match pt {
     Simple(name) => {
@@ -675,8 +716,11 @@ pub fn contains_live_value_type(pt : ParamType) -> Bool {
         name == bare ||
         name.has_prefix("@common.") ||
         name.has_prefix("@agentCommon.") ||
+        name.has_prefix("@actorCommon.") ||
         name.has_prefix("@tool.") ||
+        name.has_prefix("@function.") ||
         name.has_prefix("@agents.") ||
+        name.has_prefix("@actors.") ||
         name.has_prefix("@caller.")
       )
     }
@@ -1484,11 +1528,13 @@ fn validate_snapshot_loader(
 ///|
 /// Parses agent definitions from source files. Finds `#derive.agent` structs,
 /// their constructors, and public methods.
+#alias(parse_actors)
 pub fn parse_agents(
   files : Array[(String, String)],
 ) -> Array[AgentInfo] raise AgentParseError {
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
+  let agent_serial : Map[String, Bool] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
@@ -1526,8 +1572,7 @@ pub fn parse_agents(
         let router = has_http_annotation(type_decl.attrs, "http_router")
         let mut is_agent = false
         type_decl.attrs.each(fn(attr) {
-          if attr.raw == "#derive.agent" ||
-            attr.raw.has_prefix("#derive.agent(") {
+          if derive_props(attr, "agent") is Some(_) {
             is_agent = true
           }
         })
@@ -1551,6 +1596,7 @@ pub fn parse_agents(
           let snapshotting = extract_agent_snapshotting(type_decl.attrs)
           agent_names[name] = desc
           agent_modes[name] = mode
+          agent_serial[name] = extract_agent_serial(type_decl.attrs)
           agent_snapshotting[name] = snapshotting
           if router {
             if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
@@ -1897,6 +1943,7 @@ pub fn parse_agents(
           name,
           description,
           mode: agent_modes.get(name).unwrap_or(Durable),
+          serial: agent_serial.get(name).unwrap_or(false),
           snapshotting,
           constructor_params: params,
           constructor_description: ctor_desc,

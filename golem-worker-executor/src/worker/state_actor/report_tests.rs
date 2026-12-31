@@ -56,6 +56,8 @@ use test_r::{test, timeout};
 
 type SharedKeyValueStorage = Arc<dyn crate::storage::keyvalue::KeyValueStorage + Send + Sync>;
 
+mod awaited_rpc_tests;
+
 struct ReportBootstrap(
     Arc<dyn OplogService>,
     std::sync::OnceLock<SharedKeyValueStorage>,
@@ -236,12 +238,13 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     context.trace_states.clone(),
                     context.to_oplog_data(),
                 Default::default(),
-    true,
-);
+    true, None,);
                 let append = || async {
                     actor
                         .append_invocation_if_version(
                             entry.clone(),
+                            None,
+                            None,
                             None,
                             key,
                             result_generation,
@@ -530,8 +533,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                         request: Some(OplogPayload::External { payload_id, md5_hash, cached: None }),
                         durable_function_type: golem_common::model::oplog::DurableFunctionType::ReadRemote,
                         span_started: None,
-                        denial: None,
-                    })
+                        denial: None, creation_record: None, })
                     .await
                     .unwrap();
                 assert!(actor.status().await.oplog_idx < lookup_index);
@@ -704,6 +706,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         context.to_oplog_data(),
                         Default::default(),
                         true,
+                        None,
                     ))
                     .await
                     .unwrap();
@@ -1146,6 +1149,7 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
                 context.to_oplog_data(),
                 Box::default(),
                 false,
+                None,
             )
         }
     };

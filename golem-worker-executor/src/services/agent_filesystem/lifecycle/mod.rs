@@ -24,7 +24,7 @@ use crate::filesystem::sandbox::{
     SandboxFlushLevel, SandboxFollow, SandboxHandle, SandboxNameComparisonKey, SandboxObjectId,
     SandboxObjectKind, SandboxOpenOptions, SandboxPath, SandboxReadRange,
     SandboxResolvedPathTarget, SandboxSymlinkTarget, SandboxTimeChange, SandboxTimeChanges,
-    SandboxWriteAttempt, SandboxWritePlacement, SeedAccess, SeedEntry, SeedPlacement,
+    SandboxWriteAttempt, SandboxWritePlacement, SeedAccess, SeedEntry, SeedPlacement, ToolView,
     TreeExclusions,
 };
 use crate::filesystem::volume::AgentAccounting;
@@ -45,6 +45,7 @@ use futures::future::BoxFuture;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::AgentFileContentHash;
 use golem_common::model::component::{AgentFilePermissions, InitialAgentFile};
+use golem_common::model::entity::EntityInvocationId;
 use golem_common::model::environment::EnvironmentId;
 use golem_service_base::storage::blob::{BlobRefusal, agent_path_segment};
 use std::collections::{HashMap, HashSet};
@@ -63,6 +64,7 @@ mod handles;
 mod namespace;
 mod operations;
 mod registry;
+mod tool_views;
 mod transitions;
 use admission::{Admission, AdmissionTransition};
 use attributes::read_sandbox_attributes;
@@ -125,6 +127,8 @@ pub(crate) use operations::write;
 pub(crate) use registry::filesystem_activity;
 #[cfg(test)]
 pub(crate) use registry::test_tree_marks;
+pub(crate) use tool_views::open_tool_view;
+pub(crate) use tool_views::remove_private_directories;
 pub(crate) use transitions::abort_reconstruction;
 pub(crate) use transitions::bind_configured_resource_usage_metering;
 #[cfg(test)]
@@ -277,6 +281,8 @@ struct FilesystemGeneration<Adapter: SandboxFilesystemAdapter> {
     namespace: Arc<NamespaceCoordinator>,
     release_metrics: std::sync::OnceLock<crate::metrics::resource_release::FilesystemRelease>,
     scratch: Arc<HostDirectory>,
+    /// The views of the tool invocations that run.
+    tool_views: Mutex<HashMap<EntityInvocationId, Arc<ToolView>>>,
 }
 
 pub(crate) struct AgentFilesystem<
@@ -316,6 +322,8 @@ pub(crate) struct FilesystemGenerationHandle<Adapter: SandboxFilesystemAdapter =
     generation: Weak<FilesystemGeneration<Adapter>>,
     phase: GenerationHandlePhase,
     invocation: Option<FilesystemInvocation>,
+    /// The view of the tool invocation that uses the handle.
+    tool_view: Option<Arc<ToolView>>,
 }
 
 /// Tracks backend work, including calls and descriptor closes whose observer was dropped.
@@ -735,6 +743,15 @@ pub(crate) struct TreeMark {
     saved_times: bool,
 }
 
+/// The tree of one generation while no call that can change it runs. Two equal values say that the
+/// tree did not change from the first to the second.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct SettledTree {
+    generation: u64,
+    changes: u64,
+}
+
 /// The source of the generation numbers of [`TreeMark`].
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -744,6 +761,8 @@ struct RegistryState {
     /// Outstanding leases, including replay calls and internal cleanup. Sealing or invalidating
     /// admission does not release them; they must drain before the generation is deleted.
     calls: usize,
+    /// The outstanding leases of calls that can change the tree.
+    changing_calls: usize,
     nodes: usize,
     /// The number of the generation, unique in the process.
     generation: u64,
@@ -752,6 +771,7 @@ struct RegistryState {
 
 struct CallLease {
     registry: Arc<GenerationRegistry>,
+    can_change: bool,
     invocation: Option<InvocationLease>,
 }
 
@@ -915,6 +935,28 @@ impl PathTarget {
             access,
         }
     }
+
+    /// Makes an operation on the target fail when the path does not lead into the scratch
+    /// directory of the tool that uses it. Use this for a path that needs no permission because
+    /// it names scratch.
+    pub(crate) fn confined_to_scratch(self) -> Self {
+        Self {
+            sandbox: self.sandbox.confined_to_scratch(),
+            ..self
+        }
+    }
+}
+
+impl Directory {
+    /// The view of the tool that opened the directory.
+    pub(crate) fn tool_view(&self) -> Option<&ToolView> {
+        match self.ownership.sandbox() {
+            SandboxHandle::Directory(directory) => directory.tool_view(),
+            SandboxHandle::File(_) => {
+                unreachable!("directory wrapper must contain a sandbox directory")
+            }
+        }
+    }
 }
 
 pub(crate) enum Target<'a> {
@@ -929,6 +971,17 @@ enum AttributeTarget {
         target: SandboxPath,
         follow: SandboxFollow,
     },
+}
+
+impl AttributeTarget {
+    /// Whether the target can only be an object in the scratch directory of a tool, which is not
+    /// a part of the tree.
+    fn lies_in_scratch(&self) -> bool {
+        match self {
+            Self::Open(node) => node.lies_in_scratch(),
+            Self::Path { target, .. } => target.is_confined_to_scratch(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

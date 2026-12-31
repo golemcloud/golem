@@ -1133,6 +1133,33 @@ fn durable_stream_deployment_spec_snapshots() {
                 );
                 let accepting = !path.contains("/forks/")
                     && (method == "put" || (method == "post" && url_bound));
+                if method == "post" {
+                    // An append sets an expiry policy, and finds an expired session ID, only
+                    // where it can create the session.
+                    let names = operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|parameter| parameter["name"].as_str())
+                        .collect::<Vec<_>>();
+                    for name in ["Stream-TTL", "Stream-Expires-At"] {
+                        assert_eq!(names.contains(&name), accepting, "{name} {path}");
+                    }
+                    assert_eq!(
+                        operation["responses"]["409"]["content"].is_object(),
+                        accepting,
+                        "{path}"
+                    );
+                }
+                // A slot or session operation that can create the session finds its ID in use for
+                // a different request.
+                assert_eq!(
+                    operation["responses"]["422"]["content"].is_object(),
+                    accepting
+                        && path.contains("/invocations/")
+                        && (url_bound || !path.contains("/streams/")),
+                    "{method} {path}"
+                );
                 for response in operation["responses"].as_object().unwrap().values() {
                     assert_eq!(
                         response["headers"]["Golem-Invocation-Id"].is_object(),
@@ -1170,6 +1197,53 @@ fn durable_stream_deployment_spec_snapshots() {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(spec, expected, "deployment OpenAPI snapshot {name} changed");
     }
+}
+
+#[test]
+fn sse_route_describes_its_event_stream_and_resume_header() {
+    let output = SchemaType::record(vec![
+        field("events", SchemaType::stream(Some(SchemaType::string()))),
+        field("model", SchemaType::string()),
+    ]);
+    let mut route = call_agent_route(
+        Method::GET,
+        vec![PathSegment::Literal {
+            value: "events".into(),
+        }],
+        RequestBodySchema::Unused,
+        vec![],
+        CompiledOutputSchema {
+            graph: SchemaGraph::anonymous(output.clone()),
+            output_schema: OutputSchema::Single(Box::new(output)),
+        },
+        None,
+    );
+    let RichRouteBehaviour::CallAgent(ref mut call) = route.behavior else {
+        panic!()
+    };
+    call.route_mode = golem_service_base::custom_api::AgentRouteMode::Sse;
+    let spec = spec_for(vec![route]);
+    let operation = &spec["paths"]["/events"]["get"];
+    assert_eq!(operation["x-golem-route-mode"], "sse");
+    let responses = operation["responses"].as_object().unwrap();
+    assert_eq!(
+        responses.keys().collect::<Vec<_>>(),
+        ["200", "204", "400", "404", "429", "503", "default"]
+    );
+    assert_eq!(responses["429"]["headers"]["Retry-After"]["required"], true);
+    assert_eq!(
+        responses["503"]["headers"]["Retry-After"]["required"],
+        false
+    );
+    assert_eq!(
+        responses["200"]["content"],
+        json!({"text/event-stream": {"schema": {"type": "string"}}})
+    );
+    let parameters = operation["parameters"].as_array().unwrap();
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0]["name"], "Last-Event-ID");
+    assert_eq!(parameters[0]["in"], "header");
+    assert_eq!(parameters[0]["required"], false);
 }
 
 #[test]
@@ -1349,6 +1423,13 @@ fn durable_stream_operations_have_concrete_typed_slots() {
                 && let Some(responses) = shared_responses.as_object_mut()
             {
                 responses.remove("default");
+                // A fork append never creates its session.
+                responses.remove("422");
+                responses["400"]["description"] =
+                    json!("Invalid body or producer headers. Error responses may be bodyless.");
+                responses["409"]["description"] =
+                    json!("Closed stream, content type mismatch or producer sequence gap");
+                responses["409"].as_object_mut().unwrap().remove("content");
                 for response in responses.values_mut() {
                     if let Some(headers) = response["headers"].as_object_mut() {
                         headers.remove("Golem-Invocation-Id");
@@ -1366,7 +1447,18 @@ fn durable_stream_operations_have_concrete_typed_slots() {
                     .filter(|p| p["name"] != "fork")
                     .cloned()
                     .collect();
-                assert_eq!(json!(inherited), original[method]["parameters"]);
+                let shared: Vec<_> = original[method]["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| {
+                        method != "post"
+                            || !["Stream-TTL", "Stream-Expires-At"]
+                                .contains(&p["name"].as_str().unwrap())
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(inherited, shared);
             }
         }
         assert!(fork["put"]["responses"]["201"].is_object());

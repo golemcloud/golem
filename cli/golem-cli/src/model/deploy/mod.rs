@@ -35,7 +35,8 @@ use golem_client::model::{AgentSecretDto, Deployment, RetryPolicyDto};
 use golem_common::base_model::json::NormalizedJsonValue;
 use golem_common::model::AgentId;
 use golem_common::model::agent::{
-    AgentConfigSource, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
+    AgentConfigSource, HttpEndpointDetails, HttpMethod, HttpMountDetails, HttpRouteMode,
+    PathSegment,
 };
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
 use golem_common::model::application::ApplicationName;
@@ -698,6 +699,8 @@ pub struct DeploymentDisplayHttpApiDeployment {
     pub openapi_endpoint_prefix: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, DeploymentDisplayHttpApiAgentOptions>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, golem_common::model::diff::HttpApiDeploymentToolOptions>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1174,10 +1177,10 @@ fn display_method(
     } else {
         format!("{}({}) -> {}", method.name, input, output)
     };
-    let route_mode = if method.uses_streams(graph) {
-        "DurableStreams"
+    let default_mode = if method.uses_streams(graph) {
+        HttpRouteMode::DurableStreams
     } else {
-        "Rest"
+        HttpRouteMode::Plain
     };
 
     DeploymentDisplayMethod {
@@ -1187,7 +1190,7 @@ fn display_method(
         http: method
             .http_endpoint
             .iter()
-            .map(|endpoint| display_http_endpoint(endpoint, route_mode))
+            .map(|endpoint| display_http_endpoint(endpoint, default_mode))
             .collect(),
     }
 }
@@ -1207,8 +1210,14 @@ fn display_http_mount(http_mount: &HttpMountDetails) -> DeploymentDisplayHttpMou
 
 fn display_http_endpoint(
     endpoint: &HttpEndpointDetails,
-    route_mode: &str,
+    default_mode: HttpRouteMode,
 ) -> DeploymentDisplayHttpEndpoint {
+    let route_mode = match endpoint.mode.unwrap_or(default_mode) {
+        HttpRouteMode::DurableStreams => "DurableStreams",
+        HttpRouteMode::Plain => "Rest",
+        HttpRouteMode::Sse => "Sse",
+        HttpRouteMode::WebSocket => "WebSocket",
+    };
     DeploymentDisplayHttpEndpoint {
         method: render_http_method(&endpoint.http_method).to_string(),
         path: render_path(&endpoint.path_suffix),
@@ -1255,6 +1264,7 @@ fn display_http_api_deployments(
                         scheme: Some(deployment.scheme),
                         webhooks_prefix: deployment.webhooks_prefix.clone(),
                         openapi_endpoint_prefix: deployment.openapi_endpoint_prefix.clone(),
+                        tools: deployment.tools.clone(),
                         agents: deployment
                             .agents
                             .iter()
@@ -1281,6 +1291,7 @@ fn display_http_api_deployments(
                             webhooks_prefix: String::new(),
                             openapi_endpoint_prefix: String::new(),
                             agents: BTreeMap::new(),
+                            tools: BTreeMap::new(),
                         },
                     )
                 })
@@ -1771,6 +1782,12 @@ impl TextOutput for DeploymentDiff {
                             }
                             if diff.openapi_endpoint_changed {
                                 logln("    - openapi_endpoint");
+                            }
+                            for (tool, change) in &diff.tools_changes {
+                                logln(format!(
+                                    "    - tool {}: {change:?}",
+                                    tool.log_color_highlight()
+                                ));
                             }
                             if !diff.agents_changes.is_empty() {
                                 logln("    - agents");

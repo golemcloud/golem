@@ -103,7 +103,7 @@ export class Reservation {
     this.token = token
   }
 
-  static commit(this_: Reservation, used: bigint): void {
+  static async commit(this_: Reservation, used: bigint): Promise<void> {
     if (this_.consumed) {
       throw new Error(`mock: reservation ${this_.id} already consumed`)
     }

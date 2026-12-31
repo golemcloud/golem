@@ -17,7 +17,7 @@ defineAgent({
       return this.count;
     },
     async append() {
-      const writer = createDurableJsonWriter(z.string(), {
+      const writer = await createDurableJsonWriter(z.string(), {
         url: 'http://example.invalid/stream',
         producerId: 'test',
       });

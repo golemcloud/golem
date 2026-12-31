@@ -14,6 +14,7 @@ import {
   isRemoteCallError,
   method,
   s,
+  StreamError,
 } from "@golemcloud/golem-ts-sdk";
 import { type PromiseId } from "golem:api/host@1.5.0";
 import * as process from "node:process";
@@ -151,14 +152,14 @@ export const TestAgentImpl = TestAgent.implement({
       for (const chunk of chunks) {
         console.log(`Processing chunk ${chunk}`);
         const promises = chunk.map(
-          async (id) => await ChildAgent.client.upsert({ id }).process(),
+          async (id) => await (await ChildAgent.client.upsert({ id })).process(),
         );
         result.push(...(await Promise.all(promises)));
       }
       return result;
     },
     async envVarTest() {
-      const child = await ChildAgent.client.upsert({ id: 0 }).envVars();
+      const child = await (await ChildAgent.client.upsert({ id: 0 })).envVars();
       const parent = Object.entries(process.env).map(([key, value]) => ({
         key,
         value: value ?? "",
@@ -169,18 +170,17 @@ export const TestAgentImpl = TestAgent.implement({
       };
     },
     async longRpcCall({ durationInMillis }) {
-      await ChildAgent.client.upsert({ id: 1000 }).longRpcCall({
+      await (await ChildAgent.client.upsert({ id: 1000 })).longRpcCall({
         durationInMillis,
       });
     },
     async ephemeralReuseTest() {
-      const first = await EphemeralSingleUseAgent.client
-        .upsert({ value: "captured" })
-        .capture();
+      const client = await EphemeralSingleUseAgent.client.upsert({ value: "captured" });
+      const first = await client.capture();
       const finalAgentId = first.metadata.agentId;
 
       try {
-        await EphemeralReuseContract.getById(finalAgentId).capture();
+        await (await EphemeralReuseContract.getById(finalAgentId)).capture();
         throw new Error("ephemeral agent identity was unexpectedly reusable");
       } catch (error) {
         if (!isRemoteCallError(error)) throw error;
@@ -199,8 +199,8 @@ export const TestAgentImpl = TestAgent.implement({
     },
     async reflectionDiscoveryTest() {
       const targetName = `reflection-${this.id}`;
-      const allTypes = getAllAgentTypes();
-      const reflected = getReflectedAgentType("Counter");
+      const allTypes = await getAllAgentTypes();
+      const reflected = await getReflectedAgentType("Counter");
       if (!reflected) throw new Error("Counter was not discovered");
 
       const method = reflected.method("get_value");
@@ -209,13 +209,13 @@ export const TestAgentImpl = TestAgent.implement({
       // The ID of this agent names another agent type, so a Counter lookup by it finds nothing.
       let missingAgentIdResult = false;
       try {
-        reflected.client.getById(this.getId());
+        await reflected.client.getById(this.getId());
       } catch (error) {
         missingAgentIdResult =
           isRemoteCallError(error) && error.cause.tag === "not-found";
       }
 
-      const firstClient = reflected.client.upsert({ id: targetName });
+      const firstClient = await reflected.client.upsert({ id: targetName });
       const first = await firstClient.method("get_value").invoke({});
       if (typeof first.value !== "string") {
         throw new Error(
@@ -224,13 +224,14 @@ export const TestAgentImpl = TestAgent.implement({
       }
 
       const concreteAgentId = await firstClient.agentId();
-      const byAgentId = getAgentTypeByAgentId(concreteAgentId);
+      const byAgentId = await getAgentTypeByAgentId(concreteAgentId);
       if (!byAgentId) {
         throw new Error("existing Counter type was not resolved");
       }
 
-      const second = await byAgentId.client
-        .getById(concreteAgentId)
+      const second = await (
+        await byAgentId.client.getById(concreteAgentId)
+      )
         .method("get_value")
         .invoke({});
       if (typeof second.value !== "string") {
@@ -246,19 +247,19 @@ export const TestAgentImpl = TestAgent.implement({
         firstValue: first.value,
         secondValue: second.value,
         missingName:
-          getReflectedAgentType("MissingReflectionAgent") === undefined,
+          (await getReflectedAgentType("MissingReflectionAgent")) === undefined,
         missingAgentId: missingAgentIdResult,
       };
     },
     async reflectedEphemeralTest() {
-      const reflected = getReflectedAgentType("EphemeralSingleUseAgent");
+      const reflected = await getReflectedAgentType("EphemeralSingleUseAgent");
       if (!reflected || reflected.mode !== "ephemeral") {
         throw new Error(
           "EphemeralSingleUseAgent was not discovered as ephemeral",
         );
       }
 
-      const fresh = reflected.client.upsert({ value: "reflected" });
+      const fresh = await reflected.client.upsert({ value: "reflected" });
       let proxyHasAgentId = true;
       try {
         await fresh.agentId();
@@ -320,7 +321,7 @@ export const SelfRpcAgentImpl = SelfRpcAgent.implement({
       return;
     },
     async selfRpc() {
-      return SelfRpcAgent.client.upsert({ name: this.name }).doWork();
+      return (await SelfRpcAgent.client.upsert({ name: this.name })).doWork();
     },
   },
 });
@@ -357,9 +358,12 @@ export const TsCounterImpl = TsCounter.implement({
 export const TsBlockingAgent = defineAgent({
   name: "TsBlockingAgent",
   id: { name: z.string() },
+  serial: true,
   methods: {
     prepareBlock: method({ input: {}, returns: PromiseIdSchema }),
     doBlock: method({ input: {}, returns: z.number() }),
+    waitForCancellation: method({ input: { outcome: z.string() }, returns: z.number() }),
+    produceOnCancellation: method({ input: { outcome: z.string() }, returns: s.stream(s.u32()) }),
     getCompletedCount: method({ input: {}, returns: z.number() }),
   },
 });
@@ -370,8 +374,8 @@ export const TsBlockingAgentImpl = TsBlockingAgent.implement({
     completedCount: 0,
   }),
   methods: {
-    prepareBlock() {
-      const id = createPromise();
+    async prepareBlock() {
+      const id = await createPromise();
       this.storedPromiseId = id;
       return id;
     },
@@ -383,8 +387,66 @@ export const TsBlockingAgentImpl = TsBlockingAgent.implement({
       this.completedCount += 1;
       return this.completedCount;
     },
+    async waitForCancellation({ outcome }, ctx) {
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) resolve();
+        else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (outcome === "cancelled") ctx.signal.throwIfAborted();
+      if (outcome === "failed") throw new Error("unrelated failure after cancellation");
+      this.completedCount += 1;
+      return this.completedCount;
+    },
+    produceOnCancellation({ outcome }, ctx) {
+      const state = this;
+      return AgentStream.from((async function* () {
+        try {
+          yield 31;
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          if (outcome === "cancelled") ctx.signal.throwIfAborted();
+          if (outcome === "failed") throw new Error("unrelated producer failure");
+          yield 79;
+        } finally {
+          state.completedCount += 1;
+        }
+      })());
+    },
     getCompletedCount() {
       return this.completedCount;
+    },
+  },
+});
+
+export const TsCancellationProbe = defineAgent({
+  name: "TsCancellationProbe",
+  id: { name: z.string() },
+  methods: {
+    waitForCancellation: method({ input: { label: z.string() }, returns: z.string() }),
+    entered: method({ input: {}, returns: z.array(z.string()) }),
+    completed: method({ input: {}, returns: z.array(z.string()) }),
+  },
+});
+
+export const TsCancellationProbeImpl = TsCancellationProbe.implement({
+  init: () => ({ ready: [] as string[], finished: [] as string[] }),
+  methods: {
+    async waitForCancellation({ label }, ctx) {
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) resolve();
+        else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        this.ready.push(label);
+      });
+      this.finished.push(label);
+      return label;
+    },
+    entered() {
+      return this.ready;
+    },
+    completed() {
+      return this.finished;
     },
   },
 });
@@ -393,6 +455,10 @@ export const TsCancelTester = defineAgent({
   name: "TsCancelTester",
   id: { name: z.string() },
   methods: {
+    readCancellingStream: method({
+      input: { blockerName: z.string(), outcome: z.string() },
+      returns: z.string(),
+    }),
     testAbortBeforeAwait: method({
       input: { counterName: z.string() },
       returns: z.string(),
@@ -418,7 +484,7 @@ export const TsCancelTester = defineAgent({
       input: { blockerName: z.string() },
       returns: z.object({
         runningStatus: z.string(),
-        cancelError: z.string(),
+        cancelAnswer: z.string(),
         completed: z.boolean(),
         result: z.number(),
         finalStatus: z.string(),
@@ -441,7 +507,7 @@ export const TsCancelTester = defineAgent({
  * reference that tells whether the handle was collected.
  */
 async function triggerAndAbandon(
-  blocker: ReturnType<typeof TsBlockingAgent.client.upsert>,
+  blocker: Awaited<ReturnType<typeof TsBlockingAgent.client.upsert>>,
 ) {
   const handle = await blocker.getCompletedCount.trigger();
   const cycle: { handle: typeof handle; self?: unknown } = { handle };
@@ -452,12 +518,24 @@ async function triggerAndAbandon(
 export const TsCancelTesterImpl = TsCancelTester.implement({
   init: ({ id }) => ({ name: id.name }),
   methods: {
+    async readCancellingStream({ blockerName, outcome }) {
+      const blocker = await TsBlockingAgent.client.upsert({ name: blockerName });
+      const source = await blocker.produceOnCancellation({ outcome });
+      const values: number[] = [];
+      try {
+        for await (const value of source) values.push(value);
+        return `${values.join(",")}|completed`;
+      } catch (error) {
+        if (!(error instanceof StreamError)) throw error;
+        return `${values.join(",")}|${error.failure.tag}`;
+      }
+    },
     /**
      * Starts an abortable RPC call to TsCounter.slowIncBy, aborts after a
      * short delay, and returns "aborted" if the AbortError is caught.
      */
     async testAbortBeforeAwait({ counterName }) {
-      const counter = TsCounter.client.upsert({ name: counterName });
+      const counter = await TsCounter.client.upsert({ name: counterName });
       const controller = new AbortController();
 
       // Abort after 100ms — slowIncBy takes 5000ms so it is still pending.
@@ -482,7 +560,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
      * Returns the counter value.
      */
     async testAbortAfterComplete({ counterName }) {
-      const counter = TsCounter.client.upsert({ name: counterName });
+      const counter = await TsCounter.client.upsert({ name: counterName });
       const controller = new AbortController();
 
       // Completes quickly.
@@ -499,7 +577,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
      * and rebuilds their invocation handles.
      */
     async testInvocationHandles({ counterName }) {
-      const counter = TsCounter.client.upsert({ name: counterName });
+      const counter = await TsCounter.client.upsert({ name: counterName });
 
       const triggered = await counter.incBy.trigger({ value: 3 });
       await triggered.awaitResult();
@@ -541,12 +619,12 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
     },
 
     /**
-     * Triggers TsBlockingAgent.doBlock, waits until it started, and checks that
-     * cancelling the running invocation fails with cannot-cancel-running. Then
-     * completes the promise it waits for and awaits its result.
+     * Triggers TsBlockingAgent.doBlock, waits until it started, and requests
+     * the cancellation of the running invocation, which ignores the request.
+     * Then completes the promise it waits for and awaits its result.
      */
     async testCancelRunning({ blockerName }) {
-      const blocker = TsBlockingAgent.client.upsert({ name: blockerName });
+      const blocker = await TsBlockingAgent.client.upsert({ name: blockerName });
       const promiseId = await blocker.prepareBlock();
       const running = await blocker.doBlock.trigger();
 
@@ -556,24 +634,25 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
         runningStatus = await running.status();
       }
 
-      let cancelError = "unexpected:cancelled";
+      let cancelAnswer: string;
       try {
-        const cancelled = await running.cancel();
-        cancelError = `unexpected:${String(cancelled)}`;
+        cancelAnswer = (await running.cancel())
+          ? "requested"
+          : "unexpected:not-pending";
       } catch (error) {
-        cancelError = isRemoteCallError(error)
-          ? error.cause.tag
+        cancelAnswer = isRemoteCallError(error)
+          ? `unexpected:${error.cause.tag}`
           : `unexpected:error:${String(error)}`;
       }
 
-      const completed = completePromise(
+      const completed = await completePromise(
         promiseId as unknown as PromiseId,
         new Uint8Array(),
       );
       const result = await running.awaitResult();
       return {
         runningStatus,
-        cancelError,
+        cancelAnswer,
         completed,
         result,
         finalStatus: await running.status(),
@@ -587,7 +666,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
      * other handle's await.
      */
     async testCollectedHandle({ blockerName }) {
-      const blocker = TsBlockingAgent.client.upsert({ name: blockerName });
+      const blocker = await TsBlockingAgent.client.upsert({ name: blockerName });
       const promiseId = await blocker.prepareBlock();
       const running = await blocker.doBlock.trigger();
       const { id, weak } = await triggerAndAbandon(blocker);
@@ -595,7 +674,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
       const awaiting = rebuilt.awaitResult();
       await collectGarbage();
       const collected = weak.deref() === undefined;
-      completePromise(promiseId as unknown as PromiseId, new Uint8Array());
+      await completePromise(promiseId as unknown as PromiseId, new Uint8Array());
       await running.awaitResult();
       const result = await awaiting;
       return { collected, result, finalStatus: await rebuilt.status() };
@@ -607,8 +686,9 @@ export const TsCancelCallerAgent = defineAgent({
   name: "TsCancelCallerAgent",
   id: { name: z.string() },
   methods: {
+    prepareAbort: method({ input: {}, returns: PromiseIdSchema }),
     callAndAbort: method({
-      input: { targetName: z.string(), delayMs: z.number() },
+      input: { targetName: z.string() },
       returns: z.string(),
     }),
     getLastOutcome: method({ input: {}, returns: z.string() }),
@@ -616,16 +696,22 @@ export const TsCancelCallerAgent = defineAgent({
 });
 
 export const TsCancelCallerAgentImpl = TsCancelCallerAgent.implement({
-  init: ({ id }) => ({ name: id.name, lastOutcome: "none" }),
+  init: ({ id }) => ({
+    name: id.name,
+    lastOutcome: "none",
+    abortPromise: undefined as PromiseId | undefined,
+  }),
   methods: {
-    async callAndAbort({ targetName, delayMs }) {
-      const blocker = TsBlockingAgent.client.upsert({ name: targetName });
+    async prepareAbort() {
+      const id = await createPromise();
+      this.abortPromise = id;
+      return id;
+    },
+    async callAndAbort({ targetName }) {
+      if (!this.abortPromise) throw new Error("prepareAbort() must be called first");
+      const blocker = await TsBlockingAgent.client.upsert({ name: targetName });
       const controller = new AbortController();
-
-      const timer = setTimeout(
-        () => controller.abort("cancelled by test"),
-        delayMs,
-      );
+      void awaitPromise(this.abortPromise).then(() => controller.abort("cancelled by test"));
 
       try {
         await blocker.doBlock({ signal: controller.signal });
@@ -636,8 +722,6 @@ export const TsCancelCallerAgentImpl = TsCancelCallerAgent.implement({
         } else {
           this.lastOutcome = `unexpected:error:${String(e)}`;
         }
-      } finally {
-        clearTimeout(timer);
       }
       return this.lastOutcome;
     },
@@ -812,7 +896,7 @@ export const TsStreamingRpcCallerImpl = TsStreamingRpcCaller.implement({
   init: ({ id }) => ({ name: id.name }),
   methods: {
     async run() {
-      const target = TsStreamingRpcTarget.client.upsert({ name: this.name });
+      const target = await TsStreamingRpcTarget.client.upsert({ name: this.name });
 
       const inputOnly = await target.consume({
         input: AgentStream.from([1, 2, 3]),
@@ -876,7 +960,7 @@ export const TsStreamingRpcCallerImpl = TsStreamingRpcCaller.implement({
       };
     },
     async earlyOutputDropThenPing() {
-      const target = TsStreamingRpcTarget.client.upsert({ name: this.name });
+      const target = await TsStreamingRpcTarget.client.upsert({ name: this.name });
       const input = AgentStream.from(
         (async function* () {
           for (let value = 0; value < 100_000; value++) {
@@ -893,16 +977,13 @@ export const TsStreamingRpcCallerImpl = TsStreamingRpcCaller.implement({
       return [first.value, await target.ping()];
     },
     async callProducerError() {
+      const client = await TsStreamingRpcTarget.client.upsert({ name: this.name });
       return collect(
-        await TsStreamingRpcTarget.client
-          .upsert({ name: this.name })
-          .produceError(),
+        await client.produceError(),
       );
     },
     async callStreamFree() {
-      return TsStreamingRpcTarget.client
-        .upsert({ name: this.name })
-        .incrementScalar();
+      return (await TsStreamingRpcTarget.client.upsert({ name: this.name })).incrementScalar();
     },
   },
 });
@@ -987,7 +1068,7 @@ export const TsGcSnapshotDriverImpl = TsGcSnapshotDriver.implement({
         if (i === collectAt) {
           await collectGarbage();
         }
-        const client = TsCounter.client.upsert(targetId);
+        const client = await TsCounter.client.upsert(targetId);
         const cycle: { client: typeof client; self?: unknown } = { client };
         cycle.self = cycle;
         await client.incBy({ value: 1 });
@@ -1026,9 +1107,8 @@ interface InputGcState {
 }
 
 async function retainInputCycle(state: InputGcState, reads: number) {
-  const stream = await TsStreamingRpcTarget.client
-    .upsert({ name: state.name })
-    .produce({ values: [20, 21, 22] });
+  const client = await TsStreamingRpcTarget.client.upsert({ name: state.name });
+  const stream = await client.produce({ values: [20, 21, 22] });
   for (let index = 0; index < reads; index++) {
     const item = await stream.next();
     if (item.done || item.value !== 20 + index)
@@ -1087,10 +1167,9 @@ export const TsInputGcImpl = TsInputGc.implement({
       };
     },
     async continuation() {
+      const client = await TsStreamingRpcTarget.client.upsert({ name: this.name });
       return collect(
-        await TsStreamingRpcTarget.client
-          .upsert({ name: this.name })
-          .produce({ values: [30, 31, 32] }),
+        await client.produce({ values: [30, 31, 32] }),
       );
     },
   },

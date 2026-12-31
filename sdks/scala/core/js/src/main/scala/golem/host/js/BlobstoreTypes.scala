@@ -60,16 +60,16 @@ object JsObjectId {
 
 @js.native
 sealed trait JsBlobstoreContainer extends js.Object {
-  def name(): String                                                                    = js.native
-  def info(): JsContainerMetadata                                                       = js.native
-  def getData(name: String, start: js.BigInt, end: js.BigInt): JsBlobstoreIncomingValue = js.native
-  def writeData(name: String, data: JsBlobstoreOutgoingValue): Unit                     = js.native
-  def listObjects(): JsObjectNameStream                                                 = js.native
-  def deleteObject(name: String): Unit                                                  = js.native
-  def deleteObjects(names: js.Array[String]): Unit                                      = js.native
-  def hasObject(name: String): Boolean                                                  = js.native
-  def objectInfo(name: String): JsObjectMetadata                                        = js.native
-  def clear(): Unit                                                                     = js.native
+  def name(): String                                                                                = js.native
+  def info(): JsContainerMetadata                                                                   = js.native
+  def getData(name: String, start: js.BigInt, end: js.BigInt): js.Promise[JsBlobstoreIncomingValue] = js.native
+  def writeData(name: String, data: JsBlobstoreOutgoingValue): js.Promise[Unit]                     = js.native
+  def listObjects(): js.Promise[JsObjectNameStream]                                                 = js.native
+  def deleteObject(name: String): js.Promise[Unit]                                                  = js.native
+  def deleteObjects(names: js.Array[String]): js.Promise[Unit]                                      = js.native
+  def hasObject(name: String): js.Promise[Boolean]                                                  = js.native
+  def objectInfo(name: String): js.Promise[JsObjectMetadata]                                        = js.native
+  def clear(): js.Promise[Unit]                                                                     = js.native
 }
 
 @js.native

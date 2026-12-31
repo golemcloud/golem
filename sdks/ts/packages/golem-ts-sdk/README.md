@@ -521,9 +521,9 @@ Typed inputs use the schema library's normal optional-field syntax. Canonical re
 ```ts
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('Counter');
+const type = await getReflectedAgentType('Counter');
 if (!type || type.mode !== 'durable') throw new Error('Counter is unavailable');
-const client = type.client.upsert({ name: 'main' });
+const client = await type.client.upsert({ name: 'main' });
 const add = client.method('add');
 
 try {
@@ -545,15 +545,15 @@ started the invocation, or a caller with the applicable management permission, c
 `status()`, `awaitResult()` or `cancel()` it. Dropping the handle, or aborting `awaitResult`
 through its `signal`, only detaches: the invocation keeps running. `trigger` and `schedule`
 reject methods with stream inputs or outputs and never send a scope card. `cancel()` withdraws an
-invocation that has not started and resolves to `false` when it already finished or was already cancelled; cancelling a
-running invocation is not supported and rejects with a `cannot-cancel-running`
-`RemoteCallError`. Rebuild a handle from a stored ID with `Invocation.get(id, Def.methods.add)`,
+invocation that has not started, and records a cancel request for a running one, which its code
+observes; both resolve to `true`. It resolves to `false` when the invocation already finished
+and its background work ended, or was already withdrawn. Rebuild a handle from a stored ID with `Invocation.get(id, Def.methods.add)`,
 whose method spec decodes the result. Invocation metadata is only part of awaited results.
 
 ## Runtime tool reflection
 
-Use `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible to
-the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
+Await `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible
+to the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
 aliases with `tool.client.command(path)`; the returned command exposes its canonical `path`,
 ordered arguments, input schema, result schema, and child commands. Namespace commands appear in
 the tree but cannot be invoked until a command body is selected.
@@ -561,7 +561,7 @@ the tree but cannot be invoked until a command body is selected.
 ```ts
 import { reflection } from '@golemcloud/golem-ts-sdk';
 
-const tool = reflection.getToolType('weather');
+const tool = await reflection.getToolType('weather');
 if (tool) {
   const forecast = tool.client.command(['forecast']);
   const result = await forecast.invokeJson({ city: 'Budapest' });
@@ -627,22 +627,22 @@ import {
 } from '@golemcloud/golem-ts-sdk';
 
 const url = 'https://streams.example/events';
-const events = readDurableJsonStream(s.u32(), { url, offset: '-1', live: 'sse' });
+const events = await readDurableJsonStream(s.u32(), { url, offset: '-1', live: 'sse' });
 for await (const event of events) {
   if (event === 42) break;
 }
 
-const writer = createDurableJsonWriter(s.u32(), { url, producerId: 'my-producer' });
+const writer = await createDurableJsonWriter(s.u32(), { url, producerId: 'my-producer' });
 await writer.append([11, 23]);
 await writer.append([47], { close: true }); // one atomic append-and-close
 
-const bytes = readDurableByteStream({ url: 'https://streams.example/bytes' });
-const byteWriter = createDurableByteWriter({ url: 'https://streams.example/other-bytes' });
+const bytes = await readDurableByteStream({ url: 'https://streams.example/bytes' });
+const byteWriter = await createDurableByteWriter({ url: 'https://streams.example/other-bytes' });
 await byteWriter.append(new Uint8Array([3, 241, 27]));
 await byteWriter.close(); // close-only consumes a producer sequence too
 ```
 
-Readers return ordinary `AgentStream<T>` values. Byte readers yield individual `number` bytes for
+Readers resolve to ordinary `AgentStream<T>` values. Byte readers yield individual `number` bytes for
 `s.stream(s.u8())`; external append boundaries are not message boundaries. They can be forwarded
 as native method inputs or outputs, including nested streams, with the ownership, failure and
 backpressure rules above. A reader retains one complete batch and an index; it drains that batch
@@ -661,8 +661,8 @@ returns one complete value; the host supplies the outer batch array. An array-va
 therefore stays one message, rather than being flattened. For example, an unquoted u64 stream:
 
 ```ts
-const integers = readDurableJsonStream(s.u64(), { url, decode: (text) => BigInt(text) });
-const integerWriter = createDurableJsonWriter(s.u64(), {
+const integers = await readDurableJsonStream(s.u64(), { url, decode: (text) => BigInt(text) });
+const integerWriter = await createDurableJsonWriter(s.u64(), {
   url,
   encode: (value) => value.toString(),
 });
@@ -718,11 +718,21 @@ arbitrary pending async import; deadlines bound that interval.
 Pass a borrowed raw secret capability (for example an `s.secret(s.string())` method argument) as
 `auth`. It goes directly to the host; do not call `Secret.get()` or reveal a bearer token in the SDK.
 The configuration `Secret<T>` wrapper is not a raw capability and cannot be passed as `auth`.
-The host enforces reveal/network permissions and pins the secret revision. HTTPS is required except
-for localhost/literal loopback development URLs; URL credentials and redirects are rejected.
+The host requires Hold, network permission and a matching destination on the selected secret
+revision. Reveal and revealable-key scope do not authorize authentication. Tool/entity authentication
+is not supported yet and fails closed before a secret lookup or HTTP request. HTTPS is required
+except for localhost/literal loopback development URLs; URL credentials and redirects are rejected.
+
+Opening records its own authentication selection and stable secret identity without HTTP, plaintext
+or a retained borrowed handle. Each new read or append independently selects Current through the
+executor's existing cache policy. Rotation and deletion become visible after cache invalidation or
+refresh, not necessarily when the registry acknowledges the change. An incomplete operation keeps
+its recorded revision and exact inputs; a physical resend uses Fixed + Live and rechecks Hold,
+network permission and destinations. One attempt's timeout covers Current selection, send admission
+and HTTP together. Incomplete repair starts a new budget without changing the recorded inputs.
 
 Durability uses ordinary Golem host-call replay, without a custom wrapper. Completed replay
-performs no external HTTP. Interrupted writes retain the platform's fail-closed recovery behavior. Reader/writer
+performs no authorization, secret lookup or external HTTP. Interrupted writes retain the platform's fail-closed recovery behavior. Reader/writer
 buffers reconstruct from the oplog and deterministic execution; no snapshot export is provided,
 and existing restrictions on snapshots of active native streams remain.
 

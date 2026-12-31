@@ -257,6 +257,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -276,6 +277,12 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: Some("access denied".to_string()),
+            creation_record: Some(Box::new(crate::model::entity::EntityCreationRecord {
+                entity: crate::model::entity::AgentEntity::Tool(
+                    crate::model::tool::ToolName::try_from("summarize").unwrap(),
+                ),
+                record: crate::base_model::InvocationCreationRecord(vec![1, 0, 255]),
+            })),
         };
 
         let proto: RawOplogEntry = original.clone().try_into().unwrap();
@@ -322,6 +329,7 @@ mod observational_start_proto_tests {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: Some(Box::new(started)),
             denial: None,
+            creation_record: None,
         }
         .rounded();
         let end = OplogEntry::End {
@@ -347,6 +355,7 @@ mod observational_start_proto_tests {
             timestamp: Timestamp::now_utc(),
             start_index: OplogIndex::from_u64(1),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(2)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc(),
@@ -714,6 +723,29 @@ mod public_tool_result_proto_tests {
             assert_roundtrip(PublicExternalToolResult::Failure(error));
         }
     }
+
+    #[test]
+    fn public_external_tool_custom_error_protobuf_preserves_secret_payload() {
+        let payload = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+            SchemaValue::Secret(crate::schema::schema_value::SecretValuePayload {
+                secret_id: uuid::Uuid::from_u128(71),
+                environment_id: uuid::Uuid::from_u128(29).into(),
+                owner: crate::schema::schema_value::SecretOwner::Environment,
+                config_key: Some(vec!["credential".into()]),
+                resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                category: None,
+            }),
+        );
+        assert_roundtrip(PublicExternalToolResult::Failure(
+            SerializableToolRpcError::RemoteToolError(Box::new(
+                SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                    name: "secret-error".into(),
+                    payload,
+                })),
+            )),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -760,6 +792,20 @@ mod permission_denied_roundtrip {
             let roundtrip: AgentError = proto.try_into().unwrap();
             prop_assert_eq!(roundtrip, original);
         }
+    }
+}
+
+#[cfg(test)]
+mod cancelled_roundtrip {
+    use test_r::test;
+
+    use crate::model::oplog::AgentError;
+
+    #[test]
+    fn agent_error_cancelled_protobuf_roundtrip() {
+        let proto: golem_api_grpc::proto::golem::worker::AgentError = AgentError::Cancelled.into();
+        let roundtrip: AgentError = proto.try_into().unwrap();
+        assert_eq!(roundtrip, AgentError::Cancelled);
     }
 }
 

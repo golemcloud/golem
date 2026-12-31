@@ -18,18 +18,52 @@
 //! entries at or before the cut survive, everything after it is dropped (revert) or never copied
 //! (fork). A retained `Start` without its terminal uses ordinary incomplete-call recovery;
 //! a retained accessor `End` without its completion marker is delivered at the replay tail.
-//! Outcomes beyond the cut do not constrain these calls. Remote transactions still require a
-//! cut that preserves their committed/rolled-back outcome.
+//! Remote transactions require a cut that preserves their committed/rolled-back outcome.
+//! A fork must not repair a dispatched awaited RPC under the source's dispatch identity. A revert
+//! has no such limit: its batch carries the target's answers to dropped calls forward.
 
 use crate::services::oplog::retention::OplogRetention;
 use crate::worker::status::update_queue::UpdateQueue;
 use golem_common::base_model::OplogIndex;
 use golem_common::model::PendingUpdateKind;
+use golem_common::model::oplog::payload::host_functions::HostFunctionName;
 use golem_common::model::oplog::{OplogEntry, OplogIndexRange, UpdateDescription};
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
+
+pub struct CutRead(());
+
+/// Checks only the child's retained prefix. Source activity beyond the captured horizon must
+/// not let the child repair an awaited call under the source's dispatch identity. A never-live
+/// fork repairs no call, so this check does not apply to it.
+pub fn validate_forked_awaited_calls(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    deleted: &DeletedRegions,
+) -> Result<(), String> {
+    let mut incomplete = std::collections::BTreeSet::new();
+    for (index, entry) in entries {
+        if deleted.is_in_deleted_region(*index) {
+            continue;
+        }
+        match entry {
+            OplogEntry::Start {
+                function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                ..
+            } => {
+                incomplete.insert(*index);
+            }
+            OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. } => {
+                incomplete.remove(start_index);
+            }
+            _ => {}
+        }
+    }
+    incomplete.first().map_or(Ok(()), |index| {
+        Err(format!("fork cut leaves awaited RPC at {index} incomplete"))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertUpdateBoundaryError {
@@ -254,13 +288,16 @@ where
             )),
             // Keep this exhaustive: every new entry that can reference an earlier opening entry
             // must be considered before it is allowed across a fork/snapshot cut point.
-            OplogEntry::Create { .. }
+            OplogEntry::AwaitedRpc { .. }
+            | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
             | OplogEntry::FilesystemOrderingPoint { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
             | OplogEntry::AgentInvocationStarted { .. }
             | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
@@ -345,15 +382,22 @@ pub(crate) async fn streaming_acceptance_spans_cut(
     if cut >= horizon {
         return Ok(false);
     }
-    let left = oplog.read(cut).await.map_err(|error| error.to_string())?;
+    let left = oplog
+        .read(&CutRead(()).into(), cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let right = oplog
-        .read(cut.next())
+        .read(&CutRead(()).into(), cut.next())
         .await
         .map_err(|error| error.to_string())?;
     match (left, right) {
         (OplogEntry::StreamRegistered { .. }, _) => {
             for index in OplogIndexRange::new(cut.next(), horizon) {
-                match oplog.read(index).await.map_err(|error| error.to_string())? {
+                match oplog
+                    .read(&CutRead(()).into(), index)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
                     OplogEntry::StreamRegistered { .. } => continue,
                     OplogEntry::StreamSession { record, .. } => {
                         return Ok(matches!(oplog.download_payload(record).await?,

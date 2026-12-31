@@ -39,7 +39,8 @@ pub(crate) use scripted_adapter::*;
 
 pub use errors::FilesystemStorageError;
 pub(crate) use host_adapter::{
-    SandboxFilesystem, SandboxFilesystemName, SandboxFilesystemProvisioning, TreeExclusions,
+    SandboxFilesystem, SandboxFilesystemName, SandboxFilesystemProvisioning, ToolView,
+    TreeExclusions, ViewRefusal,
 };
 
 use crate::filesystem::volume::{AgentAccounting, FilesystemAllocation, FilesystemLimits};
@@ -320,6 +321,24 @@ pub(crate) trait SandboxFilesystemAdapter: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self, FilesystemStorageError>> + Send
     where
         Self: Sized;
+
+    /// Makes the view of one invocation of the tool `tool`. This changes nothing on disk.
+    ///
+    /// `sees_agent_files` tells whether the view shows the files of the agent beside the private
+    /// directories of the invocation.
+    fn tool_view(&self, tool: &str, sees_agent_files: bool) -> Arc<ToolView>;
+
+    /// Gives the root directory of `view`. Everything that is opened below it stays in the view.
+    fn tool_view_root(
+        &self,
+        view: Arc<ToolView>,
+    ) -> Result<SandboxDirectory, FilesystemStorageError>;
+
+    /// Removes the private directories of `view`, if there are any on disk.
+    fn remove_private_directories(
+        &self,
+        view: Arc<ToolView>,
+    ) -> impl Future<Output = Result<(), FilesystemStorageError>> + Send;
 
     /// Opens a path and returns the discovered typed node.
     ///

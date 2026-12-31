@@ -18,9 +18,9 @@ priv struct RawTypedSchemaValueState {
 ///|
 /// Opaque zero-copy owner of one WIT typed-schema-value. Copies share a
 /// take-once state, including when the value contains no resource handles.
-pub struct RawTypedSchemaValue {
-  priv context : OwnershipContext
-  priv state : Ref[RawTypedSchemaValueState]
+struct RawTypedSchemaValue {
+  context : OwnershipContext
+  state : Ref[RawTypedSchemaValueState]
 }
 
 ///|
@@ -223,9 +223,9 @@ priv struct RawInvocationResultState {
 
 ///|
 /// Opaque zero-copy owner of an underlying invocation result and output streams.
-pub struct RawInvocationResult {
-  priv context : OwnershipContext
-  priv state : Ref[RawInvocationResultState]
+struct RawInvocationResult {
+  context : OwnershipContext
+  state : Ref[RawInvocationResultState]
 }
 
 ///|
@@ -319,17 +319,17 @@ pub fn RawInvocationResult::drop(
 ///|
 /// Runtime invocation context passed to universal middleware. Resource-bearing
 /// input and stdin remain opaque take-once owners.
-pub struct RawToolInvocation {
-  priv context : OwnershipContext
-  priv tool_name : String
-  priv tool_metadata : @toolCommon.Tool
-  priv parameters : @model.TypedSchemaValue
-  priv command_path : Array[String]
-  priv input : RawTypedSchemaValue
-  priv stdin : MiddlewareStdin?
-  priv mut stdout : @toolStreams.ToolOutputWriter?
-  priv mut stderr : @toolStreams.ToolOutputWriter?
-  priv invocation_context : @caller.InvocationContext
+struct RawToolInvocation {
+  context : OwnershipContext
+  tool_name : String
+  tool_metadata : @toolCommon.Tool
+  parameters : @model.TypedSchemaValue
+  command_path : Array[String]
+  input : RawTypedSchemaValue
+  stdin : MiddlewareStdin?
+  mut stdout : @toolStreams.ToolOutputWriter?
+  mut stderr : @toolStreams.ToolOutputWriter?
+  invocation_context : @caller.InvocationContext
 }
 
 ///|
@@ -387,11 +387,13 @@ pub fn[T : @schema.FromSchema + @schema.IntoSchema] RawToolInvocation::decode_pa
 }
 
 ///|
+#alias(function_name)
 pub fn RawToolInvocation::tool_name(self : RawToolInvocation) -> String {
   self.tool_name
 }
 
 ///|
+#alias(function_metadata)
 pub fn RawToolInvocation::tool_metadata(
   self : RawToolInvocation,
 ) -> @toolCommon.Tool {
@@ -475,6 +477,8 @@ pub fn[E] RawToolInvocation::decode_input(
     @types.ToolError::ConstraintViolation(message) =>
       Err(ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) => Err(InvalidResult(message))
+    @types.ToolError::Cancelled =>
+      Err(Cancelled("tool invocation was cancelled"))
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(
@@ -664,7 +668,11 @@ pub fn[E] RawToolInvocation::encode_handler_error(
     ProtocolError(message) => ProtocolError(message)
     Denied(message) => Denied(message)
     InternalError(message) => InternalError(message)
-    Cancelled => Cancelled
+    NotFound(message) => NotFound(message)
+    RemoteAgentError(error) => RemoteAgentError(error)
+    Conflict(message) => Conflict(message)
+    Cancelled(message) => Cancelled(message)
+    ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
     Tool(error) => {
       let (name, typed) = match encode_custom_error(error) {
@@ -732,26 +740,7 @@ pub async fn UnderlyingTool::invoke_raw(
   }
   match (observer.get)() {
     Ok(result) => Ok(self.ownership.own_raw_invocation_result(result))
-    Err(@underlying.UnderlyingError::ToolError(error)) =>
-      Err(
-        match error {
-          @types.ToolError::InvalidToolName(name) => InvalidToolName(name)
-          @types.ToolError::InvalidCommandPath(path) => InvalidCommandPath(path)
-          @types.ToolError::InvalidInput(message) => InvalidInput(message)
-          @types.ToolError::ConstraintViolation(message) =>
-            ConstraintViolation(message)
-          @types.ToolError::InvalidResult(message) => InvalidResult(message)
-          @types.ToolError::CustomError(error) => UnknownToolError(error)
-        },
-      )
-    Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-      Err(ProtocolError(message))
-    Err(@underlying.UnderlyingError::Denied(message)) => Err(Denied(message))
-    Err(@underlying.UnderlyingError::InternalError(message)) =>
-      Err(InternalError(message))
-    Err(@underlying.UnderlyingError::Cancelled) => Err(Cancelled)
-    Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-      Err(ResourceExhausted(message))
+    Err(error) => Err(decode_underlying_rpc_error(error, decode_raw_tool_error))
   }
 }
 
@@ -834,17 +823,8 @@ pub async fn UnderlyingTool::start_raw(
       }
       match (observer.get)() {
         Ok(result) => Ok(self.ownership.own_raw_invocation_result(result))
-        Err(@underlying.UnderlyingError::ToolError(error)) =>
-          Err(decode_raw_tool_error(error))
-        Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-          Err(ProtocolError(message))
-        Err(@underlying.UnderlyingError::Denied(message)) =>
-          Err(Denied(message))
-        Err(@underlying.UnderlyingError::InternalError(message)) =>
-          Err(InternalError(message))
-        Err(@underlying.UnderlyingError::Cancelled) => Err(Cancelled)
-        Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-          Err(ResourceExhausted(message))
+        Err(error) =>
+          Err(decode_underlying_rpc_error(error, decode_raw_tool_error))
       }
     },
   })
@@ -877,6 +857,7 @@ fn decode_raw_tool_error(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled("tool invocation was cancelled")
     @types.ToolError::CustomError(error) => UnknownToolError(error)
   }
 }
@@ -899,10 +880,15 @@ pub fn encode_raw_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    Cancelled =>
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      )
+    NotFound(message) | Conflict(message) | ReentrantCall(message) =>
+      @types.ToolError::ConstraintViolation(message)
+    Cancelled(_) => @types.ToolError::Cancelled
+    RemoteAgentError(error) => {
+      if error is @types.AgentError::CustomError(payload) {
+        @model.drop_wit_capabilities(payload.value)
+      }
+      @types.ToolError::InvalidResult("unexpected remote agent error")
+    }
     ResourceExhausted(message) =>
       @types.ToolError::ConstraintViolation(
         "underlying invocation exhausted resources: \{message}",

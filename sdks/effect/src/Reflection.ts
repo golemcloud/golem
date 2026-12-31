@@ -31,6 +31,16 @@ import {
 import { schemaGraphFromWit, schemaGraphToWit } from "./internal/schema-model/wit.js"
 import { freezeSchemaGraph, SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
 
+/** Actor reflection models and discovery. @since 1.6.0 @category models */
+export {
+  type AgentMethod as ActorMethod,
+  type AgentType as ActorType,
+  type ReflectedAgentClient as ReflectedActorClient,
+  getAllAgentTypes as getAllActorTypes,
+  getAgentType as getActorType,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+} from "./Reflection.js"
+
 /** A reflected method and its concrete input/output schema roots. @since 1.6.0 @category models */
 export interface AgentMethod {
   readonly name: string
@@ -58,6 +68,10 @@ export type ReflectionError =
 /** A method name absent from the reflected type. @since 1.6.0 @category errors */
 export class UnknownMethodError {
   readonly _tag = "UnknownMethodError"
+  /** Reflected actor type name. @since 1.6.0 @category models */
+  get actorType() {
+    return this.agentType
+  }
   constructor(
     readonly agentType: string,
     readonly method: string,
@@ -585,7 +599,7 @@ export const getAllAgentTypes: Effect.Effect<
   AgentHostClient
 > = Effect.gen(function* () {
   const host = yield* AgentHostClient
-  const registrations = yield* Effect.try({
+  const registrations = yield* Effect.tryPromise({
     try: () => host.getAllAgentTypes(),
     catch: (cause) => new ReflectionHostError(cause),
   })
@@ -605,7 +619,7 @@ export const getAgentType = (
 > =>
   Effect.gen(function* () {
     const host = yield* AgentHostClient
-    const found = yield* Effect.try({
+    const found = yield* Effect.tryPromise({
       try: () => host.getAgentType(name),
       catch: (cause) => new ReflectionHostError(cause),
     })
@@ -633,7 +647,7 @@ export const getAgentTypeByAgentId = (
 > =>
   Effect.gen(function* () {
     const host = yield* AgentHostClient
-    const found = yield* Effect.try({
+    const found = yield* Effect.tryPromise({
       try: () => host.getAgentTypeByAgentId(agentIdToWit(id)),
       catch: (cause) => new ReflectionHostError(cause),
     })

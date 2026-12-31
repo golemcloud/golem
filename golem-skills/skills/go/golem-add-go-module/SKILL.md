@@ -38,7 +38,7 @@ description: "Add a Go module dependency to a Go Golem project. Use when the use
 
 ## Already available (do NOT re-add)
 
-- `github.com/golemcloud/golem/sdks/go/golem` — the Golem Go SDK (agents, durability, RPC, retry, config/secrets, keyvalue/blobstore/rdbms/websocket, logging). Its subpackages (`.../golem/retry`, `.../golem/keyvalue`, etc.) are part of the same module.
+- `github.com/golemcloud/golem/sdks/go/golem` — the Golem Go SDK (actors, durability, RPC, retry, config/secrets, keyvalue/blobstore/rdbms/websocket, logging). Its subpackages (`.../golem/retry`, `.../golem/keyvalue`, etc.) are part of the same module.
 - `github.com/bytecodealliance/componentize-go` — pinned as a **`tool`** dependency in `go.mod` so `go tool componentize-go` runs the pinned version. Leave the `tool` directive in place; don't remove it.
 
 ## HTTP and networking
@@ -50,4 +50,4 @@ Use the standard `net/http` package — the SDK routes it through the durable WA
 | Skill | When to Load |
 |-------|--------------|
 | `golem-make-http-request-go` | Call an external service over HTTP |
-| `golem-add-agent-go` | Use a new dependency inside an agent |
+| `golem-add-agent-go` | Use a new dependency inside an actor |

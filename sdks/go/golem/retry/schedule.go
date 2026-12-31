@@ -296,9 +296,8 @@ type stepVerdict uint8
 const (
 	stepRetry stepVerdict = iota
 	stepGiveUp
-	// stepError is a predicate that could not be evaluated: a property it
-	// needs is missing or cannot be compared. The run gives up, and no
-	// fallback of the policy takes over.
+	// stepError is a predicate whose property values cannot be compared.
+	// The run gives up, and no fallback of the policy takes over.
 	stepError
 )
 
@@ -386,6 +385,8 @@ func (s *policyState) step(elapsed time.Duration, props []namedValue, random fun
 	case pkFilteredOn:
 		ok, err := matches(n.pred, props)
 		switch {
+		case errors.Is(err, errMissingProperty):
+			return stepGiveUp, 0
 		case err != nil:
 			return stepError, 0
 		case !ok:
@@ -433,9 +434,9 @@ func (s *policyState) step(elapsed time.Duration, props []namedValue, random fun
 
 // ── Predicates ───────────────────────────────────────────────────────────────
 
-// errUnevaluable is a predicate that needs a missing property, or compares
-// values that do not compare.
+// errUnevaluable is a predicate that compares values that do not compare.
 var errUnevaluable = errors.New("golem/retry: the predicate cannot be evaluated against the properties")
+var errMissingProperty = errors.New("golem/retry: the predicate needs a missing property")
 
 func matches(n *predicateNode, props []namedValue) (bool, error) {
 	switch n.kind {
@@ -511,12 +512,32 @@ func matches(n *predicateNode, props []namedValue) (bool, error) {
 		}
 	case prAnd:
 		left, err := matches(n.left, props)
+		if errors.Is(err, errMissingProperty) {
+			right, rightErr := matches(n.right, props)
+			if rightErr != nil {
+				return false, rightErr
+			}
+			if !right {
+				return false, nil
+			}
+			return false, err
+		}
 		if err != nil || !left {
 			return false, err
 		}
 		return matches(n.right, props)
 	case prOr:
 		left, err := matches(n.left, props)
+		if errors.Is(err, errMissingProperty) {
+			right, rightErr := matches(n.right, props)
+			if rightErr != nil {
+				return false, rightErr
+			}
+			if right {
+				return true, nil
+			}
+			return false, err
+		}
 		if err != nil || left {
 			return left, err
 		}
@@ -546,7 +567,7 @@ func property(props []namedValue, name string) (apiRetry.PredicateValue, bool) {
 func required(props []namedValue, name string) (apiRetry.PredicateValue, error) {
 	v, ok := property(props, name)
 	if !ok {
-		return v, errUnevaluable
+		return v, errMissingProperty
 	}
 	return v, nil
 }

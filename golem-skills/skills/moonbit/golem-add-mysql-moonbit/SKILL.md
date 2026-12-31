@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-moonbit
-description: "Using golem:rdbms/mysql from a MoonBit Golem agent. Use when the user asks to connect to MySQL, run SQL, or use MySQL from MoonBit agent code."
+description: "Using golem:rdbms/mysql from a MoonBit Golem actor (agent). Use when the user asks to connect to MySQL, run SQL, or use MySQL from MoonBit actor code."
 ---
 
-# Using MySQL from a MoonBit Agent
+# Using MySQL from a MoonBit Actor
 
 The MoonBit SDK already includes the generated package for `golem:rdbms/mysql@1.5.0`.
 
@@ -25,7 +25,7 @@ let conn = @mysql.DbConnection::open("mysql://user:password@localhost:3306/app")
 ```
 
 The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
-`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+`pub async fn` actor method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
 which an `async` function may do.
 
 ## Query Data

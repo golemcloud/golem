@@ -1096,6 +1096,7 @@ pub(super) async fn provision<Adapter: SandboxFilesystemAdapter>(
         return Ok(());
     };
     let new = declaration_view([&*state.initial, &provisioned]);
+    generation.registry.record(Counted::Installed);
     let installed = install_resident(generation, sources, &state, &new).await?;
     *generation.initial_files.lock().unwrap() = Arc::new(InitialFileState {
         initial: Arc::clone(&state.initial),
@@ -1355,6 +1356,8 @@ async fn holds_golems_file<Adapter: SandboxFilesystemAdapter>(
         {
             return Ok(false);
         }
+        // The view of a tool puts something else there.
+        Err(error) if error.view_refusal().is_some() => return Ok(false),
         Err(error) => return Err(error),
     };
     match initial_files::initial_file_match(declared, installed, &attributes) {
@@ -1390,7 +1393,7 @@ pub(crate) fn provision_initial_files<Adapter: SandboxFilesystemAdapter>(
 ) -> Result<FilesystemCall<()>, Error> {
     let generation = admit(generation_handle).map_err(Error::Access)?;
     let lease = generation_handle
-        .lease_call(&generation.registry, CallEffect::Installs)
+        .lease_call(&generation.registry, CallEffect::Decides)
         .map_err(Error::Access)?;
     Ok(FilesystemCall::new(lease, async move {
         initial_files::provision(

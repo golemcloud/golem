@@ -1,7 +1,7 @@
 use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, get};
 use golem_rust::{agent_definition, agent_implementation, description};
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Update test agent V3")]
 pub trait UpdateTest {
     fn new() -> Self;
@@ -48,7 +48,7 @@ impl UpdateTest for UpdateTestImpl {
             Ok("exit") => std::process::exit(1),
             Ok("read-key") => {
                 let bucket = Bucket::open_bucket("snapshot-load").unwrap();
-                let _ = get(&bucket, &last.to_string()).unwrap();
+                let _ = get(&bucket, last.to_string()).await.unwrap();
             }
             _ => {}
         }
@@ -58,7 +58,7 @@ impl UpdateTest for UpdateTestImpl {
 
 /// Takes snapshots with the executor's default policy. Its load hook reads the key of the loaded
 /// value from the bucket `snapshot-load`, a remote read.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait KeyValueLoadTest {
     fn new() -> Self;
     fn set(&mut self, value: u64) -> u64;
@@ -94,12 +94,14 @@ impl KeyValueLoadTest for KeyValueLoadTestImpl {
                 .map_err(|_| "Invalid snapshot".to_string())?,
         );
         let bucket = Bucket::open_bucket("snapshot-load").map_err(|error| format!("{error:?}"))?;
-        get(&bucket, &last.to_string()).map_err(|error| format!("{error:?}"))?;
+        get(&bucket, last.to_string())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         Ok(Self { last })
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;
@@ -129,7 +131,7 @@ impl RevisionEnvAgent for RevisionEnvAgentImpl {
     }
 }
 
-#[agent_definition(ephemeral)]
+#[agent_definition(serial = true, ephemeral)]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;

@@ -40,6 +40,16 @@ import scala.scalajs.js.JSConverters._
  */
 object ToolWireInterop {
 
+  def functionMiddlewareToJs(middleware: ToolMiddlewareDescriptor): JsToolMiddleware   = toolMiddlewareToJs(middleware)
+  def functionMiddlewareFromJs(middleware: JsToolMiddleware): ToolMiddlewareDescriptor = toolMiddlewareFromJs(
+    middleware
+  )
+  def functionToJs(function: WitTool): JsTool                          = toolToJs(function)
+  def functionFromJs(function: JsTool): WitTool                        = toolFromJs(function)
+  def functionErrorToJs(error: WitToolError): JsToolError              = toolErrorToJs(error)
+  def functionErrorToJsAsync(error: WitToolError): Future[JsToolError] = toolErrorToJsAsync(error)
+  def functionErrorFromJs(error: JsToolError): WitToolError            = toolErrorFromJs(error)
+
   // ===========================================================================
   // Public entry points
   // ===========================================================================
@@ -57,6 +67,7 @@ object ToolWireInterop {
           )
         case ToolMiddlewareScope.Universal => JsToolMiddlewareScope.universal
       },
+      middleware.skipOnCacheHit,
       SchemaWireInterop.graphToJs(golem.schema.wire.SchemaWire.schemaGraphToWit(middleware.parameterSchema))
     )
 
@@ -76,7 +87,8 @@ object ToolWireInterop {
         case other       => throw new IllegalArgumentException(s"unknown tool middleware scope tag: $other")
       },
       golem.schema.wire.SchemaWire.schemaGraphFromWit(SchemaWireInterop.graphFromJs(middleware.parameterSchema)),
-      middleware.version
+      middleware.version,
+      middleware.skipOnCacheHit
     )
 
   def toolToJs(t: WitTool): JsTool =
@@ -104,6 +116,7 @@ object ToolWireInterop {
       case WitToolError.InvalidInput(message)    => JsToolError.invalidInput(message)
       case WitToolError.ConstraintViolation(msg) => JsToolError.constraintViolation(msg)
       case WitToolError.InvalidResult(message)   => JsToolError.invalidResult(message)
+      case WitToolError.Cancelled                => JsToolError.cancelled
       case WitToolError.CustomError(error)       =>
         JsToolError.customError(error.name, SchemaWireInterop.typedToJs(error.payload))
     }
@@ -126,6 +139,7 @@ object ToolWireInterop {
       case "invalid-input"        => WitToolError.InvalidInput(valOf(j).asInstanceOf[String])
       case "constraint-violation" => WitToolError.ConstraintViolation(valOf(j).asInstanceOf[String])
       case "invalid-result"       => WitToolError.InvalidResult(valOf(j).asInstanceOf[String])
+      case "cancelled"            => WitToolError.Cancelled
       case "custom-error"         =>
         val error = valOf(j)
         WitToolError.CustomError(
@@ -161,10 +175,22 @@ object ToolWireInterop {
     Doc(j.summary, j.description, j.examples.toList.map(exampleFromJs))
 
   private def annotationsToJs(a: CommandAnnotations): JsCommandAnnotations =
-    JsCommandAnnotations(a.readOnly, a.destructive, a.idempotent, a.openWorld)
+    JsCommandAnnotations(
+      a.readOnly,
+      a.destructive,
+      a.idempotent,
+      a.openWorld,
+      a.cacheTtlNanos.map(nanos => js.BigInt(nanos.toString)).orUndefined
+    )
 
   private def annotationsFromJs(j: JsCommandAnnotations): CommandAnnotations =
-    CommandAnnotations(j.readOnly, j.destructive, j.idempotent, j.openWorld)
+    CommandAnnotations(
+      j.readOnly,
+      j.destructive,
+      j.idempotent,
+      j.openWorld,
+      j.cacheTtlNanos.toOption.map(nanos => BigInt(nanos.toString))
+    )
 
   // ===========================================================================
   // String enums, chars

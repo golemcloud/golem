@@ -18,8 +18,8 @@ use super::http_parameter_conversion::build_http_agent_constructor_parameters;
 use super::ok_or_continue;
 use super::route_compilation::{
     add_agent_method_http_routes, add_cors_preflight_http_routes, add_openapi_spec_routes,
-    add_webhook_callback_routes, build_agent_http_api_deployment_details, compile_create_route,
-    compile_fallback_mount, make_invalid_agent_mount_error_maker,
+    add_tool_http_routes, add_webhook_callback_routes, build_agent_http_api_deployment_details,
+    compile_create_route, compile_fallback_mount, make_invalid_agent_mount_error_maker,
 };
 use crate::model::agent_secret::{
     DeploymentAgentSecretCreation, DeploymentAgentSecretReplacement, DeploymentAgentSecretUpdate,
@@ -36,13 +36,16 @@ use golem_common::model::agent::{
     AgentConfigSource, AgentTypeName, RegisteredAgentTypeImplementer,
 };
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
-use golem_common::model::component::{ComponentId, ComponentName, ComponentRevision};
+use golem_common::model::component::{
+    ComponentId, ComponentName, ComponentRevision, InitialAgentFile,
+};
 use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRetryPolicyDefault};
 use golem_common::model::diff::{self, HashOf, Hashable};
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::Environment;
 use golem_common::model::http_api_deployment::HttpApiDeployment;
 use golem_common::model::mcp_import::McpImport;
+use golem_common::model::path::CanonicalFilePath;
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionCreation, ResourceName};
 use golem_common::model::retry_policy::RetryPolicyId;
 use golem_common::model::security_scheme::SecuritySchemeName;
@@ -103,6 +106,19 @@ pub struct DeploymentContext {
 }
 
 impl DeploymentContext {
+    pub fn validate_agent_initial_files(&self, errors: &mut Vec<DeployValidationError>) {
+        for component in self.components.values() {
+            for (agent_type, provision) in component.metadata.agent_type_provision_configs() {
+                refuse_reserved_initial_files(
+                    &agent_type.0,
+                    &provision.files,
+                    CanonicalFilePath::is_in_config_directory_of,
+                    errors,
+                );
+            }
+        }
+    }
+
     pub fn validate_static_config(&self, errors: &mut Vec<DeployValidationError>) {
         for component in self.components.values() {
             let metadata = &component.metadata;
@@ -790,6 +806,12 @@ impl DeploymentContext {
                     error,
                 });
             }
+            refuse_reserved_initial_files(
+                tool.name.as_str(),
+                &tool.configuration.provision.files,
+                CanonicalFilePath::is_file_hidden_from,
+                errors,
+            );
         }
 
         CompiledTools {
@@ -800,6 +822,10 @@ impl DeploymentContext {
 
     pub fn compile_http_api_routes(
         &self,
+        tool_chains: &BTreeMap<
+            ToolName,
+            golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain,
+        >,
         security_schemes: &HashMap<SecuritySchemeName, SecuritySchemeDetails>,
         errors: &mut Vec<DeployValidationError>,
         warnings: &mut Vec<super::DeployValidationWarning>,
@@ -812,6 +838,30 @@ impl DeploymentContext {
         for deployment in self.http_api_deployments.values() {
             let first_route_id = current_route_id;
             let mut deployment_routes = Vec::new();
+
+            for (tool_name, options) in &deployment.tools {
+                let chain = ok_or_continue!(
+                    tool_chains.get(tool_name).ok_or_else(|| {
+                        DeployValidationError::HttpApiDeploymentInvalidTool {
+                            domain: deployment.domain.clone(),
+                            tool_name: tool_name.clone(),
+                            error: "tool declaration or compiled middleware chain is missing"
+                                .into(),
+                        }
+                    }),
+                    errors
+                );
+                add_tool_http_routes(
+                    &self.environment,
+                    deployment,
+                    tool_name,
+                    &chain.effective_definition,
+                    options,
+                    &mut current_route_id,
+                    &mut deployment_routes,
+                    errors,
+                );
+            }
 
             for (agent_type, agent_options) in &deployment.agents {
                 let registered_agent_type = ok_or_continue!(
@@ -1450,6 +1500,23 @@ impl DeploymentContext {
     }
 }
 
+fn refuse_reserved_initial_files(
+    owner: &str,
+    files: &[InitialAgentFile],
+    is_reserved: impl Fn(&CanonicalFilePath, &str) -> bool,
+    errors: &mut Vec<DeployValidationError>,
+) {
+    errors.extend(
+        files
+            .iter()
+            .filter(|file| is_reserved(&file.path, owner))
+            .map(|file| DeployValidationError::ReservedInitialFilePath {
+                owner: owner.to_string(),
+                path: file.path.clone(),
+            }),
+    );
+}
+
 fn validate_tool_binding<'a>(
     tool_name: &ToolName,
     agent_type: Option<&AgentTypeName>,
@@ -1849,7 +1916,9 @@ pub(crate) fn validate_final_http_api_router_for_origin(
         };
         if matches!(
             compiled_route.behaviour,
-            RouteBehaviour::CallAgent(_) | RouteBehaviour::CreateAgent(_)
+            RouteBehaviour::CallAgent(_)
+                | RouteBehaviour::CallTool(_)
+                | RouteBehaviour::CreateAgent(_)
         ) && reserved.iter().any(|(route_match, path)| {
             let same_method = match (route_match, &compiled_route.route_match) {
                 (

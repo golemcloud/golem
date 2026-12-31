@@ -168,6 +168,7 @@ struct CreateOplogConstructor {
 struct PrimaryOplog {
     jobs: tokio::sync::mpsc::UnboundedSender<OplogJob>,
     closed: OplogCloseCompletion,
+    settled: OplogCloseCompletion,
     tasks: super::WorkerTasks,
     retired: AtomicBool,
     key: String,
@@ -199,6 +200,7 @@ enum OplogJob {
     Close,
     Add {
         entry: OplogEntry,
+        assigned: crate::services::oplog::OplogAssignment,
         done: tokio::sync::oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     AddDurableStreamBatch {
@@ -233,6 +235,13 @@ enum OplogJob {
     },
     CurrentIndex {
         done: tokio::sync::oneshot::Sender<OplogIndex>,
+    },
+    TrackCalls {
+        request: super::CallTracking,
+        done: tokio::sync::oneshot::Sender<(OplogIndex, bool)>,
+    },
+    StreamTail {
+        done: tokio::sync::oneshot::Sender<super::StreamTail>,
     },
     RawDurableStreamSessionStatus {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
@@ -315,6 +324,7 @@ struct PrimaryOplogState {
     /// not yet known to be durable. The commit barrier in `append` waits on these before persisting
     /// any buffered entries, so no committed entry can reference a not-yet-written blob.
     pending_uploads: Vec<PendingUpload>,
+    tracked_calls: super::TrackedCalls,
     durable_stream_sessions: super::raw_session::RawSessionCache,
     /// The shard epoch this executor held for the agent's shard when the oplog was opened, and
     /// the one every append asserts.

@@ -6,6 +6,7 @@ test "tool invoke error mapping preserves every protocol variant" {
     InvalidInput("input"),
     ConstraintViolation("constraint"),
     InvalidResult("result"),
+    Cancelled("cancelled"),
   ]
   for error in errors {
     let mapped : ToolInvokeError[String] = error.map_tool(value => {
@@ -45,6 +46,10 @@ test "wire protocol errors retain their exact middleware variants" {
   assert_true(
     decode(@types.ToolError::InvalidResult("bad result"))
     is InvalidResult("bad result"),
+  )
+  assert_true(decode(@types.ToolError::Cancelled) is Cancelled(_))
+  assert_true(
+    encode_tool_error(Cancelled("cancelled")) is @types.ToolError::Cancelled,
   )
 }
 
@@ -1241,7 +1246,7 @@ test "dropping an observer with an in-flight get defers raw disposal through com
           get: async fn() {
             ignore(started_promise.complete(()))
             release.get()
-            Err(@underlying.UnderlyingError::InternalError("terminal"))
+            Err(@types.RpcError::RemoteInternalError("terminal"))
           },
           stdout: None,
           stderr: None,
@@ -1276,8 +1281,8 @@ test "underlying terminals retain cancellation and resource exhaustion across co
   run_component_async(async fn() {
     for
       error in [
-        @underlying.UnderlyingError::Cancelled,
-        @underlying.UnderlyingError::ResourceExhausted("quota"),
+        @types.RpcError::Cancelled("underlying invocation was cancelled"),
+        @types.RpcError::ResourceExhausted("quota"),
       ] {
       let gets = Ref(0)
       let drops = Ref(0)
@@ -1317,7 +1322,7 @@ test "underlying terminals retain cancellation and resource exhaustion across co
         ignore(release_promise.complete(()))
         let expected : Result[Unit, ToolInvokeError[RawCustomToolError]] = match
           error {
-          @underlying.UnderlyingError::Cancelled => Err(Cancelled)
+          @types.RpcError::Cancelled(message) => Err(Cancelled(message))
           _ => Err(ResourceExhausted("quota"))
         }
         assert_eq(first.wait(), expected)
@@ -1329,10 +1334,8 @@ test "underlying terminals retain cancellation and resource exhaustion across co
       assert_eq(cancellations.val, 0)
     }
     assert_eq(
-      encode_tool_error(Cancelled),
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      ),
+      encode_tool_error(Cancelled("underlying invocation was cancelled")),
+      @types.ToolError::Cancelled,
     )
     assert_eq(
       encode_tool_error(ResourceExhausted("quota")),
@@ -1364,7 +1367,7 @@ test "cancelling one waiter preserves shared typed and raw observation" {
                 if successful {
                   Ok({ result: None, stdout: None, stderr: None, })
                 } else {
-                  Err(@underlying.UnderlyingError::ResourceExhausted("quota"))
+                  Err(@types.RpcError::ResourceExhausted("quota"))
                 }
               },
               stdout: None,

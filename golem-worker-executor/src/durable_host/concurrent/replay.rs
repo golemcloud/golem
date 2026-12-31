@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::CallPin;
 use crate::worker::owner_wallet::OwnerWallet;
 use std::collections::HashSet;
 use std::sync::{Mutex, Weak};
@@ -39,7 +40,6 @@ pub enum Resolution {
         /// Host-side replay continues after `End`, but the result may not cross to the guest until
         /// the matching token positionally consumes this marker.
         delivery_marker: Option<OplogIndex>,
-        forced_commit: bool,
     },
     /// The call was cancelled (dropped before completion) via a `Cancelled` entry.
     Cancelled {
@@ -69,7 +69,7 @@ pub enum Resolution {
 /// of the oplog without ever seeing the matching `End`/`Cancelled`, the call is reported as
 /// [`ResolutionOutcome::Incomplete`] so the caller can re-execute it live and complete the existing
 /// `Start`, instead of failing the whole replay.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ResolutionOutcome {
     /// The call's `End`/`Cancelled` was observed during replay.
     Resolved(Resolution),
@@ -127,6 +127,7 @@ pub(crate) struct ReconstructionClaimState {
 #[derive(Clone, Debug)]
 pub struct HistoricalReconstruction {
     inner: Arc<HistoricalReconstructionInner>,
+    _pin: Option<Arc<CallPin>>,
 }
 
 #[derive(Debug)]
@@ -177,6 +178,7 @@ impl ReconstructionClaimState {
             "Registered resolver-owned historical entity reconstruction"
         );
         HistoricalReconstruction {
+            _pin: None,
             inner: Arc::new(HistoricalReconstructionInner {
                 state: self.clone(),
                 start_index,
@@ -234,6 +236,12 @@ impl ReconstructionClaimState {
     /// Whether the entity body started at `start_index` is claimed and has not settled yet.
     pub(crate) fn is_body_active(&self, start_index: OplogIndex) -> bool {
         self.active_bodies.borrow().contains(&start_index)
+    }
+
+    /// Whether the reconstruction of the entity started at `start_index` is still held. Its body
+    /// can have settled already: work that follows the entity's terminal still replays.
+    pub(crate) fn is_reconstruction_held(&self, start_index: OplogIndex) -> bool {
+        self.active_fences.borrow().contains(&start_index)
     }
 
     #[cfg(test)]
@@ -302,8 +310,25 @@ impl Drop for HistoricalReconstructionInner {
 #[derive(Debug)]
 pub struct ReplayCallHandle {
     start_idx: OplogIndex,
-    receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
-    historical_reconstruction: Option<HistoricalReconstruction>,
+    resolution: ReplayCallResolution,
+    pin: Option<Arc<CallPin>>,
+}
+
+pub type RetainedReplayResolution = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<ResolutionOutcome, WorkerExecutorError>>,
+>;
+
+/// The cursor can extend a pending receiver's reservation when its End becomes visible.
+pub type ReplayCallBytes = Arc<Mutex<tokio::sync::OwnedSemaphorePermit>>;
+
+#[derive(Debug)]
+pub enum ReplayCallResolution {
+    Cursor {
+        receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
+        historical_reconstruction: Option<HistoricalReconstruction>,
+        buffered_bytes: Option<ReplayCallBytes>,
+    },
+    Retained(RetainedReplayResolution),
 }
 
 impl ReplayCallHandle {
@@ -313,9 +338,22 @@ impl ReplayCallHandle {
     ) -> Self {
         Self {
             start_idx,
-            receiver,
-            historical_reconstruction: None,
+            pin: None,
+            resolution: ReplayCallResolution::Cursor {
+                receiver,
+                historical_reconstruction: None,
+                buffered_bytes: None,
+            },
         }
+    }
+
+    pub fn with_buffered_bytes(mut self, charge: ReplayCallBytes, pin: Arc<CallPin>) -> Self {
+        let ReplayCallResolution::Cursor { buffered_bytes, .. } = &mut self.resolution else {
+            unreachable!("only a newly registered cursor claim reserves bytes")
+        };
+        *buffered_bytes = Some(charge);
+        self.pin = Some(pin);
+        self
     }
 
     pub fn start_idx(&self) -> OplogIndex {
@@ -324,38 +362,70 @@ impl ReplayCallHandle {
 
     #[cfg(test)]
     pub(crate) fn resolution_ready(&self) -> bool {
-        !self.receiver.is_empty() || self.receiver.is_terminated()
+        match &self.resolution {
+            ReplayCallResolution::Cursor { receiver, .. } => {
+                !receiver.is_empty() || receiver.is_terminated()
+            }
+            ReplayCallResolution::Retained(resolution) => resolution.peek().is_some(),
+        }
     }
 
     pub(crate) fn attach_historical_reconstruction(
         &mut self,
-        reconstruction: HistoricalReconstruction,
+        mut reconstruction: HistoricalReconstruction,
     ) {
+        let ReplayCallResolution::Cursor {
+            historical_reconstruction,
+            ..
+        } = &mut self.resolution
+        else {
+            panic!("historical reconstruction must precede resolver retention");
+        };
+        reconstruction._pin = self.pin.clone();
         assert!(
-            self.historical_reconstruction
-                .replace(reconstruction)
-                .is_none(),
+            historical_reconstruction.replace(reconstruction).is_none(),
             "replay call at {} received two historical reconstruction claims",
             self.start_idx
         );
     }
 
     pub(crate) fn take_historical_reconstruction(&mut self) -> Option<HistoricalReconstruction> {
-        self.historical_reconstruction.take()
+        match &mut self.resolution {
+            ReplayCallResolution::Cursor {
+                historical_reconstruction,
+                ..
+            } => historical_reconstruction.take(),
+            ReplayCallResolution::Retained(_) => None,
+        }
+    }
+
+    pub fn retain(
+        self,
+        replay: ReplayState,
+        activity: crate::durable_host::tail_work::TailActivity,
+    ) -> (Self, RetainedReplayResolution) {
+        use futures::FutureExt;
+        let start_idx = self.start_idx;
+        let pin = self.pin.clone();
+        let resolution = async move {
+            replay
+                .await_resolution_outcome_for_drop(self, Some(&activity))
+                .await
+        }
+        .boxed()
+        .shared();
+        (
+            Self {
+                start_idx,
+                pin,
+                resolution: ReplayCallResolution::Retained(resolution.clone()),
+            },
+            resolution,
+        )
     }
 
     /// Consumes the handle into its parts (used by the replay-state driver).
-    pub fn into_parts(
-        self,
-    ) -> (
-        OplogIndex,
-        ReplayableOneshotReceiver<ResolutionOutcome>,
-        Option<HistoricalReconstruction>,
-    ) {
-        (
-            self.start_idx,
-            self.receiver,
-            self.historical_reconstruction,
-        )
+    pub fn into_parts(self) -> (OplogIndex, ReplayCallResolution) {
+        (self.start_idx, self.resolution)
     }
 }

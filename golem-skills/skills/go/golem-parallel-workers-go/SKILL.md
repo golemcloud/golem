@@ -1,19 +1,19 @@
 ---
 name: golem-parallel-workers-go
-description: "Fan out work to multiple parallel agents and collect results in a Go Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning worker agents for parallel work, or aggregating results from multiple agents in a Go Golem project."
+description: "Fan out work to multiple parallel actors (agents) and collect results in a Go Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning worker actors for parallel work, or aggregating results from multiple actors in a Go Golem project."
 ---
 
 # Parallel Workers — Fan-Out / Fan-In (Go)
 
 ## Overview
 
-A single Golem agent admits invocations **sequentially**. Within one invocation, goroutines can overlap I/O by interleaving at yield points; this does not promise CPU-thread parallelism. Distribute work across **multiple agent instances** for independent invocation execution. The Go SDK gives you three building blocks:
+A Golem actor admits **overlapping invocations by default**. Set `Serial: true` in `golem.Spec` for sequential admission. Invocations and goroutines interleave across I/O waits; this does not provide CPU-thread parallelism. Distribute CPU work across **multiple actor instances**. The Go SDK gives you three building blocks:
 
-1. **Goroutines + `Call`** — make each cross-agent call in its own goroutine and wait for all of them. `Call` / `MustCall` await one call at a time **per goroutine**, and a goroutine blocked in `Call` yields to the component-model event loop while the others proceed, so the calls are in flight together.
+1. **Goroutines + `Call`** — make each cross-actor call in its own goroutine and wait for all of them. `Call` / `MustCall` await one call at a time **per goroutine**, and a goroutine blocked in `Call` yields to the component-model event loop while the others proceed, so the calls are in flight together.
 2. **`Trigger` + handles or promises** — trigger each worker, then collect each result through the returned `*golem.Invocation[Out]` handle (`AwaitResult`) or through a promise the worker completes. Best for long-running work where you don't want a call in flight the whole time.
-3. **`golem.ForkSelf`** — copy the running agent, state included, at the current point; the copy continues as a new agent, with a new agent ID and no key.
+3. **`golem.ForkSelf`** — copy the running actor, state included, at the current point; the copy continues as a new actor, with a new actor ID and no key.
 
-> **Platform contract:** a single target instance handles one invocation at a time. Independent invocation execution comes from fanning out to **different** target instances (distinct keys or agent IDs), not from calling the same instance repeatedly. This does not prohibit goroutine concurrency within one invocation.
+> **Shared state:** calls to the same concurrent target can overlap while they wait. Use `sync.Mutex` for shared state across waits, or select serial admission. Distinct target instances (distinct keys or actor IDs) have separate state and can execute CPU work independently.
 
 ## Approach 1: concurrent fan-out with goroutines and `Call`
 
@@ -64,7 +64,7 @@ type state struct{}
 var agent = coordinator.Agent.Implement(func(coordinator.ID) *state { return &state{} })
 
 func init() {
-    agent.Handle(coordinator.FanOut, func(_ *golem.Context[state], in coordinator.FanOutIn) []string {
+    agent.Handle(coordinator.FanOut, func(ctx *golem.Context[state], in coordinator.FanOutIn) []string {
         results := make([]string, len(in.Items))
         errs := make([]error, len(in.Items))
         var wg sync.WaitGroup
@@ -72,7 +72,7 @@ func init() {
             wg.Go(func() {
                 // A distinct worker instance per item → they run concurrently.
                 c := worker.Agent.Upsert(worker.ID{Index: int64(i)})
-                results[i], errs[i] = worker.Process.Call(c, worker.ProcessIn{Item: item})
+                results[i], errs[i] = worker.Process.Call(ctx, c, worker.ProcessIn{Item: item})
             })
         }
         wg.Wait() // every call was in flight while this waits
@@ -88,7 +88,7 @@ func init() {
 
 ```go
 // worker.Process returns golem.Result[string, string]; in each goroutine:
-res, err := worker.Process.Call(c, worker.ProcessIn{Item: item})
+res, err := worker.Process.Call(ctx, c, worker.ProcessIn{Item: item})
 switch {
 case err != nil:
     failures = append(failures, err.Error())
@@ -158,7 +158,7 @@ agent.Handle(worker.RunReport, func(_ *golem.Context[state], in worker.RunReport
 
 ## Approach 3: `golem.ForkSelf`
 
-`golem.ForkSelf` copies the running agent at the current point. Both copies continue from there: `forked` tells them apart, and `forkedID` is the copy's agent ID on both sides. Synchronize them with a promise:
+`golem.ForkSelf` copies the running actor at the current point. Both copies continue from there: `forked` tells them apart, and `forkedID` is the copy's actor ID on both sides. Synchronize them with a promise:
 
 ```go
 agent.Handle(coordinator.Compute, func(ctx *golem.Context[state], _ golem.Unit) string {
@@ -189,11 +189,11 @@ Fork in a loop for N-way fan-out: each iteration's copy takes slice `i` and retu
 
 ## Key Constraints
 
-- **Sequential invocation admission is not a synchronization guarantee.** Goroutines in one invocation can interleave at RPC, HTTP, stream and promise waits; protect shared mutable state as needed. Use distinct worker instances for independent invocation execution; fanning out to the *same* durable instance serializes.
-- An awaited `Call` cannot be withdrawn by abandoning its goroutine: Go cannot cancel one call in flight. To withdraw work before it starts, `Trigger` it and call the handle's `Cancel()`, which returns `false` when the invocation already finished and fails with kind `golem.RemoteCannotCancelRunning` while it runs.
+- **Protect shared state across waits.** Invocations and goroutines can interleave at RPC, HTTP, stream and promise waits. Serial admission still permits goroutines within one invocation to interleave. Use distinct worker instances for independent CPU execution.
+- To cancel an awaited `Call`, cancel the `context.Context` that you passed to it, for example one from `context.WithCancel(ctx)`: this withdraws an invocation that has not started, and sends a running one a cancel request. For a triggered invocation, call the handle's `Cancel()`, which does the same and returns `false` when the invocation already finished.
 - Don't keep a `*golem.Invocation` handle across invocations — store its `ID()` and rebuild it with `Method.Invocation(id)`.
 - `Call` and `AwaitResult` return a remote failure as an error, and `Promise.Await` returns an error only for a payload that does not decode; their `Must` forms panic. Model expected outcomes as a `golem.Result` in the method output.
-- Avoid a **synchronous** cycle: two agents each blocking in `Call` / `MustCall` on the other get a `reentrant-call` RPC error for the call back. Break cycles with `Trigger` / promises.
+- Avoid a **synchronous** cycle through a serial actor: a callback blocked by an active ancestor fails with `reentrant-call`. Break such cycles with `Trigger` or promises.
 - Worker instances persist after the coordinator finishes (they are durable by default); give them stable keys you can address again, or make them ephemeral (see `golem-stateless-agent-go`).
 
 ### Related Skills
@@ -203,4 +203,4 @@ Fork in a loop for N-way fan-out: each iteration's copy takes slice `i` and retu
 | `golem-call-another-agent-go` | The call mechanics (`Call`, `Trigger`) |
 | `golem-fire-and-forget-go` | `Trigger` details for fire-and-forget dispatch |
 | `golem-wait-for-external-input-go` | Promises used to collect worker results |
-| `golem-multi-instance-agent-go` | Address many worker instances by key or agent ID |
+| `golem-multi-instance-agent-go` | Address many worker instances by key or actor ID |

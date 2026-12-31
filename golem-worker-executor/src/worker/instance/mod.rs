@@ -566,8 +566,11 @@ impl<Ctx: 'static> AsContextMut for PrimaryStore<Ctx> {
 /// A replay generation owns its cursor and live wallet together. Stores attach to the installed
 /// generation; cloning a [`ReplayState`] does not create another cursor over the same oplog.
 pub struct OwnerExecution {
+    replay_scratch: crate::services::agent_filesystem::ReplayScratch,
     owner_id: OwnedAgentId,
     suspension: Mutex<Arc<super::suspension::OwnerSuspension>>,
+    /// It outlives a replay generation, so a wait on it sees the host calls of the next one.
+    resident_work: super::ResidentWork,
     oplog: Arc<dyn Oplog>,
     generation: tokio::sync::RwLock<Option<OwnerReplayGeneration>>,
     card_interest_index: Arc<crate::services::card_interest::CardInterestIndex>,
@@ -627,6 +630,7 @@ impl Drop for ClockNowGateHandle {
 
 impl OwnerExecution {
     pub(crate) fn new(
+        replay_scratch: crate::services::agent_filesystem::ReplayScratch,
         owner_id: OwnedAgentId,
         oplog: Arc<dyn Oplog>,
         commit: Arc<OwnerCommitController>,
@@ -637,8 +641,10 @@ impl OwnerExecution {
         let lane = OwnerLane::new(owner_id.clone());
         let primary_tail_work = crate::durable_host::tail_work::TailWorkTracker::new();
         Self {
+            replay_scratch,
             owner_id,
             suspension: Mutex::new(super::suspension::OwnerSuspension::new()),
+            resident_work: Default::default(),
             oplog,
             generation: tokio::sync::RwLock::new(None),
             card_interest_index,
@@ -660,6 +666,11 @@ impl OwnerExecution {
 
     pub(crate) fn suspension(&self) -> Arc<super::suspension::OwnerSuspension> {
         self.suspension.lock().unwrap().clone()
+    }
+
+    /// What the running Store of this owner does that the folded status does not show.
+    pub fn resident_work(&self) -> &super::ResidentWork {
+        &self.resident_work
     }
 
     pub fn oplog(&self) -> Arc<dyn Oplog> {
@@ -701,12 +712,11 @@ impl OwnerExecution {
         let boundary = self.card_boundary.clone().lock_owned().await;
         self.commit(CommitLevel::Always).await?;
         let status = self.commit.repaired_status().await?;
-        let baseline = self
-            .wallet()
-            .await?
-            .baseline
-            .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
-            .await?;
+        let baseline = self.wallet().await?.baseline.reselect(
+            self.oplog.as_ref(),
+            &status,
+            initial_snapshot_skip_end,
+        )?;
         let overlap = self
             .generation
             .read()
@@ -758,6 +768,7 @@ impl OwnerExecution {
             old.wallet.retire();
         }
         let replay = ReplayState::new_for_owner(
+            Some(self.replay_scratch.clone()),
             self.owner_id.clone(),
             self.oplog.clone(),
             deleted_regions,
@@ -774,6 +785,7 @@ impl OwnerExecution {
             .install_entity_replay_progress(&status, horizon)
             .await
             .inspect_err(|_| wallet.retire())?;
+        replay.show_host_calls_when_live(self.resident_work.clone());
         *generation = Some(OwnerReplayGeneration { replay, wallet });
         *self.append_tasks.lock().unwrap() = append_tasks;
         // The reconstructed Store runs no invocation until its loop begins one.
@@ -994,6 +1006,14 @@ impl OwnerExecution {
 
     pub async fn commit(&self, level: CommitLevel) -> Result<OplogIndex, OplogRefusal> {
         self.commit.commit_and_update_state(level).await
+    }
+
+    pub async fn request_entity_cancel(
+        &self,
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit.request_entity_cancel(scope, requests).await
     }
 }
 
@@ -1268,6 +1288,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             self.owner_execution.suspension(),
             guest_imports.clone(),
             attribution.clone(),
+            self.owner_execution.resident_work.clone(),
         );
         store.data_mut().durable_ctx_mut().runtime_suspension = Some(runtime.clone());
         store
@@ -1581,7 +1602,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                     .expect("Entity instance host must pin its activation"),
                 self.owner_component_metadata.clone(),
                 authority_wallet,
-                scope.map(|scope| scope.invocation_id().start_index()),
+                scope.map(|scope| scope.invocation_id().clone()),
                 filesystem,
             )
             .await?;

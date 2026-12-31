@@ -21,43 +21,43 @@ declare module 'wasi:blobstore/container' {
      * of the data-blob resource, even if the object they came from is later deleted.
      * @throws Error
      */
-    getData(name: ObjectName, start: bigint, end: bigint): IncomingValue;
+    getData(name: ObjectName, start: bigint, end: bigint): Promise<IncomingValue>;
     /**
      * creates or replaces an object with the data blob.
      * @throws Error
      */
-    writeData(name: ObjectName, data: OutgoingValue): void;
+    writeData(name: ObjectName, data: OutgoingValue): Promise<void>;
     /**
      * returns list of objects in the container. Order is undefined.
      * @throws Error
      */
-    listObjects(): AsyncIterable<ObjectName>;
+    listObjects(): Promise<AsyncIterable<ObjectName>>;
     /**
      * deletes object.
      * does not return error if object did not exist.
      * @throws Error
      */
-    deleteObject(name: ObjectName): void;
+    deleteObject(name: ObjectName): Promise<void>;
     /**
      * deletes multiple objects in the container
      * @throws Error
      */
-    deleteObjects(names: ObjectName[]): void;
+    deleteObjects(names: ObjectName[]): Promise<void>;
     /**
      * returns true if the object exists in this container
      * @throws Error
      */
-    hasObject(name: ObjectName): boolean;
+    hasObject(name: ObjectName): Promise<boolean>;
     /**
      * returns metadata for the object
      * @throws Error
      */
-    objectInfo(name: ObjectName): ObjectMetadata;
+    objectInfo(name: ObjectName): Promise<ObjectMetadata>;
     /**
      * removes all objects within the container, leaving the container empty.
      * @throws Error
      */
-    clear(): void;
+    clear(): Promise<void>;
   }
   export type ContainerMetadata = wasiBlobstoreTypes.ContainerMetadata;
   export type Error = wasiBlobstoreTypes.Error;

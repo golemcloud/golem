@@ -24,10 +24,8 @@
  * pattern is therefore to fork the read loop first, then acquire the
  * writer.
  *
- * **`openTimeout`** is currently a documented no-op: Golem's host
- * `connect(...)` is synchronous (it returns only after the handshake
- * is complete or has failed), so there is no separate "open" event
- * to await.
+ * **`openTimeout`** is currently a documented no-op. Connection acquisition
+ * yields until the host handshake completes or fails.
  *
  * **Example** (fork the read loop, then write)
  *
@@ -275,9 +273,7 @@ export const isSessionLost = (
  *   supply auth tokens, `Sec-WebSocket-Protocol` (subprotocols), etc.
  * - `openTimeout` is accepted for API parity with
  *   `Socket.makeWebSocket` but is not currently consulted: the Golem
- *   host's `connect` is synchronous (it does not return until the
- *   handshake is complete or has failed), so there is no separate
- *   "open" event to await.
+ *   host handshake completes or fails without a separate "open" event.
  *
  * @since 1.5.0
  * @category models
@@ -392,41 +388,38 @@ export const fromConnection = <RO>(
       latch.whenOpen(
         Effect.suspend(() => {
           const ws = currentWS!
+          const close = currentClose
           if (Socket.isCloseEvent(chunk)) {
-            // Propagate host close failures to both sides. Don't rely on the
-            // host to surface a synthetic `error::closed` to wake
-            // the read loop — instead, fail the read fiber's
-            // deferred ourselves so a pending pull returns promptly even
-            // if the host is unresponsive or deliberately silent on
-            // local close.
-            try {
-              ws.close(chunk.code, chunk.reason)
-            } catch (cause) {
-              const error = mapToSocketError(cause, "send")
-              if (isSessionLost(error)) {
-                const close = currentClose
-                return close === undefined
-                  ? Effect.fail(error)
-                  : Deferred.fail(close, error).pipe(Effect.andThen(Effect.fail(error)))
-              }
-            }
+            // A local close ends the read side at once. The reader races the host receive with
+            // this deferred, and nothing else wakes it when the peer is silent, so it must not
+            // wait for the host close handshake, which can stall, or depend on this write
+            // running to completion. A session lost during the handshake fails only the write.
             const closeError = new Socket.SocketError({
               reason: new Socket.SocketCloseError({
                 code: chunk.code,
                 closeReason: chunk.reason,
               }),
             })
-            const close = currentClose
-            return close === undefined
-              ? Effect.void
-              : Deferred.fail(close, closeError).pipe(Effect.asVoid)
+            return Effect.uninterruptibleMask((restore) =>
+              (close === undefined ? Effect.void : Deferred.fail(close, closeError)).pipe(
+                Effect.andThen(
+                  restore(
+                    Effect.tryPromise({
+                      try: () => ws.close(chunk.code, chunk.reason),
+                      catch: (cause) => mapToSocketError(cause, "send"),
+                    }),
+                  ),
+                ),
+                Effect.catch((error) => (isSessionLost(error) ? Effect.fail(error) : Effect.void)),
+              ),
+            )
           }
-          return Effect.try({
+          return Effect.tryPromise({
             try: () => {
               if (typeof chunk === "string") {
-                ws.send({ tag: "text", val: chunk })
+                return ws.send({ tag: "text", val: chunk })
               } else {
-                ws.send({ tag: "binary", val: chunk })
+                return ws.send({ tag: "binary", val: chunk })
               }
             },
             catch: (cause) => mapToSocketError(cause, "send"),
@@ -495,12 +488,10 @@ export const connect = (
 ): Effect.Effect<GolemSocket, Socket.SocketError, Scope.Scope | WebsocketClient> =>
   Effect.gen(function* () {
     const client = yield* WebsocketClient
-    // Open the WebSocket eagerly. Golem's `connect(...)` is
-    // synchronous — it returns only after the handshake is complete
-    // (or has failed) — so there is no separate "open" event to
-    // await. Failure surfaces here as `SocketError(SocketOpenError)`.
+    // Acquisition remains uninterruptible until the scope owns the connection.
+    // A pending interruption then runs its registered finalizer.
     const ws = yield* Effect.acquireRelease(
-      Effect.try({
+      Effect.tryPromise({
         try: () =>
           client.connect(
             url,
@@ -510,9 +501,9 @@ export const connect = (
         catch: (cause) => mapToSocketError(cause, "open"),
       }),
       (ws) =>
-        Effect.sync(() => {
+        Effect.promise(async () => {
           try {
-            ws.close(1000, undefined)
+            await ws.close(1000, undefined)
           } catch {
             // swallow — the connection may already be closed
           }

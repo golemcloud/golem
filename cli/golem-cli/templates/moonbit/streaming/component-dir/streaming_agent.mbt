@@ -148,19 +148,19 @@ pub fn StreamingAgent::durable_echo(
 }
 
 ///|
-fn external_json_writer(
+async fn external_json_writer(
   url : String,
   producer_id : String,
   auth : @types.Secret,
-) -> @durable_streams.Writer[String] raise {
+) -> @durable_streams.Writer[String] {
   @durable_streams.json_writer(url, producer_id~, auth~)
 }
 
 ///|
-fn external_json_reader(
+async fn external_json_reader(
   url : String,
   auth : @types.Secret,
-) -> @durable_streams.Reader[String] raise {
+) -> @durable_streams.Reader[String] {
   @durable_streams.json_reader(url, auth~)
 }
 
@@ -172,7 +172,7 @@ pub async fn StreamingAgent::append_external(
   values : Array[String],
   close : Bool,
 ) -> String? {
-  let writer = self.external_auth.with_handle(auth => {
+  let writer = self.external_auth.with_handle(async fn(auth) {
     external_json_writer(url, producer_id, auth)
   })
   defer writer.drop()
@@ -184,7 +184,7 @@ pub async fn StreamingAgent::read_external(
   self : Self,
   url : String,
 ) -> Array[String] {
-  let reader = self.external_auth.with_handle(auth => {
+  let reader = self.external_auth.with_handle(async fn(auth) {
     external_json_reader(url, auth)
   })
   defer reader.close()

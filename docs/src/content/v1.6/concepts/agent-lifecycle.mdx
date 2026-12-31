@@ -1,6 +1,16 @@
-# Actor lifecycle and scale to zero
+# Scaling and scale to zero
 
-A durable actor can live for months: longer than any server process, and across many deployments of new code. This page describes what happens to an actor over that time and the commands you use to manage it.
+An application scales out when independent requests can run in parallel. A busy app can have thousands of active actors. Between visits the same app can need no running VM.
+
+## Scaling
+
+A stateless function starts fresh for each invocation. Independent calls can run concurrently. For stateful work, choose a separate actor for each independent owner. Two accounts can update in parallel. Two updates to one account take turns.
+
+Golem distributes actors across servers in shards. One server at a time runs a given actor. Adding servers gives you room for more actors but cannot split a single busy actor’s queue. See [Architecture](/v1.6/operate/architecture).
+
+## Actor lifecycle
+
+The actor’s identity lasts longer than any one running instance. Golem can release its memory and restore its state when work arrives.
 
 ## Created on first call
 
@@ -12,20 +22,21 @@ While an actor processes calls, it is loaded in memory. Calls that arrive while 
 
 When Golem unloads the actor, its VM uses zero CPU and RAM. This is how app compute can **scale to zero** between visits. Files and history still occupy storage. Your server and any shared database can still cost money. See [resource metering](/v1.6/operate/resource_metering).
 
-In the [spending tracker](/v1.6/spending-tracker), one actor remembers the statements you imported for a household. If Golem unloads that actor between visits, the next request restores the data. Deleting the actor with `golem actor delete` removes its files and execution log.
+The same history that lets Golem recover from a failure lets it release compute deliberately. Once the last function finishes and all actors unload, the app needs no running VM. If you host Golem, you still run its server. With [Golem Cloud](/v1.6/deploy/golem-cloud), we run the servers. Check the Developer Preview terms and limits before deploying.
+
+[Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) with a local sample app. Unloading preserves actor state. [Deleting an actor](/v1.6/cli/agents#deleting-actors) discards its files and execution history.
+
+An [embedded SQLite database](/v1.6/concepts/state-and-storage#sql-inside-an-actor) runs inside its actor. It needs no separate process when the actor unloads. An external database has its own lifecycle.
+
+**Check what went idle.** Record a value with an actor method. Inspect the actor’s status and memory use without repeatedly invoking it. An idle status alone does not prove that Golem has released memory. After the actor unloads, call the same actor again to read the value. Use a method without caching because a [cached result](/v1.6/develop/read-only-methods) can return without waking the actor.
 
 ## Recovered after failures
 
-After a failure, Golem rebuilds the actor from its oplog on the same server after a restart or on another server in a cluster, as described in [Durable execution](/v1.6/concepts/durable-execution). Its identity and history do not change.
+After a crash, the actor can resume on the same server or another server in the cluster. It keeps its identity. Golem can load a usable snapshot and replay the remaining history to [restore the actor’s state](/v1.6/concepts/durable-execution#recovery).
 
 ## Updated to new code
 
-`golem deploy` uploads new code but leaves existing actors on the version they started with. You move actors to new code explicitly, during a deployment or one actor at a time:
-
-```shell
-golem deploy --yes --update-actors auto
-golem actor update 'OrderAgent("order-42")' auto --await
-```
+New actors start on the deployed code. Existing actors keep their revision by default. After deploying, [test the change on one existing actor](/v1.6/develop/updating#update-one-actor) before moving others. For a bulk automatic update during deployment, use `golem deploy --update-actors auto`. Check each outcome because actors can have different histories.
 
 | Update mode | How it works | Use it when |
 |---|---|---|
@@ -34,7 +45,7 @@ golem actor update 'OrderAgent("order-42")' auto --await
 
 Replay checks the structural identity of durable host calls, including the host function and its invocation context. For outgoing HTTP, it does not compare the method, URL, headers, or body of a new request with the recorded request. Changing a prompt or a URL therefore does not by itself make an update fail: completed calls still return their recorded responses. A structural mismatch in the calls made during replay can fail the update. Successful replay is not proof that the new code would have made the same HTTP requests.
 
-A failed update leaves that actor on its previous revision. New actors start on the new revision. The [spending tracker](/v1.6/spending-tracker#add-a-monthly-budget) shows why a new field must leave earlier responses unchanged during replay.
+If replay fails, the actor resumes on its previous revision. [Try an incompatible change](/v1.6/develop/updating#try-an-incompatible-change) to see how adding a field can change a recorded result and how to correct it.
 
 An automatic update can use an [eligible snapshot](/v1.6/develop/updating#the-snapshot-assisted-strategy) to shorten replay. Otherwise Golem replays from the last required recovery point or the start of the log. For a manual update, test that the new version can [load the previous state](/v1.6/develop/snapshotting).
 
@@ -51,19 +62,17 @@ An automatic update can use an [eligible snapshot](/v1.6/develop/updating#the-sn
 
 An actor can also **fork**: split into a second actor that continues from the same point, for example to explore an alternative or divide work.
 
-The oplog doubles as an audit trail with nothing to configure: every call, tool call, permission event, update, and error, in order. The built-in OpenTelemetry exporter plugin sends traces, logs, and metrics to your observability stack.
+A maintainer with access can [investigate a failed call](/v1.6/debug) using the same log Golem uses for recovery. To send traces, logs and metrics to a collector, [enable the OpenTelemetry exporter](/v1.6/develop/observability).
 
 ## Budgets and quotas
 
 Golem enforces limits that you define, such as model tokens per hour, API calls, or concurrent connections, as named resources per environment. When a limit is reached, Golem rejects the request, pauses the actor until capacity returns, or stops the actor, depending on the policy you choose. A harness can reserve an estimated cost before a model call and commit the actual usage afterwards, so a runaway loop stops at its budget.
 
-## Scaling
 
-Each actor processes one call at a time, so an application scales by having more actors. Golem distributes actors across servers in shards and routes every call to the server that owns the actor. When servers join or leave, actors move and are rebuilt from their oplogs, and Golem guarantees that only one server at a time runs a given actor. See [Architecture](/v1.6/operate/architecture).
 
 ## Next
 
-[Actor communication](/v1.6/concepts/communication) shows how actors call each other and wait for external events.
+[Actor calls, jobs and waits](/v1.6/concepts/communication) shows how to start work, schedule it or wait for an event.
 
 Related guides:
 

@@ -34,6 +34,105 @@ use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::caller::Caller;
 use golem_common::schema::streaming::input_stream_element_schema;
 
+/// The only detached streaming start is executor-produced trigger stdin. Public callers
+/// cannot turn an arbitrary Schedule request into a live attachment session.
+pub(super) fn validate_trigger_input(request: &InvocationStart) -> Result<(), WorkerExecutorError> {
+    let invalid = || WorkerExecutorError::invalid_request("invalid durable tool trigger stdin");
+    let tool = request.external_tool.as_ref().ok_or_else(invalid)?;
+    if request.mode() != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule
+        || request.schedule_at.is_some()
+        || !tool.stdin
+        || tool.stdout
+        || tool.stderr
+        || !request.requires_own_record
+        || request.durable_input_mappings.len() != 1
+    {
+        return Err(invalid());
+    }
+    let origin = request.origin_invocation.as_ref().ok_or_else(invalid)?;
+    let environment: EnvironmentId = origin
+        .callee_environment_id
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let callee: AgentId = origin
+        .callee
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let fingerprint = golem_common::model::AgentFingerprint(
+        origin.callee_fingerprint.ok_or_else(invalid)?.into(),
+    );
+    let invocation: golem_common::model::InvocationId =
+        origin.idempotency_key.ok_or_else(invalid)?.into();
+    let parent: AgentId = request
+        .context
+        .as_ref()
+        .and_then(|context| context.parent)
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let caller = Caller::try_from(request.caller.clone().ok_or_else(invalid)?)
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let internal = match caller.immediate {
+        Principal::Agent(agent) => agent.address == parent,
+        Principal::Tool(tool) => tool.environment_id == environment,
+        _ => false,
+    };
+    let mapping = durable_stream_mapping_from_proto(request.durable_input_mappings[0].clone())
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let source = StreamInvocationId {
+        callee_environment_id: environment,
+        callee,
+        callee_fingerprint: fingerprint,
+        idempotency_key: invocation,
+    };
+    if !internal
+        || callee != parent
+        || fingerprint.0.is_nil()
+        || invocation.0.is_nil()
+        || mapping.transport_stream_id != 0
+        || mapping.role != SessionStreamRole::ToolStdin
+        || mapping.handle.producer_environment_id != environment
+        || mapping.handle.producer != callee
+        || mapping.handle.expected_producer_fingerprint != fingerprint
+        || mapping.handle.source_invocation != source
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn capture_rpc_origin(
+    request: &InvocationStart,
+) -> Result<Option<StreamInvocationId>, WorkerExecutorError> {
+    request
+        .origin_invocation
+        .as_ref()
+        .map(|origin| {
+            let invalid = || WorkerExecutorError::invalid_request("invalid executor RPC origin");
+            Ok(StreamInvocationId {
+                callee_environment_id: origin
+                    .callee_environment_id
+                    .ok_or_else(invalid)?
+                    .try_into()
+                    .map_err(WorkerExecutorError::invalid_request)?,
+                callee: origin
+                    .callee
+                    .ok_or_else(invalid)?
+                    .try_into()
+                    .map_err(WorkerExecutorError::invalid_request)?,
+                callee_fingerprint: golem_common::model::AgentFingerprint(
+                    origin.callee_fingerprint.ok_or_else(invalid)?.into(),
+                ),
+                idempotency_key: golem_common::model::InvocationId(
+                    origin.idempotency_key.ok_or_else(invalid)?.into(),
+                ),
+            })
+        })
+        .transpose()
+}
+
 pub(crate) fn capture_session_acceptance(
     request: &InvocationStart,
     live_join_buffer_events: usize,
@@ -85,6 +184,7 @@ fn session_execution_config(request: &InvocationStart) -> Result<Vec<u8>, Worker
     execution.component_owner_account_id = None;
     execution.attempt_id = None;
     execution.expected_callee_fingerprint = None;
+    execution.awaited_rpc_proof = None;
     execution.durable_input_mappings.clear();
     let mut environment = execution.context.as_mut().map(|context| {
         context.tracing = None;
@@ -431,19 +531,8 @@ pub(crate) fn build_durable_streaming_request<'a>(
         ));
     }
 
-    if let Some(origin) = &request.origin_invocation {
+    if let Some(origin) = capture_rpc_origin(request)? {
         let invalid = || WorkerExecutorError::invalid_request("invalid executor RPC origin");
-        let origin_environment_id: EnvironmentId = origin
-            .callee_environment_id
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(WorkerExecutorError::invalid_request)?;
-        let origin_callee: AgentId = origin
-            .callee
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(WorkerExecutorError::invalid_request)?;
-        let fingerprint: uuid::Uuid = origin.callee_fingerprint.ok_or_else(invalid)?.into();
         let caller = request.caller.clone().ok_or_else(invalid)?;
         let caller = Caller::try_from(caller).map_err(WorkerExecutorError::invalid_request)?;
         let parent: AgentId = request
@@ -459,11 +548,11 @@ pub(crate) fn build_durable_streaming_request<'a>(
         let internal = match &caller.immediate {
             Principal::Agent(agent) => agent.address == parent,
             Principal::Tool(tool) => {
-                tool.environment_id == origin_environment_id && origin_callee == parent
+                tool.environment_id == origin.callee_environment_id && origin.callee == parent
             }
             _ => false,
         };
-        if fingerprint.is_nil() || origin.idempotency_key.is_none() || !internal {
+        if origin.callee_fingerprint.0.is_nil() || !internal {
             return Err(invalid());
         }
     }
@@ -871,6 +960,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
             caller,
             scope_card,
             env_overlay,
+            authority,
         } => {
             let (graph, value) = input.into_parts();
             AgentInvocation::ExternalTool {
@@ -890,6 +980,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
                 caller,
                 scope_card,
                 env_overlay,
+                authority,
             }
         }
         other => other,

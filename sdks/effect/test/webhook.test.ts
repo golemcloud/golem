@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Fiber, Layer, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import * as Webhook from "../src/Webhook.js"
 import * as Http from "../src/Http.js"
 import { AgentHostLive } from "../src/host/AgentHostClient.js"
@@ -38,6 +38,48 @@ describe("Webhook.create", () => {
       expect(hook.url).toBe("https://hooks.example/abc")
       expect(observedPromiseId).toBeDefined()
       expect(hook.promiseId).toEqual(observedPromiseId)
+    }).pipe(Effect.provide(HostLayer)),
+  )
+
+  it.effect("waits for asynchronous registration before exposing the handle", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      let release!: (url: string) => void
+      let completed = false
+      AgentHostMock.__setCreateWebhookImpl(() => {
+        Effect.runSync(Deferred.succeed(entered, undefined))
+        return new Promise<string>((resolve) => {
+          release = resolve
+        })
+      })
+      const creation = yield* Effect.forkChild(
+        Webhook.create.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              completed = true
+            }),
+          ),
+        ),
+      )
+      yield* Deferred.await(entered)
+      yield* Effect.yieldNow
+      expect(completed).toBe(false)
+      release("https://hooks.example/async")
+      expect((yield* Fiber.join(creation)).url).toBe("https://hooks.example/async")
+    }).pipe(Effect.provide(HostLayer)),
+  )
+
+  it.effect("surfaces rejected registration as WebhookHostError", () =>
+    Effect.gen(function* () {
+      AgentHostMock.__setCreateWebhookImpl(async () => {
+        throw new Error("deployment lookup unavailable")
+      })
+      const exit = yield* Effect.exit(Webhook.create)
+      expect(exit._tag).toBe("Failure")
+      if (exit._tag === "Failure") {
+        expect(JSON.stringify(exit.cause)).toContain("WebhookHostError")
+        expect(JSON.stringify(exit.cause)).toContain("deployment lookup unavailable")
+      }
     }).pipe(Effect.provide(HostLayer)),
   )
 

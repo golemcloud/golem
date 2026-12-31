@@ -19,6 +19,8 @@ mod payload;
 pub(crate) mod publication;
 pub mod stream_cut;
 
+pub struct ForkRead(());
+
 use super::agent_webhooks::AgentWebhooksService;
 use super::environment_state::EnvironmentStateService;
 use super::external_durable_stream::ExternalDurableStreamService;
@@ -38,7 +40,7 @@ use crate::services::agent_filesystem_snapshots::{
 };
 use crate::services::events::Events;
 use crate::services::oplog::plugin::OplogProcessorPlugin;
-use crate::services::oplog::{CommitLevel, Oplog, OplogOps, UnreadableOplog};
+use crate::services::oplog::{CommitLevel, Oplog, OplogOps, OplogServiceOps, UnreadableOplog};
 use crate::services::resource_limits::ResourceLimits;
 use crate::services::rpc::Rpc;
 use crate::services::shard::ShardService;
@@ -70,13 +72,11 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, OwnerKind};
 use golem_common::model::card::{AgentCardHolder, CardHolder};
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::durable_stream::{
-    StreamSessionRecord, StreamTerminal, StreamTerminalAuthor,
-};
+use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    CreateRequest, DurableInvocationId, DurableStreamEventSummary, FilesystemSnapshotName,
-    OplogEntry, OplogIndex, OplogIndexRange,
+    AwaitedRpcRecord, CreateRequest, DurableInvocationId, DurableStreamEventSummary,
+    FilesystemSnapshotName, OplogEntry, OplogIndex, OplogIndexRange, OplogPayload,
 };
 use golem_common::model::{
     AgentFingerprint, AgentMetadata, InvocationId, PendingUpdateKind, PendingUpdateRef, Timestamp,
@@ -744,7 +744,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             async move {
                 Ok::<_, UnreadableOplog>(
                     self.oplog_service
-                        .read_exact(source, agent_mode, index, 1)
+                        .read_exact(&ForkRead(()).into(), source, agent_mode, index, 1)
                         .await?
                         .remove(&index)
                         .expect("fork source oplog entry is missing"),
@@ -770,6 +770,38 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             return Err(WorkerExecutorError::invalid_request(
                 "Fork cut exceeds committed source history",
             ));
+        }
+        let mut copied_entries = std::collections::BTreeMap::new();
+        for start in (1..=oplog_index_cut_off.as_u64()).step_by(256) {
+            let batch = self
+                .oplog_service
+                .read_exact(
+                    &ForkRead(()).into(),
+                    &owned_source_agent_id,
+                    agent_mode,
+                    OplogIndex::from_u64(start),
+                    (oplog_index_cut_off.as_u64() - start + 1).min(256),
+                )
+                .await?;
+            copied_entries.extend(batch.into_iter().filter(|(_, entry)| {
+                matches!(
+                    entry,
+                    OplogEntry::Start { .. }
+                        | OplogEntry::End { .. }
+                        | OplogEntry::Cancelled { .. }
+                        | OplogEntry::Revert { .. }
+                )
+            }));
+        }
+        let copied_deleted =
+            crate::worker::status::deleted_regions(Default::default(), &copied_entries);
+        // A never-live fork settles its incomplete calls without repairing them.
+        if !never_live {
+            crate::worker::cut_point::validate_forked_awaited_calls(
+                &copied_entries,
+                &copied_deleted,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?;
         }
         let source_skipped_regions = crate::worker::status::skipped_regions_at(
             self,
@@ -853,7 +885,33 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         let external_payload_bytes = Arc::new(AtomicU64::new(0));
 
         for oplog_index in oplog_range {
-            let source_entry = read_source(oplog_index).await?;
+            let mut source_entry = read_source(oplog_index).await?;
+            // Sanitize before copying external payloads: the child keeps the hint's index, not
+            // the source's binding, target protection or pending cancellation obligation.
+            if let OplogEntry::AwaitedRpc { record, .. } = &mut source_entry {
+                let decoded = self
+                    .oplog_service
+                    .download_payload(&owned_source_agent_id, agent_mode, record.clone())
+                    .await
+                    .map_err(|error| {
+                        UnreadableOplog::of_payload(
+                            &owned_source_agent_id.agent_id,
+                            "awaited RPC fork payload",
+                            oplog_index,
+                            error,
+                        )
+                    })?;
+                *record = OplogPayload::Inline(Box::new(AwaitedRpcRecord::Forked {
+                    invocation_id: decoded.invocation_id(),
+                }));
+            }
+            if let OplogEntry::Cancelled {
+                awaited_rpc_binding,
+                ..
+            } = &mut source_entry
+            {
+                *awaited_rpc_binding = None;
+            }
             let mut entry = rewrite_forked_oplog_entry(
                 source_entry,
                 &owned_source_agent_id,
@@ -1050,39 +1108,17 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             let selected = fork_cut.selected_stream_id.ok_or_else(|| {
                 WorkerExecutorError::runtime("Fork selected input registration is missing")
             })?;
-            let producer = DurableStreamStore::load(
+            let result = DurableStreamStore::append_fork_input(
                 new_oplog.clone(),
                 environment_id,
                 target_agent_id,
                 AgentFingerprint(instance_id),
-                None,
+                selected,
+                candidate.initial.clone(),
+                candidate.export.closed,
             )
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-            let mapping = producer
-                .materialize_binding(&golem_common::model::durable_stream::StreamBindingRecord {
-                    transport_stream_id: 0,
-                    source: golem_common::model::durable_stream::StreamRecordReference::Local(
-                        selected,
-                    ),
-                    role: golem_common::model::durable_stream::SessionStreamRole::Input,
-                })
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-            let result = producer
-                .append_external_input(
-                    None,
-                    &mapping.handle.source_invocation,
-                    mapping.handle.stream_id,
-                    candidate.initial.clone(),
-                    candidate
-                        .export
-                        .closed
-                        .then_some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
-                    None,
-                )
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             if !matches!(
                 result,
                 crate::durable_host::durable_stream::ExternalAppendOutcome::Accepted(_)
@@ -1673,7 +1709,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::oplog::InvocationResultReader for NoHistory {
-        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+        async fn read(
+            &self,
+            _permit: &crate::services::oplog::ReadPermit,
+            _: OplogIndex,
+        ) -> anyhow::Result<OplogEntry> {
             panic!("an entry with a requester reads no history")
         }
 
@@ -1919,6 +1959,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         }
     }
 
@@ -2100,6 +2141,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         };
         let entries = [
             automatic_admission(3),
@@ -2194,6 +2236,7 @@ mod tests {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         };
         assert!(matches!(
             ForkUpdates::update_entry(stored, Some(revision(4))),

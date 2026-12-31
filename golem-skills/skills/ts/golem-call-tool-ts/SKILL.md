@@ -1,19 +1,19 @@
 ---
 name: golem-call-tool-ts
-description: "Calls a typed Golem tool from TypeScript. Use when invoking generated built-in or MCP imported tool clients, a tool provider, or handling tool and RPC failures."
+description: "Calls a typed Golem function (tool) from TypeScript. Use when invoking generated built-in or MCP imported function clients, a function provider, or handling function and RPC failures."
 ---
 
-# Call a Golem tool from TypeScript
+# Call a Golem function from TypeScript
 
-## Call an existing tool through a generated client
+## Call an existing function through a generated client
 
 Load `golem-generating-tool-clients` to select a built-in release or MCP import,
 add it to the consumer's `dependencies.tools`, and configure its runtime binding.
 `golem build` automatically generates the TypeScript client without an explicit
 bridge selection. Wire the generated package into the consumer. Do not copy the
-existing tool's schema into `toolDefinition`.
+existing function's schema into `toolDefinition`.
 
-For the built-in `bash` release `0.4.0`, call from an agent method:
+For the built-in `bash` release `0.4.0`, call from an actor method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';

@@ -1,7 +1,15 @@
 package golem:agent@2.0.0;
 
-/// External Durable Streams descriptors are recorded when resources are created.
+/// External Durable Streams descriptors are recorded when resources are opened.
 /// Callers own checkpoints, buffered items, producer progress and retries.
+/// Bearer authentication requires a string-valued secret, Hold, network permission
+/// and a matching destination on the selected revision. Reveal is not required.
+/// Tool/entity authentication is not supported and fails closed before lookup or HTTP.
+/// New operations select Current through the executor cache. Rotation and deletion
+/// become visible after invalidation or refresh, not necessarily at registry acknowledgement.
+/// Physical resends resolve the recorded revision with Fixed + Live and recheck
+/// Hold, network permission and destinations. Completed replay does no authorization,
+/// secret lookup or HTTP.
 interface durable-streams {
     use golem:core/types@2.0.0.{secret};
 
@@ -17,7 +25,8 @@ interface durable-streams {
     record durable-stream-reader-options {
       url: string,
       mode: durable-stream-mode,
-      /// Whole-attempt deadline, in milliseconds, from 1 through 300000.
+      /// Whole-attempt deadline, including auth selection, admission and HTTP,
+      /// in milliseconds, from 1 through 300000. Incomplete repair gets a new budget.
       timeout-ms: u64,
     }
 
@@ -43,7 +52,8 @@ interface durable-streams {
       content-type: string,
       producer-id: string,
       producer-epoch: u64,
-      /// Whole-attempt deadline, in milliseconds, from 1 through 300000.
+      /// Whole-attempt deadline, including auth selection, admission and HTTP,
+      /// in milliseconds, from 1 through 300000. Incomplete repair gets a new budget.
       timeout-ms: u64,
     }
 
@@ -92,21 +102,29 @@ interface durable-streams {
       expected-sequence: option<u64>,
     }
 
-    /// Immutable read descriptor. Construction records no HTTP effect and captures
-    /// the secret's pinned identity, not its plaintext or the borrowed handle.
+    /// Immutable read descriptor. Opening records no HTTP effect and captures
+    /// the secret's stable identity, not its plaintext or the borrowed handle.
     resource durable-stream-reader {
-      constructor(options: durable-stream-reader-options, auth: option<borrow<secret>>);
+      /// Records the constructor's auth selection without pinning later reads.
+      open: static async func(options: durable-stream-reader-options, auth: option<borrow<secret>>) -> durable-stream-reader;
 
-      /// One protocol attempt. Replay returns the recorded batch without HTTP.
+      /// One protocol attempt. A new read selects Current independently; incomplete
+      /// repair keeps its recorded revision and inputs. Completed replay returns the
+      /// recorded result without authorization, secret lookup or HTTP.
       read: async func(request: durable-stream-read-request) -> result<durable-stream-batch, durable-stream-error>;
     }
 
     /// Immutable writer descriptor. The caller owns sequence progress and pending
     /// append state; retaining this resource does not advance either automatically.
     resource durable-stream-writer {
-      constructor(options: durable-stream-writer-options, auth: option<borrow<secret>>);
+      /// Records the constructor's auth selection without pinning later appends.
+      /// Opening performs no HTTP and retains no plaintext or borrowed secret handle.
+      open: static async func(options: durable-stream-writer-options, auth: option<borrow<secret>>) -> durable-stream-writer;
 
       /// One protocol-idempotent attempt. Retry the identical sequence, body and close flag.
+      /// A new append selects Current independently; incomplete repair keeps its
+      /// recorded revision and inputs. Completed replay performs no authorization,
+      /// secret lookup or HTTP.
       append: async func(request: durable-stream-append-request) -> result<durable-stream-append-receipt, durable-stream-error>;
     }
 }

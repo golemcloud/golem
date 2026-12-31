@@ -17,23 +17,26 @@
 //! appears as a caller.
 
 use super::external_tool_stdio::{
-    ExternalToolSession, StdinClose, start_external_tool_command, stdin_close_request,
-    stdout_of_a_successful_run,
+    ExternalToolSession, start_external_tool_command, stdout_of_a_successful_run,
 };
 use super::support::{
-    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
-    merge_deployment, reach_awaiting_promise, set_filesystem_access,
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, RustProviderFixture, StreamEvidence,
+    extracted_metadata, merge_deployment, reach_awaiting_promise, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
-use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
+use golem_common::base_model::InvocationCreationRecord;
+use golem_common::model::agent::{
+    AgentConfigEntryDto, InvocationFreshnessDisposition, RevertLastInvocations,
+};
 use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::entity::{AgentEntity, EntityInvocationId, OwnedAgentEntityId};
 use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
@@ -47,7 +50,8 @@ use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, WorkerLogEventStream,
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
-use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::creation_records::{CreationRecordSupplier, REFUSAL};
+use golem_worker_executor_test_utils::{Teardown, assert_worker_error};
 use std::sync::Mutex;
 use test_r::{test, timeout};
 
@@ -313,6 +317,14 @@ impl ChainHarness {
         Ok(String::from_utf8(evidence.output)?)
     }
 
+    /// The [`stored_tool_start_records`] of the durable agent `agent`.
+    async fn tool_start_records(
+        &self,
+        agent: &OwnedAgentId,
+    ) -> Vec<Option<InvocationCreationRecord>> {
+        stored_tool_start_records(&self.executor, agent, AgentMode::Durable).await
+    }
+
     /// The `count` of the agent `CallerReport(name)` of the provider component.
     async fn report_count(&self, name: &str) -> anyhow::Result<u32> {
         self.executor
@@ -325,6 +337,30 @@ impl ChainHarness {
             .await?
             .into_typed::<u32>()
     }
+}
+
+/// The creation records in the stored `Start` entries of the tool invocations of `agent`, one per
+/// entry.
+async fn stored_tool_start_records(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    mode: AgentMode,
+) -> Vec<Option<InvocationCreationRecord>> {
+    executor
+        .stored_oplog_in_mode(&agent.agent_id, mode)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::Start {
+                function_name,
+                creation_record,
+                ..
+            } if function_name == GolemEntityInvoke::HOST_FUNCTION_NAME => {
+                Some(creation_record.map(|accepted| accepted.record))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The callers that the tool invocations of `streaming` recorded in their `Start`, in order.
@@ -355,6 +391,16 @@ impl Rpc for HoldReportAnswerRpc {
         waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
     ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
         self.inner.wake_waiter(waiter).await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner.relay_awaited_rpc(request).await
     }
 
     async fn invocation_handle(
@@ -476,6 +522,7 @@ impl Rpc for HoldReportAnswerRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let hold = method_name == "report_and_bump" && {
             let mut dispatches = self.dispatches.lock().unwrap();
@@ -500,6 +547,7 @@ impl Rpc for HoldReportAnswerRpc {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             )
             .await;
         if hold && result.is_ok() {
@@ -597,6 +645,277 @@ async fn a_chain_keeps_the_original_caller(
     Ok(())
 }
 
+/// The `Start` of a tool invocation stores the record that the acceptance supplied. The agent
+/// finds it by the ID of the tool invocation, also after a restart, whose replay runs the tool's
+/// body again without a second acceptance. A revert of the tool invocation removes its record.
+#[test]
+#[timeout("3m")]
+async fn a_tool_invocation_keeps_the_creation_record_of_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+    let agent = harness.agent("record-a");
+    let before = harness.run_mode("record-a", &user, "caller").await?;
+
+    let accepted = supplier.tool_invocations();
+    let [(invocation, record)] = &accepted[..] else {
+        panic!("the agent runs one tool invocation: {accepted:?}");
+    };
+    assert_eq!(invocation.owner_id(), &agent);
+    assert_eq!(
+        harness.tool_start_records(&agent).await,
+        [Some(record.clone())]
+    );
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, invocation)
+            .await?
+            .as_ref(),
+        Some(record)
+    );
+    let other_tool = EntityInvocationId::new(
+        OwnedAgentEntityId {
+            owner: agent.clone(),
+            entity: AgentEntity::Tool(
+                ToolName::try_from("another-tool").map_err(anyhow::Error::msg)?,
+            ),
+        },
+        invocation.start_index(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, &other_tool)
+            .await?,
+        None,
+        "the invocation at this Start runs another tool"
+    );
+
+    let harness = ChainHarness {
+        executor: harness.executor.restart(Teardown::Drop).await?,
+        ..harness
+    };
+    let after = harness.run_mode("record-a", &user, "caller").await?;
+    assert_eq!(after, before);
+    let accepted = supplier.tool_invocations();
+    assert_eq!(
+        accepted.len(),
+        2,
+        "only the tool invocation after the restart is a new acceptance: {accepted:?}"
+    );
+    for (invocation, record) in &accepted {
+        assert_eq!(
+            harness
+                .executor
+                .tool_creation_record(&agent, invocation)
+                .await?
+                .as_ref(),
+            Some(record)
+        );
+    }
+
+    harness
+        .executor
+        .revert(
+            &agent,
+            RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                number_of_invocations: 1,
+            }),
+        )
+        .await?;
+    let [(kept, record), (reverted, _)] = &accepted[..] else {
+        unreachable!("the agent ran two tool invocations");
+    };
+    assert_eq!(
+        harness.executor.tool_creation_record(&agent, kept).await?,
+        Some(record.clone())
+    );
+    assert_eq!(
+        harness
+            .executor
+            .tool_creation_record(&agent, reverted)
+            .await?,
+        None
+    );
+    Ok(())
+}
+
+/// The `Start` that accepts a tool invocation is stored with its creation record before the body
+/// of the tool runs. So a crash at that point keeps the acceptance, and the recovered agent runs
+/// the body without a second one.
+#[test]
+#[timeout("3m")]
+async fn a_tool_body_runs_only_after_its_creation_record_is_stored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+    let agent = harness.agent("record-crash");
+    let mut body = harness
+        .executor
+        .gate_next_entity_body_start(&agent.agent_id);
+
+    let run = harness.run_mode("record-crash", &user, "caller");
+    let crash = async {
+        within(GATE_TIMEOUT, "the start of the tool's body", body.entered()).await?;
+        let accepted = supplier.tool_invocations();
+        let [(_, record)] = &accepted[..] else {
+            panic!("the agent accepts one tool invocation: {accepted:?}");
+        };
+        assert_eq!(
+            harness.tool_start_records(&agent).await,
+            [Some(record.clone())]
+        );
+        let crashed = harness
+            .executor
+            .signal_simulated_crash(&agent.agent_id)
+            .await?;
+        body.release();
+        crashed.await
+    };
+    let (output, crashed) = tokio::join!(run, crash);
+    crashed?;
+
+    let tool_caller = with_immediate(&user, harness.agent_principal(&agent).await?);
+    assert_eq!(output?, callers::caller_text(&tool_caller));
+    let accepted = supplier.tool_invocations();
+    assert_eq!(accepted.len(), 1, "one acceptance: {accepted:?}");
+    Ok(())
+}
+
+/// An ephemeral agent also stores the `Start` of a tool invocation, with its creation record, before
+/// the tool's body runs.
+#[test]
+#[timeout("3m")]
+async fn a_tool_body_of_an_ephemeral_agent_runs_only_after_its_creation_record_is_stored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        streaming,
+        caller,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment_bound_to("EphemeralStreamingCaller"));
+    let executor = &fixture.executor;
+    let agent_key = agent_key!("EphemeralStreamingCaller");
+    let key = IdempotencyKey::fresh();
+    let agent = crate::agent::ephemeral_agent_id(
+        executor,
+        fixture.context.default_environment_id,
+        &agent_key,
+        &key,
+        "echo",
+    );
+    let mut body = executor.gate_next_entity_body_start(&agent.agent_id);
+
+    let echo = executor.invoke_and_await_typed_with_key::<String>(
+        &fixture.caller,
+        &agent_key,
+        &key,
+        "echo",
+        data_value!("hello"),
+    );
+    let check = async {
+        within(GATE_TIMEOUT, "the start of the tool's body", body.entered()).await?;
+        let accepted = supplier.tool_invocations();
+        let [(_, record)] = &accepted[..] else {
+            panic!("the agent accepts one tool invocation: {accepted:?}");
+        };
+        assert_eq!(
+            stored_tool_start_records(executor, &agent, AgentMode::Ephemeral).await,
+            [Some(record.clone())]
+        );
+        body.release();
+        anyhow::Ok(())
+    };
+    let (echoed, checked) = tokio::join!(echo, check);
+    checked?;
+    assert_eq!(echoed?, "hello");
+    Ok(())
+}
+
+/// An owner that refuses a tool invocation leaves no `Start` of it, so its body does not run. The
+/// calling invocation fails with the owner's error, which is not retried.
+#[test]
+#[timeout("3m")]
+async fn a_refused_tool_invocation_fails_its_caller_with_the_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let agent = harness.agent("record-refused");
+    supplier.refuse_tool_invocations();
+
+    let error = harness
+        .run_mode(
+            "record-refused",
+            &callers::account(AccountId::new()),
+            "caller",
+        )
+        .await
+        .unwrap_err();
+
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvalidRequest { details } if details == REFUSAL
+    );
+    assert_eq!(supplier.refused_tool_invocations(), 1, "no retry");
+    assert_eq!(harness.tool_start_records(&agent).await, []);
+    Ok(())
+}
+
 /// A tool's start-up code runs while the tool's Store starts the component, under the tool's
 /// invocation. It reads the tool call's caller, the same caller that the tool's body reads: the
 /// user as the original caller and the calling agent as the immediate caller. The provider is
@@ -624,14 +943,12 @@ async fn a_tools_start_up_code_reads_the_tool_calls_caller(
     Ok(())
 }
 
-/// A middleware's start-up code runs while the middleware's Store starts the component, under the
-/// tool call's invocation. Its calls carry the same identity as the calls of the middleware's body:
-/// the user as the original caller and the wrapped tool as the immediate caller. Each of the two
-/// calls creates a report agent, which records the caller of its creation. The middleware is built
-/// with Rust 1.100 or newer, which runs its constructors while the component starts.
+/// A middleware runs under the tool call's invocation, so the calls of its body carry the user as
+/// the original caller and the wrapped tool as the immediate caller. The body creates a report
+/// agent, which records the caller of its creation.
 #[test]
 #[timeout("3m")]
-async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
+async fn a_middleware_calls_out_as_the_wrapped_tool(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
@@ -639,7 +956,7 @@ async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
     #[tagged_as("bash")] bash: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    // The Rust middleware component calls out only in the Stores of this agent.
+    // The Rust middleware calls out only in the Stores of this agent.
     const AGENT: &str = "middleware-outgoing-identity";
     let harness = ChainHarness::start_with_middleware(
         last_unique_id,
@@ -654,63 +971,19 @@ async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
 
     harness.run_mode(AGENT, &user, "caller").await?;
 
-    let expected = with_immediate(&user, harness.streaming_tool());
-    for report in [format!("{AGENT}-start-up"), format!("{AGENT}-body")] {
-        let recorded = harness
-            .executor
-            .recorded_callers(&harness.report_agent(&report).agent_id)
-            .await;
-        let created = recorded
-            .iter()
-            .find(|(operation, _)| operation == "create")
-            .map(|(_, caller)| caller);
-        assert_eq!(created, Some(&expected), "{report}: {recorded:?}");
-    }
-    Ok(())
-}
-
-/// A task of a tool's body creates another agent after the body returned its result. The call
-/// keeps the tool call's caller: the user as the original caller and the tool as the immediate
-/// caller. This guard also passes without the caller leaving with the tool's invocation: the
-/// executor runs such a task only until its first pending call, before the call's caller is
-/// removed, and then disposes of the returned Store and drops that call.
-#[test]
-#[timeout("3m")]
-async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    #[tagged_as("bash")] bash: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
-    let user = callers::account(AccountId::new());
-
-    let view = harness
-        .run_mode("late-a", &user, "late-create-agent:late-b")
-        .await?;
-    assert_eq!(view, "started");
-
-    let b = harness.report_agent("late-b");
-    let recorded = poll_until(
-        SETTLE_TIMEOUT,
-        SCHEDULED_CALL_POLL_INTERVAL,
-        "the late call to create its agent",
-        || async {
-            let recorded = harness.executor.recorded_callers(&b.agent_id).await;
-            if recorded.iter().any(|(name, _)| name == "create") {
-                Ok(Ok(recorded))
-            } else {
-                Ok(Err(format!("{recorded:?}")))
-            }
-        },
-    )
-    .await?;
-    let expected = with_immediate(&user, harness.streaming_tool());
-    for (name, recorded) in recorded {
-        assert_eq!(recorded, expected, "{name}");
-    }
+    let recorded = harness
+        .executor
+        .recorded_callers(&harness.report_agent(&format!("{AGENT}-body")).agent_id)
+        .await;
+    let created = recorded
+        .iter()
+        .find(|(operation, _)| operation == "create")
+        .map(|(_, caller)| caller);
+    assert_eq!(
+        created,
+        Some(&with_immediate(&user, harness.streaming_tool())),
+        "{recorded:?}"
+    );
     Ok(())
 }
 
@@ -931,11 +1204,13 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             ],
         },
     );
-    // `bash run` streams its stdout and stderr, so the call attaches both, as `golem ssh` does.
+    // `bash run` takes no stdin and streams its stdout and stderr, so the call attaches both
+    // output streams, as `golem ssh` does. The request stream stays open until the result
+    // arrives: the executor ends the call when it ends.
     let ExternalToolSession {
-        sender,
+        sender: _sender,
         mut responses,
-        accepted,
+        ..
     } = start_external_tool_command(
         &harness.executor,
         &harness.context,
@@ -943,12 +1218,10 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
         "bash",
         "run",
         input,
+        false,
         true,
     )
     .await?;
-    sender
-        .send(stdin_close_request(&accepted, StdinClose::End))
-        .await?;
     // Both output streams arrive here; a clean run writes nothing to stderr.
     let output = stdout_of_a_successful_run(&mut responses, "the bash run").await?;
     let a_principal = harness.agent_principal(&a).await?;

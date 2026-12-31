@@ -1,11 +1,11 @@
 ---
 name: golem-quota-scala
-description: "Adding resource quotas to a Scala Golem agent. Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents."
+description: "Adding resource quotas to a Scala Golem actor (agent). Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, withReservation, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors."
 ---
 
-# Adding Resource Quotas to an Agent (Scala)
+# Adding Resource Quotas to an Actor (Scala)
 
-Golem provides a distributed resource quota system via `golem.host.QuotaApi`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all agents in a deployment.
+Golem provides a distributed resource quota system via `golem.host.QuotaApi`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all actors in a deployment.
 
 ## 1. Define Resources in the Application Manifest
 
@@ -56,13 +56,13 @@ resourceDefaults:
 
 ### Enforcement Actions
 
-- **`reject`** — returns `Left(FailedReservation)` with an optional estimated wait time. The agent must handle the error.
-- **`throttle`** — Golem suspends the agent until capacity is available. Fully automatic, no code needed.
-- **`terminate`** — kills the agent with a failure message.
+- **`reject`** — returns `Left(FailedReservation)` with an optional estimated wait time. The actor must handle the error.
+- **`throttle`** — Golem suspends the actor until capacity is available. Fully automatic, no code needed.
+- **`terminate`** — kills the actor with a failure message.
 
 ## 2. Acquire a QuotaToken
 
-Acquire a `QuotaToken` once per resource, typically in the agent constructor:
+Acquire a `QuotaToken` once per resource, typically in the actor constructor:
 
 ```scala
 import golem.host.QuotaApi._
@@ -103,29 +103,32 @@ val result = withReservation(llmToken, BigInt(4000)) { reservation =>
 
 For finer control, use `reserve` and `commit` directly:
 
+`reserve` returns a `Future[Either[FailedReservation, Reservation]]` and `commit` returns a `Future[Unit]`. Compose both futures instead of blocking on them. Token creation, split, and merge remain synchronous.
+
 ```scala
-token.reserve(BigInt(100)) match {
+token.reserve(BigInt(100)).flatMap {
   case Right(reservation) =>
     val result = doWork()
     reservation.commit(BigInt(result.actualUsage))
   case Left(failed) =>
     println(s"Quota unavailable: $failed")
+    Future.successful(())
 }
 ```
 
-## 6. Splitting Tokens for Agent-to-Agent RPC
+## 6. Splitting Tokens for Actor-to-Actor RPC
 
-Split a portion of your quota to pass to a child agent:
+Split a portion of your quota to pass to a child actor:
 
 ```scala
 val parentToken = QuotaToken("api-calls", BigInt(1000))
 val childToken: QuotaToken = parentToken.split(BigInt(200))
 // Assumes SummarizerAgent has no identity fields and uses durable mode.
-// `create()` makes a new child agent without a key.
+// `create()` makes a new child actor without a key.
 val summary = SummarizerAgentClient.create().flatMap(_.summarize(text, childToken))
 ```
 
-The child agent receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
+The child actor receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
 
 ```scala
 parentToken.merge(returnedToken)
@@ -133,7 +136,7 @@ parentToken.merge(returnedToken)
 
 ## 7. Dynamic Resource Updates via CLI
 
-Modify resource limits at runtime — changes affect running agents immediately:
+Modify resource limits at runtime — changes affect running actors immediately:
 
 ```shell
 golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"minute","max":2000}' --environment prod

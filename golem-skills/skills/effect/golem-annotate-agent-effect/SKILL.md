@@ -1,27 +1,27 @@
 ---
 name: golem-annotate-agent-effect
-description: "Adding prompt hints and descriptions to Effect-based Golem agents and methods. Use when an @golemcloud/effect-golem agent needs AI/LLM discovery metadata or human-readable method documentation."
+description: "Adding prompt hints and descriptions to Effect-based Golem actors (agents) and methods. Use when an @golemcloud/effect-golem actor needs AI/LLM discovery metadata or human-readable method documentation."
 ---
 
-# Annotating Effect Agents and Methods
+# Annotating Effect Actors and Methods
 
-Effect Golem agents declare AI/LLM discovery metadata as fields in their `defineAgent(...)` and
-`method(...)` specs. Do not translate decorator syntax from another SDK: Effect agents do not use
+Effect Golem actors declare AI/LLM discovery metadata as fields in their `defineAgent(...)` and
+`method(...)` specs. Do not translate decorator syntax from another SDK: Effect actors do not use
 annotation decorators.
 
 ## Metadata Fields
 
-- Top-level `description` describes the agent type and its overall purpose.
-- Top-level `promptHint`, when needed, tells an LLM when to construct or select an agent instance.
+- Top-level `description` describes the actor type and its overall purpose.
+- Top-level `promptHint`, when needed, tells an LLM when to construct or select an actor instance.
 - Method-level `promptHint` tells an LLM when to invoke that method.
 - Method-level `description` documents the method's behavior, inputs, outputs, and edge cases.
 
 The method name exposed by Golem is the key in the `methods` record, so use TypeScript camelCase
 there. A request for a method's “prompt” annotation maps to the Effect SDK's `promptHint` field.
 
-## Agent and Method Metadata
+## Actor and Method Metadata
 
-Set agent metadata directly on the `defineAgent` spec and method metadata directly inside
+Set actor metadata directly on the `defineAgent` spec and method metadata directly inside
 `method(...)`:
 
 ```typescript
@@ -52,7 +52,7 @@ export const CounterAgent = defineAgent({
 });
 ```
 
-When editing an existing stateful agent, preserve its snapshot and implementation structure. Add
+When editing an existing stateful actor, preserve its snapshot and implementation structure. Add
 the method spec under `methods`, then add a matching Effect-returning handler to the object returned
 by `methods`. Metadata belongs only on the specs; it does not change handler behavior.
 

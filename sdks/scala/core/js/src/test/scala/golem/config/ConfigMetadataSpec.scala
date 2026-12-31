@@ -78,6 +78,134 @@ object ConfigMetadataSpec extends ZIOSpecDefault {
   // ---------------------------------------------------------------------------
 
   override def spec = suite("ConfigMetadataSpec")(
+    test("config reveal keeps its fresh capability until the promise resolves or rejects") {
+      zio.ZIO.fromFuture { _ =>
+        import golem.concurrent.Implicits.global
+        import golem.host.SchemaWireInterop
+        import golem.schema.{GuestSecretHandle, SchemaValue}
+        import golem.schema.wire.SchemaWire
+        import scala.scalajs.js
+        var drops                              = 0
+        var finish: js.Function1[js.Any, Unit] = null
+        var refuse: js.Function1[Any, Unit]    = null
+        val raw                                = js.Dynamic.literal()
+        js.Dynamic.global.Reflect
+          .set(raw, js.Dynamic.global.Symbol.selectDynamic("dispose"), (() => { drops += 1 }): js.Function0[Unit])
+        def handleTree = SchemaWireInterop.valueTreeToJs(
+          SchemaWire.schemaValueToWit(SchemaValue.SecretValue(GuestSecretHandle.fromRaw(raw)))
+        )
+        val valueTree =
+          SchemaWireInterop.valueTreeToJs(SchemaWire.schemaValueToWit(SchemaValue.StringValue("selected-revision")))
+        js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
+          js.Dynamic.literal(
+            getConfigValue = ((path: js.Any, graph: js.Any) => handleTree): js.Function2[js.Any, js.Any, js.Any],
+            reveal = (
+              (resource: js.Any, graph: js.Any) =>
+                new js.Promise[js.Any]((yes, no) => {
+                  finish = value => { yes(value); () }
+                  refuse = error => { no(error); () }
+                })
+            ): js.Function2[js.Any, js.Any, js.Promise[js.Any]]
+          )
+        )
+        val secret             = ConfigLoader.loadSecret[String](List("secret"))
+        val pending            = secret.get
+        val aliveBeforeSuccess = drops == 0
+        finish(valueTree)
+        pending.flatMap { result =>
+          val releasedSuccess    = drops == 1
+          val failed             = secret.get
+          val aliveBeforeFailure = drops == 1
+          refuse(new js.Error("unavailable"))
+          failed.failed.map { _ =>
+            assertTrue(
+              result == "selected-revision",
+              aliveBeforeSuccess,
+              releasedSuccess,
+              aliveBeforeFailure,
+              drops == 2
+            )
+          }
+        }
+      }
+    },
+    test("a configured secret verifies each signature form without a reveal") {
+      zio.ZIO.fromFuture { _ =>
+        import golem.concurrent.Implicits.global
+        import golem.host.SchemaWireInterop
+        import golem.schema.{GuestSecretHandle, SchemaValue}
+        import golem.schema.wire.SchemaWire
+        import scala.scalajs.js
+        import scala.scalajs.js.typedarray.Uint8Array
+        val events  = scala.collection.mutable.ListBuffer.empty[String]
+        val pending = scala.collection.mutable.ListBuffer.empty[js.Function1[Boolean, Unit]]
+        val refuse  = scala.collection.mutable.ListBuffer.empty[js.Function1[Any, Unit]]
+        val raw     = js.Dynamic.literal()
+        js.Dynamic.global.Reflect
+          .set(raw, js.Dynamic.global.Symbol.selectDynamic("dispose"), (() => { events += "drop" }): js.Function0[Any])
+        def hex(bytes: Uint8Array) = bytes.map(byte => f"$byte%02x").mkString
+        js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
+          js.Dynamic.literal(
+            getConfigValue = (
+              (path: js.Any, graph: js.Any) =>
+                SchemaWireInterop.valueTreeToJs(
+                  SchemaWire.schemaValueToWit(SchemaValue.SecretValue(GuestSecretHandle.fromRaw(raw)))
+                )
+            ): js.Function2[js.Any, js.Any, js.Any],
+            verifyMac = (
+              (
+                key: js.Any,
+                algorithm: String,
+                message: Uint8Array,
+                signature: Uint8Array,
+                encoding: js.UndefOr[String]
+              ) => {
+                events += s"${key eq raw} $algorithm ${hex(message)} ${hex(signature)} $encoding"
+                new js.Promise[Boolean]((yes, no) => {
+                  pending += (value => { yes(value); () })
+                  refuse += (error => { no(error); () })
+                  ()
+                })
+              }
+            ): js.Function5[js.Any, String, Uint8Array, Uint8Array, js.UndefOr[String], js.Promise[Boolean]]
+          )
+        )
+        val secret  = ConfigLoader.loadSecret[String](List("secret"))
+        val message = Array[Byte](0, -1)
+
+        def check(algorithm: MacAlgorithm, signature: MacSignature, verdict: Boolean): Future[Boolean] = {
+          val result = secret.verifyMac(algorithm, message, signature)
+          events += "pending"
+          pending.remove(0)(verdict)
+          result
+        }
+
+        for {
+          hexResult    <- check(MacAlgorithm.HmacSha256, MacSignature.Hex("0a"), verdict = true)
+          base64Result <- check(MacAlgorithm.HmacSha1, MacSignature.Base64("Cg=="), verdict = false)
+          rawResult    <- check(MacAlgorithm.HmacSha1, MacSignature.Raw(Array[Byte](-128)), verdict = true)
+          refused       = secret.verifyMac(MacAlgorithm.HmacSha256, message, MacSignature.Hex("0b"))
+          _             = refuse.last(new js.Error("hold-denied"))
+          refusal      <- refused.failed
+        } yield assertTrue(
+          List(hexResult, base64Result, rawResult) == List(true, false, true),
+          refusal.getMessage.contains("hold-denied"),
+          events.toList == List(
+            "true hmac-sha256 00ff 3061 hex",
+            "pending",
+            "drop",
+            "true hmac-sha1 00ff 43673d3d base64",
+            "pending",
+            "drop",
+            "true hmac-sha1 00ff 80 undefined",
+            "pending",
+            "drop",
+            "true hmac-sha256 00ff 3062 hex",
+            "drop"
+          )
+        )
+      }
+    },
     suite("agent with config")(
       test("metadata has non-empty config declarations") {
         assertTrue(configMeta.config.nonEmpty)

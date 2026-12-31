@@ -89,7 +89,7 @@ fn FaultMatrixFixture::new(name : String) -> FaultMatrixFixture {
 }
 
 ///|
-pub fn FaultMatrixFixture::create_gate(self : Self) -> Gate {
+pub async fn FaultMatrixFixture::create_gate(self : Self) -> Gate {
   let _ = self
   Gate::from_host(@api.create_promise())
 }

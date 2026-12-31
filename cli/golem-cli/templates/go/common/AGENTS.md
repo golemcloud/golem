@@ -97,7 +97,8 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Agent types use concurrent admission by default. Set `Serial: true` in `golem.Spec` to admit one invocation at a time. Serial admission does not serialize goroutines within an invocation. Protect shared state with `sync.Mutex`, including critical sections that await an RPC
+- Handler goroutines retain their starting invocation's component task and outgoing RPC caller, including after the result and a wait on an in-guest channel. Capture `ctx.Caller()` before a non-stream handler returns if a child will read it later: a first local read after the result is rejected. Such a wait permits idle and a later serial invocation. Pass `ctx` to goroutines that need the invocation's cancellation signal. When the result returns, new background host calls use the agent's authority without the invocation's lent scope card or a later invocation's scope card. Calls admitted before the result retain their admitted authority
 - Agents can **spawn other agents** and communicate with them via **RPC** (see the `golem-call-another-agent-go` skill)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
 - **Async handles cannot outlive invocations** — every async host resource (e.g. an outgoing-HTTP response or an RPC `*golem.Invocation` handle) must be used within the same invocation; do not store an unresolved response or a handle in agent state. To reach a triggered or scheduled invocation from a later invocation, store its `ID()` and rebuild the handle with the method descriptor's `Invocation(id)`
@@ -193,9 +194,10 @@ Wire names come from the SDK's declarations, not from Go identifiers:
 - Method descriptors must be **package-level vars** in the definition package: the same value drives
   the schema, the implementation binding and cross-agent calls.
 - State is **private to the implementation package** — a caller never sees it. Cross-agent calls go
-  through the definition: `client := ledger.Agent.Upsert(id)` then `ledger.Record.Call(client, in)`,
-  which returns `(Out, error)`, or `ledger.Record.MustCall(client, in)`, which panics on a remote
-  failure. The client hangs off the definition and the call off the descriptor, because Go methods
+  through the definition: `client := ledger.Agent.Upsert(id)` then `ledger.Record.Call(ctx, client, in)`,
+  which returns `(Out, error)`, or `ledger.Record.MustCall(ctx, client, in)`, which panics on a remote
+  failure. Pass the handler's `ctx`: when the invocation receives a cancel request, the awaited
+  call ends and its target receives a cancel request too. The client hangs off the definition and the call off the descriptor, because Go methods
   cannot introduce type parameters.
 - `main.go` (`package main`) holds an empty `func main() {}` plus a blank import of each agent's
   **implementation** package. The blank `_ "github.com/golemcloud/golem/sdks/go/golem"` import must

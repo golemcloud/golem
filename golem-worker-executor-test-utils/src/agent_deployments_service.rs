@@ -42,7 +42,7 @@ use golem_worker_executor::services::environment_state::{
     get_accessible_tool_from_snapshot, get_accessible_tools_from_snapshot,
     get_tool_activation_from_deployment,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -143,9 +143,14 @@ pub struct TestEnvironmentStateService {
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
+    agent_deployments: RwLock<HashMap<(EnvironmentId, AgentTypeName), AgentDeploymentDetails>>,
+    agent_deployment_calls: AtomicUsize,
+    agent_deployment_gate: RwLock<Option<Arc<tokio::sync::Notify>>>,
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
+    agent_secret_cache_calls: AtomicUsize,
     agent_secret_history:
         RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
+    deleted_agent_secrets: RwLock<HashSet<(EnvironmentId, AgentSecretId)>>,
     tool_deployments:
         RwLock<HashMap<(EnvironmentId, ComponentId, ComponentRevision), TestToolDeployment>>,
     agent_secret_revision_calls: AtomicUsize,
@@ -204,6 +209,27 @@ impl TestEnvironmentStateService {
         *self.retry_policies.write().unwrap() = policies;
     }
 
+    pub fn set_agent_deployment(
+        &self,
+        environment: EnvironmentId,
+        details: AgentDeploymentDetails,
+    ) {
+        self.agent_deployments
+            .write()
+            .unwrap()
+            .insert((environment, details.agent_type_name.clone()), details);
+    }
+
+    pub fn agent_deployment_calls(&self) -> usize {
+        self.agent_deployment_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn pause_next_agent_deployment(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.agent_deployment_gate.write().unwrap() = Some(gate.clone());
+        gate
+    }
+
     pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
         self.environment_owners.write().unwrap().insert(id, owner);
     }
@@ -243,7 +269,7 @@ impl TestEnvironmentStateService {
             .insert(secret.path.clone(), secret);
     }
 
-    /// Deletes the secret at `path` with all its revisions, as the registry does.
+    /// Removes the secret and its history entirely.
     pub fn remove_agent_secret(
         &self,
         environment_id: EnvironmentId,
@@ -269,6 +295,30 @@ impl TestEnvironmentStateService {
         self.agent_secret_revision_calls.load(Ordering::SeqCst)
     }
 
+    pub fn agent_secret_cache_calls(&self) -> usize {
+        self.agent_secret_cache_calls.load(Ordering::SeqCst)
+    }
+
+    /// Hides a deleted identity from live reads while retaining its historical revisions.
+    pub fn tombstone_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) {
+        let removed = self
+            .agent_secrets
+            .write()
+            .unwrap()
+            .get_mut(&environment_id)
+            .and_then(|secrets| secrets.remove(path));
+        if let Some(secret) = removed {
+            self.deleted_agent_secrets
+                .write()
+                .unwrap()
+                .insert((environment_id, secret.id));
+        }
+    }
+
     pub fn agent_secret_revision_lookups(
         &self,
     ) -> Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)> {
@@ -286,6 +336,9 @@ impl TestEnvironmentStateService {
         let key = (environment_id, component_id, component_revision);
         match deployment {
             Some(deployment) => {
+                for (name, tool) in &deployment.registered_tools {
+                    self.set_tool_type_id(environment_id, name.clone(), tool.type_id);
+                }
                 self.current_tool_deployments
                     .write()
                     .unwrap()
@@ -529,10 +582,20 @@ impl EnvironmentStateService for TestEnvironmentStateService {
 
     async fn get_agent_deployment(
         &self,
-        _environment_id: EnvironmentId,
-        _agent_type: &AgentTypeName,
+        environment_id: EnvironmentId,
+        agent_type: &AgentTypeName,
     ) -> Result<Option<AgentDeploymentDetails>, WorkerExecutorError> {
-        Ok(None)
+        let gate = self.agent_deployment_gate.write().unwrap().take();
+        self.agent_deployment_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(self
+            .agent_deployments
+            .read()
+            .unwrap()
+            .get(&(environment_id, agent_type.clone()))
+            .cloned())
     }
 
     async fn get_agent_secrets(
@@ -546,6 +609,21 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .get(&environment_id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        self.agent_secret_cache_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .agent_secrets
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .and_then(|secrets| secrets.get(path))
+            .cloned())
     }
 
     async fn get_agent_secret_revision(
@@ -563,6 +641,15 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .write()
             .unwrap()
             .push((selector, mode));
+        if mode == AgentSecretReadMode::Live
+            && self
+                .deleted_agent_secrets
+                .read()
+                .unwrap()
+                .contains(&(environment_id, agent_secret_id))
+        {
+            return Ok(None);
+        }
         let secret = match selector {
             AgentSecretRevisionSelector::Current => self
                 .agent_secrets

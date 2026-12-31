@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The Go SDK's tests are layered (see the go-sdk-testing-strategy notes):
@@ -54,7 +56,7 @@ func TestCallerEncodingMatchesCalleeDecoding(t *testing.T) {
 	note := "tip"
 	in := tChargeIn{AmountCents: 1250, Note: &note}
 
-	tree, err := tCharge.encodeInput("target", in)
+	tree, err := tCharge.encodeInput(&engine.ValBuilder{}, "target", in)
 	if err != nil {
 		t.Fatalf("encodeInput: %v", err)
 	}
@@ -72,7 +74,7 @@ func TestCallerEncodingMatchesCalleeDecoding(t *testing.T) {
 
 // TestCallArgumentsAgreeWithThePublishedSchema — The encoded argument list must agree with the schema the callee publishes.
 func TestCallArgumentsAgreeWithThePublishedSchema(t *testing.T) {
-	tree, err := tCharge.encodeInput("target", tChargeIn{AmountCents: 7})
+	tree, err := tCharge.encodeInput(&engine.ValBuilder{}, "target", tChargeIn{AmountCents: 7})
 	if err != nil {
 		t.Fatalf("encodeInput: %v", err)
 	}
@@ -119,7 +121,7 @@ func init() {
 // An input the callee's schema does not accept is a protocol error of the call,
 // returned before anything is sent, not a panic that traps the caller.
 func TestAnInputThatDoesNotEncodeIsARemoteProtocolError(t *testing.T) {
-	_, err := tWeigh.encodeInput("scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}})
+	_, err := tWeigh.encodeInput(&engine.ValBuilder{}, "scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}})
 	var rce *RemoteCallError
 	if !errors.As(err, &rce) {
 		t.Fatalf("got %v, want a *RemoteCallError", err)
@@ -127,7 +129,7 @@ func TestAnInputThatDoesNotEncodeIsARemoteProtocolError(t *testing.T) {
 	if rce.Kind != RemoteProtocolError || rce.Target != "scale-1" || rce.Method != "weigh" || !strings.Contains(rce.Message, `unit "lb"`) {
 		t.Fatalf("got %+v", rce)
 	}
-	if _, err := tWeigh.encodeInput("scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "g"}}); err != nil {
+	if _, err := tWeigh.encodeInput(&engine.ValBuilder{}, "scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "g"}}); err != nil {
 		t.Fatalf("an allowed unit was refused: %v", err)
 	}
 }
@@ -137,7 +139,7 @@ func TestAnIdThatDoesNotEncodeIsAnError(t *testing.T) {
 	type scaleID struct{ Load Quantity[Weight] }
 	fields := defs.StructFields(reflect.TypeFor[scaleID]())
 	id := scaleID{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}}
-	if _, err := tryEncodeParams(fields, reflect.ValueOf(&id).Elem()); err == nil || !strings.Contains(err.Error(), `unit "lb"`) {
+	if _, err := tryEncodeParams(&engine.ValBuilder{}, fields, reflect.ValueOf(&id).Elem()); err == nil || !strings.Contains(err.Error(), `unit "lb"`) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -155,7 +157,7 @@ func checkAgreement2(t *testing.T, g types.SchemaGraph, s int32, tree types.Sche
 func TestClientConstructorTreeMatchesTheTargetConstructor(t *testing.T) {
 	e := defs.agents["TestPayment"]
 	id := tPayId{Merchant: "acme"}
-	ctor := encodeParams(e.idFields, reflect.ValueOf(&id).Elem())
+	ctor := encodeParams(&engine.ValBuilder{}, e.idFields, reflect.ValueOf(&id).Elem())
 
 	dst := reflect.New(reflect.TypeFor[tPayId]()).Elem()
 	if err := decodeParams(ctor, e.idFields, dst); err != nil {
@@ -198,17 +200,18 @@ func TestDecodeOutputRejectsAMismatchedRemote(t *testing.T) {
 func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		in   host.RpcError
+		in   types.RpcError
 		want RemoteCallErrorKind
 	}{
-		{"protocol", host.MakeRpcErrorProtocolError("bad frame"), RemoteProtocolError},
-		{"denied", host.MakeRpcErrorDenied("nope"), RemoteDenied},
-		{"not found", host.MakeRpcErrorNotFound("no such agent"), RemoteNotFound},
-		{"internal", host.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
-		{"conflict", host.MakeRpcErrorConflict("the key is current"), RemoteConflict},
-		{"cancelled", host.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
-		{"cannot cancel running", host.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
-		{"reentrant call", host.MakeRpcErrorReentrantCall("self"), RemoteReentrantCall},
+		{"protocol", types.MakeRpcErrorProtocolError("bad frame"), RemoteProtocolError},
+		{"denied", types.MakeRpcErrorDenied("nope"), RemoteDenied},
+		{"not found", types.MakeRpcErrorNotFound("no such agent"), RemoteNotFound},
+		{"internal", types.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
+		{"conflict", types.MakeRpcErrorConflict("the key is current"), RemoteConflict},
+		{"cancelled", types.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
+		{"resource exhausted", types.MakeRpcErrorResourceExhausted("quota exceeded"), RemoteResourceExhausted},
+		{"tool error", types.MakeRpcErrorRemoteToolError(types.MakeToolErrorInvalidInput("bad tool input")), RemoteToolError},
+		{"reentrant call", types.MakeRpcErrorReentrantCall("self"), RemoteReentrantCall},
 	} {
 		err := rpcErrorToGo("agent-1", "charge", tc.in)
 		var rce *RemoteCallError
@@ -224,10 +227,52 @@ func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 	}
 }
 
+func TestBaseRemoteToolErrorKeepsItsCause(t *testing.T) {
+	previous := link.ToolCallError
+	link.ToolCallError = nil
+	t.Cleanup(func() { link.ToolCallError = previous })
+	payload := EncodeTypedValue("retry later")
+	for _, tc := range []struct {
+		in   types.ToolError
+		kind ToolErrorKind
+		text string
+	}{
+		{types.MakeToolErrorInvalidToolName("missing"), ToolInvalidToolName, "missing"},
+		{types.MakeToolErrorInvalidCommandPath([]string{"missing", "command"}), ToolInvalidCommandPath, "missing.command"},
+		{types.MakeToolErrorInvalidInput("bad input"), ToolInvalidInput, "bad input"},
+		{types.MakeToolErrorConstraintViolation("bad constraint"), ToolConstraintViolation, "bad constraint"},
+		{types.MakeToolErrorInvalidResult("bad result"), ToolInvalidResult, "bad result"},
+		{types.MakeToolErrorCustomError(types.CustomToolError{Name: "retry", Payload: payload.wit}), ToolCustomError, "retry"},
+	} {
+		err := rpcErrorToGo("agent-1", "charge", types.MakeRpcErrorRemoteToolError(tc.in))
+		var remote *RemoteCallError
+		var cause *ToolError
+		if !errors.As(err, &remote) || remote.Kind != RemoteToolError || !errors.As(err, &cause) || cause.Kind != tc.kind {
+			t.Fatalf("lost tool error case %v: %v", tc.kind, err)
+		}
+		if !strings.Contains(err.Error(), tc.text) {
+			t.Fatalf("lost tool error detail %q: %v", tc.text, err)
+		}
+		if tc.kind == ToolCustomError {
+			if cause.ErrorName != "retry" {
+				t.Fatalf("custom name = %q", cause.ErrorName)
+			}
+			got, decodeErr := cause.Payload().JSON()
+			if decodeErr != nil || got != "retry later" {
+				t.Fatalf("custom payload JSON = %v, %v", got, decodeErr)
+			}
+			value, decodeErr := DecodeTypedValue[string](cause.Payload())
+			if decodeErr != nil || value != "retry later" {
+				t.Fatalf("custom payload decode = %q, %v", value, decodeErr)
+			}
+		}
+	}
+}
+
 // TestRemoteAgentErrorKeepsItsCause — A remote domain error must stay inspectable rather than collapsing to a string.
 func TestRemoteAgentErrorKeepsItsCause(t *testing.T) {
-	remote := common.MakeAgentErrorInvalidMethod("no such method: charge")
-	err := rpcErrorToGo("agent-1", "charge", host.MakeRpcErrorRemoteAgentError(remote))
+	remote := types.MakeAgentErrorInvalidMethod("no such method: charge")
+	err := rpcErrorToGo("agent-1", "charge", types.MakeRpcErrorRemoteAgentError(remote))
 
 	var rce *RemoteCallError
 	if !errors.As(err, &rce) {

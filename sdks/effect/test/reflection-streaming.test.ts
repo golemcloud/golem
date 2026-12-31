@@ -82,7 +82,7 @@ describe("reflected trigger/schedule of a streaming method", () => {
       } as unknown as RpcConnection
       const rpc = rpcLayer({ upsert: () => Effect.succeed(connection) })
       const host = Layer.succeed(AgentHostClient, {
-        getAgentType: () => registration(),
+        getAgentType: async () => registration(),
       } as never)
       const at = { seconds: 1n, nanoseconds: 0 }
       const tree = {} as never

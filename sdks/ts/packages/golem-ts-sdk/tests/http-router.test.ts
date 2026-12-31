@@ -431,7 +431,7 @@ it.each([
   },
 );
 
-it('tooling-router-catalog and tooling-name-not-kind: callable reflection filters by kind only', () => {
+it('tooling-router-catalog and tooling-name-not-kind: callable reflection filters by kind only', async () => {
   defineHttpRouter('OrdinaryLookingName').mount('/').implement();
   defineAgent({
     name: 'HttpRouterLookingName',
@@ -442,14 +442,14 @@ it('tooling-router-catalog and tooling-name-not-kind: callable reflection filter
   const registered = ['OrdinaryLookingName', 'HttpRouterLookingName'].map((name) => ({
     agentType: get(name),
   }));
-  const all = vi.spyOn(agentHost, 'getAllAgentTypes').mockReturnValue(registered);
+  const all = vi.spyOn(agentHost, 'getAllAgentTypes').mockResolvedValue(registered);
   const one = vi
     .spyOn(agentHost, 'getAgentType')
-    .mockImplementation((name) => registered.find((r) => r.agentType.typeName === name));
+    .mockImplementation(async (name) => registered.find((r) => r.agentType.typeName === name));
   try {
-    expect(getAllAgentTypes().map((type) => type.name)).toEqual(['HttpRouterLookingName']);
-    expect(getAgentType('OrdinaryLookingName')).toBeUndefined();
-    expect(getAgentType('HttpRouterLookingName')!.client).toBeDefined();
+    expect((await getAllAgentTypes()).map((type) => type.name)).toEqual(['HttpRouterLookingName']);
+    expect(await getAgentType('OrdinaryLookingName')).toBeUndefined();
+    expect((await getAgentType('HttpRouterLookingName'))!.client).toBeDefined();
     expect(get('OrdinaryLookingName').kind).toBe('http-router');
   } finally {
     all.mockRestore();

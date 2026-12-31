@@ -56,8 +56,8 @@ import (
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	pg "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_rdbms_postgres"
 	rtypes "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_rdbms_types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 	"github.com/golemcloud/golem/sdks/go/golem/rdbms"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // ── Errors ──────────────────────────────────────────────────────────────────

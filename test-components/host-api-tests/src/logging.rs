@@ -3,7 +3,7 @@ use rand::Rng;
 use std::thread::sleep;
 use std::time::Duration;
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Logging {
     fn new(name: String) -> Self;
     fn init(&self);

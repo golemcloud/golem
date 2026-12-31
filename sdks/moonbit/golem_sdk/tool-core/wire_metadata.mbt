@@ -6,6 +6,7 @@ pub(all) struct WireToolType {
 }
 
 ///|
+#alias(wire_function_type)
 pub fn[T : @schema.WireSchema] wire_tool_type(
   encoder : @schema.WireTypeEncoder,
   tag : @schema.TypeTag[T],
@@ -227,6 +228,7 @@ pub fn wire_refine_numeric(
 }
 
 ///|
+#alias(wire_function_literal)
 pub fn wire_tool_literal(
   type_ : WireToolType,
   literal : ToolLiteral,

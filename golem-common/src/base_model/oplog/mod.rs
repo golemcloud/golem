@@ -19,8 +19,6 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
-#[cfg(feature = "full")]
-use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -34,6 +32,8 @@ use crate::base_model::webhook::{PendingInvocationRemovalReason, WebhookKind, We
 use crate::base_model::{
     AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
 };
+#[cfg(feature = "full")]
+use crate::base_model::{InvocationAncestors, InvocationCreationRecord};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
@@ -53,7 +53,8 @@ mod raw_imports {
     pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
-    pub use crate::model::oplog::payload;
+    pub use crate::model::entity::EntityCreationRecord;
+    pub use crate::model::oplog::{AwaitedRpcRecord, payload};
 
     pub use crate::model::oplog::raw_types::*;
     pub use crate::model::retry_policy::{NamedRetryPolicy, RetryPolicyState};
@@ -137,6 +138,7 @@ oplog_entry! {
             durable_function_type: DurableFunctionType,
             span_started: Option<Box<SpanStarted>>,
             denial: Option<String>,
+            creation_record: Option<Box<EntityCreationRecord>>,
         }
         public {
             parent_start_index: Option<OplogIndex>,
@@ -188,6 +190,7 @@ oplog_entry! {
             start_index: OplogIndex,
             partial: Option<payload::OplogPayload<payload::HostResponse>>,
             span_finished: Option<SpanFinished>,
+            awaited_rpc_binding: Option<OplogIndex>,
         }
         public {
             start_index: OplogIndex,
@@ -386,6 +389,7 @@ oplog_entry! {
             invocation_context: Vec<SpanData>,
             ancestors: Box<InvocationAncestors>,
             caller_waits: bool,
+            creation_record: Option<Box<InvocationCreationRecord>>,
         }
         public {
             invocation: PublicAgentInvocation,
@@ -1161,6 +1165,58 @@ oplog_entry! {
         public {
             anchor: OplogIndex,
             point: u64,
+        }
+    },
+    /// Records a request to cancel the running invocation `invocation_id` cooperatively. The
+    /// request is a flag on the invocation, never a state: the invocation keeps running until
+    /// its code ends it. The worker appends it at any point relative to the entries of the
+    /// Stores, so replay does not consume it at its position: recovery collects the requests
+    /// up front. A request after the invocation's `AgentInvocationSettled`, or after a terminal
+    /// that no `AgentInvocationSettled` follows, changes nothing.
+    InvocationCancelRequested {
+        hint: true
+        wit_raw_type: "invocation-cancel-requested-parameters"
+        wit_public_type: "invocation-cancel-requested-parameters"
+        raw {
+            invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
+        }
+        public {
+            invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
+        }
+    },
+    /// Internal preparation and protection of an awaited RPC. Public rendering omits the proof
+    /// and the bound authority and input; the raw record remains available to recovery.
+    AwaitedRpc {
+        hint: true
+        wit_raw_type: "raw-awaited-rpc-parameters"
+        wit_public_type: "awaited-rpc-parameters"
+        raw {
+            record: payload::OplogPayload<AwaitedRpcRecord>,
+        }
+        public {
+            invocation_id: InvocationId,
+            record_kind: String,
+        }
+    },
+    /// Marks where the cancel request of the invocation `invocation_id` was delivered to the
+    /// guest Store that `entity_parent_start_index` names: the guest's cancel futures resolve at
+    /// this point. One Store records at most one marker per invocation.
+    ///
+    /// The marker is a hint entry that the cursor reserves for the delivery of its invocation:
+    /// replay never skips it positionally. A request whose marker is missing at the natural
+    /// replay tail is delivered live while its invocation is still open.
+    InvocationCancelDelivered {
+        hint: true
+        wit_raw_type: "raw-invocation-cancel-delivered-parameters"
+        wit_public_type: "invocation-cancel-delivered-parameters"
+        raw {
+            invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
+        }
+        public {
+            invocation_id: InvocationId,
         }
     },
     /// Records that the store holds the filesystem snapshot with the given name. The `Snapshot`

@@ -62,13 +62,19 @@ fn mode_str(mode : AgentMode) -> String {
 
 ///|
 /// Renders the `@common.Snapshotting` value for an agent.
-fn snapshotting_str(s : AgentSnapshotting) -> String {
+fn snapshotting_str(s : AgentSnapshotting) -> String raise AgentParseError {
   match s {
     Disabled => "@common.Snapshotting::Disabled"
     Default =>
       "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Default)"
-    Periodic(n) =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n}UL))"
+    Periodic(n) => {
+      if n > max_uint64 / 1_000_000_000 {
+        raise AgentParseError(
+          "Periodic snapshot interval is too long in nanoseconds",
+        )
+      }
+      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n * 1000000000UL}UL))"
+    }
     EveryNInvocation(n) =>
       "@common.Snapshotting::Enabled(@common.SnapshottingConfig::EveryNInvocation(\{n}U))"
   }
@@ -147,7 +153,7 @@ fn emit_agent_type_def(
   buf : StringBuilder,
   agent : AgentInfo,
   var_name : String,
-) -> Unit {
+) -> Unit raise AgentParseError {
   buf.write_string("    let schema_encoder = @schema.WireTypeEncoder::new()\n")
   buf.write_string(
     "    let schema_root = schema_encoder.push(@types.RecordType([]))\n",
@@ -199,7 +205,7 @@ fn emit_agent_type_def(
   buf.write_string("      ],\n")
   buf.write_string("      dependencies: [],\n")
   buf.write_string("      mode: \{mode_str(agent.mode)},\n")
-  buf.write_string("      serial: true,\n")
+  buf.write_string("      serial: \{agent.serial},\n")
   buf.write_string("      http_mount: \{http_mount_str(agent.http_mount)},\n")
   buf.write_string(
     "      snapshotting: \{snapshotting_str(agent.snapshotting)},\n",
@@ -286,9 +292,12 @@ fn emit_construct(buf : StringBuilder, agent : AgentInfo) -> Unit {
       "InvalidInput", "InvalidMethod", "InvalidType", "InvalidAgentId", "CustomError",
     ] {
     buf.write_string(
-      "          @common.AgentError::\{variant}(value) => Err(@common.AgentError::\{variant}(value))\n",
+      "          @types.AgentError::\{variant}(value) => Err(@types.AgentError::\{variant}(value))\n",
     )
   }
+  buf.write_string(
+    "          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n",
+  )
   buf.write_string("          e => raise e\n")
   buf.write_string("        }\n")
   buf.write_string("      },\n")
@@ -353,7 +362,10 @@ fn emit_load_snapshot(buf : StringBuilder, agent : AgentInfo) -> Unit {
 ///|
 /// Emits a single agent's wire descriptor and
 /// `@agents.register_agent({...})` block.
-fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
+fn emit_register(
+  buf : StringBuilder,
+  agent : AgentInfo,
+) -> Unit raise AgentParseError {
   let var_name = lower_first(agent.name) + "_type_def"
   if agent.config_type is Some(_) {
     buf.write_string("  try {\n")
@@ -374,7 +386,10 @@ fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
 
 ///|
 /// Emits the `init` block that registers every agent.
-fn emit_init(buf : StringBuilder, agents : Array[AgentInfo]) -> Unit {
+fn emit_init(
+  buf : StringBuilder,
+  agents : Array[AgentInfo],
+) -> Unit raise AgentParseError {
   buf.write_string("///|\n")
   buf.write_string("fn init {\n")
   for a in agents {
@@ -434,25 +449,29 @@ fn emit_raw_agent(buf : StringBuilder, agent : AgentInfo) -> Unit {
     emit_method_arm(buf, agent, m)
   }
   buf.write_string(
-    "      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n",
+    "      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n",
   )
   buf.write_string("    }\n")
   buf.write_string("  } catch {\n")
   buf.write_string(
-    "    @common.AgentError::InvalidInput(message) => Err(@common.AgentError::InvalidInput(message))\n",
+    "    @types.AgentError::InvalidInput(message) => Err(@types.AgentError::InvalidInput(message))\n",
   )
   buf.write_string(
-    "    @common.AgentError::InvalidMethod(method_name) => Err(@common.AgentError::InvalidMethod(method_name))\n",
+    "    @types.AgentError::InvalidMethod(method_name) => Err(@types.AgentError::InvalidMethod(method_name))\n",
   )
   buf.write_string(
-    "    @common.AgentError::InvalidType(message) => Err(@common.AgentError::InvalidType(message))\n",
+    "    @types.AgentError::InvalidType(message) => Err(@types.AgentError::InvalidType(message))\n",
   )
   buf.write_string(
-    "    @common.AgentError::InvalidAgentId(message) => Err(@common.AgentError::InvalidAgentId(message))\n",
+    "    @types.AgentError::InvalidAgentId(message) => Err(@types.AgentError::InvalidAgentId(message))\n",
   )
   buf.write_string(
-    "    @common.AgentError::CustomError(value) => Err(@common.AgentError::CustomError(value))\n",
+    "    @types.AgentError::CustomError(value) => Err(@types.AgentError::CustomError(value))\n",
   )
+  buf.write_string(
+    "    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n",
+  )
+  buf.write_string("    e => raise e\n")
   buf.write_string("  }\n")
   buf.write_string("}\n\n")
 }
@@ -480,9 +499,10 @@ fn emit_snapshottable(buf : StringBuilder, agent : AgentInfo) -> Unit {
 /// Generates all agent registration code: the `init` block calling
 /// `register_agent`, the `RawAgent` dispatch impls, and snapshot savers for
 /// JSON-deriving agents.
+#alias(generate_actor_registration)
 pub fn generate_agent_registration(
   agents : Array[AgentInfo],
-) -> @list.List[@syntax.Impl] {
+) -> @list.List[@syntax.Impl] raise AgentParseError {
   let buf = StringBuilder()
   emit_init(buf, agents)
   for a in agents {

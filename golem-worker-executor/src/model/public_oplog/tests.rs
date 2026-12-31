@@ -15,6 +15,7 @@
 use super::reading::{GuestSearchBatch, guest_search_batch, search_public_oplog};
 use super::*;
 use crate::services::golem_config::ScanBudget;
+use crate::services::oplog::TEST_READ;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{CommitLevel, Oplog, OplogOps, PrimaryOplogService};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -1288,6 +1289,7 @@ fn test_entity_request(
                         elements: Vec::new(),
                     },
                 ),
+                skip_on_cache_hit: false,
                 expected_definition: None,
                 presented_definition: None,
                 next_effective_definition: test_tool_definition(),
@@ -1570,6 +1572,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1598,6 +1601,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1625,6 +1629,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1689,6 +1694,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
                 kind: SpanKind::Internal,
             })),
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1789,6 +1795,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1826,6 +1833,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -1902,6 +1910,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -2281,13 +2290,19 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     // Enrichment takes the entries that the guest passes in place of the oplog at their indexes,
     // and reads only the owners outside them.
     let log_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, log_index, 1)
+        .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, log_index, 1)
         .await
         .unwrap()
         .remove(&log_index)
         .unwrap();
     let tool_entry = oplog_service
-        .read_exact(&owned_agent_id, AgentMode::Durable, tool_start, 1)
+        .read_exact(
+            TEST_READ,
+            &owned_agent_id,
+            AgentMode::Durable,
+            tool_start,
+            1,
+        )
         .await
         .unwrap()
         .remove(&tool_start)
@@ -2423,6 +2438,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
         denial: None,
+        creation_record: None,
     };
     let middleware_start = oplog
         .add(entity_start(
@@ -2454,7 +2470,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
     let mut entries = Vec::new();
     for index in [middleware_start, log_index] {
         let entry = oplog_service
-            .read_exact(&owned_agent_id, AgentMode::Durable, index, 1)
+            .read_exact(TEST_READ, &owned_agent_id, AgentMode::Durable, index, 1)
             .await
             .unwrap()
             .remove(&index)
@@ -2542,6 +2558,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -2564,6 +2581,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -2733,6 +2751,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                 reconstruction_policy:
                     SerializableWebsocketReconstructionPolicy::ReconnectAutomatically,
                 substitutions: substitutions.clone(),
+                refused: None,
             }
             .into(),
             HostResponseWebsocketConnectResponse {
@@ -3112,6 +3131,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -3137,6 +3157,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             cancelled_start_index,
             Some(partial_payload),
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -3148,6 +3169,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .unwrap();
     let raw_entries = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             OplogIndex::INITIAL,
@@ -3404,6 +3426,98 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
 }
 
 #[test]
+fn invocation_handle_public_result_retains_tool_values_and_errors() {
+    use golem_common::model::oplog::payload::HostResponseGolemRpcInvocationAwait;
+    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult,
+    };
+    use golem_common::schema::FromSchema;
+
+    for result in [
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult {
+                result: Some(Box::new(
+                    ("found".to_string(), 83_u32)
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )),
+            },
+        )),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "missing-record".into(),
+                    payload: (41_u64, "reason".to_string())
+                        .into_typed_schema_value()
+                        .unwrap(),
+                },
+            ))),
+        }),
+    ] {
+        let expected = HostResponseGolemRpcInvocationAwait { result };
+        let public = host_response_to_public_value(expected.clone().into()).unwrap();
+        let restored = HostResponseGolemRpcInvocationAwait::from_value(public.value()).unwrap();
+        assert_eq!(restored, expected);
+        let entry = PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::now_utc(),
+            start_index: OplogIndex::from_u64(3),
+            response: Some(public),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        let decoded = golem_api_grpc::proto::golem::worker::OplogEntry::decode(
+            proto.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(PublicOplogEntry::try_from(decoded).unwrap(), entry);
+        let _: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry = entry.try_into().unwrap();
+    }
+}
+
+#[test]
+fn secret_verify_mac_public_result_shows_the_key_revision_and_verdict() {
+    use golem_common::model::agent_secret::AgentSecretRevision;
+    use golem_common::model::oplog::payload::HostResponseSecretMacVerified;
+    use golem_common::model::oplog::payload::types::{
+        PublicSecretMacVerdict, PublicSecretMacVerified, SecretEgressError, SecretMacVerdict,
+        SecretVerifyMacError,
+    };
+    use golem_common::schema::FromSchema;
+
+    let project = |result| {
+        let public =
+            host_response_to_public_value(HostResponseSecretMacVerified { result }.into()).unwrap();
+        PublicSecretMacVerified::from_value(public.value())
+            .unwrap()
+            .result
+    };
+    for valid in [true, false] {
+        assert_eq!(
+            project(Ok(SecretMacVerdict {
+                path: vec!["service".into(), "token".into()],
+                revision: AgentSecretRevision::new(5).unwrap(),
+                valid,
+            })),
+            Ok(PublicSecretMacVerdict {
+                key: "‹secret service.token r5›".into(),
+                valid,
+            })
+        );
+    }
+    for error in [
+        SecretVerifyMacError::Refused(SecretEgressError::HoldDenied),
+        SecretVerifyMacError::UnsupportedKey,
+    ] {
+        assert_eq!(project(Err(error)), Err(error));
+    }
+}
+
+#[test]
 async fn secret_disguise_public_result_redacts_the_stand_in() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     use golem_common::model::oplog::payload::HostResponseSecretDisguised;
@@ -3578,6 +3692,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -3827,6 +3942,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 })
                 .await
                 .unwrap();
@@ -3988,6 +4104,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         context.to_oplog_data(),
         Default::default(),
         true,
+        None,
     );
     let started = OplogEntry::AgentInvocationStarted {
         ancestors: Default::default(),
@@ -5395,6 +5512,7 @@ fn invocation_payloads_with_caller(
             caller: caller.clone(),
             scope_card: None,
             env_overlay: Default::default(),
+            authority: None,
         },
         AgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId::new(),
@@ -5471,6 +5589,7 @@ async fn add_invocation_entries(
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
                 caller_waits: true,
+                creation_record: None,
             })
             .await
             .unwrap();
@@ -5712,6 +5831,7 @@ async fn pending_update_public_form_shows_the_requester() {
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
             caller_waits: true,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -6084,6 +6204,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -6091,6 +6212,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
 
     let raw = oplog_service
         .read_exact(
+            TEST_READ,
             &owned_agent_id,
             AgentMode::Durable,
             start_index,
@@ -6689,7 +6811,9 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     let updated_revision = ComponentRevision::new(5).unwrap();
     futures::stream::iter(1..=10)
         .then(|index| {
-            oplog.add(if index == 6 {
+            oplog.add(if index == 1 {
+                create_entry_with_revision(&owned_agent_id, ComponentRevision::INITIAL, None)
+            } else if index == 6 {
                 OplogEntry::SuccessfulUpdate {
                     timestamp: Timestamp::now_utc(),
                     target_revision: updated_revision,
@@ -6797,7 +6921,11 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
 
     let entry = |index: u64| {
         get_public_oplog_entry(
-            Arc::new(PanicComponentService),
+            if index == 1 {
+                metadata_component_service(&owned_agent_id)
+            } else {
+                Arc::new(PanicComponentService)
+            },
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
@@ -7231,6 +7359,7 @@ impl RetainedAttribution {
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap()
@@ -7286,7 +7415,15 @@ impl RetainedAttribution {
 async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribution() {
     let retained = RetainedAttribution::new().await;
     // Index 1 stays readable alone below the start, so the entity `Start` is at index 2.
-    retained.oplog.add(log_entry(1)).await.unwrap();
+    retained
+        .oplog
+        .add(create_entry_with_revision(
+            &retained.owned_agent_id,
+            ComponentRevision::INITIAL,
+            None,
+        ))
+        .await
+        .unwrap();
     let entity_start = retained.add_entity_start(None).await;
     assert_eq!(entity_start, OplogIndex::from_u64(2));
     let owned_log = retained
@@ -7568,7 +7705,15 @@ async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_onl
 #[test]
 async fn an_entity_whose_ancestor_is_below_the_retained_start_keeps_its_attribution_without_it() {
     let retained = RetainedAttribution::new().await;
-    retained.oplog.add(log_entry(1)).await.unwrap();
+    retained
+        .oplog
+        .add(create_entry_with_revision(
+            &retained.owned_agent_id,
+            ComponentRevision::INITIAL,
+            None,
+        ))
+        .await
+        .unwrap();
     let ancestor = retained.add_entity_start(None).await;
     let child = retained.add_entity_start(Some(ancestor)).await;
     let owned_log = retained
@@ -8029,6 +8174,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
+            creation_record: None,
         })
         .await
         .unwrap();
@@ -8746,6 +8892,7 @@ async fn add_referred_result(
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
                     denial: None,
+                    creation_record: None,
                 })
                 .await
                 .unwrap();

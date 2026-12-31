@@ -130,13 +130,17 @@ fn descriptor_stat(stat: SerializableFileStat) -> types::DescriptorStat {
     }
 }
 
-fn serialize_stat_error(error: &FilesystemError) -> SerializableP3FileSystemError {
-    crate::wasi_oplog::filesystem::record_p3_fs_error(
-        error
-            .downcast_ref()
-            .cloned()
-            .ok_or_else(|| error.to_string()),
-    )
+/// The result that the durable call of a stat records. A trap is no result of the stat, so it leaves
+/// the call without a terminal and a recovery runs the stat again.
+fn stat_result(
+    stat: FilesystemResult<SerializableFileStat>,
+) -> wasmtime::Result<Result<SerializableFileStat, SerializableP3FileSystemError>> {
+    match stat {
+        Ok(stat) => Ok(Ok(stat)),
+        Err(error) => Ok(Err(crate::wasi_oplog::filesystem::record_p3_fs_error(
+            error.downcast()?,
+        ))),
+    }
 }
 
 fn deserialize_stat_error(error: SerializableP3FileSystemError) -> FilesystemError {
@@ -162,28 +166,18 @@ where
         durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
     });
     let descriptor =
-        match store.with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd)) {
-            Ok(descriptor) => descriptor,
-            Err(error) => {
-                return Ok(Err(SerializableP3FileSystemError::Generic(
-                    error.to_string(),
-                )));
-            }
-        };
+        store.with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))?;
     let call = match descriptor.with_node(|node| {
         agent_filesystem::attributes(&generation_handle, AgentTarget::Open(node))
             .map_err(|error| p3_agent_error(AgentFilesystemError::Access(error)))
     }) {
         Ok(call) => call,
-        Err(error) => return Ok(Err(serialize_stat_error(&error))),
+        Err(error) => return stat_result(Err(error)),
     };
     let result = observe_filesystem_operation(filesystem_interrupt::<Ctx, U>(store), call)
         .await
         .map_err(wasmtime::Error::from)?;
-    Ok(result
-        .map_err(p3_agent_error)
-        .and_then(recorded_stat)
-        .map_err(|error| serialize_stat_error(&error)))
+    stat_result(result.map_err(p3_agent_error).and_then(recorded_stat))
 }
 
 pub(super) async fn run_local_stat_at<Ctx, U>(
@@ -200,17 +194,10 @@ where
         durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
     });
     let descriptor =
-        match store.with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd)) {
-            Ok(descriptor) => descriptor,
-            Err(error) => {
-                return Ok(Err(SerializableP3FileSystemError::Generic(
-                    error.to_string(),
-                )));
-            }
-        };
+        store.with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))?;
     let target = match agent_path_target(&descriptor, path) {
         Ok(target) => target,
-        Err(error) => return Ok(Err(serialize_stat_error(&error))),
+        Err(error) => return stat_result(Err(error)),
     };
     let follow = if path_flags.contains(types::PathFlags::SYMLINK_FOLLOW) {
         agent_filesystem::Follow::Yes
@@ -223,18 +210,13 @@ where
     ) {
         Ok(call) => call,
         Err(error) => {
-            return Ok(Err(serialize_stat_error(&p3_agent_error(
-                AgentFilesystemError::Access(error),
-            ))));
+            return stat_result(Err(p3_agent_error(AgentFilesystemError::Access(error))));
         }
     };
     let result = observe_filesystem_operation(filesystem_interrupt::<Ctx, U>(store), call)
         .await
         .map_err(wasmtime::Error::from)?;
-    Ok(result
-        .map_err(p3_agent_error)
-        .and_then(recorded_stat)
-        .map_err(|error| serialize_stat_error(&error)))
+    stat_result(result.map_err(p3_agent_error).and_then(recorded_stat))
 }
 
 pub(super) fn apply_stat_response(

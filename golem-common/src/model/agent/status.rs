@@ -21,12 +21,14 @@ use desert_rust::{
 };
 use im::{OrdMap, Vector};
 
-use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use super::{AgentMode, OwnedAgentId, PendingInvocations};
+use crate::base_model::InvocationCreationRecord;
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginInstallationId;
+use crate::model::entity::EntityCreationRecord;
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
@@ -303,7 +305,7 @@ pub enum InvocationEnd {
     /// `AgentInvocationFailed`, `Exited`, or the rejection `Error` of a request.
     Failed,
     /// `CancelPendingInvocation`: the invocation was withdrawn before it started.
-    Cancelled,
+    Withdrawn,
     /// A retry marker `Error` of the running invocation. It stays its result only when the
     /// retries are exhausted.
     Retrying,
@@ -312,6 +314,10 @@ pub enum InvocationEnd {
     /// the give-up entry: an `Error` that names no invocation and has an exhausted retry state, or
     /// `Exited`. The recorded result stays at `terminal`.
     BackgroundFailed { failure: OplogIndex },
+    /// The invocation ended because a cancel request reached it: an `AgentInvocationFailed` of a
+    /// method, or the failure of the constructor, with `AgentError::Cancelled`. A give-up during
+    /// the background work of the invocation leaves it cancelled.
+    Cancelled,
 }
 
 /// Where an invocation result lies in the oplog, and what lists the invocation without reading
@@ -319,6 +325,8 @@ pub enum InvocationEnd {
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub struct InvocationResultPosition {
+    /// The attempt and log positions of a failed result, including a background give-up.
+    pub stderr: VecDeque<(OplogIndex, OplogIndex)>,
     /// The entry that holds the result. It is the last change of the invocation, except for a
     /// background failure (see [`Self::last_change`]).
     pub terminal: OplogIndex,
@@ -332,6 +340,8 @@ pub struct InvocationResultPosition {
     pub operation: Option<InvocationOperation>,
     /// The timestamp of the acceptance entry, when the fold saw it.
     pub accepted_at: Option<Timestamp>,
+    /// The creation record of the acceptance entry, when it has one and the fold saw it.
+    pub creation_record: Option<InvocationCreationRecord>,
     /// The timestamp of the last change: of `terminal`, or of the give-up entry of a background
     /// failure.
     pub changed_at: Timestamp,
@@ -360,6 +370,8 @@ pub struct InvocationRequestRef {
     pub accepted_at: Timestamp,
     /// `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The creation record of the `PendingAgentInvocation` entry, when it has one.
+    pub creation_record: Option<InvocationCreationRecord>,
 }
 
 /// An invocation that started and has not settled.
@@ -390,6 +402,16 @@ impl RunningInvocation {
         matches!(self.phase, RunningPhase::Executing { .. })
     }
 
+    /// Whether a cancel request can still reach the invocation's code: it executes, or its
+    /// background work runs. A settling invocation whose background work the agent gave up does
+    /// not run any code again.
+    pub fn accepts_cancel_request(&self) -> bool {
+        match &self.phase {
+            RunningPhase::Executing { .. } => true,
+            RunningPhase::Settling { given_up, .. } => !given_up,
+        }
+    }
+
     /// The `AgentInvocationReturned` entry of an executing invocation whose returned value was
     /// recorded before its result.
     pub fn returned(&self) -> Option<OplogIndex> {
@@ -415,8 +437,12 @@ pub enum RunningPhase {
     /// (`AgentInvocationFinished` or `AgentInvocationFailed` with `awaits_settlement`) and its
     /// background work has not settled: no `AgentInvocationSettled` followed it. `result` is the
     /// position of the recorded result, or [`InvocationEnd::BackgroundFailed`] after the agent
-    /// gave up during the background work.
-    Settling { result: InvocationResultPosition },
+    /// gave up during the background work of a successful result. `given_up` records a give-up
+    /// for any result: no code of the invocation runs again.
+    Settling {
+        result: InvocationResultPosition,
+        given_up: bool,
+    },
 }
 
 /// An agent incarnation that waits, suspended, on the result of one of this agent's invocations.
@@ -467,7 +493,10 @@ impl RunningInvocations {
         match (start, settling) {
             (Some(start), Some(result)) => {
                 if let Some(running) = self.by_start.get_mut(&start) {
-                    running.phase = RunningPhase::Settling { result };
+                    running.phase = RunningPhase::Settling {
+                        result,
+                        given_up: false,
+                    };
                 }
             }
             (None, Some(result)) => {
@@ -475,13 +504,17 @@ impl RunningInvocations {
                     index: result.request.unwrap_or(result.terminal),
                     accepted_at: result.accepted_at.unwrap_or(result.changed_at),
                     operation: result.operation.clone(),
+                    creation_record: result.creation_record.clone(),
                 };
                 self.by_start.insert(
                     request.index,
                     RunningInvocation {
                         key: *key,
                         request,
-                        phase: RunningPhase::Settling { result },
+                        phase: RunningPhase::Settling {
+                            result,
+                            given_up: false,
+                        },
                     },
                 );
             }
@@ -531,9 +564,9 @@ impl RunningInvocations {
         }
     }
 
-    /// Makes every settling successful result [`InvocationEnd::BackgroundFailed`] at the give-up
-    /// entry `failure`, written at `changed_at`, and returns the changed results. The first
-    /// give-up stays the failure.
+    /// Records the give-up entry `failure`, written at `changed_at`, on every settling invocation.
+    /// A settling successful result becomes [`InvocationEnd::BackgroundFailed`]; the changed
+    /// results are returned. The first give-up stays the failure.
     pub fn fail_settling(
         &mut self,
         failure: OplogIndex,
@@ -542,7 +575,11 @@ impl RunningInvocations {
         self.by_start
             .values_mut()
             .filter_map(|running| match &mut running.phase {
-                RunningPhase::Settling { result } if result.end == InvocationEnd::Completed => {
+                RunningPhase::Settling { result, given_up } => {
+                    *given_up = true;
+                    if result.end != InvocationEnd::Completed {
+                        return None;
+                    }
                     *result = InvocationResultPosition {
                         end: InvocationEnd::BackgroundFailed { failure },
                         changed_at,
@@ -784,9 +821,16 @@ impl InvocationResultMembership {
         Some(position)
     }
 
-    /// The bytes of an exact entry beyond the fixed overhead: its key and its operation.
+    /// The bytes of an exact entry beyond the fixed overhead: its key, its operation, its
+    /// creation record and its stderr ranges.
     fn entry_bytes(position: &InvocationResultPosition) -> usize {
-        size_of::<InvocationId>() + InvocationOperation::kept_bytes(&position.operation)
+        size_of::<InvocationId>()
+            + InvocationOperation::kept_bytes(&position.operation)
+            + position
+                .creation_record
+                .as_ref()
+                .map_or(0, |record| record.0.len())
+            + position.stderr.len() * size_of::<(OplogIndex, OplogIndex)>()
     }
 
     fn promote_if_needed(&mut self) {
@@ -989,6 +1033,7 @@ pub enum PromiseState {
 pub struct PromiseRecord {
     /// The `PromiseCreated` entry, which holds the schema of the value.
     pub schema_entry: OplogIndex,
+    pub schema: oplog::OplogPayload<crate::schema::SchemaGraph>,
     pub state: PromiseState,
     /// The invocation that created the promise. The promise belongs to the owner and stays
     /// open after this invocation ends.
@@ -1104,6 +1149,112 @@ impl Default for FinishedTargets {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct InvocationPayloadRef {
+    pub invocation_id: InvocationId,
+    pub operation: crate::model::InvocationRequestOperation,
+    pub payload: oplog::OplogPayload<crate::model::StoredAgentInvocationPayload>,
+}
+
+impl InvocationPayloadRef {
+    pub fn from_entry(entry: &OplogEntry) -> Option<Self> {
+        match entry {
+            OplogEntry::PendingAgentInvocation {
+                invocation_id,
+                operation,
+                payload,
+                ..
+            }
+            | OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                operation,
+                payload,
+                ..
+            } => Some(Self {
+                invocation_id: *invocation_id,
+                operation: operation.as_ref().clone(),
+                payload: payload.reference(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct PendingInvocationContext {
+    pub trace_id: crate::model::invocation_context::TraceId,
+    pub trace_states: Vec<String>,
+    pub invocation_context: Vec<oplog::SpanData>,
+    pub ancestors: crate::base_model::InvocationAncestors,
+}
+
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct SnapshotRecord {
+    pub data: oplog::OplogPayload<Vec<u8>>,
+    pub mime_type: String,
+    pub active_cards: Vec<crate::model::card::StoredCard>,
+    pub wallet_generation: u64,
+}
+
+/// Only active requests, queued updates and selectable recovery baselines keep payload references.
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
+pub struct WorkerHistory {
+    pub initialization: Option<(OplogIndex, InvocationId)>,
+    pub requests: BTreeMap<OplogIndex, Arc<InvocationPayloadRef>>,
+    pub pending_contexts: BTreeMap<OplogIndex, Arc<PendingInvocationContext>>,
+    pub updates:
+        BTreeMap<OplogIndex, Arc<(oplog::UpdateDescription, crate::model::caller::Caller)>>,
+    pub snapshots: BTreeMap<OplogIndex, Arc<SnapshotRecord>>,
+    pub stderr: StderrHistory,
+}
+
+impl WorkerHistory {
+    pub fn snapshot_payload(
+        &self,
+        index: OplogIndex,
+    ) -> Option<(&oplog::OplogPayload<Vec<u8>>, &str)> {
+        if let Some(snapshot) = self.snapshots.get(&index) {
+            return Some((&snapshot.data, &snapshot.mime_type));
+        }
+        match &self.updates.get(&index)?.0 {
+            oplog::UpdateDescription::SnapshotBased {
+                payload, mime_type, ..
+            } => Some((payload, mime_type)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct RecordedError {
+    pub index: OplogIndex,
+    pub error: oplog::AgentError,
+    pub retry_from: OplogIndex,
+    pub stderr: VecDeque<(OplogIndex, OplogIndex)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct StderrHistory {
+    pub error_boundary: Option<OplogIndex>,
+    pub last_error: Option<Arc<RecordedError>>,
+    pub invocation: Option<(InvocationId, OplogIndex)>,
+    /// (invocation start, log entry), so expiry can discard an entire partial attempt.
+    pub logs: VecDeque<(OplogIndex, OplogIndex)>,
+    pub limit: u64,
+}
+
+impl Default for StderrHistory {
+    fn default() -> Self {
+        Self {
+            error_boundary: None,
+            last_error: None,
+            invocation: None,
+            logs: VecDeque::new(),
+            limit: 128,
+        }
+    }
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -1112,6 +1263,7 @@ impl Default for FinishedTargets {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct AgentStatusRecord {
+    pub history: WorkerHistory,
     /// The agent's own ID, from its `Create` entry. `None` before the `Create` entry is folded.
     pub agent_id: Option<crate::model::AgentId>,
     pub status: AgentStatus,
@@ -1126,7 +1278,7 @@ pub struct AgentStatusRecord {
     pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
-    pub pending_invocations: Vec<PendingInvocationRef>,
+    pub pending_invocations: PendingInvocations,
     pub pending_card_events: Vec<PendingCardEventRef>,
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
@@ -1142,11 +1294,16 @@ pub struct AgentStatusRecord {
     pub source_card_transfers: SourceCardTransferIndex,
     pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
+    /// The creation records of the agent's tool invocations, by their `Start` entry. A record
+    /// stays after its invocation ended, also when a snapshot lets replay skip the `Start`; only
+    /// a revert of the `Start` removes it.
+    pub tool_creation_records: OrdMap<OplogIndex, EntityCreationRecord>,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
     /// raw-socket connects as in the run that recorded the lookups.
     pub resolved_names: super::ResolvedNameIndex,
     pub durable_stream_sessions: DurableStreamSessionIndex,
+    pub awaited_rpc: crate::model::oplog::AwaitedRpcState,
     pub export_fork_admissions: ExportForkAdmissions,
     pub has_durable_stream_history: bool,
     /// Set by the first `Restart` entry. An ephemeral agent appends and commits `Restart` before
@@ -1180,6 +1337,10 @@ pub struct AgentStatusRecord {
     /// The number of the next webhook or promise of the owner. `None` once the owner has used
     /// the number `u64::MAX`: no number is ever given to a second webhook or promise.
     pub next_webhook_or_promise_number: Option<u64>,
+    /// The first committed request of each invocation or entity body. An invocation leaves the
+    /// map when it is withdrawn, settles, or ends without settlement. An entity body leaves at
+    /// the terminal of its own Start, independently of its enclosing invocation.
+    pub cancel_requests: HashMap<InvocationCancelScope, OplogIndex>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1245,6 +1406,7 @@ pub struct AgentStatusRecord {
 impl Default for AgentStatusRecord {
     fn default() -> Self {
         AgentStatusRecord {
+            history: WorkerHistory::default(),
             agent_id: None,
             status: AgentStatus::Idle,
             last_error_kind: None,
@@ -1253,7 +1415,7 @@ impl Default for AgentStatusRecord {
             suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
-            pending_invocations: Vec::new(),
+            pending_invocations: PendingInvocations::default(),
             pending_card_events: Vec::new(),
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
@@ -1264,8 +1426,10 @@ impl Default for AgentStatusRecord {
             source_card_transfers: SourceCardTransferIndex::default(),
             secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
+            tool_creation_records: OrdMap::new(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
+            awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),
             export_fork_admissions: ExportForkAdmissions::default(),
             has_durable_stream_history: false,
             ephemeral_execution_begun: false,
@@ -1279,6 +1443,7 @@ impl Default for AgentStatusRecord {
             finished_targets: FinishedTargets::default(),
             latest_promise_send: None,
             next_webhook_or_promise_number: Some(0),
+            cancel_requests: HashMap::new(),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1300,6 +1465,23 @@ impl Default for AgentStatusRecord {
             rejected_periodic_snapshots: None,
             invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
+        }
+    }
+}
+
+/// The invocation or entity body whose guest code can observe a cancel request. The invocation
+/// ID stays the enclosing invocation's ID; the entity Start distinguishes independent bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, BinaryCodec)]
+pub struct InvocationCancelScope {
+    pub invocation_id: InvocationId,
+    pub entity_parent_start_index: Option<OplogIndex>,
+}
+
+impl From<InvocationId> for InvocationCancelScope {
+    fn from(invocation_id: InvocationId) -> Self {
+        Self {
+            invocation_id,
+            entity_parent_start_index: None,
         }
     }
 }
@@ -1402,6 +1584,7 @@ pub struct DurableStreamSessionStatus {
     pub first_prepared: Option<OplogIndex>,
     pub prepared: Option<OplogIndex>,
     pub invocation_result: Option<OplogIndex>,
+    pub invocation_ended: bool,
     pub finished: Option<OplogIndex>,
     pub session_key: Option<InvocationId>,
     pub prepared_attempt_id: Option<crate::model::durable_stream::AttemptId>,
@@ -1410,6 +1593,7 @@ pub struct DurableStreamSessionStatus {
     pub initial_pending_invocation_oplog_index: Option<OplogIndex>,
     /// The referenced pending invocation after its oplog index and idempotency key were verified.
     pub validated_initial_pending_invocation: Option<OplogIndex>,
+    pub initial_request: Option<Arc<InvocationPayloadRef>>,
     pub attachment_epoch: Option<u64>,
     pub attachment_attempt_id: Option<crate::model::durable_stream::AttemptId>,
     pub attachment_attached: Option<bool>,
@@ -1471,6 +1655,25 @@ impl DurableStreamSessionStatus {
         }
         self.session_key.get_or_insert(*idempotency_key);
         self.validated_initial_pending_invocation = Some(oplog_idx);
+    }
+
+    pub fn apply_pending_request(&mut self, index: OplogIndex, request: &InvocationPayloadRef) {
+        self.apply_pending_invocation(index, &request.invocation_id);
+        if self.validated_initial_pending_invocation == Some(index)
+            && self.session_key == Some(request.invocation_id)
+            && self.initial_request.is_none()
+        {
+            self.initial_request = Some(Arc::new(request.clone()));
+        }
+    }
+
+    /// Start or cancellation consumes a queued request. Once attached, the request belongs
+    /// to the session and remains evidence of its original acceptance.
+    pub fn consume_pending_request(&mut self) {
+        if self.initial_attachment_epoch.is_none() {
+            self.validated_initial_pending_invocation = None;
+            self.initial_request = None;
+        }
     }
 
     pub fn apply_invocation_result(&mut self, index: OplogIndex, invocation_id: InvocationId) {
@@ -1665,7 +1868,7 @@ impl DurableStreamSessionStatus {
 pub const DURABLE_STREAM_SESSION_RECENT_CAPACITY: usize = 128;
 
 /// An oplog-derived index of unfinished sessions and a bounded set of recent completions.
-/// Values contain only oplog indices; canonical invocation and result payloads remain in the oplog.
+/// Sessions keep the original pending request reference across attachment and preparation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DurableStreamSessionIndex {
     sessions: OrdMap<InvocationId, Arc<DurableStreamSessionStatus>>,
@@ -1686,10 +1889,19 @@ impl DurableStreamSessionIndex {
     ) -> Result<(), String> {
         use crate::model::oplog::OplogPayload;
 
+        if let OplogEntry::AgentInvocationStarted { invocation_id, .. }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. } = entry
+            && let Some(mut status) = self.get(invocation_id).cloned()
+        {
+            status.consume_pending_request();
+            self.insert(*invocation_id, status);
+        }
         if let OplogEntry::PendingAgentInvocation { invocation_id, .. } = entry {
             if let Some(status) = self.get(invocation_id).cloned() {
                 let mut status = status;
-                status.apply_pending_invocation(index, invocation_id);
+                if let Some(request) = InvocationPayloadRef::from_entry(entry) {
+                    status.apply_pending_request(index, &request);
+                }
                 self.insert(*invocation_id, status);
             }
             return Ok(());
@@ -1699,6 +1911,28 @@ impl DurableStreamSessionIndex {
         {
             if let Some(mut status) = self.get(invocation_id).cloned() {
                 status.apply_invocation_result(index, *invocation_id);
+                status.invocation_ended |=
+                    matches!(entry, OplogEntry::AgentInvocationFinished { .. });
+                self.insert(*invocation_id, status);
+            }
+            return Ok(());
+        }
+        if let OplogEntry::AgentInvocationFailed {
+            invocation_id,
+            entity_parent_start_index: None,
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation { invocation_id, .. }
+        | OplogEntry::Error {
+            invocation_id: Some(invocation_id),
+            entity_parent_start_index: None,
+            kind: crate::base_model::oplog::OplogErrorKind::Invocation,
+            error: oplog::AgentError::InvalidRequest(_) | oplog::AgentError::PermissionDenied(_),
+            ..
+        } = entry
+        {
+            if let Some(mut status) = self.get(invocation_id).cloned() {
+                status.invocation_ended = true;
                 self.insert(*invocation_id, status);
             }
             return Ok(());
@@ -1857,6 +2091,15 @@ impl AgentStatusRecord {
         self.running.is_executing(key)
     }
 
+    /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
+    /// nor settles. Only `true` is certain. A status that lags can miss an end, and once the
+    /// result membership is indexed it keeps only the recent results exactly, so an end that
+    /// later results evicted is missed too. A missed end keeps the invocation in an outgoing call
+    /// tree, which is safe because an ended invocation never occupies the agent again.
+    pub fn has_ended(&self, key: &InvocationId) -> bool {
+        self.invocation_results.contains_key(key) && self.running.get(key).is_none()
+    }
+
     /// Whether a start of the agent may run. A never-live agent runs only to replay its history
     /// for a pending update; every other agent may run.
     pub fn may_start(&self) -> bool {
@@ -1870,18 +2113,42 @@ impl AgentStatusRecord {
             || !self.pending_updates.is_empty()
     }
 
+    /// Session completion is a durable obligation even before its first cancellation intent.
+    pub fn has_pending_stream_session_completion(&self) -> bool {
+        let owner_failed = self.status == AgentStatus::Exited
+            || (self.status == AgentStatus::Failed
+                && self.last_error_kind
+                    != Some(crate::base_model::oplog::OplogErrorKind::Recovery));
+        self.durable_stream_sessions.iter().any(|(_, session)| {
+            session.prepared.is_some()
+                && session.finished.is_none()
+                && (session.invocation_ended || session.invocation_result.is_some() || owner_failed)
+        })
+    }
+
+    /// Whether a cancel request was recorded after the `Suspend` entry of a suspended agent. The
+    /// agent delivers it only after a start.
+    pub fn has_undelivered_cancel_request(&self) -> bool {
+        self.suspend_index.is_some_and(|suspended_at| {
+            self.cancel_requests
+                .values()
+                .any(|recorded_at| *recorded_at > suspended_at)
+        })
+    }
+
     /// Whether the agent has pending work that a recovery after a shard assignment starts it
-    /// for. A suspended agent is started for a promise value sent after its `Suspend` entry,
-    /// because the start that the send requested can be lost after the commit. A failed or
+    /// for. A suspended agent is started for a promise value sent or a cancel request recorded
+    /// after its `Suspend` entry, because the start that either requested can be lost after the
+    /// commit, and a revert records cancel requests without a start. A failed or
     /// exited agent is not started for a webhook delivery that it keeps. The delivery stays
     /// pending until the agent can run again, for example after a revert.
     pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
         if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
             return self.has_pending_work(now)
-                || self.suspend_index.is_some_and(|suspended_at| {
-                    self.latest_promise_send
-                        .is_some_and(|sent_at| sent_at > suspended_at)
-                });
+                || self.has_undelivered_cancel_request()
+                || self
+                    .suspend_index
+                    .is_some_and(|suspended_at| self.latest_promise_send > Some(suspended_at));
         }
         self.pending_invocations.iter().any(|pending| {
             pending.is_due(now)
@@ -1889,6 +2156,19 @@ impl AgentStatusRecord {
                     .idempotency_key
                     .is_some_and(|key| self.webhook_deliveries.contains_key(&key))
         }) || !self.pending_updates.is_empty()
+    }
+
+    /// Whether an unloaded agent has work that only a start runs: pending work that a recovery
+    /// starts it for (`has_pending_work_to_recover`), a pending update, or an invocation that is
+    /// running or retrying. An `Interrupted` agent waits for a resume, and a never-live agent
+    /// starts only for a pending update.
+    pub fn needs_start(&self, now: Timestamp) -> bool {
+        if self.never_live {
+            return !self.pending_updates.is_empty();
+        }
+        self.status != AgentStatus::Interrupted
+            && (matches!(self.status, AgentStatus::Running | AgentStatus::Retrying)
+                || self.has_pending_work_to_recover(now))
     }
 }
 

@@ -25,7 +25,8 @@
 //!     "resourceName": "...",
 //!     "expectedUse": "<u64-as-string>",
 //!     "lastCredit": "<i64-as-string>",
-//!     "lastCreditAt": "<rfc3339>"
+//!     "lastCreditAt": "<rfc3339>",
+//!     "transferId": "<uuid-or-null>"
 //!   }
 //!   ```
 //!   `environmentId` is the canonical hyphenated UUID string.
@@ -49,6 +50,7 @@ const FIELD_RESOURCE: &str = "resourceName";
 const FIELD_EXPECTED_USE: &str = "expectedUse";
 const FIELD_LAST_CREDIT: &str = "lastCredit";
 const FIELD_LAST_CREDIT_AT: &str = "lastCreditAt";
+const FIELD_TRANSFER_ID: &str = "transferId";
 
 pub fn to_text(payload: &QuotaTokenValuePayload) -> Result<String, ParseError> {
     let json = to_json(payload)?;
@@ -95,6 +97,13 @@ pub fn to_json(payload: &QuotaTokenValuePayload) -> Result<Value, ParseError> {
     obj.insert(
         FIELD_LAST_CREDIT_AT.to_string(),
         datetime::to_json(&payload.last_credit_at).map_err(|e| ParseError::Nested(Box::new(e)))?,
+    );
+    obj.insert(
+        FIELD_TRANSFER_ID.to_string(),
+        payload
+            .transfer_id
+            .map(|id| Value::String(id.hyphenated().to_string()))
+            .unwrap_or(Value::Null),
     );
     Ok(Value::Object(obj))
 }
@@ -145,6 +154,7 @@ pub fn from_json(value: &Value) -> Result<QuotaTokenValuePayload, ParseError> {
             FIELD_EXPECTED_USE,
             FIELD_LAST_CREDIT,
             FIELD_LAST_CREDIT_AT,
+            FIELD_TRANSFER_ID,
         ]
         .contains(&key.as_str())
         {
@@ -187,12 +197,29 @@ pub fn from_json(value: &Value) -> Result<QuotaTokenValuePayload, ParseError> {
             .ok_or(ParseError::MissingField("lastCreditAt"))?,
     )
     .map_err(|e| ParseError::Nested(Box::new(e)))?;
+    let transfer_id = match obj
+        .get(FIELD_TRANSFER_ID)
+        .ok_or(ParseError::MissingField("transferId"))?
+    {
+        Value::Null => None,
+        Value::String(id) => Some(
+            uuid::Uuid::parse_str(id)
+                .map_err(|e| ParseError::BadFormat(format!("invalid transfer UUID: {e}")))?,
+        ),
+        _ => {
+            return Err(ParseError::TypeField {
+                expected: "UUID string or null",
+                field: Some("transferId"),
+            });
+        }
+    };
     Ok(QuotaTokenValuePayload {
         environment_id,
         resource_name,
         expected_use,
         last_credit,
         last_credit_at,
+        transfer_id,
     })
 }
 

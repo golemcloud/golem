@@ -20,6 +20,37 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::entity::OwnerRuntime;
 
+pub type CancellationReceipt = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
+
+/// One terminal operation and receipt, retained even when its drain is dropped.
+pub struct CancellationRecorder {
+    submit: Box<dyn Fn(OplogEntry) -> CancellationReceipt + Send + Sync>,
+    receipt: std::sync::OnceLock<CancellationReceipt>,
+}
+
+impl std::fmt::Debug for CancellationRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationRecorder")
+            .field("submitted", &self.receipt.get().is_some())
+            .finish()
+    }
+}
+
+impl CancellationRecorder {
+    pub fn new(
+        submit: impl Fn(OplogEntry) -> CancellationReceipt + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            submit: Box::new(submit),
+            receipt: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn record(&self, entry: OplogEntry) -> CancellationReceipt {
+        self.receipt.get_or_init(|| (self.submit)(entry)).clone()
+    }
+}
+
 /// Store-independent inputs captured before a synchronous HTTP resource/terminal drop.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpSpanCleanupRecorder {
@@ -29,6 +60,7 @@ pub(crate) struct HttpSpanCleanupRecorder {
     persisted: bool,
     parent: Option<OplogIndex>,
     send_start_index: OplogIndex,
+    pin: Option<Arc<crate::durable_host::replay_state::CallPin>>,
     sink: UnboundedSender<DropEvent>,
 }
 
@@ -45,6 +77,7 @@ impl HttpSpanCleanupRecorder {
             persisted: persisted && !ctx.state.snapshotting_mode,
             parent: ctx.entity_parent_start_index(),
             send_start_index,
+            pin: ctx.state.replay_state.pin_call(send_start_index),
             sink: ctx
                 .state
                 .dropped_call_event_sender()
@@ -54,6 +87,7 @@ impl HttpSpanCleanupRecorder {
 
     pub(crate) fn for_start(mut self, send_start_index: OplogIndex) -> Self {
         self.send_start_index = send_start_index;
+        self.pin = self.replay.pin_call(send_start_index);
         self
     }
 
@@ -65,6 +99,7 @@ impl HttpSpanCleanupRecorder {
         let recorder = self.clone();
         let closed = finished.clone();
         let progress = async move {
+            let _pin = recorder.pin;
             if live && recorder.persisted {
                 if let Some(
                     OplogEntry::End {
@@ -121,11 +156,13 @@ pub struct DroppedCall {
     pub(super) start_idx: OplogIndex,
     pub(super) function_type: DurableFunctionType,
     pub(super) request_upload: PendingUpload,
+    pub cancellation_recorder: Option<Arc<CancellationRecorder>>,
     pub(super) entity_admission: bool,
     /// The guest dropped the call before its host function registered the span it closes on
     /// cancellation, and no span observer owns the span that its `Start` opened. The
     /// `Cancelled` closes that span.
     pub(super) close_start_span: bool,
+    pub start_span_id: Option<SpanId>,
     pub(super) span_finished: Option<golem_common::model::oplog::SpanFinished>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
     /// The dropped call's own trap classification, captured from its execution scope at drop time.
@@ -156,10 +193,6 @@ impl DroppedCall {
 
     pub fn function_type(&self) -> &DurableFunctionType {
         &self.function_type
-    }
-
-    pub fn request_upload(&self) -> &PendingUpload {
-        &self.request_upload
     }
 
     pub fn trap_context(&self) -> DurableCallTrapContext {
@@ -203,13 +236,9 @@ impl DroppedCall {
         };
         let span_finished =
             if (self.entity_admission || self.close_start_span) && self.span_finished.is_none() {
-                let span = match oplog.read(self.start_idx).await? {
-                    OplogEntry::Start { span_started, .. } => span_started,
-                    _ => None,
-                };
-                match span {
-                    Some(span) => Some(golem_common::model::oplog::SpanFinished {
-                        span_id: span.span_id,
+                match &self.start_span_id {
+                    Some(span_id) => Some(golem_common::model::oplog::SpanFinished {
+                        span_id: span_id.clone(),
                         finished_at: Timestamp::now_utc(),
                         outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
                     }),
@@ -228,9 +257,14 @@ impl DroppedCall {
             start_index: self.start_idx,
             partial,
             span_finished,
+            awaited_rpc_binding: None,
         };
         self.notify_span_closed();
-        oplog.add(cancelled).await?;
+        if let Some(recorder) = &self.cancellation_recorder {
+            recorder.record(cancelled).await?;
+        } else {
+            oplog.add(cancelled).await?;
+        }
         Ok(())
     }
 }
@@ -287,10 +321,11 @@ pub enum DropEvent {
         /// Retained after the join so a torn removal window can requeue the cleanup.
         cancelled_start: Option<OplogIndex>,
     },
-    /// An invocation-context span whose owning resource was dropped from a synchronous host
-    /// context (e.g. a p3 HTTP response dropped before its body was consumed). Finish it from the
-    /// next drain point.
-    FinishSpan { span_id: SpanId },
+    /// Releases a binding whose host result the guest did not consume. Cleanup names its
+    /// original invocation and span, so a later invocation or a reused rep cannot inherit it.
+    DiscardRpcBinding {
+        cleanup: Box<crate::durable_host::rpc::RpcBindingCleanup>,
+    },
     /// Guest abandonment of a p3 HTTP send/response. Live cleanup records a span hint at the
     /// captured abandonment time; replay only releases resident state. Neither changes the
     /// remote send's terminal.
@@ -332,10 +367,35 @@ impl AccessDropEventDrainGuard {
         }
     }
 
-    fn start_next(&mut self) -> bool {
+    pub fn start_next(&mut self) -> bool {
         debug_assert!(self.current.is_none());
         self.current = self.pending.pop_front();
         self.current.is_some()
+    }
+
+    pub async fn record_cancellation(
+        &mut self,
+        oplog: Arc<dyn Oplog>,
+    ) -> Result<DurableFunctionType, TerminalCallError> {
+        let DropEvent::UnfinishedCancellable { call } = self.current_mut() else {
+            unreachable!("cancellation drain requires an unfinished cancellable call");
+        };
+        let context = call.trap_context();
+        let function_type = call.function_type().clone();
+        call.wait_request_upload()
+            .await
+            .map_err(|error| TerminalCallError::new(error, context))?;
+        call.append_cancelled_with_oplog(oplog, None)
+            .await
+            .map_err(|error| TerminalCallError::new(error, context))?;
+        // Neutralize before the next await: a torn scope close must not append again.
+        let live_call_permit = call.live_call_permit.take();
+        self.replace_current(DropEvent::AwaitCompletionMarker {
+            receipt: None,
+            trap_context: context,
+            live_call_permit,
+        });
+        Ok(function_type)
     }
 
     fn current_mut(&mut self) -> &mut DropEvent {
@@ -381,7 +441,26 @@ pub async fn drain_queued_dropped_call_events<Ctx: WorkerCtx>(
 ) -> Result<usize, TerminalCallError> {
     let mut recorded = 0;
     while let Some(event) = ctx.state.take_next_dropped_call_event() {
-        record_dropped_call_event(ctx, event).await?;
+        let sink = ctx
+            .state
+            .dropped_call_event_sender()
+            .expect("worker cleanup queue");
+        let mut drain = AccessDropEventDrainGuard::new(sink, vec![event]);
+        drain.start_next();
+        if let DropEvent::UnfinishedCancellable { call } = drain.current_mut()
+            && call.cancellation_recorder.is_some()
+        {
+            let context = call.trap_context();
+            let function_type = drain.record_cancellation(ctx.state.oplog.clone()).await?;
+            ctx.end_durable_function(&function_type, false)
+                .await
+                .map_err(|error| TerminalCallError::new(error, context))?;
+        } else {
+            let event = drain.current.take().expect("active cleanup event");
+            record_dropped_call_event(ctx, event).await?;
+        }
+        drain.finish_current();
+        drain.disarm();
         recorded += 1;
     }
     Ok(recorded)
@@ -473,8 +552,9 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
             }
             lifecycle.release_initiation();
         }
-        DropEvent::FinishSpan { span_id } => {
-            finish_span_in_memory(ctx, &span_id)
+        DropEvent::DiscardRpcBinding { cleanup } => {
+            cleanup
+                .finish(ctx)
                 .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?;
         }
         DropEvent::FinishP3HttpSpan { cleanup } => {
@@ -555,6 +635,34 @@ pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
         .cancel()
         .await
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+}
+
+/// [`DurableWorkerCtx::continue_live_at_replay_tail`] for host code that reaches the Store
+/// through short access windows. Returns `false` when replay resumed instead.
+pub(crate) async fn continue_live_at_replay_tail_access<T, D, Ctx>(
+    store: &(impl DurableAccess<T, D> + ?Sized),
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    replay_ended: bool,
+    expected: String,
+) -> Result<bool, WorkerExecutorError>
+where
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+{
+    let transition = store.with(|mut access| {
+        get_ctx(access.data_mut()).prepare_live_continuation_at_replay_tail(replay_ended, expected)
+    });
+    match transition.await? {
+        BeginReplayToLive::ReplayResumed => Ok(false),
+        BeginReplayToLive::Pending(pending) => {
+            let primary = pending.role() == ReplayToLiveRole::PrimaryAgent;
+            finish_prepared_access_to_live_at(pending, primary, store, get_ctx, None)
+                .await?
+                .require_live()?;
+            Ok(true)
+        }
+    }
 }
 
 /// Waits for the natural end of replay and for an invocation that the recorded history did not
@@ -658,23 +766,9 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
         match drain.current_mut() {
             DropEvent::UnfinishedCancellable { call } => {
                 let context = call.trap_context();
-                let function_type = call.function_type().clone();
-                let result = async {
-                    call.wait_request_upload().await?;
-                    call.append_cancelled_with_oplog(oplog.clone(), None).await
-                }
-                .await;
+                let result = drain.record_cancellation(oplog.clone()).await;
                 match result {
-                    Ok(()) => {
-                        // The `Cancelled` entry is durable, so neutralize the event before the remaining fallible
-                        // work: a torn drain from here re-queues only a permit-holding no-op
-                        // instead of re-appending a second `Cancelled`.
-                        let live_call_permit = call.live_call_permit.take();
-                        drain.replace_current(DropEvent::AwaitCompletionMarker {
-                            receipt: None,
-                            trap_context: context,
-                            live_call_permit,
-                        });
+                    Ok(function_type) => {
                         if let Err(err) =
                             end_durable_function_initiation(access, function_type, false).await
                             && first_error.is_none()
@@ -685,7 +779,7 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                     }
                     Err(err) => {
                         if first_error.is_none() {
-                            first_error = Some(TerminalCallError::new(err, context));
+                            first_error = Some(err);
                         }
                     }
                 }
@@ -807,15 +901,15 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                     lifecycle.release_initiation();
                 }
             }
-            DropEvent::FinishSpan { span_id } => {
-                let span_id = span_id.clone();
-                let finish_result = access
-                    .window(move |ctx| finish_span_in_memory(ctx, &span_id))
+            DropEvent::DiscardRpcBinding { cleanup } => {
+                let cleanup = cleanup.clone();
+                let result = access
+                    .window(move |ctx| cleanup.finish(ctx))
                     .await
                     .and_then(|result| result);
-                if let Err(err) = finish_result {
+                if let Err(error) = result {
                     if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(err, context));
+                        first_error = Some(TerminalCallError::new(error, context));
                     }
                 } else {
                     recorded += 1;
@@ -915,6 +1009,7 @@ pub(super) mod tests {
         tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
     ) {
         let replay = ReplayState::new_for_owner(
+            None,
             OwnedAgentId {
                 environment_id: EnvironmentId::new(),
                 agent_id: AgentId::from_parts(7, 1),
@@ -958,6 +1053,7 @@ pub(super) mod tests {
                 persisted,
                 parent: None,
                 send_start_index: OplogIndex::from_u64(17),
+                pin: None,
                 sink,
             },
             receiver,
@@ -979,8 +1075,7 @@ pub(super) mod tests {
                 request: Some(OplogPayload::Inline(Box::new(golem_common::model::oplog::HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
-                denial: None,
-            }).await.unwrap();
+                denial: None, creation_record: None, }).await.unwrap();
             let close = finished();
             let terminal = if terminal_kind == "cancelled" {
                 OplogEntry::Cancelled {
@@ -988,6 +1083,7 @@ pub(super) mod tests {
                     start_index: send_index,
                     partial: None,
                     span_finished: Some(close.clone()),
+                    awaited_rpc_binding: None,
                 }
             } else {
                 OplogEntry::End {
@@ -1089,7 +1185,10 @@ pub(super) mod tests {
             cleanup.progress.await.unwrap();
             assert!(receiver.try_recv().is_err());
             assert_eq!(oplog.length().await.unwrap(), 3);
-            let hint = oplog.read(OplogIndex::from_u64(3)).await.unwrap();
+            let hint = oplog
+                .read(crate::services::oplog::TEST_READ, OplogIndex::from_u64(3))
+                .await
+                .unwrap();
             assert!(
                 matches!(hint, OplogEntry::SpanClosed { timestamp, entity_parent_start_index: Some(parent), resource_start_index: Some(start_index), span_finished }
                 if start_index == OplogIndex::from_u64(17) && parent == OplogIndex::from_u64(8) && timestamp == closed.finished_at && span_finished == closed)
@@ -1116,6 +1215,7 @@ pub(super) mod tests {
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();

@@ -18,7 +18,14 @@ package golem.runtime
 
 import golem.{BaseAgent, Caller, InvocationContext, Principal, PrincipalRef}
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.runtime.autowire.{AgentDefinition, AgentImplementation, MethodBinding, SchemaPayload}
+import golem.runtime.autowire.{
+  AgentConstructor,
+  AgentDefinition,
+  AgentImplementation,
+  AgentRegistry,
+  MethodBinding,
+  SchemaPayload
+}
 import golem.runtime.guest.Guest
 import golem.runtime.tool.ToolTestFixtures.withImmediateCaller
 import golem.runtime.InputRecordCodec
@@ -29,7 +36,7 @@ import zio._
 import zio.test._
 import zio.blocks.schema.Schema
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.scalajs.js
 
 object InvocationContextSpec extends ZIOSpecDefault {
@@ -83,12 +90,32 @@ object InvocationContextSpec extends ZIOSpecDefault {
   trait MethodContextAgent extends BaseAgent {
     class Id()
     def identify(name: String, context: InvocationContext): Future[String]
+    def cancellation(outcome: String, context: InvocationContext): Future[String]
+    def keep(context: InvocationContext): Unit
+    def saved(): String
   }
 
   @agentImplementation()
   final class MethodContextAgentImpl() extends MethodContextAgent {
+    private var kept: Option[InvocationContext]         = None
+    override def keep(context: InvocationContext): Unit = kept = Some(context)
+    override def saved(): String                        = kept.get.caller.immediate.toString
+
     override def identify(name: String, context: InvocationContext): Future[String] =
       Future.successful(s"$name:${context.caller.immediate}")
+
+    override def cancellation(outcome: String, context: InvocationContext): Future[String] = {
+      implicit val ec = golem.concurrent.GolemExecutionContext.global
+      val delivered   = Promise[Unit]()
+      context.signal.onAbort { () => delivered.trySuccess(()); () }
+      delivered.future.flatMap { _ =>
+        outcome match {
+          case "completed" => Future.successful("ignored")
+          case "failed"    => Future.failed(new IllegalStateException("unrelated failure"))
+          case _           => Future.failed(context.signal.reason)
+        }
+      }
+    }
   }
 
   private val methodImpl = new MethodContextAgentImpl()
@@ -209,8 +236,80 @@ object InvocationContextSpec extends ZIOSpecDefault {
       }
     ),
 
-    // Guest exports read the caller from `invocation-context.caller`, on first use only
+    // Guest exports capture the caller before the context can escape its invocation.
     suite("guest exports")(
+      test("constructor and method exports classify only request-associated cancellation") {
+        ZIO
+          .foreach(List(true, false)) { constructor =>
+            ZIO.foreach(List("cancelled", "completed", "failed")) { outcome =>
+              ZIO.fromFuture { _ =>
+                implicit val ec = golem.concurrent.GolemExecutionContext.global
+                Guest.resetForTesting()
+                val request                    = Promise[Unit]()
+                val global                     = js.Dynamic.global.globalThis
+                val previous                   = global.selectDynamic("__golemScalaTestHost")
+                val read: js.Function0[js.Any] = () => {
+                  val weak: js.Function0[js.Promise[Unit]] = () => FutureInterop.toPromise(request.future)
+                  js.Dynamic.literal(weak = weak)
+                }
+                global.updateDynamic("__golemScalaTestHost")(
+                  js.Dynamic.global.Object
+                    .assign(js.Dynamic.literal(), previous, js.Dynamic.literal(cancelRequested = read))
+                )
+                val guest                   = Guest.golemAgent200Guest
+                val pending: Future[js.Any] = try {
+                  if (constructor) {
+                    val original = ctorDefn
+                    val name     = s"CancellationConstructor-$outcome"
+                    val ctor     = AgentConstructor.async[String, CtorContextAgent](
+                      original.constructor.info,
+                      InputRecordCodec.single[String]("in")
+                    ) { (input, context) =>
+                      new MethodContextAgentImpl()
+                        .cancellation(outcome, context)
+                        .map(_ => new CtorContextAgentImpl(input, context))
+                    }
+                    AgentRegistry.register(
+                      new AgentDefinition(name, original.descriptor, ctor, original.methodMetadata)
+                    )
+                    FutureInterop.fromPromise(
+                      guest.initialize(name, singleInput("input")).asInstanceOf[js.Promise[js.Any]]
+                    )
+                  } else {
+                    FutureInterop
+                      .fromPromise(
+                        guest
+                          .initialize(methodDefn.typeName, SchemaPayload.encode[Unit](())(InputRecordCodec.unit))
+                          .asInstanceOf[js.Promise[Unit]]
+                      )
+                      .flatMap { _ =>
+                        FutureInterop.fromPromise(
+                          guest.invoke("cancellation", singleInput(outcome)).asInstanceOf[js.Promise[js.Any]]
+                        )
+                      }
+                  }
+                } finally {
+                  // The method enters on the next turn; keep its host read available until the result.
+                  if (constructor) global.updateDynamic("__golemScalaTestHost")(previous)
+                }
+                request.success(())
+                pending.transform { result =>
+                  global.updateDynamic("__golemScalaTestHost")(previous)
+                  Guest.resetForTesting()
+                  val cancelled = result.failed.toOption.exists {
+                    case js.JavaScriptException(error) =>
+                      error.asInstanceOf[js.Dynamic].selectDynamic("tag").asInstanceOf[Any] == "cancelled"
+                    case _ => false
+                  }
+                  scala.util.Success(
+                    assertTrue(result.isSuccess == (outcome == "completed"), cancelled == (outcome == "cancelled"))
+                  )
+                }
+              }
+            }
+          }
+          .map(results => results.flatten.reduce(_ && _))
+      },
       test("initialize and invoke receive a context that reads the immediate caller") {
         val caller = js.Dynamic.literal(
           "tag" -> "user",
@@ -242,71 +341,35 @@ object InvocationContextSpec extends ZIOSpecDefault {
           assertTrue(state, result == """dave:user ("https://auth.example.com","user-7")""")
         }
       },
-      test("the host is asked for the caller only when it is read") {
-        var reads = 0
-        val ctx   = InvocationContext.lazily {
-          reads += 1
-          Caller.anonymous
-        }
-        val before = reads
-        ctx.caller
-        ctx.caller
-        assertTrue(before == 0, reads == 1)
-      },
-      test("a context read during its call keeps that caller after the call ends") {
-        var current = "A"
-        val ctx     = InvocationContext.lazily {
-          Caller(
-            userPrincipal,
-            Principal.User(PrincipalRef("https://auth.example.com", current), "{}", java.time.Instant.EPOCH)
+      test("an unread context keeps its caller when a sibling reads it after the result") {
+        val caller = js.Dynamic.literal(
+          tag = "user",
+          `val` = js.Dynamic.literal(
+            pair = js.Dynamic.literal(issuer = "https://auth.example.com", subject = "original"),
+            claims = "{}",
+            authenticatedAt = js.Dynamic.literal(seconds = js.BigInt(0), nanoseconds = 0)
           )
-        }
-        val first = ctx.caller
-        current = "B"
-        ctx.end()
-        assertTrue(ctx.caller eq first)
-      },
-      test("a context first read after its call ended refuses") {
-        val ctx = InvocationContext.lazily(Caller.anonymous)
-        ctx.end()
-        val refused = scala.util.Try(ctx.caller)
-        assertTrue(
-          refused.isFailure,
-          refused.failed.get.getMessage.contains("belongs to a call that has ended")
         )
-      },
-      test("a call that returned a stream reads the caller at its end, for the producer") {
-        var current = "A"
-        var reads   = 0
-        val ctx     = InvocationContext.lazily {
-          reads += 1
-          Caller(
-            userPrincipal,
-            Principal.User(PrincipalRef("https://auth.example.com", current), "{}", java.time.Instant.EPOCH)
-          )
-        }
-        ctx.end(returnedStream = true)
-        current = "B"
-        val subject = ctx.caller.immediate match {
-          case Principal.User(ref, _, _) => ref.subject
-          case other                     => other.toString
-        }
-        assertTrue(subject == "A", reads == 1)
-      },
-      test("a result holds a stream only when it has a stream node") {
-        val withStream = js.Dynamic.literal(
-          root = 0,
-          valueNodes = js.Array(js.Dynamic.literal(tag = "stream-value", `val` = js.Dynamic.literal()))
-        )
-        val plain = js.Dynamic.literal(
-          root = 0,
-          valueNodes = js.Array(js.Dynamic.literal(tag = "string-value", `val` = "x"))
-        )
-        assertTrue(
-          Guest.holdsStream(withStream),
-          !Guest.holdsStream(plain),
-          !Guest.holdsStream(js.undefined)
-        )
+        Guest.resetForTesting()
+        val guest = Guest.golemAgent200Guest
+        val unit  = SchemaPayload.encode[Unit](())(InputRecordCodec.unit)
+        ZIO.fromFuture { implicit ec =>
+          FutureInterop
+            .fromPromise(guest.initialize(methodDefn.typeName, unit).asInstanceOf[js.Promise[Unit]])
+            .flatMap { _ =>
+              val kept = withImmediateCaller(caller) {
+                guest.invoke("keep", unit).asInstanceOf[js.Promise[js.Any]]
+              }
+              FutureInterop.fromPromise(kept)
+            }
+            .flatMap { _ =>
+              FutureInterop.fromPromise(
+                guest.invoke("saved", unit).asInstanceOf[js.Promise[js.UndefOr[JsSchemaValueTree]]]
+              )
+            }
+            .map(result => decodeSingle[String](result.toOption))
+        }.ensuring(ZIO.succeed(Guest.resetForTesting()))
+          .map(result => assertTrue(result == """user ("https://auth.example.com","original")"""))
       }
     ),
 
@@ -334,5 +397,5 @@ object InvocationContextSpec extends ZIOSpecDefault {
         assertTrue(mixedDefn.methodMetadata.size == 1)
       }
     )
-  )
+  ) @@ TestAspect.sequential
 }

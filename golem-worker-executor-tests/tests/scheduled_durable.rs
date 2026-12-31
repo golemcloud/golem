@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::creation_records::CreationRecordSupplier;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
 };
@@ -354,6 +355,60 @@ async fn scheduled_invocation_survives_a_restart_before_its_wake_fires(
     );
     wait_for_scheduled_start(&executor, &target).await?;
     assert_ran_once(&executor, &component, &target, SCHEDULED_INCREMENT).await
+}
+
+/// The target's pending entry of a scheduled invocation stores the record that the acceptance
+/// supplied. The wake that starts the invocation neither supplies nor changes it.
+#[test]
+#[timeout("4m")]
+async fn scheduled_invocation_carries_the_creation_record_of_its_pending_entry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let supplier = Arc::new(CreationRecordSupplier::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_creation_records(&supplier),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let server_name = "creation-record";
+    let target = start_agents(&executor, &component, server_name).await?;
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+    schedule_at(&executor, &component, server_name, due).await?;
+
+    let committed = scheduled(&executor.get_oplog(&target, OplogIndex::INITIAL).await?);
+    let [id] = committed.keys[..] else {
+        panic!(
+            "one scheduled invocation is committed: {:?}",
+            committed.keys
+        );
+    };
+    let supplied = supplier.supplied_for(&id);
+    assert_eq!(supplied.len(), 1);
+    let record = supplied.into_iter().next();
+    let looked_up = executor.invocation_creation_record(&target, &id).await?;
+    assert!(
+        jiff::Timestamp::now() < due,
+        "the lookup must precede the deadline"
+    );
+    assert_eq!(looked_up, record);
+
+    wait_for_scheduled_start(&executor, &target).await?;
+    assert_ran_once(&executor, &component, &target, SCHEDULED_INCREMENT).await?;
+    assert_eq!(supplier.supplied_for(&id).len(), 1);
+    assert_eq!(
+        executor.invocation_creation_record(&target, &id).await?,
+        record
+    );
+    Ok(())
 }
 
 /// The invocation ID the guest gets names the invocation the target commits, which is the

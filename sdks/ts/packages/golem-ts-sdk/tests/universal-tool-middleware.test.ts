@@ -99,6 +99,7 @@ function invocation(
     commandPath: ['nested', 'run'],
     input: wireValue(z.string(), 'input'),
     caller: Caller.anonymous(),
+    signal: new AbortController().signal,
     ...overrides,
   };
 }
@@ -175,6 +176,13 @@ describe('universal tool middleware dispatch', () => {
 
     expect(observed?.toolName).toBe('runtime-tool');
     expect(observed?.toolMetadata).toBe(request.toolMetadata);
+    expect(observed?.functionName).toBe(observed?.toolName);
+    expect(observed?.functionMetadata).toBe(observed?.toolMetadata);
+    for (const key of ['functionName', 'functionMetadata']) {
+      expect(Object.getOwnPropertyDescriptor(observed!, key)?.enumerable).toBe(false);
+      expect(Object.keys(observed!)).not.toContain(key);
+      expect({ ...observed }).not.toHaveProperty(key);
+    }
     expect(observed?.commandPath).toBe(request.commandPath);
     expect(observed?.input).toBe(request.input);
     expect(observed?.caller).toBe(request.caller);

@@ -1,6 +1,6 @@
 package fixture
 
-import golem.runtime.annotations.{toolDefinition, toolMiddleware, universalToolMiddleware}
+import golem.runtime.annotations.{functionDefinition, functionMiddleware, toolDefinition, toolMiddleware, universalFunctionMiddleware}
 import golem.schema._
 import golem.tool.{
   ToolInvokeError,
@@ -13,7 +13,7 @@ import golem.tool.{
 import scala.concurrent.Future
 import scala.util._
 
-@toolDefinition(name = "presented", version = "1.0.0")
+@functionDefinition(name = "presented", version = "1.0.0")
 trait Presented {
   def call(value: String): String
   def inspect(value: Try[String]): Try[String]
@@ -24,7 +24,7 @@ trait Backend {
   def execute(value: String): String
 }
 
-@toolMiddleware(name = "transparent")
+@functionMiddleware(name = "transparent")
 final class Transparent extends PresentedMiddleware {
   def call(
     underlying: PresentedUnderlying,
@@ -54,7 +54,7 @@ final class Adapter extends PresentedMiddleware.Adapter[BackendUnderlying] {
     Future.successful(Right(value))
 }
 
-@universalToolMiddleware(name = "universal")
+@universalFunctionMiddleware(name = "universal")
 final class Universal extends UniversalToolMiddleware {
   def invoke(
     invocation: UniversalToolMiddlewareInvocation,

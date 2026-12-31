@@ -1,22 +1,22 @@
-# Adding HTTP Endpoints to a MoonBit Golem Agent
+# Adding HTTP Endpoints to a MoonBit Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding `#derive.mount("/path/{param}")` to the agent struct
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
+1. Adding `#derive.mount("/path/{param}")` to the actor struct
 2. Annotating methods with `#derive.endpoint(get="/path")` (or `post`, `put`, `delete`)
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/next/how-to-guides/common/golem-configure-api-domain) guide)
 
 ### Related Guides
 | Guide | Description |
 |---|---|
-| [`golem-add-agent-moonbit`](/next/how-to-guides/moonbit/golem-add-agent-moonbit) | Creating a new agent from scratch before adding HTTP endpoints |
+| [`golem-add-agent-moonbit`](/next/how-to-guides/moonbit/golem-add-agent-moonbit) | Creating a new actor from scratch before adding HTTP endpoints |
 | [`golem-http-params-moonbit`](/next/how-to-guides/moonbit/golem-http-params-moonbit) | Path/query/header variable mapping, body mapping, supported types, response mapping |
 | [`golem-configure-api-domain`](/next/how-to-guides/common/golem-configure-api-domain) | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
 
 ## Steps
 
-1. Add `#derive.mount("/path/{param}")` to the agent struct (below `#derive.agent`)
+1. Add `#derive.mount("/path/{param}")` to the actor struct (below `#derive.agent`)
 2. Add `#derive.endpoint(get="/...")` (or `post`, `put`, `delete`) to public methods
 3. Optionally add `#derive.mount_auth(false)` to disable authentication
 4. Optionally add `#derive.mount_cors("https://origin.com")` to configure CORS
@@ -25,7 +25,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 
 ## Mount Path
 
-The `#derive.mount("/path")` annotation on the agent struct defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
+The `#derive.mount("/path")` annotation on the actor struct defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
 
 ```moonbit
 #derive.agent
@@ -46,9 +46,9 @@ Rules:
 - On a key mount, every ordinary `{variable}` must match a user-supplied identity parameter. Host-supplied `@agents.InvocationContext` and `@config.Config[T]` parameters are excluded; do not bind them in the mount path.
 - Catch-all `{*rest}` variables are **not** allowed in mount paths
 
-## Required Agent ID Mounts and Creation
+## Required Actor ID Mounts and Creation
 
-Use an ID mount to address an existing durable, non-router agent without constructor inputs in the URL:
+Use an ID mount to address an existing durable, non-router actor without constructor inputs in the URL:
 
 ```moonbit
 #derive.mount("/tasks/{instance}")
@@ -58,9 +58,9 @@ Use an ID mount to address an existing durable, non-router agent without constru
 
 For query addressing, use `#derive.mount("/tasks")` and `#derive.mount_agent_id(query = "instance")`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `#derive.mount_phantom(true)` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls. Keep fresh-per-request phantom and ephemeral lifecycle policies on key mounts.
 
-`#derive.mount_create` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
+`#derive.mount_create` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new actor has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the actor of the first attempt, and another user with the same key gets its own actor. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed actor.
 
-ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
+ID selection never creates an actor. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
 
 ## Endpoint Annotation
 
@@ -284,7 +284,7 @@ pub(all) struct Task {
 }
 
 ///|
-/// A task management agent exposed over HTTP
+/// A task management actor exposed over HTTP
 #derive.agent
 #derive.mount("/task-agents/{name}")
 #derive.mount_auth(false)
@@ -352,8 +352,8 @@ httpApi:
 
 ## Key Constraints
 
-- `#derive.mount("/path")` is required on the agent struct before any `#derive.endpoint(...)` annotations can be used
-- Key mounts bind all user-supplied identity parameters via mount path variables; ID mounts bind only the agent ID. Host-supplied `InvocationContext` and Config parameters must not be bound
+- `#derive.mount("/path")` is required on the actor struct before any `#derive.endpoint(...)` annotations can be used
+- Key mounts bind all user-supplied identity parameters via mount path variables; ID mounts bind only the actor ID. Host-supplied `InvocationContext` and Config parameters must not be bound
 - Path/query/header variable names must exactly match method parameter names
 - The endpoint path must start with `/`
 - Exactly one HTTP method must be specified per `#derive.endpoint(...)` annotation

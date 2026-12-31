@@ -66,6 +66,7 @@ service WorkerExecutor {
   rpc ResolveRevertLastInvocations(ResolveRevertLastInvocationsRequest) returns (ResolveRevertLastInvocationsResponse);
   rpc RevertWorker(RevertWorkerRequest) returns (RevertWorkerResponse);
   rpc CancelInvocation(CancelInvocationRequest) returns (CancelInvocationResponse);
+  rpc RelayAwaitedRpc(golem.worker.AwaitedRpcRelayRequest) returns (golem.worker.AwaitedRpcRelayResponse);
   rpc GetInvocation(GetInvocationRequest) returns (GetInvocationResponse);
   rpc ListInvocations(ListInvocationsRequest) returns (ListInvocationsResponse);
   rpc LookupInvocations(LookupInvocationsRequest) returns (LookupInvocationsResponse);
@@ -791,6 +792,9 @@ message InvocationSummary {
   optional string operation = 4;
   optional google.protobuf.Timestamp accepted_at = 5;
   google.protobuf.Timestamp changed_at = 6;
+  // A recorded cancel request is in effect: from the request until the invocation and its
+  // background work end.
+  bool cancel_requested = 7;
 }
 
 message GetInvocationRequest {
@@ -944,6 +948,14 @@ message ExportStreamControl {
   // The caller of the route request. A delete that withdraws the session's queued
   // invocation records it as the requester of the cancel.
   golem.component.Caller caller = 5;
+  // The invocation that the caller's access decision named. When the session names another
+  // invocation, the control changes nothing and answers NOT_FOUND. Required with a slot, and
+  // refused without one.
+  golem.common.UUID invocation_key = 6;
+  // Whether the caller's access decision took the slot for an input. When the invocation's pinned
+  // schema gives the slot the other direction, the control changes nothing and answers NOT_FOUND.
+  // Required with a slot, and refused without one.
+  optional bool slot_writable = 7;
 }
 
 enum ExportStreamControlResult {
@@ -996,6 +1008,8 @@ message CreateStreamSessionRequest {
 
 message CreateStreamSessionSuccess {
   string session = 1;
+  // Another request created the session. A repeat of the creating request, which has the same
+  // invocation attempt ID, is not a replay.
   bool replayed = 2;
   optional uint64 component_revision = 3;
   golem.common.UUID invocation_key = 4;
@@ -1018,7 +1032,11 @@ message ReadStreamSlotRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
+  // The public Durable Streams session. Every admission requires it except an invocation read,
+  // which must leave it empty.
   string session = 4;
+  // The empty name reads the first slot of the invocation's method in the component revision that
+  // the invocation runs: its input streams come first, then its outputs.
   string slot = 5;
   bytes from_offset = 6;
   uint32 max_items = 7;
@@ -1029,9 +1047,15 @@ message ReadStreamSlotRequest {
   StreamSlotReadAdmission admission = 11;
   // The session's invocation. A touching read and a continuation require it, and a touching
   // read of a session whose invocation is another one finds nothing and touches nothing, so it
-  // reads only the invocation that the route decided on. A HEAD and a wait-ready read must omit it.
+  // reads only the invocation that the route decided on. An invocation read requires it and reads
+  // that invocation's stream session. A HEAD and a wait-ready read must omit it.
   optional golem.common.UUID invocation_key = 12;
+  // The route scope of the session. An invocation read must leave it empty.
   string route_scope = 13;
+  // Makes a continuation at the end of a closed slot whose stream did not fail also wait, within
+  // wait_millis, until the session's invocation ends, and return the value_parts of a completed
+  // one. A read that returns items then omits outcome too; the read after the last item returns it.
+  bool await_outcome = 14;
 }
 
 enum StreamSlotReadAdmission {
@@ -1040,6 +1064,9 @@ enum StreamSlotReadAdmission {
   STREAM_SLOT_READ_ADMISSION_HEAD = 2;
   STREAM_SLOT_READ_ADMISSION_CONTINUATION = 3;
   STREAM_SLOT_READ_ADMISSION_WAIT_READY = 4;
+  // A read of the stream session of one invocation, without a public session. It skips every
+  // public-session check and changes no session expiry. Only the worker service may use it.
+  STREAM_SLOT_READ_ADMISSION_INVOCATION = 5;
 }
 
 message StreamSlotItem {
@@ -1080,10 +1107,16 @@ message ReadStreamSlotSuccess {
   golem.common.UUID agent_fingerprint = 18;
   // The slot's stream; absent for a value slot and before the session started.
   golem.common.UUID stream_id = 19;
-  // The terminal recorded by the slot's stream once it closed.
+  // The terminal recorded by the slot's stream once it closed. A read that returns items omits it,
+  // because the items and a declared failure can together exceed a message. A declared failure that
+  // is larger than a stream item may be is returned as resource-exhausted.
   golem.worker.StreamTerminal terminal = 20;
   // Present only once the session's invocation ended.
   StreamSlotInvocationOutcome outcome = 21;
+  // The fields of the method's result record that contain no stream, for a read with
+  // await_outcome that returns a completed outcome, a finished terminal and no items. Absent when
+  // the result has no such field.
+  golem.schema.TypedSchemaValue value_parts = 22;
 }
 
 message StreamSlotInvocationOutcome {

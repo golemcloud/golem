@@ -1,4 +1,5 @@
 import type * as Common from "golem:tool/common@0.1.0"
+import type { RpcError } from "golem:core/types@2.0.0"
 import type * as UnderlyingWit from "golem:tool/underlying@0.1.0"
 import type * as StreamsWit from "golem:tool/streams@0.1.0"
 import type { Caller } from "../../InvocationContext.js"
@@ -10,7 +11,8 @@ import {
   InvocationContextLive,
 } from "../../host/InvocationContextClient.js"
 import { withCustomScopes } from "../customScope.js"
-import { returnsStream } from "../invocationContext.js"
+import { interruptOnCancellation } from "../invocationContext.js"
+import { nonEnumerableAliases } from "../nonEnumerableAliases.js"
 import { schemaShapesMatch } from "../schema-model/model.js"
 import { schemaGraphFromWit } from "../schema-model/wit.js"
 import { type CompiledWitCodec, compile } from "../../WitCodec.js"
@@ -30,9 +32,7 @@ import {
 } from "./model.js"
 
 /** Middleware invocation error. @since 1.6.0 @category errors */
-type MiddlewareErrorCause =
-  | Common.ToolError
-  | Exclude<UnderlyingWit.UnderlyingError, { tag: "tool-error" }>
+type MiddlewareErrorCause = Common.ToolError | Exclude<RpcError, { tag: "remote-tool-error" }>
 
 export class MiddlewareError extends Error {
   readonly _tag = "MiddlewareError"
@@ -116,8 +116,10 @@ export type TypedUnderlying<D extends ToolDefinition<any, any>> = TypedUnderlyin
 
 /** Context passed to a definition-derived middleware command. @since 1.6.0 @category models */
 export interface TypedHandlerContext<D extends ToolDefinition<any, any>, Parameters> {
-  /** Who caused the running invocation. The host is asked on first use. */
+  /** Who caused this invocation, captured at entry. */
   readonly caller: Caller
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal
   readonly parameters: Parameters
   readonly stdin?: Stream.Stream<Uint8Array, MiddlewareError>
   readonly stdout?: <R2>(
@@ -172,25 +174,44 @@ export interface MiddlewareInvocation<Parameters> {
   readonly stdin?: Stream.Stream<Uint8Array, MiddlewareError>
   readonly stdout?: StreamsWit.ToolOutputWriter
   readonly stderr?: StreamsWit.ToolOutputWriter
-  /** Who caused the running invocation. The host is asked on first use. */
+  /** Who caused this invocation, captured at entry. */
   readonly caller: Caller
+  /** Aborts when a cancel request of the middleware call reaches the guest code. */
+  readonly signal: AbortSignal
   readonly parameters: Parameters
 }
 
+/** SDK-produced callback metadata with forwarding function aliases. @since 1.6.0 @category models */
+export interface MiddlewareInvocationView<Parameters> extends MiddlewareInvocation<Parameters> {
+  readonly functionName: string
+  readonly function: Common.Tool
+}
+
 /** Universal middleware handler. @since 1.6.0 @category models */
-export type UniversalHandler<Parameters, R = never> = (
-  invocation: MiddlewareInvocation<Parameters>,
+export type UniversalHandler<
+  Parameters,
+  R = never,
+  Invocation extends MiddlewareInvocation<Parameters> = MiddlewareInvocation<Parameters>,
+> = (
+  invocation: Invocation,
   underlying: Underlying,
 ) => Effect.Effect<Common.InvocationResult, MiddlewareError, R>
 
 /** Universal middleware declaration. @since 1.6.0 @category models */
-export interface MiddlewareOptions<N extends string, S extends Schema.Top, R = never> {
+export interface MiddlewareOptions<
+  N extends string,
+  S extends Schema.Top,
+  R = never,
+  Invocation extends MiddlewareInvocation<S["Type"]> = MiddlewareInvocation<S["Type"]>,
+> {
   readonly name: N
   readonly version?: string
   readonly aliases?: readonly string[]
   readonly doc?: string | Partial<Common.Doc>
   readonly parameters: S
-  readonly handler: UniversalHandler<S["Type"], R>
+  /** Whether a reused tool result may skip this middleware. Defaults to false. */
+  readonly skipOnCacheHit?: boolean
+  readonly handler: UniversalHandler<S["Type"], R, Invocation>
   readonly layer?: Layer.Layer<R>
 }
 
@@ -202,7 +223,7 @@ export interface ImplementedMiddleware<N extends string = string> {
 interface Entry {
   readonly wire: Common.ToolMiddleware
   readonly parameters: CompiledWitCodec<Schema.Top>
-  readonly handler: UniversalHandler<any, any>
+  readonly handler: UniversalHandler<any, any, MiddlewareInvocationView<any>>
   readonly layer?: Layer.Layer<any>
 }
 const entries = new Map<string, Entry>()
@@ -235,7 +256,7 @@ const assertStaticParameterSchema = (parameters: CompiledWitCodec<Schema.Top>): 
 }
 
 const register = <N extends string, S extends Schema.Top, R>(
-  options: MiddlewareOptions<N, S, R>,
+  options: MiddlewareOptions<N, S, R, MiddlewareInvocationView<S["Type"]>>,
   scope: Common.ToolMiddlewareScope,
 ): ImplementedMiddleware<N> => {
   if (entries.has(options.name))
@@ -251,6 +272,7 @@ const register = <N extends string, S extends Schema.Top, R>(
       aliases: [...(options.aliases ?? [])],
       doc: normalizeDoc(options.doc),
       scope,
+      skipOnCacheHit: options.skipOnCacheHit ?? false,
       parameterSchema: parameters.schemaGraph,
     },
     parameters,
@@ -262,7 +284,7 @@ const register = <N extends string, S extends Schema.Top, R>(
 
 /** Define universal transparent middleware. @since 1.6.0 @category constructors */
 export const universal = <N extends string, S extends Schema.Top, R = never>(
-  options: MiddlewareOptions<N, S, R>,
+  options: MiddlewareOptions<N, S, R, MiddlewareInvocationView<S["Type"]>>,
 ) => register(options, { tag: "universal" })
 
 /** Empty installation parameters for middleware that has no configuration. @since 1.6.0 @category schemas */
@@ -428,6 +450,7 @@ const typedHandler =
         get caller() {
           return invocation.caller
         },
+        signal: invocation.signal,
         parameters: invocation.parameters,
         stdin: invocation.stdin,
         stdout: body.model.stdout ? captureOutput("stdout") : undefined,
@@ -831,19 +854,30 @@ export const toolMiddlewareGuest = {
         ),
       )
       return yield* entry.handler(
-        {
-          toolName,
-          tool,
-          commandPath,
-          input,
-          stdin: middlewareStdin,
-          stdout,
-          stderr,
-          get caller() {
-            return invocationContext.caller
+        nonEnumerableAliases(
+          {
+            toolName,
+            tool,
+            get functionName() {
+              return this.toolName
+            },
+            get function() {
+              return this.tool
+            },
+            commandPath,
+            input,
+            stdin: middlewareStdin,
+            stdout,
+            stderr,
+            get caller() {
+              return invocationContext.caller
+            },
+            signal: invocationContext.signal,
+            parameters: decodedParameters,
           },
-          parameters: decodedParameters,
-        },
+          "functionName",
+          "function",
+        ),
         underlying,
       )
     })
@@ -857,11 +891,8 @@ export const toolMiddlewareGuest = {
       )
     const closeLayer = () => runInScopes(Scope.close(invocationScope, Exit.void))
     let cleanupPromise: Promise<void> | undefined
-    // A result that holds a stream keeps the caller for its producer, which runs after the call
-    // returns. Cleanup runs before the return, while this call still holds the host's caller.
-    const cleanup = (primary?: unknown, returnedStream = false): Promise<void> =>
+    const cleanup = (primary?: unknown): Promise<void> =>
       (cleanupPromise ??= (async () => {
-        invocationContext.end(returnedStream)
         await Promise.allSettled(admitted)
         const ownershipResult = await Promise.allSettled([ownership.dispose()])
         for (const observer of observers) releaseObserver(observer)
@@ -877,7 +908,14 @@ export const toolMiddlewareGuest = {
       if (entry.layer)
         context = await runInScopes(Layer.buildWithScope(entry.layer, invocationScope))
       const result = await runInScopes(
-        Effect.provide(effect as Effect.Effect<Common.InvocationResult, MiddlewareError>, context),
+        Effect.provide(
+          interruptOnCancellation(
+            effect as Effect.Effect<Common.InvocationResult, MiddlewareError>,
+            invocationContext.signal,
+            { tag: "cancelled" } satisfies Common.ToolError,
+          ),
+          context,
+        ),
       )
       active = false
       const stdoutOutput = result.stdout ? ownership.own(result.stdout) : undefined
@@ -917,7 +955,7 @@ export const toolMiddlewareGuest = {
       )
       if (pumpFailure) throw pumpFailure.reason
       await Promise.allSettled(admitted)
-      await cleanup(undefined, returnsStream(result))
+      await cleanup()
       return { result: result.result }
     } catch (cause) {
       active = false
@@ -928,13 +966,17 @@ export const toolMiddlewareGuest = {
 }
 
 const underlyingError = (cause: unknown): MiddlewareError => {
-  const error = cause as UnderlyingWit.UnderlyingError
+  const error = cause as RpcError
   switch (error?.tag) {
-    case "tool-error":
+    case "remote-tool-error":
       return new MiddlewareError(error.val)
     case "protocol-error":
     case "denied":
-    case "internal-error":
+    case "remote-internal-error":
+    case "remote-agent-error":
+    case "not-found":
+    case "conflict":
+    case "reentrant-call":
     case "cancelled":
     case "resource-exhausted":
       return new MiddlewareError(error)
@@ -953,12 +995,17 @@ const underlyingError = (cause: unknown): MiddlewareError => {
 const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError => {
   switch (cause.tag) {
     case "protocol-error":
-    case "internal-error":
+    case "remote-internal-error":
+    case "not-found":
+    case "conflict":
+    case "reentrant-call":
       return { tag: "invalid-result", val: `${cause.tag}: ${cause.val}` }
+    case "remote-agent-error":
+      return { tag: "invalid-result", val: `remote agent error: ${cause.val.tag}` }
     case "denied":
       return { tag: "constraint-violation", val: cause.val }
     case "cancelled":
-      return { tag: "constraint-violation", val: "underlying invocation was cancelled" }
+      return { tag: "cancelled" }
     case "resource-exhausted":
       return { tag: "constraint-violation", val: cause.val }
     default:

@@ -93,7 +93,7 @@ export const enrich = (input: {
 }): Effect.Effect<ReadonlyArray<RawAttributedPublicOplogEntry>, OplogHostError, OplogClient> =>
   Effect.gen(function* () {
     const client = yield* OplogClient
-    return yield* Effect.try({
+    return yield* Effect.tryPromise({
       try: () =>
         client.enrichOplogEntries(
           input.environmentId,
@@ -142,9 +142,9 @@ export const reader = (input: {
       catch: (e) => new OplogHostError(e),
     })
     return {
-      next: Effect.try({
-        try: () => {
-          const out = handle.getNext()
+      next: Effect.tryPromise({
+        try: async () => {
+          const out = await handle.getNext()
           return out === undefined
             ? undefined
             : ([...out] as ReadonlyArray<RawAttributedPublicOplogEntry>)
@@ -214,9 +214,9 @@ export const searchReader = (input: {
       catch: (e) => new OplogHostError(e),
     })
     return {
-      next: Effect.try({
-        try: () => {
-          const out = handle.getNext()
+      next: Effect.tryPromise({
+        try: async () => {
+          const out = await handle.getNext()
           return out === undefined
             ? undefined
             : (out.map(
@@ -260,3 +260,5 @@ export const search = (input: {
       ),
     ),
   )
+/** Actor identifier value type. @since 1.6.0 @category models */
+export type { AgentId as ActorId } from "./Oplog.js"

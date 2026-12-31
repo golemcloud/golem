@@ -148,7 +148,7 @@ fn main {}
 
 This example exposes RPC only. If HTTP access is required, first add
 `#derive.mount("/chats/{chat_name}")` to `ChatAgent`, then
-`#derive.endpoint(post="/ask")` to `ask`, and deploy the agent through `httpApi`
+`#derive.endpoint(post="/ask")` to `ask`, and deploy the actor through `httpApi`
 in `golem.yaml`. Config is injected and has no mount variable. Load
 [`golem-add-http-endpoint-moonbit`](/next/how-to-guides/moonbit/golem-add-http-endpoint-moonbit) for deployment and authentication setup.
 

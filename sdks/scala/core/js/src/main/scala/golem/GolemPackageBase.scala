@@ -20,12 +20,18 @@ private[golem] trait GolemPackageBase {
   // ---------------------------------------------------------------------------
   // Annotations (commonly used on agent traits / methods)
   // ---------------------------------------------------------------------------
-  type agentDefinition     = runtime.annotations.agentDefinition
-  type agentImplementation = runtime.annotations.agentImplementation
-  type description         = runtime.annotations.description
-  type prompt              = runtime.annotations.prompt
-  type endpoint            = runtime.annotations.endpoint
-  type header              = runtime.annotations.header
+  type agentDefinition             = runtime.annotations.agentDefinition
+  type agentImplementation         = runtime.annotations.agentImplementation
+  type actorDefinition             = runtime.annotations.agentDefinition
+  type actorImplementation         = runtime.annotations.agentImplementation
+  type functionDefinition          = runtime.annotations.toolDefinition
+  type functionImplementation      = runtime.annotations.toolImplementation
+  type functionMiddleware          = runtime.annotations.toolMiddleware
+  type universalFunctionMiddleware = runtime.annotations.universalToolMiddleware
+  type description                 = runtime.annotations.description
+  type prompt                      = runtime.annotations.prompt
+  type endpoint                    = runtime.annotations.endpoint
+  type header                      = runtime.annotations.header
 
   type DurabilityMode = runtime.annotations.DurabilityMode
   val DurabilityMode: runtime.annotations.DurabilityMode.type = runtime.annotations.DurabilityMode

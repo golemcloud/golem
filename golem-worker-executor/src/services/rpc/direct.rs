@@ -406,6 +406,47 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
+    async fn admit_external_tool(
+        &self,
+        request: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        use crate::grpc::CanStartWorker;
+        let golem_common::model::agent::AgentTarget::Id(target) = request.agent_target()? else {
+            return Err(RpcError::ProtocolError {
+                details: "tool admission requires an owner ID".into(),
+            });
+        };
+        if self.shard_service().check_worker(&target).is_err() {
+            return self.remote_rpc.admit_external_tool(request).await;
+        }
+        let output = crate::grpc::admit_external_tool(self, &request).await?;
+        Ok(InvocationAccepted {
+            agent_id: output.agent_id.map(Into::into),
+            idempotency_key: output.idempotency_key.map(Into::into),
+            environment_id: request.environment_id,
+            component_revision: output.component_revision.map(|revision| revision.get()),
+            callee_fingerprint: output
+                .agent_fingerprint
+                .map(|fingerprint| fingerprint.0.into()),
+            ..Default::default()
+        })
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        let target = super::awaited_rpc::relay_target(&request)?;
+        if self.shard_service().check_worker(&target.agent_id).is_err() {
+            self.remote_rpc.relay_awaited_rpc(request).await
+        } else {
+            super::awaited_rpc::relay(self, request).await
+        }
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -424,18 +465,23 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 "missing handle operation",
             ));
         }
-        let target = OwnedAgentId::new(
-            super::invocation_handle_environment(&caller.immediate)?,
-            super::invocation_handle_owner(invocation_id)?,
-        );
-        if self.shard_service().check_worker(&target.agent_id).is_err() {
+        let environment_id = super::invocation_handle_environment(&caller.immediate)?;
+        let owner = super::invocation_handle_owner(
+            invocation_id,
+            environment_id,
+            self.environment_state_service().as_ref(),
+        )
+        .await?;
+        let target = OwnedAgentId::new(environment_id, &owner);
+        let result = if self.shard_service().check_worker(&target.agent_id).is_err() {
             self.remote_rpc
                 .invocation_handle(invocation_id, caller, ancestors, operation, auth)
                 .await
         } else {
             self.local_invocation_handle(&target, invocation_id, caller, ancestors, operation, auth)
                 .await
-        }
+        };
+        result.map_err(|error| super::tool_handle_error(invocation_id, error))
     }
 
     async fn wake_waiter(
@@ -730,6 +776,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
 
@@ -794,10 +841,19 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card,
+                authority: Some(auth_ctx.request_authority()),
             };
 
+            let admission = worker
+                .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), None)
+                .await;
+            let admission = worker
+                .deleted_incarnation_as_not_found(expected_callee_fingerprint, admission)
+                .await?;
             let output = worker
-                .invoke_and_await_pinned(invocation, expected_callee_fingerprint, || Ok(()))
+                .invoke_and_await_pinned(invocation, expected_callee_fingerprint, admission, || {
+                    Ok(())
+                })
                 .await?;
 
             match output.result {
@@ -826,6 +882,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await
         }
@@ -851,6 +908,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         if self
@@ -879,6 +937,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await;
         }
@@ -912,6 +971,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         let start = InvocationStart {
             requires_own_record: false,
+            awaited_rpc_proof: awaited_rpc_proof
+                .clone()
+                .map(golem_common::model::oplog::AwaitedRpcProof::into_dispatch_wire),
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
                     golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
@@ -970,7 +1032,15 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             invocation_context: self_stack,
             caller,
             scope_card,
+            authority: Some(auth_ctx.request_authority()),
         };
+        let origin = crate::grpc::capture_rpc_origin(&start)?;
+        let admission = worker
+            .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), origin.as_ref())
+            .await;
+        let admission = worker
+            .deleted_incarnation_as_not_found(Some(expected_callee_fingerprint), admission)
+            .await?;
         let (acceptance_committed, accepted) = tokio::sync::oneshot::channel();
         let descriptor = crate::grpc::capture_session_acceptance(
             &start,
@@ -985,6 +1055,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 descriptor,
                 golem_common::model::durable_stream::AttemptId(attempt_id),
                 acceptance_committed,
+                Some(admission),
             )
             .await;
         let (_, replayed) = worker
@@ -1128,14 +1199,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         debug!(target = %target, "Routing durable stream attachment control within the local shard");
 
-        self.authorize(
-            auth_ctx.actor_account_id(),
-            &ResolvedTarget::existing(target.clone()),
-            AgentVerb::Invoke,
-            AgentResourcePattern::Any,
-            auth_ctx,
-        )
-        .await?;
+        if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+            return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                "durable stream attachment control requires an authenticated internal caller",
+            ))
+            .into());
+        }
         let (worker, _response_lease) = Worker::find_durable_stream_worker(self, &target)
             .await
             .map_err(|error| error.map_other(RpcError::from))?
@@ -1178,14 +1247,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         match &request {
             DurableStreamReadRequest::AttachedConsumer(_) => {
-                self.authorize(
-                    auth_ctx.actor_account_id(),
-                    &ResolvedTarget::existing(producer.clone()),
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                    auth_ctx,
-                )
-                .await?;
+                if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+                    return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                        "durable stream segment reads require an authenticated internal caller",
+                    ))
+                    .into());
+                }
             }
             DurableStreamReadRequest::AuthorizedExport(_) => auth_ctx
                 .authorize_system_only("read authorized durable stream export")
@@ -1296,6 +1363,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,
+                authority: Some(auth_ctx.request_authority()),
             };
 
             let started = worker.clone().invoke_and_start(invocation, true).await;

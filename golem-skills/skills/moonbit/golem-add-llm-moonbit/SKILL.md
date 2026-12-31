@@ -1,6 +1,6 @@
 ---
 name: golem-add-llm-moonbit
-description: "Adding LLM and AI capabilities to a MoonBit Golem agent. Use when the user wants to add LLM chat, embeddings, or any AI provider integration to a MoonBit agent."
+description: "Adding LLM and AI capabilities to a MoonBit Golem actor (agent). Use when the user wants to add LLM chat, embeddings, or any AI provider integration to a MoonBit actor."
 ---
 
 # Adding LLM and AI Capabilities (MoonBit)
@@ -153,7 +153,7 @@ fn main {}
 
 This example exposes RPC only. If HTTP access is required, first add
 `#derive.mount("/chats/{chat_name}")` to `ChatAgent`, then
-`#derive.endpoint(post="/ask")` to `ask`, and deploy the agent through `httpApi`
+`#derive.endpoint(post="/ask")` to `ask`, and deploy the actor through `httpApi`
 in `golem.yaml`. Config is injected and has no mount variable. Load
 `golem-add-http-endpoint-moonbit` for deployment and authentication setup.
 

@@ -22,11 +22,17 @@ register("./host-module-hooks.mjs", import.meta.url, {
         `export class ToolRpc {
         constructor(name) { this.name = name; }
         static create(name) { return new ToolRpc(name); }
-        asyncInvokeAndAwait(...args) {
-          const result = globalThis.__capabilityToolInvoke(this.name, ...args);
-          return { get: () => result, cancel() { throw new Error("unexpected cancellation"); } };
+        invokeAndAwait(...args) {
+          return globalThis.__capabilityToolInvoke(this.name, ...args);
         }
       }`,
+      ],
+      [
+        "wasm-rquickjs:import-abort",
+        `export function withSignal(signal, fn) {
+          if (signal.aborted) throw signal.reason;
+          return fn();
+        }`,
       ],
     ],
   },

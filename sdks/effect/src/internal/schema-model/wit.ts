@@ -52,7 +52,7 @@ import {
   GuestSecretHandle,
   isGuestSecretHandle,
   liftGuestSecretHandleFromWire,
-  peekGuestSecretHandle,
+  peekGuestSecretHandleForTransfer,
   restoreGuestSecretHandleFromWire,
   takeGuestSecretHandleToWire,
 } from "./secretHandle.js"
@@ -62,7 +62,7 @@ import {
   assertGuestQuotaTokenHandleCanLiftFromWire,
   isGuestQuotaTokenHandle,
   liftGuestQuotaTokenHandleFromWire,
-  peekGuestQuotaTokenHandle,
+  peekGuestQuotaTokenHandleForTransfer,
   restoreGuestQuotaTokenHandleFromWire,
   takeGuestQuotaTokenHandleToWire,
 } from "./quotaTokenHandle.js"
@@ -659,7 +659,7 @@ export function assertSchemaValueRepresentable(
           throw new SchemaEncodeError("secret value contains an invalid secret handle")
         }
         assertCapabilityReady(v.handle)
-        const raw = peekGuestSecretHandle(SECRET_INTERNAL, v.handle)
+        const raw = peekGuestSecretHandleForTransfer(SECRET_INTERNAL, v.handle)
         if (raw === undefined) {
           throw new SchemaEncodeError(
             "secret handle was already transferred; an owned secret can only be sent once",
@@ -681,7 +681,7 @@ export function assertSchemaValueRepresentable(
         // Peek the underlying owned resource without consuming it, so two
         // distinct holders wrapping the same raw resource are also rejected, not
         // only the same holder used twice.
-        const raw = peekGuestQuotaTokenHandle(QUOTA_INTERNAL, v.handle)
+        const raw = peekGuestQuotaTokenHandleForTransfer(QUOTA_INTERNAL, v.handle)
         if (raw === undefined) {
           throw new SchemaEncodeError(
             "quota-token handle was already transferred; an owned quota-token can only be sent once",

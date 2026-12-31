@@ -296,6 +296,7 @@ const GUEST_RESERVED_PARAM_NAMES: &[&str] = &[
     "__outputCodec",
     "__input",
     "__scopeCard",
+    "__cancelSignal",
     "__defaultScopeCard",
     "__attachedScopeCard",
     "__await",
@@ -969,21 +970,34 @@ impl ScalaBridgeGenerator {
         // again in the turn of the host call, so a moved scope card never
         // consumes an argument.
         let awaited_input = if direct {
-            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedWireInput(__scopeCard)")
+            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedWireInput(__scopeCard, __cancelSignal)")
         } else {
-            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedValueInput(__scopeCard)")
+            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedValueInput(__scopeCard, __cancelSignal)")
         };
         let scope_card_option = format!("_root_.scala.Option[{GUEST_SCOPE_CARD}]");
-        let scoped_decls = if param_decls.is_empty() {
-            format!("__scopeCard: {scope_card_option}")
+        let signal_type = "_root_.golem.CancellationSignal";
+        let mut signal_name = "signal".to_string();
+        while param_names.contains(&signal_name) {
+            signal_name.push('_');
+        }
+        let signal_decl = format!("{signal_name}: {signal_type} = {signal_type}.never");
+        let awaited_decls = if param_decls.is_empty() {
+            signal_decl
         } else {
-            format!("__scopeCard: {scope_card_option}, {param_decls}")
+            format!("{param_decls}, {signal_decl}")
+        };
+        let scoped_decls = if param_decls.is_empty() {
+            format!("__scopeCard: {scope_card_option}, __cancelSignal: {signal_type}")
+        } else {
+            format!(
+                "__scopeCard: {scope_card_option}, __cancelSignal: {signal_type}, {param_decls}"
+            )
         };
         let scoped_args = |card: &str| {
             if invoke_args.is_empty() {
-                card.to_string()
+                format!("{card}, {signal_name}")
             } else {
-                format!("{card}, {invoke_args}")
+                format!("{card}, {signal_name}, {invoke_args}")
             }
         };
         let sync_encoder = if direct {
@@ -1013,16 +1027,17 @@ impl ScalaBridgeGenerator {
         } else {
             format!("{FUTURE}[{ret_ty}]")
         };
-        let queue = "_root_.scala.scalajs.concurrent.JSExecutionContext.Implicits.queue";
+        let queue = "_root_.golem.concurrent.GolemExecutionContext.global";
         writer.line(format!(
             "private def __await({scoped_decls}): {apply_ret_ty} = {{"
         ));
         writer.indent();
+        writer.line("if (__cancelSignal.aborted) return _root_.scala.concurrent.Future.failed(__cancelSignal.reason)");
         writer.line(format!(
             "{awaited_input}(methodParameters({invoke_args})).flatMap {{ __input =>"
         ));
         writer.line(format!(
-            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard)).{result_map} {{ __invocation =>"
+            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard, __cancelSignal), __cancelSignal).{result_map} {{ __invocation =>"
         ));
         writer.indent();
         writer.line("val __result = __invocation.value");
@@ -1053,7 +1068,7 @@ impl ScalaBridgeGenerator {
 
         let default_args = scoped_args("__defaultScopeCard");
         writer.line(format!(
-            "def apply({param_decls}): {apply_ret_ty} = __await({default_args})"
+            "def apply({awaited_decls}): {apply_ret_ty} = __await({default_args})"
         ));
         writer.blank();
         writer.line("/** The awaited calls of this method, borrowing `card` as the scope card. */");
@@ -1067,7 +1082,7 @@ impl ScalaBridgeGenerator {
         writer.indent();
         let attached_args = scoped_args("_root_.scala.Some(__attachedScopeCard)");
         writer.line(format!(
-            "def apply({param_decls}): {apply_ret_ty} = __await({attached_args})"
+            "def apply({awaited_decls}): {apply_ret_ty} = __await({attached_args})"
         ));
         writer.dedent();
         writer.line("}");
@@ -1129,13 +1144,19 @@ impl ScalaBridgeGenerator {
         method_class_names: &[String],
         method_val_names: &[String],
     ) {
+        let aliases = remote_identity_alias_names(method_val_names);
         writer.line(format!("trait {remote_name} {{"));
         writer.indent();
         if self.agent_type.mode == AgentMode::Durable {
             writer.line(AGENT_ID_DOC);
             writer.line(format!("def agentId(): {FUTURE}[{GUEST_AGENT_ID}]"));
+            writer.line(format!(
+                "def {}(): {FUTURE}[{GUEST_AGENT_ID}] = agentId()",
+                aliases[0]
+            ));
         }
         writer.line(format!("def agentTypeName: {STRING}"));
+        writer.line(format!("def {}: {STRING} = agentTypeName", aliases[1]));
         for (val_name, class_name) in method_val_names.iter().zip(method_class_names) {
             writer.line(format!("val {val_name}: {class_name}"));
         }
@@ -1226,23 +1247,26 @@ impl ScalaBridgeGenerator {
         };
 
         writer.line(upsert_doc(self.agent_type.mode));
-        writer.line(format!("def upsert({param_decls}): {remote_name} = {{"));
+        writer.line(format!(
+            "def upsert({param_decls}): {FUTURE}[{remote_name}] ="
+        ));
         writer.indent();
+        writer.line(format!("{FUTURE}.fromTry(_root_.scala.util.Try {{"));
+        writer.indent();
+        writer.line(format!("{encoder}(constructorParameters({invoke_args}))"));
+        writer.dedent();
         writer.line(format!(
-            "val constructorPayload = {encoder}(constructorParameters({invoke_args}))"
+            "}}).flatMap(constructorPayload => {GUEST_AGENT_IDENTITY}.upsert(agentTypeName, constructorPayload))({GUEST_JS_QUEUE})"
         ));
-        writer.line(format!(
-            "{GUEST_AGENT_IDENTITY}.upsert(agentTypeName, constructorPayload) match {{"
-        ));
+        writer.line("  .map {");
         writer.indent();
         writer.line("case _root_.scala.Right(resolved) => bindRemote(resolved)");
         writer.line(format!(
             "case _root_.scala.Left(err) => throw {GUEST_AGENT_RPC_EXCEPTION}(err)"
         ));
         writer.dedent();
-        writer.line("}");
+        writer.line(format!("}}({GUEST_JS_QUEUE})"));
         writer.dedent();
-        writer.line("}");
 
         if self.agent_type.mode == AgentMode::Ephemeral {
             return Ok(());
@@ -1286,11 +1310,11 @@ impl ScalaBridgeGenerator {
 
         writer.line(GET_BY_ID_DOC);
         writer.line(format!(
-            "def getById(agentId: {GUEST_AGENT_ID}): {remote_name} ="
+            "def getById(agentId: {GUEST_AGENT_ID}): {FUTURE}[{remote_name}] ="
         ));
         writer.indent();
         writer.line(format!(
-            "{GUEST_AGENT_IDENTITY}.getById(agentTypeName, agentId) match {{"
+            "{GUEST_AGENT_IDENTITY}.getById(agentTypeName, agentId).map {{"
         ));
         writer.indent();
         writer.line("case _root_.scala.Right(resolved) => bindRemote(resolved)");
@@ -1298,7 +1322,7 @@ impl ScalaBridgeGenerator {
             "case _root_.scala.Left(err) => throw {GUEST_AGENT_RPC_EXCEPTION}(err)"
         ));
         writer.dedent();
-        writer.line("}");
+        writer.line(format!("}}({GUEST_JS_QUEUE})"));
         writer.dedent();
         Ok(())
     }
@@ -1727,13 +1751,19 @@ impl ScalaBridgeGenerator {
         method_class_names: &[String],
         method_val_names: &[String],
     ) {
+        let aliases = remote_identity_alias_names(method_val_names);
         writer.line(format!("trait {remote_name} {{"));
         writer.indent();
         if self.agent_type.mode == AgentMode::Durable {
             writer.line(AGENT_ID_DOC);
             writer.line(format!("def agentId(): {FUTURE}[{AGENT_ID}]"));
+            writer.line(format!(
+                "def {}(): {FUTURE}[{AGENT_ID}] = agentId()",
+                aliases[0]
+            ));
         }
         writer.line(format!("def agentTypeName: {STRING}"));
+        writer.line(format!("def {}: {STRING} = agentTypeName", aliases[1]));
         for (val_name, class_name) in method_val_names.iter().zip(method_class_names) {
             writer.line(format!("val {val_name}: {class_name}"));
         }
@@ -3623,6 +3653,17 @@ fn is_named_composite(resolved: &SchemaType) -> bool {
     )
 }
 
+fn remote_identity_alias_names(method_val_names: &[String]) -> Vec<String> {
+    let reserved = method_val_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    unique_idents_with_reserved(
+        vec!["actorId".to_string(), "actorTypeName".to_string()],
+        &reserved,
+    )
+}
+
 /// Name of the generated client object, e.g. `foo-agent` -> `FooAgentClient`.
 fn client_object_name(agent_type: &AgentTypeSchema) -> String {
     format!(
@@ -3689,6 +3730,49 @@ mod tests {
     use golem_schema::Empty;
     use tempfile::TempDir;
     use test_r::test;
+
+    #[test]
+    fn identity_aliases_are_allocated_after_existing_remote_members() {
+        let members = vec![
+            "actorId".to_string(),
+            "actorId_2".to_string(),
+            "`actorTypeName`".to_string(),
+        ];
+        assert_eq!(
+            remote_identity_alias_names(&members),
+            vec!["actorId_3", "actorTypeName_2"]
+        );
+        assert_eq!(
+            remote_identity_alias_names(&[]),
+            vec!["actorId", "actorTypeName"]
+        );
+        for mode in [ScalaBridgeMode::GuestWasmRpc, ScalaBridgeMode::ExternalRest] {
+            let mut agent = minimal_agent_type("Unchanged");
+            agent.mode = AgentMode::Durable;
+            let generator =
+                ScalaBridgeGenerator::new_with_mode(agent, Utf8Path::new("."), true, mode).unwrap();
+            let classes = vec![
+                "First".to_string(),
+                "Second".to_string(),
+                "Third".to_string(),
+            ];
+            let mut writer = ScalaWriter::new();
+            match mode {
+                ScalaBridgeMode::GuestWasmRpc => {
+                    generator.write_guest_remote_trait(&mut writer, "Remote", &classes, &members)
+                }
+                ScalaBridgeMode::ExternalRest => {
+                    generator.write_remote_trait(&mut writer, "Remote", &classes, &members)
+                }
+            }
+            let source = writer.finish();
+            assert!(source.contains("def actorId_3(): "), "{source}");
+            assert!(source.contains("def actorTypeName_2:"), "{source}");
+            assert!(source.contains("val actorId: First"), "{source}");
+            assert!(source.contains("val actorId_2: Second"), "{source}");
+            assert!(source.contains("val `actorTypeName`: Third"), "{source}");
+        }
+    }
 
     #[test]
     fn library_name_is_mode_separated() {
@@ -3883,7 +3967,7 @@ mod tests {
         ));
         assert!(client_source.contains("__inputCodec.encodeValue(_root_.scala.Vector(message))"));
         assert!(client_source.contains(
-            "_root_.golem.runtime.rpc.AgentClientRuntime.awaitedWireInput(__scopeCard)(methodParameters(message))"
+            "_root_.golem.runtime.rpc.AgentClientRuntime.awaitedWireInput(__scopeCard, __cancelSignal)(methodParameters(message))"
         ));
         assert!(!client_source.contains("_root_.golem.schema.SchemaValue.StringValue(message)"));
         assert!(client_source.contains(
@@ -4173,7 +4257,7 @@ mod tests {
         );
         assert!(
             client_source
-                .contains("def getById(agentId: _root_.golem.AgentId): AlphaAgentRemote =")
+                .contains("def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[AlphaAgentRemote] =")
         );
         assert!(client_source.contains(
             "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()"

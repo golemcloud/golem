@@ -1,13 +1,13 @@
 ---
 name: golem-annotate-agent-moonbit
-description: "Adding prompt and description annotations to MoonBit agent methods. Use when the user asks to add descriptions, prompts, or documentation metadata to agent methods for AI/LLM discovery."
+description: "Adding prompt and description annotations to MoonBit actor (agent) methods. Use when the user asks to add descriptions, prompts, or documentation metadata to actor methods for AI/LLM discovery."
 ---
 
-# Annotating Agent Methods (MoonBit)
+# Annotating Actor Methods (MoonBit)
 
 ## Overview
 
-Golem agents can annotate methods with doc comments (`///`) for descriptions and `#derive.prompt_hint("...")` for prompt hints. These provide metadata for AI/LLM tool discovery — agents with annotated methods can be used as tools by LLM-based systems.
+Golem actors can annotate methods with doc comments (`///`) for descriptions and `#derive.prompt_hint("...")` for prompt hints. These provide metadata for AI/LLM tool discovery — actors with annotated methods can be used as tools by LLM-based systems.
 
 ## Annotations
 

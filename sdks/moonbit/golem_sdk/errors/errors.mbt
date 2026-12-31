@@ -16,20 +16,26 @@
 /// encoding fails.
 pub async fn[T : @schema.IntoSchema] custom_error_of(
   value : T,
-) -> @common.AgentError {
+) -> @types.AgentError {
   let typed = @schema.try_into_typed_schema_value(value)
-  let wire = {
-    errdefer typed.value.release_resources(@model_host.resource_drops())
-    @model.typed_schema_value_to_wit_async(typed)
+  errdefer typed.value.release_resources(@model_host.resource_drops())
+  if !@model.agent_error_schema_is_capability_free(
+      @model.schema_graph_to_wit(typed.graph),
+    ) {
+    typed.value.release_resources(@model_host.resource_drops())
+    return @types.AgentError::InvalidType(
+      "agent error payloads cannot contain capabilities",
+    )
   }
-  @common.AgentError::CustomError(wire)
+  let wire = @model.typed_schema_value_to_wit_async(typed)
+  @model.sanitize_agent_error(@types.AgentError::CustomError(wire))
 }
 
 ///|
 /// Build an `AgentError::CustomError` carrying a plain string message. Mirrors
 /// the Rust `custom_error(impl ToString)` / TS `createCustomError(string)` —
 /// infallible, because a bare string always produces a well-formed schema.
-pub fn custom_error(message : String) -> @common.AgentError {
+pub fn custom_error(message : String) -> @types.AgentError {
   let typed = try @schema.try_into_typed_schema_value(message) catch {
     // Unreachable: a `String` schema graph is always well-formed and encodable.
     e => abort("failed to encode custom agent error: \{repr(e)}")
@@ -37,7 +43,7 @@ pub fn custom_error(message : String) -> @common.AgentError {
     value => value
   }
   try
-    @common.AgentError::CustomError(@model.typed_schema_value_to_wit(typed))
+    @types.AgentError::CustomError(@model.typed_schema_value_to_wit(typed))
   catch {
     e => abort("failed to encode custom agent error: \{repr(e)}")
   } noraise {
@@ -48,26 +54,26 @@ pub fn custom_error(message : String) -> @common.AgentError {
 ///|
 /// Build an `AgentError::CustomError` prefixed with `"Internal error: "`.
 /// Mirrors the Rust `internal_error`.
-pub fn internal_error(message : String) -> @common.AgentError {
+pub fn internal_error(message : String) -> @types.AgentError {
   custom_error("Internal error: \{message}")
 }
 
 ///|
 /// Build an `AgentError::InvalidInput`. Mirrors the Rust `invalid_input_error`.
-pub fn invalid_input_error(message : String) -> @common.AgentError {
-  @common.AgentError::InvalidInput(message)
+pub fn invalid_input_error(message : String) -> @types.AgentError {
+  @types.AgentError::InvalidInput(message)
 }
 
 ///|
 /// Build an `AgentError::InvalidMethod`. Mirrors the Rust `invalid_method_error`.
-pub fn invalid_method_error(method_name : String) -> @common.AgentError {
-  @common.AgentError::InvalidMethod(method_name)
+pub fn invalid_method_error(method_name : String) -> @types.AgentError {
+  @types.AgentError::InvalidMethod(method_name)
 }
 
 ///|
 /// Build an `AgentError::InvalidType`. Mirrors the TS `invalidType`.
-pub fn invalid_type_error(message : String) -> @common.AgentError {
-  @common.AgentError::InvalidType(message)
+pub fn invalid_type_error(message : String) -> @types.AgentError {
+  @types.AgentError::InvalidType(message)
 }
 
 ///|
@@ -79,20 +85,25 @@ pub fn invalid_type_error(message : String) -> @common.AgentError {
 /// or RPC client that receives a `CustomError` can recover the original typed
 /// payload (or render it).
 pub fn[T : @schema.FromSchema] decode_custom_error(
-  error : @common.AgentError,
+  error : @types.AgentError,
 ) -> T? raise {
   decode_custom_error_with_resource_drops(error, @model_host.resource_drops())
 }
 
 ///|
 fn[T : @schema.FromSchema] decode_custom_error_with_resource_drops(
-  error : @common.AgentError,
+  error : @types.AgentError,
   drops : @model.SchemaValueResourceDrops,
 ) -> T? raise {
   match error {
     CustomError(typed) => {
       let decoded = @model.typed_schema_value_from_wit(typed, drops)
       errdefer decoded.value.release_resources(drops)
+      if !@model.agent_error_payload_is_capability_free(typed) {
+        raise @schema.FromSchemaError::custom(
+          "agent error payloads cannot contain capabilities",
+        )
+      }
       Some(@schema.from_value_as(decoded.value))
     }
     _ => None

@@ -638,9 +638,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 "AgentInitialization for ephemeral initialization replay",
             ));
         }
-        let scope_card = agent_invocation.scope_card().cloned();
         let recorded_scope_card_id = wallet_pin.scope_card_id;
-        let payload_scope_card_id = scope_card.as_ref().map(|card| card.scope_card_id);
+        let payload_scope_card_id = agent_invocation.scope_card().map(|card| card.scope_card_id);
         if payload_scope_card_id != recorded_scope_card_id {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
                 oplog_index,
@@ -662,8 +661,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .as_context_mut()
             .exclusive()?
             .durable_ctx_mut()
-            .install_invocation_scope_card(scope_card, Vec::new(), None)
-            .await;
+            .recover_invocation_authority(&agent_invocation);
 
         let preparation = async {
             store
@@ -739,15 +737,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Err(error);
         }
 
-        debug!("Replaying function {}", &full_function_name);
         debug!(
-            "Replay state: {:?}",
-            store
+            function = %full_function_name,
+            oplog_index = %oplog_index,
+            replay_target = %store
                 .as_context_mut()
                 .exclusive_ref()?
                 .durable_ctx()
                 .state
                 .replay_state
+                .replay_target(),
+            "Replaying function"
         );
         let span = span!(
             Level::INFO,
@@ -1428,7 +1428,33 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
 
                         match attempt {
                             Ok(result) => Ok(result),
-                            Err(failure) => {
+                            Err(mut failure) => {
+                                // An entity body can end the replay of a never-live agent. Its
+                                // stop then reaches this Store before the Store applied the end
+                                // of the replay, which performs the update.
+                                let stopped = matches!(
+                                    &failure,
+                                    AttemptFailure::Replay(ReplayFailure {
+                                        error: WorkerExecutorError::Interrupted {
+                                            kind: InterruptKind::NeverLive,
+                                        },
+                                        ..
+                                    })
+                                );
+                                if stopped
+                                    && let Err(error) = store
+                                        .as_context_mut()
+                                        .exclusive()?
+                                        .durable_ctx_mut()
+                                        .process_pending_replay_events()
+                                        .await
+                                {
+                                    failure = AttemptFailure::Replay(ReplayFailure {
+                                        error,
+                                        diverged: false,
+                                        provenance: None,
+                                    });
+                                }
                                 // A failure before the update point fails the update or retries
                                 // it, as the outcome table decides. A failure after the update
                                 // point consumed the update: the update point performed the
@@ -1537,6 +1563,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
     async fn on_shard_assignment_changed<T: HasAll<Ctx> + Send + Sync + 'static>(
         this: &T,
     ) -> Result<(), anyhow::Error> {
+        crate::services::worker::cancellation_recovery::start(this)?;
         this.oplog_processor_plugin()
             .on_shard_assignment_changed()
             .await?;
@@ -1576,14 +1603,38 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
             };
 
             // TODO: there is probably a race here between assignment changing and a suspended worker getting woken up.
-            if should_restart_after_shard_assignment_change(&latest_worker_status) {
+            let maintain_sessions = !latest_worker_status.never_live
+                && (latest_worker_status.has_pending_stream_session_completion()
+                    || !latest_worker_status
+                        .pending_durable_stream_cancellations
+                        .is_empty());
+            let restart = should_restart_after_shard_assignment_change(&latest_worker_status)
+                && !(maintain_sessions
+                    && matches!(
+                        latest_worker_status.status,
+                        AgentStatus::Failed | AgentStatus::Exited
+                    )
+                    && latest_worker_status.pending_updates.is_empty());
+            if restart || maintain_sessions {
                 let expected_fingerprint = worker.initial_worker_metadata.fingerprint;
-                let activation = Worker::get_existing_running_with_fingerprint(
-                    this,
-                    &owned_agent_id,
-                    expected_fingerprint,
-                )
-                .await;
+                let activation = if restart {
+                    Worker::get_existing_running_with_fingerprint(
+                        this,
+                        &owned_agent_id,
+                        expected_fingerprint,
+                    )
+                    .await
+                } else {
+                    // Acquisition starts protocol maintenance without reviving an interrupted,
+                    // failed or exited guest.
+                    this.active_agents()
+                        .get_existing_with_fingerprint(
+                            this,
+                            &owned_agent_id,
+                            Some(expected_fingerprint),
+                        )
+                        .await
+                };
                 match activation {
                     Ok(_) => {}
                     Err(error @ WorkerExecutorError::AgentNotFound { .. }) => {
@@ -1725,16 +1776,10 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
 pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
     status: &AgentStatusRecord,
 ) -> bool {
-    // A never-live agent restarts only for a pending update, also when its folded status is
-    // `Interrupted`.
-    if status.never_live {
-        return !status.pending_updates.is_empty();
-    }
-    status.status != AgentStatus::Interrupted
-        && (matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Idle | AgentStatus::Retrying
-        ) || status.has_pending_work_to_recover(golem_common::model::Timestamp::now_utc()))
+    // Assignment recovery also restarts an `Idle` agent without due work, which a revert leaves
+    // unloaded.
+    status.needs_start(golem_common::model::Timestamp::now_utc())
+        || (!status.never_live && status.status == AgentStatus::Idle)
 }
 
 pub(in crate::durable_host) fn should_replay_invocation(

@@ -1,14 +1,14 @@
 ---
 name: golem-add-mysql-rust
-description: "Using golem:rdbms/mysql from a Rust Golem agent. Use when the user asks to connect to MySQL, run SQL, execute a MySQL transaction, or use MySQL from Rust agent code."
+description: "Using golem:rdbms/mysql from a Rust Golem actor (agent). Use when the user asks to connect to MySQL, run SQL, execute a MySQL transaction, or use MySQL from Rust actor code."
 ---
 
-# Using MySQL from a Rust Agent
+# Using MySQL from a Rust Actor
 
 `golem-rust` already exposes the host bindings for `golem:rdbms/mysql@1.5.0`, so you do not need an extra crate.
 
 Every connection, transaction and result-stream function is an `async fn` that takes owned
-arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` agent
+arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` actor
 method and `.await` each call.
 
 ## Imports

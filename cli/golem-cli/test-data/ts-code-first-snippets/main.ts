@@ -372,9 +372,9 @@ export const FooAgent = defineAgent({
 
 export const FooAgentImpl = FooAgent.implement({
   // The forwarded agent has fixed constructor parameters.
-  init: ({ id }) => ({
+  init: async ({ id }) => ({
     input: id.input,
-    barAgent: BarAgent.client.upsert({
+    barAgent: await BarAgent.client.upsert({
       optionalStringType: 'foooo',
       optionalUnionType: { tag: 'number', val: 1 },
     }),

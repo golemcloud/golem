@@ -12,6 +12,188 @@ use test_r::test;
 
 test_r::enable!();
 
+macro_rules! native_stream_fixture {
+    ($module:ident, $definition:ident, $implementation:ident, $cancellation:ident, $stdin:ident, $output:ident) => {
+        mod $module {
+            use super::*;
+
+            #[golem_native_tool::$definition]
+            trait NativeStreams<Ctx: Send> {
+                #[arg(stderr, channel = "stderr")]
+                async fn required(
+                    &self,
+                    context: &mut Ctx,
+                    cancellation: golem_native_tool::$cancellation,
+                    stdin: golem_native_tool::$stdin<Ctx>,
+                    stdout: golem_native_tool::$output<Ctx>,
+                    stderr: golem_native_tool::$output<Ctx>,
+                ) -> bool;
+
+                #[arg(stderr, channel = "stderr")]
+                fn optional(
+                    &self,
+                    context: &mut Ctx,
+                    stdin: Option<golem_native_tool::$stdin<Ctx>>,
+                    stdout: Option<golem_native_tool::$output<Ctx>>,
+                    stderr: Option<golem_native_tool::$output<Ctx>>,
+                ) -> bool;
+
+                fn native_function_invoker(&self, context: &mut Ctx, value: String) -> String;
+            }
+
+            pub struct Implementation;
+
+            #[golem_native_tool::$implementation]
+            impl NativeStreams<Vec<String>> for Implementation {
+                async fn required(
+                    &self,
+                    context: &mut Vec<String>,
+                    cancellation: NativeToolCancellation,
+                    mut stdin: NativeToolStdin<Vec<String>>,
+                    mut stdout: NativeToolOutput<Vec<String>>,
+                    mut stderr: NativeToolOutput<Vec<String>>,
+                ) -> bool {
+                    let bytes = stdin.read(context).await.unwrap().unwrap();
+                    stdout.write(context, bytes).await.unwrap();
+                    stderr.write(context, b"diagnostic".to_vec()).await.unwrap();
+                    stdout.finish(context).await.unwrap();
+                    stderr.finish(context).await.unwrap();
+                    cancellation.is_cancelled().await
+                }
+
+                fn optional(
+                    &self,
+                    _context: &mut Vec<String>,
+                    stdin: Option<NativeToolStdin<Vec<String>>>,
+                    stdout: Option<NativeToolOutput<Vec<String>>>,
+                    stderr: Option<NativeToolOutput<Vec<String>>>,
+                ) -> bool {
+                    stdin.is_some() && stdout.is_some() && stderr.is_some()
+                }
+
+                fn native_function_invoker(
+                    &self,
+                    _context: &mut Vec<String>,
+                    value: String,
+                ) -> String {
+                    value
+                }
+            }
+
+            pub fn call_user_handler() -> String {
+                Implementation.native_function_invoker(&mut vec![], "user handler".into())
+            }
+        }
+    };
+}
+
+native_stream_fixture!(
+    original_streams,
+    tool_definition,
+    tool_implementation,
+    NativeToolCancellation,
+    NativeToolStdin,
+    NativeToolOutput
+);
+native_stream_fixture!(
+    function_streams,
+    function_definition,
+    function_implementation,
+    NativeFunctionCancellation,
+    NativeFunctionStdin,
+    NativeFunctionOutput
+);
+
+mod tool_spelling_with_inherent_function_invoker {
+    use super::*;
+
+    #[tool_definition]
+    trait Search<Ctx: Send> {
+        fn find(&self, context: &mut Ctx, query: String) -> String;
+    }
+
+    pub struct Implementation;
+
+    impl Implementation {
+        pub fn native_function_invoker(&self) -> &'static str {
+            "user method"
+        }
+    }
+
+    #[tool_implementation]
+    impl Search<()> for Implementation {
+        fn find(&self, _context: &mut (), query: String) -> String {
+            query
+        }
+    }
+}
+
+#[test]
+fn tool_spelling_leaves_inherent_function_invoker_to_the_user() {
+    use tool_spelling_with_inherent_function_invoker::Implementation;
+    assert_eq!(Implementation.native_function_invoker(), "user method");
+    let metadata = Implementation.native_tool_invoker().metadata();
+    assert!(metadata.command_index_by_path(&["find".into()]).is_some());
+}
+
+#[test]
+async fn native_function_handles_preserve_metadata_injection_and_user_methods() {
+    assert_eq!(original_streams::call_user_handler(), "user handler");
+    assert_eq!(function_streams::call_user_handler(), "user handler");
+    let original = original_streams::Implementation.native_tool_invoker();
+    let function = function_streams::Implementation.native_function_invoker_1();
+    let metadata = function.metadata();
+    assert_eq!(metadata, original.metadata());
+    for (command, required) in [("required", true), ("optional", false)] {
+        let index = metadata.command_index_by_path(&[command.into()]).unwrap();
+        let body = metadata.commands.nodes[index].body.as_ref().unwrap();
+        assert_eq!(body.stdin.as_ref().unwrap().required, required);
+        assert_eq!(body.stdout.as_ref().unwrap().required, required);
+        assert_eq!(body.stderr.as_ref().unwrap().required, required);
+        assert!(
+            metadata
+                .canonical_input_model(index)
+                .unwrap()
+                .fields
+                .is_empty()
+        );
+    }
+    for present in [false, true] {
+        let mut context = vec![];
+        let mut input = invocation(&metadata, "optional", vec![]);
+        if present {
+            input.stdin = Some(Box::new(Input(Some(b"hello".to_vec()))));
+            input.stdout = Some(Box::new(Output));
+            input.stderr = Some(Box::new(Output));
+        }
+        let result = function.invoke(&mut context, input).await.unwrap().unwrap();
+        assert_eq!(result.result.unwrap().value(), &SchemaValue::Bool(present));
+    }
+    let mut context = vec![];
+    let mut input = invocation(&metadata, "required", vec![]);
+    input.cancellation = NativeToolCancellation::from_observer(std::sync::Arc::new(Cancelled));
+    input.stdin = Some(Box::new(Input(Some(b"hello".to_vec()))));
+    input.stdout = Some(Box::new(Output));
+    input.stderr = Some(Box::new(Output));
+    let result = function.invoke(&mut context, input).await.unwrap().unwrap();
+    assert_eq!(result.result.unwrap().value(), &SchemaValue::Bool(true));
+    assert_eq!(
+        context,
+        [
+            "read",
+            "write:hello",
+            "write:diagnostic",
+            "finish",
+            "finish"
+        ]
+    );
+    let missing = function
+        .invoke(&mut context, invocation(&metadata, "required", vec![]))
+        .await
+        .unwrap();
+    assert!(matches!(missing, Err(NativeToolRpcError::InvalidInput(_))));
+}
+
 #[tool_definition(version = "1.2.3")]
 trait Counter {
     /// Adds a value to the host-owned counter.
@@ -78,11 +260,20 @@ async fn metadata_and_send_invocation_share_sdk_authoring() {
 enum DeclaredError {
     #[tool_error(kind = "usage-error", exit_code = 2)]
     Rejected,
+    #[tool_error(kind = "runtime-error", exit_code = 1)]
+    Cancelled,
+}
+
+impl golem_native_tool::IsCancelled for DeclaredError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 #[tool_definition]
 trait FallibleNative {
     fn unit(&self, context: &mut FallibleContext, fail: bool) -> HostResult<()>;
+    fn cancelled(&self, context: &mut FallibleContext) -> Result<(), DeclaredError>;
     fn separated(
         &self,
         context: &mut FallibleContext,
@@ -113,6 +304,10 @@ impl FallibleNative for FallibleNativeImpl {
     fn unit(&self, context: &mut FallibleContext, fail: bool) -> HostResult<()> {
         context.host_function(fail)?;
         Ok(())
+    }
+
+    fn cancelled(&self, _context: &mut FallibleContext) -> Result<(), DeclaredError> {
+        Err(DeclaredError::Cancelled)
     }
 
     fn separated(
@@ -186,6 +381,13 @@ async fn host_result_keeps_declared_tool_errors_separate() {
     let invoker = FallibleNativeImpl.native_tool_invoker();
     let metadata = invoker.metadata();
     let mut context = FallibleContext::default();
+    assert_eq!(
+        invoker
+            .invoke(&mut context, invocation(&metadata, "cancelled", vec![]))
+            .await
+            .unwrap(),
+        Err(NativeToolRpcError::Cancelled)
+    );
     let declared = invoker
         .invoke(
             &mut context,
@@ -275,7 +477,7 @@ where
         context.extend([name.clone()]);
         format!(
             "{verbose}:{name}:{caller:?}:{}",
-            cancellation.is_cancelled()
+            cancellation.is_cancelled().await
         )
     }
 }
@@ -284,7 +486,7 @@ where
 trait NativeParent<Ctx: Send + Extend<String> + 'static> {
     #[arg(verbose = "global", aliases = ["chatty"], kind = "flag")]
     #[command(name = "child", aliases = ["c"], subtree = NativeChild::<Ctx>)]
-    fn child(
+    async fn child(
         &self,
         context: &mut Ctx,
         verbose: bool,
@@ -296,13 +498,13 @@ struct NativeParentImpl<Ctx>(PhantomData<fn(Ctx)>);
 
 #[tool_implementation]
 impl<Ctx: Send + Extend<String> + 'static> NativeParent<Ctx> for NativeParentImpl<Ctx> {
-    fn child(
+    async fn child(
         &self,
         context: &mut Ctx,
         _verbose: bool,
         cancellation: NativeToolCancellation,
     ) -> NativeChildImpl<Ctx> {
-        context.extend([format!("factory:{}", cancellation.is_cancelled())]);
+        context.extend([format!("factory:{}", cancellation.is_cancelled().await)]);
         NativeChildImpl(PhantomData)
     }
 }
@@ -310,8 +512,8 @@ impl<Ctx: Send + Extend<String> + 'static> NativeParent<Ctx> for NativeParentImp
 struct Cancelled;
 
 impl golem_native_tool::NativeToolCancellationObserver for Cancelled {
-    fn is_cancelled(&self) -> bool {
-        true
+    fn is_cancelled(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
     }
 
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -466,7 +668,7 @@ async fn subtree_routes_to_explicit_child_instance_with_inherited_globals_aliase
                 command_path: vec!["c".into(), "run".into()],
                 input,
                 caller: Caller::anonymous(),
-                cancellation: NativeToolCancellation::from_observer(Cancelled),
+                cancellation: NativeToolCancellation::from_observer(std::sync::Arc::new(Cancelled)),
                 stdin: Some(Box::new(Input(Some(b"hello".to_vec())))),
                 stdout: Some(Box::new(Output)),
                 stderr: None,

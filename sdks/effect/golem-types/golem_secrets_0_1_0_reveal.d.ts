@@ -26,7 +26,7 @@ declare module 'golem:secrets/reveal@0.1.0' {
    * pinned inner type and returns the stored value as a schema-value-tree.
    * @throws SecretError
    */
-  export function reveal(s: Secret, expected: SchemaGraph): SchemaValueTree;
+  export function reveal(s: Secret, expected: SchemaGraph): Promise<SchemaValueTree>;
   export type SecretError = golemSecrets010Types.SecretError;
   export type Secret = golemCore200Types.Secret;
   export type SchemaGraph = golemCore200Types.SchemaGraph;

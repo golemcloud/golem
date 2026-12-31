@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. See the [`golem-configure-api-domain`](/next/how-to-guides/common/golem-configure-api-domain) skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. See the [`golem-configure-api-domain`](/next/how-to-guides/common/golem-configure-api-domain) skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
@@ -75,7 +75,7 @@ export const ApiAgent = defineAgent({
 });
 
 export const ApiAgentImpl = ApiAgent.implement({
-  // Remember who created the agent. A PrincipalRef is data: it grants nothing by itself.
+  // Remember who created the actor. A PrincipalRef is data: it grants nothing by itself.
   init: (ctx) => ({ owner: ctx.caller.original.ref }),
   methods: {
     whoAmI(_input, ctx) {
@@ -91,7 +91,7 @@ export const ApiAgentImpl = ApiAgent.implement({
 });
 ```
 
-The principal kinds are `user`, `account` (a Golem account, for example the CLI), `agent`, `tool` and `anonymous`; narrow with `kind`. A `Principal` or a `Caller` is a live value: it cannot be a method input, a result or part of a value type, and the build fails if a signature holds one. To store an identity, keep `ctx.caller.original.ref`, a `PrincipalRef`, and compare with `equals`; declare it in a schema with `s.principalRef()`. A default snapshot saves it and restores a `PrincipalRef` that compares equal. `this.getId()`, which returns the agent's `AgentId`, is also available on every handler's `this`.
+The principal kinds are `user`, `account` (a Golem account, for example the CLI), `agent`, `tool` and `anonymous`; narrow with `kind`. A `Principal` or a `Caller` is a live value: it cannot be a method input, a result or part of a value type, and the build fails if a signature holds one. To store an identity, keep `ctx.caller.original.ref`, a `PrincipalRef`, and compare with `equals`; declare it in a schema with `s.principalRef()`. A default snapshot saves it and restores a `PrincipalRef` that compares equal. `this.getId()`, which returns the actor's `AgentId`, is also available on every handler's `this`.
 
 ## Deployment Configuration
 

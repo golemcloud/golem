@@ -223,7 +223,9 @@ object PermissionCardForgerySpec extends ZIOSpecDefault {
       """)
       val derivesConcrete: List[Error] = typeCheckErrors("""
         import golem.host.PermissionsApi.{Bounds, PersistentCard, PermissionError, PolymorphicPermissionCard}
-        def child(card: PolymorphicPermissionCard): Either[PermissionError, PersistentCard] = card.derive(Bounds.empty)
+        import scala.concurrent.Future
+        def child(card: PolymorphicPermissionCard): Future[Either[PermissionError, PersistentCard]] =
+          card.derive(Bounds.empty)
       """)
       assertTrue(
         inaccessible(construct),

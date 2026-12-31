@@ -1,6 +1,9 @@
 use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
-use golem_rust::secrets::GuestSecretHandle;
+use golem_rust::secrets::{GuestSecretHandle, MacAlgorithm, MacSignature, verify_mac};
+use golem_rust::websocket::{
+    WebSocketError, WebSocketMessage, WebSocketReconstructionPolicy, WebsocketConnection,
+};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Schema, WireSchema, agent_definition,
     agent_implementation, decode_schema_value, encode_schema_graph, read_only,
@@ -35,7 +38,7 @@ pub struct StaticDefaultFields {
     pub omitted: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticDefaultsAgent {
     fn new(name: String, #[agent_config] config: Config<StaticDefaultFields>) -> Self;
 
@@ -188,7 +191,7 @@ pub struct StaticProjectedFields {
     pub connection_group: StaticProjectedGroup,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait StaticProjectedAgent {
     fn new(name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self;
     fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings;
@@ -221,7 +224,7 @@ impl StaticProjectedAgent for StaticProjectedAgentImpl {
 
 macro_rules! static_config_agent {
     ($agent:ident, $implementation:ident, $config:ty) => {
-        #[agent_definition]
+        #[agent_definition(serial = true)]
         pub trait $agent {
             fn new(name: String, #[agent_config] config: Config<$config>) -> Self;
             fn read(&self) -> String;
@@ -294,11 +297,12 @@ pub struct ConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait ConfigAgent {
     fn new(name: String, #[agent_config] config: Config<ConfigAgentConfig>) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String>;
 }
 
 struct ConfigAgentImpl {
@@ -311,14 +315,24 @@ impl ConfigAgent for ConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn probe_secret_reveal(&self, secret: GuestSecretHandle) -> Result<(), String> {
+        let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
+        let expected = encode_schema_graph(&graph).unwrap();
+        let borrowed = secret.borrow_handle().expect("secret handle must be owned");
+        reveal::reveal(&borrowed, expected)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
             "foo": config.foo,
             "bar": config.bar,
-            "secret": config.secret.get().expect("secret reveal should be allowed"),
+            "secret": config.secret.get().await.expect("secret reveal should be allowed"),
             "nested": {
-              "nestedSecret": config.nested.nested_secret.get().expect("secret reveal should be allowed"),
+              "nestedSecret": config.nested.nested_secret.get().await.expect("secret reveal should be allowed"),
               "a": config.nested.a,
               "b": config.nested.b,
             },
@@ -345,7 +359,7 @@ pub struct LocalConfigAgentConfig {
     pub aliased_nested: AliasedNestedConfig,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<LocalConfigAgentConfig>) -> Self;
 
@@ -389,17 +403,17 @@ pub struct SharedConfigAgentConfig {
     pub complex_secret: Secret<ComplexSecret>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait SharedConfigAgent {
     fn new(name: String, #[agent_config] config: Config<SharedConfigAgentConfig>) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
 
-    fn create_replay_gate(&self) -> PromiseId;
+    async fn create_replay_gate(&self) -> PromiseId;
 
-    fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String;
+    async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String;
 
-    fn reveal_held_secret_across_replay_gates(
+    async fn reveal_held_secret_across_replay_gates(
         &self,
         before_delete: PromiseId,
         after_delete: PromiseId,
@@ -416,31 +430,32 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
-            "secret": config.secret.get().expect("secret reveal should be allowed"),
-            "complexSecret": config.complex_secret.get().expect("secret reveal should be allowed"),
+            "secret": config.secret.get().await.expect("secret reveal should be allowed"),
+            "complexSecret": config.complex_secret.get().await.expect("secret reveal should be allowed"),
         });
 
         serde_json::to_string(&result_json).unwrap()
     }
 
-    fn create_replay_gate(&self) -> PromiseId {
-        create_promise()
+    async fn create_replay_gate(&self) -> PromiseId {
+        create_promise().await
     }
 
-    fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String {
+    async fn reveal_secret_then_await_replay_gate(&self, promise_id: PromiseId) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let secret = config
             .secret
             .get()
+            .await
             .expect("secret reveal should be allowed");
         blocking_await_promise(&promise_id);
         secret
     }
 
-    fn reveal_held_secret_across_replay_gates(
+    async fn reveal_held_secret_across_replay_gates(
         &self,
         before_delete: PromiseId,
         after_delete: PromiseId,
@@ -452,15 +467,14 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
             .expect("secret handle access should be allowed");
         let graph = golem_rust::schema::try_into_schema_graph::<String>().unwrap();
         let expected = encode_schema_graph(&graph).unwrap();
-        let before = secret
-            .with_handle(|handle| reveal::reveal(handle, &expected))
-            .unwrap()
+        let borrowed = secret.borrow_handle().unwrap();
+        let before = reveal::reveal(&borrowed, expected.clone())
+            .await
             .expect("first reveal should succeed");
         let before = String::from_value(&decode_schema_value(before).unwrap()).unwrap();
         blocking_await_promise(&before_delete);
-        let error = secret
-            .with_handle(|handle| reveal::reveal(handle, &expected))
-            .unwrap()
+        let error = reveal::reveal(&borrowed, expected)
+            .await
             .expect_err("held handle must fail after deletion");
         assert!(matches!(error, types::SecretError::Unavailable(_)));
         blocking_await_promise(&after_delete);
@@ -474,14 +488,14 @@ pub struct LocalCasingSharedConfigAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait LocalCasingSharedConfigAgent {
     fn new(
         name: String,
         #[agent_config] config: Config<LocalCasingSharedConfigAgentConfig>,
     ) -> Self;
 
-    fn echo_local_config(&self) -> String;
+    async fn echo_local_config(&self) -> String;
 }
 
 struct LocalCasingSharedConfigAgentImpl {
@@ -497,13 +511,52 @@ impl LocalCasingSharedConfigAgent for LocalCasingSharedConfigAgentImpl {
         Self { config }
     }
 
-    fn echo_local_config(&self) -> String {
+    async fn echo_local_config(&self) -> String {
         let config = self.config.get().expect("config access should be allowed");
         let result_json = json!({
-            "secretPath": config.secret_path.get().expect("secret reveal should be allowed"),
+            "secretPath": config.secret_path.get().await.expect("secret reveal should be allowed"),
         });
 
         serde_json::to_string(&result_json).unwrap()
+    }
+}
+
+#[derive(ConfigSchema)]
+pub struct MacVerifierConfig {
+    #[config_schema(secret)]
+    pub secret: Secret<String>,
+}
+
+#[agent_definition]
+pub trait MacVerifierAgent {
+    fn new(name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self;
+
+    /// Checks the hexadecimal HMAC-SHA256 signature of `message` with the configured key.
+    async fn verify(&self, message: String, signature: String) -> bool;
+}
+
+struct MacVerifierAgentImpl {
+    config: Config<MacVerifierConfig>,
+}
+
+#[agent_implementation]
+impl MacVerifierAgent for MacVerifierAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<MacVerifierConfig>) -> Self {
+        Self { config }
+    }
+
+    async fn verify(&self, message: String, signature: String) -> bool {
+        self.config
+            .get()
+            .expect("config access should be allowed")
+            .secret
+            .verify_mac(
+                MacAlgorithm::HmacSha256,
+                message,
+                MacSignature::Hex(&signature),
+            )
+            .await
+            .expect("the key should be usable")
     }
 }
 
@@ -513,7 +566,7 @@ pub struct SecretHandleAgentConfig {
     pub secret_path: Secret<String>,
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SecretHandleAgent {
     fn new(name: String, #[agent_config] config: Config<SecretHandleAgentConfig>) -> Self;
 
@@ -521,15 +574,17 @@ pub trait SecretHandleAgent {
 
     fn secret_metadata_result(&self) -> Result<String, String>;
 
-    fn reveal_secret_result(&self) -> Result<String, String>;
+    async fn reveal_secret_result(&self) -> Result<String, String>;
 
-    fn reveal_secret_digest(&self) -> Result<String, String>;
+    async fn reveal_secret_digest(&self) -> Result<String, String>;
 
-    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>>;
+    async fn reveal_secret_digests_concurrently(&self) -> Vec<Result<String, String>>;
+
+    async fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>>;
 
     async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>>;
 
-    fn disguise_cancellation_promise(&self) -> PromiseId;
+    async fn disguise_cancellation_promise(&self) -> PromiseId;
 
     async fn disguise_cancel_creator(
         &mut self,
@@ -542,7 +597,20 @@ pub trait SecretHandleAgent {
 
     fn saved_secret_stand_in(&self) -> Option<String>;
 
+    /// Checks a raw HMAC-SHA256 signature with the held secret, and saves the result. The caller
+    /// masks both arguments with [`MASK`], so that the recorded arguments hold neither value.
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String>;
+
+    /// The results of the `verify_masked_mac` calls, in call order.
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>>;
+
     fn check_disguise_during_snapshots(&mut self);
+
+    fn check_reveal_during_snapshots(&mut self);
 
     fn set_secret(&mut self, secret: GuestSecretHandle);
 
@@ -555,6 +623,68 @@ pub trait SecretHandleAgent {
         &self,
         requests: Vec<OutgoingRequest>,
     ) -> Vec<Result<SentResponse, SendFailure>>;
+
+    /// Opens a WebSocket connection and keeps it in agent state. The connection reconnects
+    /// automatically after a restart when `reconnect` is set, and is lost otherwise.
+    async fn connect_websocket(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+        reconnect: bool,
+    ) -> Result<(), WebsocketFailure>;
+
+    /// Sends a text message on the kept WebSocket connection.
+    async fn send_websocket(&self, message: String) -> Result<(), WebsocketFailure>;
+
+    /// Receives the next text message from the kept WebSocket connection.
+    async fn receive_websocket(&self) -> Result<String, WebsocketFailure>;
+}
+
+/// Why a WebSocket call of `SecretHandleAgent` failed.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum WebsocketFailure {
+    /// Golem refused the connection's stand-ins; `kind` is the egress-auth kind.
+    EgressAuth {
+        kind: String,
+    },
+    ConnectionFailure {
+        reason: String,
+    },
+    SessionLost,
+    /// The `other` case of the WebSocket error.
+    Other {
+        reason: String,
+    },
+    /// Any other error, as its debug text.
+    Unexpected {
+        error: String,
+    },
+}
+
+impl From<WebSocketError> for WebsocketFailure {
+    fn from(error: WebSocketError) -> Self {
+        use types::EgressAuthKind;
+        match error {
+            WebSocketError::EgressAuth(kind) => Self::EgressAuth {
+                kind: match kind {
+                    EgressAuthKind::Destination => "destination",
+                    EgressAuthKind::Hold => "hold",
+                    EgressAuthKind::Network => "network",
+                    EgressAuthKind::DeletedRevision => "deleted-revision",
+                    EgressAuthKind::ConsentPending => "consent-pending",
+                    EgressAuthKind::BodyTooLarge => "body-too-large",
+                    EgressAuthKind::TokenEndpoint => "token-endpoint",
+                }
+                .to_string(),
+            },
+            WebSocketError::ConnectionFailure(reason) => Self::ConnectionFailure { reason },
+            WebSocketError::SessionLost => Self::SessionLost,
+            WebSocketError::Other(reason) => Self::Other { reason },
+            error => Self::Unexpected {
+                error: format!("{error:?}"),
+            },
+        }
+    }
 }
 
 /// The final response to one request of `SecretHandleAgent::send_requests`.
@@ -610,10 +740,20 @@ pub struct OutgoingRequest {
     pub max_redirects: u8,
 }
 
+/// Every byte of a masked argument of `SecretHandleAgent::verify_masked_mac` is XORed with this.
+const MASK: u8 = 0x5a;
+
+fn unmask(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.into_iter().map(|byte| byte ^ MASK).collect()
+}
+
 struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
+    websocket: Option<WebsocketConnection>,
     stand_in: Option<String>,
+    mac_results: Vec<Result<bool, String>>,
     snapshot_disguise: bool,
+    snapshot_reveal: bool,
 }
 
 #[agent_implementation]
@@ -626,8 +766,11 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            websocket: None,
             stand_in: None,
+            mac_results: Vec::new(),
             snapshot_disguise: false,
+            snapshot_reveal: false,
         }
     }
 
@@ -645,28 +788,37 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
             .ok_or_else(|| "secret handle has already been transferred".to_string())
     }
 
-    fn reveal_secret_result(&self) -> Result<String, String> {
+    async fn reveal_secret_result(&self) -> Result<String, String> {
         let inner_graph = golem_rust::schema::try_into_schema_graph::<String>()
             .map_err(|error| error.to_string())?;
         let expected_type = encode_schema_graph(&inner_graph).map_err(|error| error.to_string())?;
-        let value = self
+        let borrowed = self
             .secret
-            .with_handle(|handle| reveal::reveal(handle, &expected_type))
-            .ok_or_else(|| "secret handle has already been transferred".to_string())?
+            .borrow_handle()
+            .ok_or_else(|| "secret handle has already been transferred".to_string())?;
+        let value = reveal::reveal(&borrowed, expected_type)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         let value = decode_schema_value(value).map_err(|error| error.to_string())?;
         String::from_value(&value).map_err(|error| error.to_string())
     }
 
-    fn reveal_secret_digest(&self) -> Result<String, String> {
+    async fn reveal_secret_digest(&self) -> Result<String, String> {
         self.reveal_secret_result()
+            .await
             .map(|value| blake3::hash(value.as_bytes()).to_hex().to_string())
     }
 
-    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>> {
-        let first = self.reveal_secret_result();
+    async fn reveal_secret_digests_concurrently(&self) -> Vec<Result<String, String>> {
+        let (first, second) =
+            futures::join!(self.reveal_secret_digest(), self.reveal_secret_digest(),);
+        vec![first, second]
+    }
+
+    async fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>> {
+        let first = self.reveal_secret_result().await;
         blocking_await_promise(&release);
-        vec![first, self.reveal_secret_result()]
+        vec![first, self.reveal_secret_result().await]
     }
 
     async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>> {
@@ -691,8 +843,8 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         self.disguise_secret_results(1).await
     }
 
-    fn disguise_cancellation_promise(&self) -> PromiseId {
-        create_promise()
+    async fn disguise_cancellation_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn disguise_cancel_creator(
@@ -736,8 +888,33 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         self.stand_in.clone()
     }
 
+    async fn verify_masked_mac(
+        &mut self,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<bool, String> {
+        let result = verify_mac(
+            &self.secret,
+            MacAlgorithm::HmacSha256,
+            unmask(message),
+            MacSignature::Raw(&unmask(signature)),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"));
+        self.mac_results.push(result.clone());
+        result
+    }
+
+    fn saved_mac_results(&self) -> Vec<Result<bool, String>> {
+        self.mac_results.clone()
+    }
+
     fn check_disguise_during_snapshots(&mut self) {
         self.snapshot_disguise = true;
+    }
+
+    fn check_reveal_during_snapshots(&mut self) {
+        self.snapshot_reveal = true;
     }
 
     fn set_secret(&mut self, secret: GuestSecretHandle) {
@@ -757,7 +934,37 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         futures::future::join_all(requests.into_iter().map(send_http_request)).await
     }
 
+    async fn connect_websocket(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+        reconnect: bool,
+    ) -> Result<(), WebsocketFailure> {
+        let policy = reconnect.then_some(WebSocketReconstructionPolicy::ReconnectAutomatically);
+        let connection = WebsocketConnection::connect(&url, Some(headers), policy).await?;
+        self.websocket = Some(connection);
+        Ok(())
+    }
+
+    async fn send_websocket(&self, message: String) -> Result<(), WebsocketFailure> {
+        let connection = self.websocket.as_ref().expect("a websocket is connected");
+        connection.send(&WebSocketMessage::Text(message)).await?;
+        Ok(())
+    }
+
+    async fn receive_websocket(&self) -> Result<String, WebsocketFailure> {
+        let connection = self.websocket.as_ref().expect("a websocket is connected");
+        match connection.receive().await? {
+            WebSocketMessage::Text(text) => Ok(text),
+            WebSocketMessage::Binary(_) => panic!("the test peer sends only text"),
+        }
+    }
+
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if self.snapshot_reveal {
+            self.reveal_secret_result().await?;
+            println!("snapshot save reveal completed");
+        }
         if self.snapshot_disguise {
             let config = Config::<SecretHandleAgentConfig>::new();
             let secret = config
@@ -780,7 +987,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 }
             }
         }
-        serde_json::to_vec(&(&self.stand_in, self.snapshot_disguise))
+        serde_json::to_vec(&(&self.stand_in, self.snapshot_disguise, self.snapshot_reveal))
             .map_err(|error| error.to_string())
     }
 
@@ -789,7 +996,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         let config = Config::<SecretHandleAgentConfig>::new();
-        let (stand_in, snapshot_disguise): (Option<String>, bool) =
+        let (stand_in, snapshot_disguise, snapshot_reveal): (Option<String>, bool, bool) =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if snapshot_disguise {
             let secret = config
@@ -812,16 +1019,24 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 }
             }
         }
-        Ok(Self {
+        let restored = Self {
             secret: config
                 .get()
                 .expect("config access should be allowed")
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            websocket: None,
             stand_in,
+            mac_results: Vec::new(),
             snapshot_disguise,
-        })
+            snapshot_reveal,
+        };
+        if restored.snapshot_reveal {
+            restored.reveal_secret_result().await?;
+            println!("snapshot load reveal completed");
+        }
+        Ok(restored)
     }
 }
 
@@ -831,7 +1046,7 @@ pub struct RpcLocalConfigAgentConfig {
     pub nested_a: Option<bool>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RpcLocalConfigAgent {
     fn new(name: String, #[agent_config] config: Config<RpcLocalConfigAgentConfig>) -> Self;
 
@@ -872,7 +1087,7 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
         let client = match created {
             Ok(client) => client,
             Err(golem_rust::GolemReflectError::Conflict(_)) => {
-                LocalConfigAgentClient::upsert(self.name.clone())
+                LocalConfigAgentClient::upsert(self.name.clone()).await
             }
             Err(error) => panic!("failed to create the LocalConfigAgent: {error}"),
         };

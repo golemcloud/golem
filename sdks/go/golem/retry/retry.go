@@ -67,6 +67,8 @@
 // calls of that task, including those of goroutines it runs, until the scope is
 // closed, and to no other invocation. It changes no registered rule and records
 // nothing in the oplog. Scopes nest; the innermost open scope with a name wins.
+// Goroutines retain their starting task after the handler returns, including
+// when another invocation wakes them. Close each scope when its work ends.
 package retry
 
 import (
@@ -78,7 +80,7 @@ import (
 
 	apiRetry "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry"
 	apiRetryScope "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry_scope"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // ── Policy: immutable retry-strategy tree ────────────────────────────────────

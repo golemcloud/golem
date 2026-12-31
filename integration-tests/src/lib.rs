@@ -29,6 +29,8 @@ pub mod quota;
 pub mod registry;
 pub mod rpc;
 pub mod secrets;
+pub mod sse;
+pub mod standalone_tool;
 
 #[cfg(test)]
 test_r::enable!();

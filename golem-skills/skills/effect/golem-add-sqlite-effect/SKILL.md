@@ -1,6 +1,6 @@
 ---
 name: golem-add-sqlite-effect
-description: "Use embedded SQLite from an Effect TypeScript Golem agent with the Effect SQL client. Use for local SQL state, SQLite snapshots, or an agent-owned embedded database."
+description: "Use embedded SQLite from an Effect TypeScript Golem actor (agent) with the Effect SQL client. Use for local SQL state, SQLite snapshots, or an actor-owned embedded database."
 ---
 
 # Using Embedded SQLite from Effect TypeScript
@@ -76,7 +76,7 @@ Neither approach promises automatic retries of failed invocations.
 
 ## File-backed database
 
-Use an absolute path to store the database in the agent filesystem:
+Use an absolute path to store the database in the actor filesystem:
 
 ```typescript
 const sql = yield* SqliteClient.make({ filename: "/data/agent.db" })
@@ -88,8 +88,8 @@ the same file are not supported.
 ## Resource and runtime limits
 
 - `:memory:` databases, temporary tables, query results, and SQLite caches consume WebAssembly
-  linear memory and count toward the account's per-agent memory limit.
-- Database files, journals, and other SQLite files count toward the per-agent filesystem limit.
+  linear memory and count toward the account's per-actor memory limit.
+- Database files, journals, and other SQLite files count toward the per-actor filesystem limit.
   Inspect the effective values with `golem account limits show`; do not assume a fixed cloud limit.
 - Keep temporary storage in memory. Temporary files are not supported.
 - Do not use `journal_mode=TRUNCATE`. Avoid `journal_mode=PERSIST` with attached databases.
@@ -97,5 +97,5 @@ the same file are not supported.
   journal mode. Use separately declared snapshot databases instead.
 - Native loadable extensions are unavailable, and database paths are limited to 512 bytes.
 
-Use an external relational database when data must be queried across agents, exceed one agent's
-memory or disk allowance, or be managed independently of the agent lifecycle.
+Use an external relational database when data must be queried across actors, exceed one actor's
+memory or disk allowance, or be managed independently of the actor lifecycle.

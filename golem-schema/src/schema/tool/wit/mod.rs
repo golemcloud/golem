@@ -165,6 +165,7 @@ pub fn tool_middleware_to_wit(
         aliases: middleware.aliases.clone(),
         doc: wire::Doc::from(&middleware.doc),
         scope,
+        skip_on_cache_hit: middleware.skip_on_cache_hit,
         parameter_schema: encode_graph(&middleware.parameter_schema)?,
     })
 }
@@ -188,6 +189,7 @@ pub fn tool_middleware_from_wit(
         aliases: middleware.aliases,
         doc: Doc::from(&middleware.doc),
         scope,
+        skip_on_cache_hit: middleware.skip_on_cache_hit,
         parameter_schema: decode_graph(&middleware.parameter_schema)?,
     })
 }
@@ -427,6 +429,7 @@ impl From<&CommandAnnotations> for wire::CommandAnnotations {
             destructive: a.destructive,
             idempotent: a.idempotent,
             open_world: a.open_world,
+            cache_ttl_nanos: a.cache_ttl_nanos,
         }
     }
 }
@@ -438,6 +441,7 @@ impl From<&wire::CommandAnnotations> for CommandAnnotations {
             destructive: a.destructive,
             idempotent: a.idempotent,
             open_world: a.open_world,
+            cache_ttl_nanos: a.cache_ttl_nanos,
         }
     }
 }

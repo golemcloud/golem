@@ -14,6 +14,7 @@
 
 use super::cache_headers::{CacheRouteKind, add_vary_headers, apply_response_cache_headers};
 use super::call_agent::CallAgentHandler;
+use super::call_tool::CallToolHandler;
 use super::cors::{
     apply_cors_outgoing_middleware, denied_preflight, handle_selected_preflight, is_cors_preflight,
     requested_preflight_method,
@@ -44,6 +45,7 @@ use tracing::{Instrument, debug};
 pub struct RequestHandler {
     route_resolver: Arc<RouteResolver>,
     call_agent_handler: Arc<CallAgentHandler>,
+    call_tool_handler: CallToolHandler,
     durable_streams_handler: Arc<DurableStreamsHandler>,
     oidc_handler: Arc<OidcHandler>,
     webhook_callback_handler: Arc<WebhookCallbackHandler>,
@@ -93,6 +95,7 @@ impl RequestHandler {
         Self {
             route_resolver,
             call_agent_handler,
+            call_tool_handler: CallToolHandler::new(worker_service.clone()),
             durable_streams_handler,
             oidc_handler,
             webhook_callback_handler,
@@ -194,12 +197,25 @@ impl RequestHandler {
         resolved_route: &ResolvedRouteEntry,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
         match &resolved_route.route.behavior {
+            RichRouteBehaviour::CallTool(behaviour) => {
+                self.call_tool_handler
+                    .handle(request, resolved_route, behaviour)
+                    .await
+            }
             RichRouteBehaviour::CallAgent(behaviour)
                 if behaviour.route_mode
                     == golem_service_base::custom_api::AgentRouteMode::DurableStreams =>
             {
                 self.durable_streams_handler
                     .handle(request, resolved_route, behaviour)
+                    .await
+                    .or_else(super::durable_streams::error_response)
+            }
+            RichRouteBehaviour::CallAgent(behaviour)
+                if behaviour.route_mode == golem_service_base::custom_api::AgentRouteMode::Sse =>
+            {
+                self.durable_streams_handler
+                    .handle_sse(request, resolved_route, behaviour)
                     .await
                     .or_else(super::durable_streams::error_response)
             }
@@ -353,7 +369,9 @@ fn finish_selected_response(
         CacheRouteKind::Error
     } else {
         match &selected.route.behavior {
-            RichRouteBehaviour::CallAgent(_) => CacheRouteKind::Typed(None),
+            RichRouteBehaviour::CallAgent(_) | RichRouteBehaviour::CallTool(_) => {
+                CacheRouteKind::Typed(None)
+            }
             RichRouteBehaviour::Mount(mount) if mount.handler.is_some() => {
                 CacheRouteKind::RawHandler
             }
@@ -613,6 +631,7 @@ mod mounted_tests {
                     Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
                     &crate::config::DurableStreamsConfig::default(),
                     crate::custom_api::route_authority::test_route_authority(),
+                    crate::invocation_session_token::test_keyring(),
                 )),
                 oidc.clone(),
                 Arc::new(WebhookCallbackHandler::new(
@@ -715,7 +734,11 @@ mod mounted_tests {
 
     #[test]
     async fn unavailable_security_keeps_selected_barrier_and_cors_without_polling_dispatch() {
-        for (method, kind) in [(None, "router"), (Some("GET"), "typed")] {
+        for (method, kind) in [
+            (None, "router"),
+            (Some("GET"), "typed"),
+            (Some("GET"), "tool"),
+        ] {
             for security in [
                 RouteSecurity::Unavailable,
                 RouteSecurity::SecurityScheme(SecuritySchemeRouteSecurity {
@@ -980,6 +1003,7 @@ mod mounted_tests {
             Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
             &config,
             crate::custom_api::route_authority::test_route_authority(),
+            crate::invocation_session_token::test_keyring(),
         );
         let mut route = test_route(
             1,

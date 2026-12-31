@@ -153,7 +153,7 @@ export const ConfigAgent = defineAgent({
 export const ConfigAgentImpl = ConfigAgent.implement({
   init: () => ({}),
   methods: {
-    keyTail() { return this.config.apiKey.get().slice(-4); },   // Secret<T>.get() reveals fresh
+    async keyTail() { return (await this.config.apiKey.get()).slice(-4); },   // Secret<T>.get() reveals fresh
   },
 });
 ```

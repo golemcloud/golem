@@ -353,16 +353,24 @@ function secretLeaf(d: ConfigDeclaration): Secret<unknown> {
     const raw = releaseGuestSecretHandle(SECRET_INTERNAL, sv.handle);
     if (raw === undefined)
       throw new Error(`Secret config handle at '${d.path.join('.')}' was already transferred`);
+    let pending = false;
     try {
-      return use(raw);
+      const result = use(raw);
+      if (result instanceof Promise) {
+        pending = true;
+        return result.finally(() => {
+          (raw as RawSecret & { [Symbol.dispose](): void })[Symbol.dispose]();
+        }) as R;
+      }
+      return result;
     } finally {
-      (raw as RawSecret & { [Symbol.dispose](): void })[Symbol.dispose]();
+      if (!pending) (raw as RawSecret & { [Symbol.dispose](): void })[Symbol.dispose]();
     }
   };
   return new Secret(
     () =>
-      withHandle((raw) =>
-        d.codec.fromValue(schemaValueFromWit(reveal(raw, schemaGraphToWit(d.codec.graph)))),
+      withHandle(async (raw) =>
+        d.codec.fromValue(schemaValueFromWit(await reveal(raw, schemaGraphToWit(d.codec.graph)))),
       ),
     withHandle,
   );

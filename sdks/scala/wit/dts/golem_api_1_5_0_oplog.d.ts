@@ -17,7 +17,7 @@ declare module 'golem:api/oplog@1.5.0' {
    * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): Promise<AttributedPublicOplogEntry[]>;
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
@@ -28,7 +28,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch read.
      * @throws OplogReadError
      */
-    getNext(): AttributedPublicOplogEntry[] | undefined;
+    getNext(): Promise<AttributedPublicOplogEntry[] | undefined>;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
@@ -37,7 +37,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
+    getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined>;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
@@ -45,7 +45,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
-  export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type RpcError = golemCore200Types.RpcError;
   export type ComponentRevision = golemApi150Host.ComponentRevision;
   export type OplogIndex = golemApi150Host.OplogIndex;
   export type EnvironmentId = golemApi150Host.EnvironmentId;
@@ -286,6 +286,30 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     anchor: OplogIndex;
     point: bigint;
+  };
+  /**
+   * Parameters of an `invocation-cancel-requested` entry: a request to cancel the running
+   * invocation `invocation-id` cooperatively was recorded. The request is a flag on the
+   * invocation; the invocation keeps running until its code ends it.
+   */
+  export type InvocationCancelRequestedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    entityParentStartIndex?: OplogIndex;
+  };
+  export type AwaitedRpcParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    recordKind: string;
+  };
+  /**
+   * Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
+   * invocation `invocation-id` was delivered to the agent at this point in the recorded
+   * execution.
+   */
+  export type InvocationCancelDeliveredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
   };
   export type LocalSpanData = {
     spanId: SpanId;
@@ -675,7 +699,7 @@ declare module 'golem:api/oplog@1.5.0' {
     result?: TypedSchemaValue;
   };
   export type ExternalToolResultParameters = {
-    result: Result<ToolInvocationResult, ToolRpcError>;
+    result: Result<ToolInvocationResult, RpcError>;
   };
   export type AgentInvocationOutputParameters = {
     output: TypedSchemaValue;
@@ -1231,6 +1255,8 @@ declare module 'golem:api/oplog@1.5.0' {
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;
     denial?: string;
+    /** The creation record of a tool invocation, in the encoding of the host. */
+    creationRecord?: Uint8Array;
   };
   export type RawEndParameters = {
     timestamp: Datetime;
@@ -1245,6 +1271,7 @@ declare module 'golem:api/oplog@1.5.0' {
     startIndex: OplogIndex;
     partial?: OplogPayload;
     spanFinished?: SpanFinished;
+    awaitedRpcBinding?: OplogIndex;
   };
   export type RawCompletionDiscardedParameters = {
     timestamp: Datetime;
@@ -1258,6 +1285,15 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     anchor: OplogIndex;
     point: bigint;
+  };
+  export type RawInvocationCancelDeliveredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    entityParentStartIndex?: OplogIndex;
+  };
+  export type RawAwaitedRpcParameters = {
+    timestamp: Datetime;
+    record: OplogPayload;
   };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -1506,6 +1542,8 @@ declare module 'golem:api/oplog@1.5.0' {
     ancestors: AgentAncestors[];
     /** Whether the caller waits for the result. A trigger does not. */
     callerWaits: boolean;
+    /** The creation record of the invocation, in the encoding of the host. */
+    creationRecord?: Uint8Array;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;
@@ -2069,6 +2107,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'webhook-gate'
     val: WebhookGateParameters
+  } |
+  /** A request to cancel a running invocation was recorded */
+  {
+    tag: 'invocation-cancel-requested'
+    val: InvocationCancelRequestedParameters
+  } |
+  /** The cancel request of an invocation was delivered to the agent at this point in the recorded execution */
+  {
+    tag: 'invocation-cancel-delivered'
+    val: RawInvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: RawAwaitedRpcParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2409,6 +2461,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'webhook-gate'
     val: WebhookGateParameters
+  } |
+  /** A request to cancel a running invocation was recorded */
+  {
+    tag: 'invocation-cancel-requested'
+    val: InvocationCancelRequestedParameters
+  } |
+  /** The cancel request of an invocation was delivered to the agent at this point in the recorded execution */
+  {
+    tag: 'invocation-cancel-delivered'
+    val: InvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: AwaitedRpcParameters
   };
   /**
    * The kind of an entity that runs inside an agent

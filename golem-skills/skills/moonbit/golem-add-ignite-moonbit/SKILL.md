@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-moonbit
-description: "Using golem:rdbms/ignite2 from a MoonBit Golem agent. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from MoonBit agent code."
+description: "Using golem:rdbms/ignite2 from a MoonBit Golem actor (agent). Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from MoonBit actor code."
 ---
 
-# Using Apache Ignite from a MoonBit Agent
+# Using Apache Ignite from a MoonBit Actor
 
 The MoonBit SDK already includes the generated package for `golem:rdbms/ignite2@1.5.0`.
 
@@ -27,7 +27,7 @@ let conn = @ignite.DbConnection::open("ignite://127.0.0.1:10800")
 ```
 
 The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
-`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+`pub async fn` actor method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
 which an `async` function may do.
 
 ## Query Data

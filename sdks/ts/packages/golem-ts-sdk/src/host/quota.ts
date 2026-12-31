@@ -23,12 +23,12 @@ import {
 import { type SchemaValue, v } from '../internal/schema-model';
 import { QUOTA_INTERNAL, type QuotaInternal } from '../internal/schema-model/quotaInternal';
 import {
+  borrowGuestQuotaTokenHandle,
   createGuestQuotaTokenHandle,
   GuestQuotaTokenHandle,
   peekGuestQuotaTokenHandle,
   takeGuestQuotaTokenHandle,
 } from '../internal/schema-model/quotaTokenHandle';
-import { isPromiseLike } from './guard';
 import { Result } from './result';
 
 export type { FailedReservation };
@@ -46,8 +46,8 @@ function handleOf(token: QuotaToken): GuestQuotaTokenHandle {
 /**
  * A committed or in-flight resource-consumption handle.
  *
- * Dropping a `Reservation` without calling `commit` is equivalent to
- * committing zero usage — unused capacity is returned to the pool.
+ * Dropping a `Reservation` without calling `commit` keeps the full reserved
+ * amount charged.
  */
 export class Reservation {
   constructor(private readonly raw: RawReservation) {}
@@ -59,8 +59,8 @@ export class Reservation {
    * - If `used` > reserved — the excess is deducted from the token's
    *   remaining allocation as "debt".
    */
-  commit(used: bigint): void {
-    RawReservation.commit(this.raw, used);
+  async commit(used: bigint): Promise<void> {
+    await RawReservation.commit(this.raw, used);
   }
 }
 
@@ -72,10 +72,10 @@ export class Reservation {
  * Typical usage:
  * ```ts
  * const token = acquireQuotaToken('openai-tokens', 1000n);
- * const result = token.reserve(500n);
+ * const result = await token.reserve(500n);
  * if (result.isOk()) {
  *   // ... do work ...
- *   result.unwrap().commit(actualUsed);
+ *   await result.unwrap().commit(actualUsed);
  * }
  * ```
  *
@@ -102,16 +102,14 @@ export class QuotaToken {
    * another agent through an RPC call or returned from a method). Split the
    * token first if you need to both keep and send a capability.
    */
-  reserve(amount: bigint): Result<Reservation, FailedReservation> {
-    const raw = peekGuestQuotaTokenHandle(QUOTA_INTERNAL, handleOf(this));
-    if (raw === undefined) {
-      throw new Error(TOKEN_CONSUMED);
-    }
-    try {
-      return Result.ok(new Reservation(rawReserve(raw, amount)));
-    } catch (e) {
-      return Result.err(e as FailedReservation);
-    }
+  async reserve(amount: bigint): Promise<Result<Reservation, FailedReservation>> {
+    return borrowGuestQuotaTokenHandle(QUOTA_INTERNAL, handleOf(this), async (raw) => {
+      try {
+        return Result.ok(new Reservation(await rawReserve(raw, amount)));
+      } catch (e) {
+        return Result.err(e as FailedReservation);
+      }
+    });
   }
 
   /**
@@ -217,18 +215,6 @@ export function acquireQuotaToken(resourceName: string, expectedUse: bigint): Qu
   );
 }
 
-export function withReservation<R>(
-  token: QuotaToken,
-  amount: bigint,
-  fn: (reservation: Reservation) => Promise<{ used: bigint; value: R }>,
-): Promise<Result<R, FailedReservation>>;
-
-export function withReservation<R>(
-  token: QuotaToken,
-  amount: bigint,
-  fn: (reservation: Reservation) => { used: bigint; value: R },
-): Result<R, FailedReservation>;
-
 /**
  * Reserve `amount` units, run `fn`, then commit the actual usage returned
  * by `fn`. Commits zero if `fn` throws or the returned Promise rejects.
@@ -240,37 +226,26 @@ export function withReservation<R>(
  * @param token  - The token to reserve against.
  * @param amount - Units to reserve.
  * @param fn     - Work to perform; must return the actual units consumed.
- */ export function withReservation<R>(
+ */
+export async function withReservation<R>(
   token: QuotaToken,
   amount: bigint,
   fn: (
     reservation: Reservation,
   ) => { used: bigint; value: R } | Promise<{ used: bigint; value: R }>,
-): Result<R, FailedReservation> | Promise<Result<R, FailedReservation>> {
-  const reserveResult = token.reserve(amount);
+): Promise<Result<R, FailedReservation>> {
+  const reserveResult = await token.reserve(amount);
   if (reserveResult.isErr()) {
     return Result.err(reserveResult.unwrapErr());
   }
   const reservation = reserveResult.unwrap();
+  let result;
   try {
-    const result = fn(reservation);
-    if (isPromiseLike(result)) {
-      return result.then(
-        ({ used, value }) => {
-          reservation.commit(used);
-          return Result.ok(value);
-        },
-        (e) => {
-          reservation.commit(0n);
-          throw e;
-        },
-      );
-    }
-    const { used, value } = result;
-    reservation.commit(used);
-    return Result.ok(value);
+    result = await fn(reservation);
   } catch (e) {
-    reservation.commit(0n);
+    await reservation.commit(0n);
     throw e;
   }
+  await reservation.commit(result.used);
+  return Result.ok(result.value);
 }

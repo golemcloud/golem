@@ -95,10 +95,10 @@ The SDK is schema-driven: method inputs and return values are described with [St
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**: the agent type and its `id` record values (the constructor parameters). There is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID.
 - Agents are **durable by default** — state persists across invocations, failures, and restarts.
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no locks needed.
+- Invocations overlap by default and interleave at waits, without CPU-thread parallelism. Use `serial: true` on `defineAgent` for whole-agent exclusion, or `navigator.locks.request(name, async () => { ... })` to protect state across awaits.
 - Agents can **spawn / call other agents** via **RPC** (see Calling Other Agents).
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed.
-- **Futures cannot outlive invocations** — every `Promise` started during an invocation must be `await`ed before the handler returns; do not store unresolved promises in state to poll them from a later invocation.
+- Background work can continue after the result with its invocation's caller and cancellation signal. Await work when the result must include its effects; schedule a later invocation for long-lived work that must survive snapshots.
 
 ## Durability & Automatic Retries
 
@@ -227,7 +227,7 @@ Query binding uses the inline `?key={var}` template (e.g. `http.get('/hello?who=
 
 ## Config & Secrets
 
-Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — call `.get()` to reveal the plaintext. **Never log a secret; `.get()` fresh at the point of use.**
+Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — `await secret.get()` reveals the plaintext. **Never log a secret; `await .get()` fresh at the point of use.**
 
 ```typescript
 export const ConfigAgent = defineAgent({
@@ -247,7 +247,7 @@ export const ConfigAgentImpl = ConfigAgent.implement({
   init: () => ({}),
   methods: {
     greet({ who }) { return `${this.config.greeting}, ${who}!`; },
-    keyTail()      { return this.config.apiKey.get().slice(-4); },
+    async keyTail() { return (await this.config.apiKey.get()).slice(-4); },
   },
 });
 ```
@@ -256,13 +256,14 @@ Config values are provisioned via `golem.yaml` (`env`/`envDefaults`/`secretDefau
 
 ## Calling Other Agents (RPC)
 
-Every agent definition exposes a `.client` factory. Use `.upsert(id)` for the keyed agent of the constructor parameters (created when it is missing), `await .create(id, { keyed, config, env })` to create a new agent (without `keyed`, it has no key and a new agent ID; with `keyed`, an existing keyed agent rejects with a `conflict` error), or `.getById(agentId)` to address an existing agent by its ID (an unknown ID throws `not-found`). `await client.agentId()` returns a durable client's agent ID. An ephemeral agent offers only `.upsert(id)`. `await client.m(input, { signal })` invokes; aborting `signal` drops the call, and the target withdraws it if it has not started. `await client.m.trigger(input)` starts the call without awaiting its result, and `await client.m.schedule(at, input)` enqueues it for later; both return an `Invocation` handle with `id`, `status()`, `awaitResult({ signal })`, and `cancel()`. Rebuild a handle from a stored ID with `Invocation.get(id, Counter.methods.add)`. The ID only locates the invocation: only its starter or a manager can observe or cancel it. Dropping the handle or aborting its await only detaches. `cancel()` withdraws a call that has not started; a running call fails with `cannot-cancel-running`. `trigger` and `schedule` reject methods with streams and never send a scope card.
+Every agent definition exposes a `.client` factory. Use `await .upsert(id)` for the keyed agent of the constructor parameters (created when it is missing), `await .create(id, { keyed, config, env })` to create a new agent (without `keyed`, it has no key and a new agent ID; with `keyed`, an existing keyed agent rejects with a `conflict` error), or `await .getById(agentId)` to address an existing agent by its ID (an unknown ID rejects with `not-found`). `await client.agentId()` returns a durable client's agent ID. An ephemeral agent offers only `.upsert(id)`. `await client.m(input, { signal })` invokes; aborting `signal` drops the call, and the target withdraws it if it has not started. `await client.m.trigger(input)` starts the call without awaiting its result, and `await client.m.schedule(at, input)` enqueues it for later; both return an `Invocation` handle with `id`, `status()`, `awaitResult({ signal })`, and `cancel()`. Rebuild a handle from a stored ID with `Invocation.get(id, Counter.methods.add)`. The ID only locates the invocation: only its starter or a manager can observe or cancel it. Dropping the handle or aborting its await only detaches. `cancel()` withdraws a call that has not started, and records a cancel request for a running call, which its code observes. `trigger` and `schedule` reject methods with streams and never send a scope card.
 
 ```typescript
 import { Counter } from './counter-agent.js';
 
-const next = await Counter.client.upsert({ name: 'c1' }).add({ by: 5 });
-const started = await Counter.client.upsert({ name: 'c1' }).add.trigger({ by: 1 });
+const counter = await Counter.client.upsert({ name: 'c1' });
+const next = await counter.add({ by: 5 });
+const started = await counter.add.trigger({ by: 1 });
 const total = await started.awaitResult();
 ```
 

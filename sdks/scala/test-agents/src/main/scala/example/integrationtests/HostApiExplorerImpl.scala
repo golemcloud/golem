@@ -21,7 +21,7 @@ import golem.wasi
 
 import scala.annotation.unused
 import scala.concurrent.Future
-import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import golem.concurrent.Implicits.global
 
 @agentImplementation()
 final class HostApiExplorerImpl(@unused private val name: String) extends HostApiExplorer {
@@ -29,8 +29,8 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
   override def exploreConfig(): Future[String]     = Future.successful(exploreConfigSync())
   override def exploreDurability(): Future[String] = Future.successful(exploreDurabilitySync())
   override def exploreContext(): Future[String]    = Future.successful(exploreContextSync())
-  override def exploreOplog(): Future[String]      = Future.successful(exploreOplogSync())
-  override def exploreKeyValue(): Future[String]   = Future.successful(exploreKeyValueSync())
+  override def exploreOplog(): Future[String]      = exploreOplogAsync()
+  override def exploreKeyValue(): Future[String]   = exploreKeyValueAsync()
   override def exploreBlobstore(): Future[String]  = exploreBlobstoreAsync()
   override def exploreRdbms(): Future[String]      = exploreRdbmsAsync()
 
@@ -46,8 +46,8 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
       config     <- run("CONFIG", Future.successful(exploreConfigSync()))
       durability <- run("DURABILITY", Future.successful(exploreDurabilitySync()))
       context    <- run("CONTEXT", Future.successful(exploreContextSync()))
-      oplog      <- run("OPLOG", Future.successful(exploreOplogSync()))
-      keyValue   <- run("KEYVALUE", Future.successful(exploreKeyValueSync()))
+      oplog      <- run("OPLOG", exploreOplogAsync())
+      keyValue   <- run("KEYVALUE", exploreKeyValueAsync())
       blobstore  <- run("BLOBSTORE", exploreBlobstoreAsync())
       rdbms      <- run("RDBMS", exploreRdbmsAsync())
     } yield config + durability + context + oplog + keyValue + blobstore + rdbms
@@ -94,69 +94,61 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
     sb.toString()
   }
 
-  private def exploreOplogSync(): String = {
-    val sb       = new StringBuilder
-    val selfMeta = golem.HostApi.getSelfMetadata()
-    val reader   = golem.host.OplogApi.GetOplog(selfMeta.agentId, BigInt(0))
-    val batch    = reader.getNext()
-    sb.append(s"OplogApi.GetOplog entries=${batch.map(_.size).getOrElse(0)}\n")
-    batch.foreach { entries =>
-      entries.take(5).foreach(e => sb.append(s"  $e\n"))
-      if (entries.size > 5) sb.append(s"  ... and ${entries.size - 5} more\n")
+  private def exploreOplogAsync(): Future[String] = golem.HostApi.getSelfMetadata().flatMap { selfMeta =>
+    val reader = golem.host.OplogApi.GetOplog(selfMeta.agentId, BigInt(0))
+    reader.getNext().map { batch =>
+      val sb = new StringBuilder
+      sb.append(s"OplogApi.GetOplog entries=${batch.map(_.size).getOrElse(0)}\n")
+      batch.foreach { entries =>
+        entries.take(5).foreach(e => sb.append(s"  $e\n"))
+        if (entries.size > 5) sb.append(s"  ... and ${entries.size - 5} more\n")
+      }
+      sb.toString()
     }
-    sb.toString()
   }
 
-  private def exploreKeyValueSync(): String = {
+  private def exploreKeyValueAsync(): Future[String] = {
     val sb     = new StringBuilder
     val bucket = wasi.KeyValue.Bucket.open("test-bucket")
 
-    bucket.set("hello", "world".getBytes("UTF-8"))
-    sb.append(s"KeyValue set('hello', 'world') OK\n")
-
-    val got = bucket.get("hello")
-    val str = got.map(b => new String(b, "UTF-8"))
-    sb.append(s"KeyValue get('hello') = $str\n")
-
-    val ex = bucket.exists("hello")
-    sb.append(s"KeyValue exists('hello') = $ex\n")
-
-    val missing = bucket.get("missing-key")
-    sb.append(s"KeyValue get('missing-key') = $missing\n")
-
-    val allKeys = bucket.keys()
-    sb.append(s"KeyValue keys() = $allKeys\n")
-
-    bucket.delete("hello")
-    sb.append(s"KeyValue delete('hello') OK\n")
-
-    val afterDelete = bucket.exists("hello")
-    sb.append(s"KeyValue exists('hello') after delete = $afterDelete\n")
-
-    sb.toString()
+    for {
+      _           <- bucket.set("hello", "world".getBytes("UTF-8"))
+      _            = sb.append(s"KeyValue set('hello', 'world') OK\n")
+      got         <- bucket.get("hello")
+      str          = got.map(b => new String(b, "UTF-8"))
+      _            = sb.append(s"KeyValue get('hello') = $str\n")
+      ex          <- bucket.exists("hello")
+      _            = sb.append(s"KeyValue exists('hello') = $ex\n")
+      missing     <- bucket.get("missing-key")
+      _            = sb.append(s"KeyValue get('missing-key') = $missing\n")
+      allKeys     <- bucket.keys()
+      _            = sb.append(s"KeyValue keys() = $allKeys\n")
+      _           <- bucket.delete("hello")
+      _            = sb.append(s"KeyValue delete('hello') OK\n")
+      afterDelete <- bucket.exists("hello")
+    } yield {
+      sb.append(s"KeyValue exists('hello') after delete = $afterDelete\n")
+      sb.toString()
+    }
   }
 
   private def exploreBlobstoreAsync(): Future[String] = {
     val sb = new StringBuilder
 
-    val exists1 = wasi.Blobstore.containerExists("test-blob-container")
-    sb.append(s"containerExists('test-blob-container') = $exists1\n")
-
-    val container = wasi.Blobstore.createContainer("test-blob-container")
-    sb.append(s"createContainer('test-blob-container') OK, name=${container.name()}\n")
-
-    val exists2 = wasi.Blobstore.containerExists("test-blob-container")
-    sb.append(s"containerExists('test-blob-container') = $exists2\n")
-
-    val hasObj1 = container.hasObject("greeting")
-    sb.append(s"hasObject('greeting') = $hasObj1\n")
-
-    container.listObjects().map { objects =>
-      sb.append(s"listObjects() = $objects\n")
-
-      wasi.Blobstore.deleteContainer("test-blob-container")
+    for {
+      exists1   <- wasi.Blobstore.containerExists("test-blob-container")
+      _          = sb.append(s"containerExists('test-blob-container') = $exists1\n")
+      container <- wasi.Blobstore.createContainer("test-blob-container")
+      _          = sb.append(s"createContainer('test-blob-container') OK, name=${container.name()}\n")
+      exists2   <- wasi.Blobstore.containerExists("test-blob-container")
+      _          = sb.append(s"containerExists('test-blob-container') = $exists2\n")
+      hasObj1   <- container.hasObject("greeting")
+      _          = sb.append(s"hasObject('greeting') = $hasObj1\n")
+      objects   <- container.listObjects()
+      _          = sb.append(s"listObjects() = $objects\n")
+      _         <- wasi.Blobstore.deleteContainer("test-blob-container")
+    } yield {
       sb.append(s"deleteContainer('test-blob-container') OK\n")
-
       sb.toString()
     }
   }

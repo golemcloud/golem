@@ -88,7 +88,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         filesystem_generation_handle
             .attach_usage_tracker(
                 &linear_memory,
-                filesystem_capability == FilesystemCapability::Capable,
+                filesystem_capability == FilesystemCapability::Capable
+                    || filesystem_generation_handle.tool_view().is_some(),
             )
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 
@@ -605,13 +606,11 @@ impl PrivateDurableWorkerState {
             attribution: Default::default(),
             invocations: {
                 let mut invocations = execution_state::Invocations::default();
-                invocations
-                    .loop_entry_mut()
-                    .authority
-                    .replace_surface(agent_effective_surface);
+                for authority in invocations.authorities_mut() {
+                    authority.replace_surface(agent_effective_surface.clone());
+                }
                 invocations
             },
-            invocation_callers: Default::default(),
             entity_logical_key_position: None,
             rpc,
             worker_proxy,
@@ -623,7 +622,6 @@ impl PrivateDurableWorkerState {
             next_custom_invocation_scope_id: 1,
             open_p3_http_responses: HashMap::new(),
             p3_http_transmissions: Default::default(),
-            open_websocket_connections: HashMap::new(),
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),
             resolved_names,
@@ -652,7 +650,6 @@ impl PrivateDurableWorkerState {
             wallet_generation,
             published_authority_generation,
             replay_state,
-            forward_trace_context_headers: true,
             set_outgoing_http_idempotency_key: true,
             worker_fork,
             file_loader,

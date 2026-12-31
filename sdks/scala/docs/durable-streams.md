@@ -16,7 +16,7 @@ mode, timeout, producer identity and authentication stay in the descriptor.
 import golem.schema.AgentStream
 import golem.streams.*
 
-val events: AgentStream[Vector[Long]] = DurableStreams.json[Vector[Long]](
+val events: Future[AgentStream[Vector[Long]]] = DurableStreams.json[Vector[Long]](
   "https://streams.example/events",
   DurableStreamReadOptions(
     checkpoint = DurableStreamCheckpoint("now"),
@@ -24,13 +24,13 @@ val events: AgentStream[Vector[Long]] = DurableStreams.json[Vector[Long]](
   )
 )
 
-val first = events.pull() // Future[Option[Vector[Long]]]
+val first = events.flatMap(_.pull()) // Future[Option[Vector[Long]]]
 // Or transfer events into an agent output, nested stream, or RPC argument.
 ```
 
 JSON uses the Scala schema codec, preserving integer precision and treating a
 nested JSON array as one message. `DurableStreams.bytes(url)` returns
-`AgentStream[Byte]`: neither HTTP batches nor original append chunks are message
+`Future[AgentStream[Byte]]`: neither HTTP batches nor original append chunks are message
 boundaries. All normal affine `AgentStream` ownership rules apply.
 
 The default offset is `-1`. Every reader begins with catch-up; `now` resolves once
@@ -69,12 +69,13 @@ offset-only snapshot API that could discard buffered data.
 ## Append with one immutable pending request
 
 ```scala
-val writer = DurableStreams.jsonWriter[Vector[Long]](
-  "https://streams.example/events",
-  producer = DurableStreamProducer("orders-v1", epoch = 4)
-)
-
-val receipt = writer.append(Vector(Vector(9007199254740993L, 7L)), close = true)
+val receipt = for {
+  writer <- DurableStreams.jsonWriter[Vector[Long]](
+              "https://streams.example/events",
+              producer = DurableStreamProducer("orders-v1", epoch = 4)
+            )
+  receipt <- writer.append(Vector(Vector(9007199254740993L, 7L)), close = true)
+} yield receipt
 ```
 
 `jsonWriter[A]` encodes each supplied value separately; the host frames the
@@ -124,11 +125,22 @@ its normal fail-closed recovery behavior for interrupted writes.
 ## Authentication
 
 Both readers and writers accept `auth = Some(config.token)`, where `token` is a
-declared `golem.config.Secret[String]`. The SDK borrows the pinned capability,
+declared `golem.config.Secret[String]`. The SDK borrows the capability,
 never calls `Secret.get`, and never sees a plaintext bearer token. The constructor
-captures the secret's identity, and the SDK releases its temporary secret handle
-after construction, including if construction fails. Later methods do not load
-or borrow another secret handle. The host
-requires reveal permission and network authorization. Use HTTPS; HTTP is only
-allowed for loopback development servers. Redirects and URL userinfo are not
-supported.
+records its own authentication selection and the secret's stable identity without
+HTTP. The SDK releases its temporary secret handle after construction, including
+if construction fails. Later methods do not load or borrow another secret handle.
+The host requires Hold, network permission and a matching destination on the
+selected revision. Reveal and revealable-key scope do not authorize authentication.
+Tool/entity authentication is not supported yet and fails closed before a secret
+lookup or HTTP request. Use HTTPS; HTTP is only allowed for loopback development
+servers. Redirects and URL userinfo are not supported.
+
+Each new read or append independently selects Current through the executor's
+existing cache policy. Rotation and deletion become visible after cache
+invalidation or refresh, not necessarily when the registry acknowledges the change.
+An incomplete operation retains its recorded revision and exact inputs. A physical
+resend uses Fixed + Live and rechecks Hold, network permission and destinations.
+Completed replay performs no authorization, secret lookup or HTTP. One attempt's
+timeout covers Current selection, send admission and HTTP together. Incomplete
+repair starts a new budget without changing the recorded inputs.

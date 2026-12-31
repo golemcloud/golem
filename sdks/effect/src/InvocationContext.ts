@@ -435,8 +435,10 @@ export class Caller {
  * @category models
  */
 export interface InvocationContextShape {
-  /** Who caused the running invocation. Read from the host on first use. */
+  /** Who caused this invocation, captured when the invocation starts. */
   readonly caller: Caller
+  /** Cancellation delivery for this invocation, including its background work. */
+  readonly signal: AbortSignal
 }
 
 /**
@@ -444,8 +446,9 @@ export interface InvocationContextShape {
  *
  * The dispatcher provides this service for every constructor, method, snapshot, tool and tool
  * middleware call, read-only handlers included, so depending on it never leaks into the public
- * `R` slot of a method signature. The host is asked for the caller on first use only. In tests that
- * bypass the dispatcher, provide it with `Effect.provideService(InvocationContext, { caller })`.
+ * `R` slot of a method signature. The caller stays the same across awaits and background work. In tests that
+ * bypass the dispatcher, provide it with
+ * `Effect.provideService(InvocationContext, { caller, signal })`.
  *
  * **Example**
  *
@@ -463,3 +466,8 @@ export interface InvocationContextShape {
 export class InvocationContext extends Context.Service<InvocationContext, InvocationContextShape>()(
   "effect-golem/InvocationContext",
 ) {}
+/** Actor and function caller principals; they retain their `kind`. @since 1.6.0 @category models */
+export {
+  AgentPrincipal as ActorPrincipal,
+  ToolPrincipal as FunctionPrincipal,
+} from "./InvocationContext.js"

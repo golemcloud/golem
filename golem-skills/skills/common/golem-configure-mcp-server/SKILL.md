@@ -1,19 +1,19 @@
 ---
 name: golem-configure-mcp-server
-description: "Configuring MCP (Model Context Protocol) server deployments in golem.yaml. Use when the user asks to expose agents through MCP, enable MCP for an agent, add MCP server support, set up MCP authentication, or configure MCP deployments for local or cloud environments."
+description: "Configuring MCP (Model Context Protocol) server deployments in golem.yaml. Use when the user asks to expose actors (agents) through MCP, enable MCP for an actor, add MCP server support, set up MCP authentication, or configure MCP deployments for local or cloud environments."
 ---
 
 # Configuring MCP Server Deployments
 
 ## Overview
 
-Golem agents with MCP-compatible method schemas can be automatically exposed as an **MCP (Model Context Protocol) server** without writing any extra code. MCP is enabled by adding an `mcp` section to `golem.yaml` — the same way HTTP API deployments are configured under `httpApi`.
+Golem actors with MCP-compatible method schemas can be automatically exposed as an **MCP (Model Context Protocol) server** without writing any extra code. MCP is enabled by adding an `mcp` section to `golem.yaml` — the same way HTTP API deployments are configured under `httpApi`.
 
-The MCP server uses the **Streamable HTTP** transport. Once deployed, any MCP-compatible client (Claude Desktop, MCP Inspector, Cursor, custom clients) can connect to the server and interact with your agents through MCP tools, resources, and prompts.
+The MCP server uses the **Streamable HTTP** transport. Once deployed, any MCP-compatible client (Claude Desktop, MCP Inspector, Cursor, custom clients) can connect to the server and interact with your actors through MCP tools, resources, and prompts.
 
-Streamable HTTP describes the MCP connection; it does not make agent `stream<T>` values
+Streamable HTTP describes the MCP connection; it does not make actor `stream<T>` values
 MCP-compatible. A method is not exposed when its input or output schema recursively contains an
-agent stream, including a stream nested in a record, variant, collection, or another stream. Add a
+actor stream, including a stream nested in a record, variant, collection, or another stream. Add a
 bounded stream-free adapter method if MCP clients need the same capability. Do not collect an
 unbounded stream solely to bypass this limitation.
 
@@ -38,7 +38,7 @@ mcp:
 - Each deployment has:
   - `subdomain`: a single DNS label (lowercase letters, digits, and hyphens only — no dots, port, or URL scheme) resolved through the target environment server. Local MCP deployments resolve to `<subdomain>.localhost:9007` by default, or `<subdomain>.localhost:<mcpPort>` when `localServer.mcpPort` is set to a stable nonzero port. Cloud MCP deployments resolve to `<subdomain>.mcps.golem.cloud`.
   - `domain`: a full domain such as `mcp.example.com` for custom registered domains or custom server environments.
-  - `agents`: a map of agent type names (PascalCase) to their deployment options
+  - `agents`: a map of actor type names (PascalCase) to their deployment options
 
 Define exactly one of `subdomain` or `domain` on each deployment. Prefer `subdomain` for built-in `server: local` and `server: cloud` environments. Use `domain` when you need a full custom domain. `subdomain` cannot be used with custom server environments — those must use `domain`.
 
@@ -107,9 +107,9 @@ mcp:
             securityScheme: my-oauth
 ```
 
-## Agent Options
+## Actor Options
 
-Each agent entry accepts an optional `securityScheme` field:
+Each actor entry accepts an optional `securityScheme` field:
 
 ```yaml
 agents:
@@ -174,9 +174,9 @@ mcp:
 
 ## Automatic MCP Mapping
 
-Agent methods are automatically mapped to MCP entities based on these rules:
+Actor methods are automatically mapped to MCP entities based on these rules:
 
-| Agent Type | Method | MCP Entity |
+| Actor Type | Method | MCP Entity |
 |---|---|---|
 | Singleton | Read-only, no user-supplied parameters | Resource |
 | Non-singleton | Read-only, no user-supplied parameters | Resource template |
@@ -192,9 +192,9 @@ MCP tool and resource names are constructed as `{AgentTypeName}-{method_name}`, 
 | TypeScript | `incrementBy` | `CounterAgent-incrementBy` |
 | Scala | `incrementBy` | `CounterAgent-incrementBy` |
 
-Constructor parameters (which identify the agent instance) are automatically included in the tool's input schema alongside the method's own parameters.
+Constructor parameters (which identify the actor instance) are automatically included in the tool's input schema alongside the method's own parameters.
 
-### Agent and Method Metadata
+### Actor and Method Metadata
 
 Add `description` and prompt metadata to improve MCP discoverability:
 
@@ -226,7 +226,7 @@ Both are optional and are included in the MCP metadata sent to clients.
 
 ## Special Data Types for MCP
 
-Golem supports special data types that map well to MCP concepts. These are not MCP-specific — agents using them can still be invoked through HTTP, RPC, etc.
+Golem supports special data types that map well to MCP concepts. These are not MCP-specific — actors using them can still be invoked through HTTP, RPC, etc.
 
 ### Unstructured Text
 
@@ -329,7 +329,7 @@ environments:
 
 ## Key Constraints
 
-- Agent type names in `golem.yaml` use **PascalCase** (matching the class/trait name in code)
+- Actor type names in `golem.yaml` use **PascalCase** (matching the class/trait name in code)
 - The MCP server listens on port **9007** by default for local development (separate from the HTTP API gateway port 9006)
 - The MCP endpoint path is always `/mcp` (e.g., `http://my-app.localhost:9007/mcp`)
 - Security schemes must be created via `golem api security-scheme create` before they can be referenced

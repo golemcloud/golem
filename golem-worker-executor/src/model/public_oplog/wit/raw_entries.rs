@@ -102,6 +102,7 @@ before (value) {}
         durable_function_type: params.durable_function_type.into(),
         span_started: params.span_started.map(|span| raw_span_started_from_wit(span).map(Box::new)).transpose()?,
         denial: params.denial,
+        creation_record: params.creation_record.map(|record| golem_common::serialization::deserialize(&record).map(Box::new)).transpose()?,
     } }
     End { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -116,6 +117,7 @@ before (value) {}
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
         partial: params.partial.map(oplog_payload_from_wit),
         span_finished: params.span_finished.map(raw_span_finished_from_wit).transpose()?,
+        awaited_rpc_binding: params.awaited_rpc_binding.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     AgentInvocationStarted { override (oplog::OplogEntry::AgentInvocationStarted(params)) => {
                     let trace_id = golem_common::model::invocation_context::TraceId::from_string(
@@ -221,6 +223,9 @@ before (value) {}
                         invocation_context,
                         ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
                         caller_waits: params.caller_waits,
+                        creation_record: params
+                            .creation_record
+                            .map(|record| Box::new(golem_common::base_model::InvocationCreationRecord(record))),
                     })
                 } }
     PendingUpdate { record (params) {
@@ -560,6 +565,20 @@ before (value) {}
         anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
         point: params.point,
     } }
+    InvocationCancelRequested { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
+    } }
+    AwaitedRpc { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        record: oplog_payload_from_wit(params.record),
+    } }
+    InvocationCancelDelivered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -737,6 +756,7 @@ before (value) {}
         durable_function_type: durable_function_type.into(),
         span_started: span_started.map(|span| raw_span_started_to_wit(*span)),
         denial: denial,
+        creation_record: creation_record.map(|record| golem_common::serialization::serialize(&*record)).transpose()?,
     } }
     End { record () => RawEndParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -751,6 +771,7 @@ before (value) {}
         start_index: start_index.into(),
         partial: partial.map(oplog_payload_to_wit).transpose()?,
         span_finished: span_finished.map(raw_span_finished_to_wit),
+        awaited_rpc_binding: awaited_rpc_binding.map(Into::into),
     } }
     AgentInvocationStarted { record () => RawAgentInvocationStartedParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -819,6 +840,7 @@ before (value) {}
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         ancestors: invocation_ancestors_to_wit(&ancestors),
         caller_waits: caller_waits,
+        creation_record: creation_record.map(|record| record.0),
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -1104,6 +1126,20 @@ before (value) {}
         timestamp: timestamp_to_instant(timestamp),
         anchor: anchor.into(),
         point: point,
+    } }
+    InvocationCancelRequested { record () => InvocationCancelRequestedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
+    } }
+    AwaitedRpc { record () => RawAwaitedRpcParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        record: oplog_payload_to_wit(record)?,
+    } }
+    InvocationCancelDelivered { record () => RawInvocationCancelDeliveredParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp_to_instant(timestamp),

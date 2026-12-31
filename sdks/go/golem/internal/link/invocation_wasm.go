@@ -21,7 +21,7 @@ import (
 
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // hostInvocation owns an invocation resource, which it drops when the
@@ -36,16 +36,16 @@ func HostInvocationOps(raw *host.Invocation) InvocationOps {
 	runtime.AddCleanup(h, func(r *host.Invocation) { r.Drop() }, raw)
 	return InvocationOps{
 		ID:     raw.Id(),
-		Status: func() witTypes.Result[host.InvocationStatus, host.RpcError] { return h.raw.Status() },
-		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
+		Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] { return h.raw.Status() },
+		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 			return h.raw.Await()
 		},
-		Cancel: func() witTypes.Result[bool, host.RpcError] { return h.raw.Cancel() },
+		Cancel: func() witTypes.Result[bool, types.RpcError] { return h.raw.Cancel() },
 	}
 }
 
 // GetInvocationOps are the operations of the invocation with the ID. Building
 // them makes no remote call.
-func GetInvocationOps(id types.InvocationId) InvocationOps {
+var GetInvocationOps = func(id types.InvocationId) InvocationOps {
 	return HostInvocationOps(host.InvocationGet(id))
 }

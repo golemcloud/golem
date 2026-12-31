@@ -1161,7 +1161,7 @@ fn active_filesystem_effects_exclude_an_otherwise_idle_worker() {
 async fn cache_retirement_guard_rolls_back_and_wakes_parked_recovery() {
     let in_progress = AtomicBool::new(true);
     let changed = tokio::sync::Notify::new();
-    let mut notification = Box::pin(changed.notified());
+    let mut notification = std::pin::pin!(changed.notified());
     notification.as_mut().enable();
     {
         let _retirement = WorkerCacheRetirement {
@@ -1174,7 +1174,7 @@ async fn cache_retirement_guard_rolls_back_and_wakes_parked_recovery() {
     assert!(futures::poll!(notification.as_mut()).is_ready());
 
     in_progress.store(true, Ordering::Release);
-    let mut notification = Box::pin(changed.notified());
+    let mut notification = std::pin::pin!(changed.notified());
     notification.as_mut().enable();
     WorkerCacheRetirement {
         in_progress: &in_progress,
@@ -1688,6 +1688,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
     cache.insert(
         first,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: OplogIndex::from_u64(2),
             background_failure: None,
         },
@@ -1698,6 +1699,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
     cache.insert(
         second,
         InvocationResult::Lazy {
+            stderr: Default::default(),
             oplog_idx: OplogIndex::from_u64(4),
             background_failure: None,
         },
@@ -1942,6 +1944,7 @@ fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStat
             index: OplogIndex::INITIAL,
             accepted_at: Timestamp::from(0),
             operation: None,
+            creation_record: None,
         },
         Timestamp::from(0),
     );
@@ -2112,7 +2115,9 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+            creation_record: None,
+        }]
+        .into(),
         ..AgentStatusRecord::default()
     };
 
@@ -2140,7 +2145,9 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+            creation_record: None,
+        }]
+        .into(),
         ..status_with_current_key(AgentStatus::Running, &current)
     };
 
@@ -2702,13 +2709,14 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
         manual_update_target_revision: None,
         operation: None,
         caller_waits: true,
+        creation_record: None,
     }
 }
 
 fn pending_status(begun: bool, entries: Vec<PendingInvocationRef>) -> AgentStatusRecord {
     AgentStatusRecord {
         ephemeral_execution_begun: begun,
-        pending_invocations: entries,
+        pending_invocations: entries.into(),
         ..AgentStatusRecord::default()
     }
 }

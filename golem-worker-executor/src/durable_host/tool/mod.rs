@@ -22,6 +22,7 @@
 
 mod accepted;
 mod access;
+mod caching;
 mod call;
 mod command;
 mod discovery;
@@ -31,6 +32,8 @@ mod host;
 mod native;
 mod response;
 mod sidecar;
+mod start;
+mod start_input;
 
 #[cfg(test)]
 use accepted::{publish_no_body_terminals, recorded_tool_body_is_skipped};
@@ -52,8 +55,8 @@ use response::output_limit_error;
 use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use access::ToolAccess;
+use caching::{AuthorizedToolCall, ToolCallAuthority, ToolCallCaching, ToolResultLookup};
 use call::dispatch_tool_attempt;
-use call::dispatch_tool_call;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
 use call::register_tool_admission;
@@ -63,6 +66,9 @@ use call::tool_rpc_resource;
 pub(crate) use call::{ExternalToolCall, invoke_external_tool};
 use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
+use discovery::get_all_tools_access;
+use discovery::get_tool_access;
+pub(crate) use discovery::get_tool_model_access;
 use endpoints::admit_tool_response_secret_holds;
 use endpoints::cleanup_failed_tool_dispatch;
 use endpoints::close_stdin;
@@ -72,7 +78,6 @@ use endpoints::materialize_output_writer;
 use endpoints::native_output_handles;
 use endpoints::reject_output;
 pub use execution::fence_tool_operations_for_jump;
-use execution::get_tool_invoke_results;
 use execution::observe_tool_invoke_plans;
 pub(crate) use execution::prepare_tool_parent_end;
 pub(crate) use execution::settle_tool_children;
@@ -86,15 +91,15 @@ pub use native::invoke_external_tool_host;
 use native::invoke_native_tool;
 use native::resource_exhausted_after_body;
 use native::resource_exhausted_terminal;
-use native::resource_exhausted_without_body;
 use response::decode_guest_tool_error;
 use response::decode_tool_terminal;
 use response::decode_typed_tool_value;
 use response::encode_tool_operation_terminal;
 use response::encode_typed_tool_value;
 use response::first_output_limit_error;
+pub(crate) use response::project_tool_error;
 use response::project_tool_response;
-use response::project_tool_unit;
+pub(crate) use response::project_tool_response_value;
 use response::publish_output_completions;
 use response::terminal_from_response;
 use response::validate_declared_tool_error;
@@ -119,7 +124,7 @@ pub use operation::{
 
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
+    Cancellable, DurableCallSession, NotCancellable,
     authorize_live_permissions_at_serialized_access,
     authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };
@@ -144,19 +149,19 @@ use crate::durable_host::{
     StoreReplayState,
 };
 use crate::native_tool::{NativeToolInvocation, NativeToolKey, NativeToolOutput, NativeToolStdin};
+use crate::preview2::golem::core::types::RpcError as WitRpcError;
 use crate::preview2::golem::tool::host::{
-    ByteStreamCloseCause, ByteStreamFailure, Host, HostFutureInvokeResult,
-    HostFutureInvokeResultWithStore, HostToolOutput, HostToolRpc, HostToolRpcWithStore,
-    HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore, HostToolStdinWriter,
-    HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
-    RegisteredTool as WitRegisteredTool, StreamWriteError, ToolRpcError, TypedSchemaValue,
+    ByteStreamCloseCause, ByteStreamFailure, Host, HostToolOutput, HostToolRpc,
+    HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore,
+    HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
+    RegisteredTool as WitRegisteredTool, StreamWriteError, TypedSchemaValue,
 };
 use crate::preview2::golem::tool::streams::{
     Host as HostToolStreams, HostToolOutputWriter, HostToolOutputWriterWithStore,
 };
 use crate::preview2::golem::tool::underlying::{
     Host as HostUnderlying, HostUnderlyingInvokeResult, HostUnderlyingInvokeResultWithStore,
-    HostUnderlyingTool, HostUnderlyingToolWithStore, UnderlyingError,
+    HostUnderlyingTool, HostUnderlyingToolWithStore,
 };
 use crate::preview2::tool_guest::exports::golem::tool::guest as tool_guest_exports;
 use crate::preview2::tool_middleware_guest::exports::golem::tool::tool_middleware_guest as tool_middleware_guest_exports;
@@ -182,6 +187,7 @@ use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::RequestAuthority;
 use golem_common::model::card::owner::ToolOwnerPattern;
 use golem_common::model::durable_stream::{DurableStreamHandle, SessionStreamRole, StreamError};
 use golem_common::model::entity::{
@@ -262,12 +268,6 @@ pub struct ToolRpcEntry {
 #[derive(Clone)]
 struct ToolRpcOwnerContext {
     owner_id: OwnedAgentId,
-}
-
-/// Host-side resource table entry backing the
-/// `golem:tool/host.future-invoke-result` resource.
-pub struct FutureInvokeResultEntry {
-    state: FutureToolInvokeState,
 }
 
 /// Invocation-scoped capability for the next layer of a recorded middleware chain.
@@ -365,6 +365,7 @@ struct ToolExecution {
     parent: crate::worker::owner_lane::OwnerInvocationId,
     invocation: golem_common::model::entity::EntityInvocationId,
     start: golem_common::model::oplog::OplogIndex,
+    cancel_scope: Option<golem_common::model::InvocationCancelScope>,
     operation: operation::OwnerToolOperation,
     cancellable: bool,
     state: Mutex<ToolExecutionState>,
@@ -386,6 +387,7 @@ struct PreparedToolCall {
     permit: Option<LiveAuthorizationPermit>,
     operation: operation::ProvisionalOwnerToolOperation,
     plan: EntityInvocationPlanReference,
+    parent_position: Option<crate::durable_host::entity::ResolvedEntityInvocationPosition>,
 }
 
 enum ToolCallPreparation {
@@ -408,6 +410,7 @@ struct AcceptedToolCall {
 struct ToolCaller<Ctx: WorkerCtx> {
     settlement: EntitySettlementContext<Ctx>,
     primary: Arc<crate::worker::Worker<Ctx>>,
+    wallet: Arc<crate::worker::owner_wallet::OwnerWallet>,
     execution: Arc<crate::worker::instance::OwnerExecution>,
     metadata: Option<Arc<golem_service_base::model::component::Component>>,
     revision: Option<golem_common::model::component::ComponentRevision>,
@@ -426,6 +429,7 @@ impl<Ctx: WorkerCtx> ToolCaller<Ctx> {
             Self {
                 settlement,
                 primary: ctx.public_state.worker(),
+                wallet: ctx.state.owner_wallet.clone(),
                 execution: ctx.owner_execution.clone(),
                 metadata: ctx.owner_component_metadata().cloned().map(Arc::new),
                 revision: ctx
@@ -518,6 +522,7 @@ struct NativeToolTask {
     stderr: bool,
     caller: Caller,
     env_overlay: EnvOverlay,
+    authority: Option<RequestAuthority>,
     result: oneshot::Sender<ToolInvokeResponse>,
 }
 

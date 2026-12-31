@@ -15,6 +15,7 @@
 package golem
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witasync"
 )
 
 // A [Caller] says who caused the running invocation. A method handler, a
@@ -516,12 +518,12 @@ const misplacedCaller = "Principal and Caller cannot appear in a method, constru
 // call and remembers the answer, and a function that ends the call. Reading is
 // deferred because it allocates, and an allocation can start a garbage
 // collection whose clock reads record in the oplog: an invocation that never
-// looks at its caller never pays for it. Once the call has ended the host holds
-// another invocation's caller, so a first read after that panics, and a caller
-// read during the call stays what it was. A call that returned a stream ends
-// with returnedStream set: its producer runs after the return, so the end reads
-// the caller while the call still holds it, and the producer gets that value.
-func lazyCaller() (read func() Caller, end func(returnedStream bool)) {
+// looks at its caller never pays for it. A first read after the call has ended
+// panics; a caller read during the call stays what it was. A call that returned
+// a stream ends with returnedStream set: its producer runs after the return, so
+// the end reads the caller while the call still holds it, and the producer gets
+// that value.
+func lazyCaller(ownsComponentTask func() bool) (read func() Caller, end func(returnedStream bool)) {
 	var c Caller
 	var have, ended bool
 	read = func() Caller {
@@ -529,13 +531,16 @@ func lazyCaller() (read func() Caller, end func(returnedStream bool)) {
 			if ended {
 				panic(callerEnded)
 			}
+			if !ownsComponentTask() {
+				panic("caller read requires this InvocationContext's component task")
+			}
 			c, have = callerFromWit(currentCaller()), true
 		}
 		return c
 	}
 	return read, func(returnedStream bool) {
 		if returnedStream && !have && !ended {
-			c, have = callerFromWit(currentCaller()), true
+			read()
 		}
 		ended = true
 	}
@@ -550,4 +555,50 @@ func callerOf(read func() Caller) Caller {
 		return AnonymousCaller()
 	}
 	return read()
+}
+
+// InvocationContext is the cancellation and caller scope of one invocation.
+// It implements context.Context. Done closes when the host delivers a cancel
+// request; ordinary handler return does not cancel background producers.
+// A zero or nil InvocationContext has no deadline or cancellation.
+type InvocationContext struct {
+	context.Context
+	caller func() Caller
+}
+
+func (c *InvocationContext) baseContext() context.Context {
+	if c == nil || c.Context == nil {
+		return context.Background()
+	}
+	return c.Context
+}
+
+// Deadline returns the deadline inherited from the invocation context.
+func (c *InvocationContext) Deadline() (time.Time, bool) { return c.baseContext().Deadline() }
+
+// Done closes when cancellation is delivered. Once a handler asks for it, also
+// through a context derived from this one, a handler whose goroutines all block
+// waits for a cancel request instead of failing.
+func (c *InvocationContext) Done() <-chan struct{} { return c.baseContext().Done() }
+
+// Err returns context.Canceled after cancellation is delivered.
+func (c *InvocationContext) Err() error { return c.baseContext().Err() }
+
+// Value returns a value inherited from the invocation context.
+func (c *InvocationContext) Value(key any) any { return c.baseContext().Value(key) }
+
+// Caller says who caused the invocation. The host is asked on the first read.
+// Read it before a non-stream handler returns if a child will read it later;
+// a first read after the result or outside the owning component task panics.
+// A cached caller remains available.
+func (c *InvocationContext) Caller() Caller {
+	if c == nil {
+		return AnonymousCaller()
+	}
+	return callerOf(c.caller)
+}
+
+func newInvocationContext() (*InvocationContext, func(bool)) {
+	read, end := lazyCaller(witasync.CurrentTaskOwner())
+	return &InvocationContext{Context: cancellationContext(), caller: read}, end
 }

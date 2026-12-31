@@ -178,16 +178,61 @@ fn glob_matching_has_canonical_boundaries_and_malformed_behavior() {
 }
 
 #[test]
-fn predicate_errors_propagate_without_activating_composed_fallbacks() {
+fn missing_predicates_give_up_their_branch_but_coercion_errors_propagate() {
     let filtered = Policy::immediate().only_when(Predicate::eq("status", 503));
     let policies = [
         filtered.clone().and_then(Policy::immediate()),
         filtered.clone().union(Policy::immediate()),
-        Policy::immediate().union(filtered),
+        Policy::immediate().union(filtered.clone()),
     ];
 
     for policy in policies {
-        assert_eq!(step_delays(&schedule(policy), 1, &[]), vec![Step::Error]);
+        let schedule = schedule(policy);
+        assert_eq!(
+            step_delays(&schedule, 1, &[]),
+            vec![Step::Retry(Duration::ZERO)]
+        );
+        assert_eq!(
+            step_delays(
+                &schedule,
+                1,
+                &[("status".into(), retry_api::PredicateValue::Boolean(false))]
+            ),
+            vec![Step::Error]
+        );
+    }
+    assert_eq!(
+        step_delays(&schedule(filtered.intersect(Policy::immediate())), 1, &[]),
+        vec![Step::GiveUp]
+    );
+}
+
+#[test]
+fn compound_predicates_preserve_missing_properties() {
+    let missing = Predicate::eq("status", 503);
+    for (predicate, expected) in [
+        (
+            Predicate::or(missing.clone(), Predicate::always()),
+            Step::Retry(Duration::ZERO),
+        ),
+        (
+            Predicate::or(Predicate::always(), missing.clone()),
+            Step::Retry(Duration::ZERO),
+        ),
+        (
+            Predicate::and(missing.clone(), Predicate::never()),
+            Step::GiveUp,
+        ),
+        (
+            Predicate::and(Predicate::never(), missing.clone()),
+            Step::GiveUp,
+        ),
+        (Predicate::not(missing), Step::GiveUp),
+    ] {
+        assert_eq!(
+            step_delays(&schedule(Policy::immediate().only_when(predicate)), 1, &[]),
+            vec![expected]
+        );
     }
 }
 

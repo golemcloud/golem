@@ -1,21 +1,41 @@
 /**
- * External Durable Streams descriptors are recorded when resources are created.
+ * External Durable Streams descriptors are recorded when resources are opened.
  * Callers own checkpoints, buffered items, producer progress and retries.
+ * Bearer authentication requires a string-valued secret, Hold, network permission
+ * and a matching destination on the selected revision. Reveal is not required.
+ * Tool/entity authentication is not supported and fails closed before lookup or HTTP.
+ * New operations select Current through the executor cache. Rotation and deletion
+ * become visible after invalidation or refresh, not necessarily at registry acknowledgement.
+ * Physical resends resolve the recorded revision with Fixed + Live and recheck
+ * Hold, network permission and destinations. Completed replay does no authorization,
+ * secret lookup or HTTP.
  */
 declare module 'golem:agent/durable-streams@2.0.0' {
   import * as golemCore200Types from 'golem:core/types@2.0.0';
   export class DurableStreamReader {
-    constructor(options: DurableStreamReaderOptions, auth: Secret | undefined);
     /**
-     * One protocol attempt. Replay returns the recorded batch without HTTP.
+     * Records the constructor's auth selection without pinning later reads.
+     */
+    static open(options: DurableStreamReaderOptions, auth: Secret | undefined): Promise<DurableStreamReader>;
+    /**
+     * One protocol attempt. A new read selects Current independently; incomplete
+     * repair keeps its recorded revision and inputs. Completed replay returns the
+     * recorded result without authorization, secret lookup or HTTP.
      * @throws DurableStreamError
      */
     read(request: DurableStreamReadRequest): Promise<DurableStreamBatch>;
   }
   export class DurableStreamWriter {
-    constructor(options: DurableStreamWriterOptions, auth: Secret | undefined);
+    /**
+     * Records the constructor's auth selection without pinning later appends.
+     * Opening performs no HTTP and retains no plaintext or borrowed secret handle.
+     */
+    static open(options: DurableStreamWriterOptions, auth: Secret | undefined): Promise<DurableStreamWriter>;
     /**
      * One protocol-idempotent attempt. Retry the identical sequence, body and close flag.
+     * A new append selects Current independently; incomplete repair keeps its
+     * recorded revision and inputs. Completed replay performs no authorization,
+     * secret lookup or HTTP.
      * @throws DurableStreamError
      */
     append(request: DurableStreamAppendRequest): Promise<DurableStreamAppendReceipt>;
@@ -33,7 +53,10 @@ declare module 'golem:agent/durable-streams@2.0.0' {
   export type DurableStreamReaderOptions = {
     url: string;
     mode: DurableStreamMode;
-    /** Whole-attempt deadline, in milliseconds, from 1 through 300000. */
+    /**
+     * Whole-attempt deadline, including auth selection, admission and HTTP,
+     * in milliseconds, from 1 through 300000. Incomplete repair gets a new budget.
+     */
     timeoutMs: bigint;
   };
   export type DurableStreamReadRequest = {
@@ -60,7 +83,10 @@ declare module 'golem:agent/durable-streams@2.0.0' {
     contentType: string;
     producerId: string;
     producerEpoch: bigint;
-    /** Whole-attempt deadline, in milliseconds, from 1 through 300000. */
+    /**
+     * Whole-attempt deadline, including auth selection, admission and HTTP,
+     * in milliseconds, from 1 through 300000. Incomplete repair gets a new budget.
+     */
     timeoutMs: bigint;
   };
   export type DurableStreamAppendPayload =

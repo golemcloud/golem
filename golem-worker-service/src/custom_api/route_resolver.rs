@@ -552,7 +552,9 @@ fn validate_reserved_bindings(
     for route in typed {
         if matches!(
             route.behavior,
-            RichRouteBehaviour::CallAgent(_) | RichRouteBehaviour::CreateAgent(_)
+            RichRouteBehaviour::CallAgent(_)
+                | RichRouteBehaviour::CallTool(_)
+                | RichRouteBehaviour::CreateAgent(_)
         ) && reserved
             .iter()
             .any(|reserved| bindings_overlap(reserved, route, false))
@@ -698,6 +700,18 @@ pub(super) mod tests {
         let component_revision = ComponentRevision::INITIAL;
         let agent_type = AgentTypeName(format!("agent{id}"));
         let behavior = match kind {
+            "tool" => RouteBehaviour::CallTool(golem_service_base::custom_api::CallToolBehaviour {
+                application_name: golem_common::model::application::ApplicationName("app".into()),
+                environment_name: golem_common::model::environment::EnvironmentName("dev".into()),
+                tool_name: golem_common::model::tool::ToolName::try_from("ledger").unwrap(),
+                command_path: vec!["post".into()],
+                input: golem_service_base::custom_api::CompiledSchema {
+                    graph: SchemaGraph::empty(),
+                },
+                result: None,
+                stderr: false,
+                response_headers: vec![],
+            }),
             "create-path" | "create-query" => {
                 use golem_service_base::custom_api::{AgentSelection, CreateAgentBehaviour};
                 let mut location = vec![PathSegment::Literal {
@@ -837,7 +851,7 @@ pub(super) mod tests {
 
     #[test]
     async fn create_routes_are_exact_typed_routes_and_conflict_with_reserved_bindings() {
-        for kind in ["create-path", "create-query"] {
+        for kind in ["create-path", "create-query", "tool"] {
             let resolver = test_resolver(vec![
                 test_route(1, "/agents/create", Some("POST"), kind),
                 test_route(2, "/agents", None, "router"),

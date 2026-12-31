@@ -156,6 +156,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn last_known_status_detached(&self) -> bool {
         self.last_known_status_detached.load(Ordering::Acquire)
     }
+    /// The published status without waiting for the state actor, or none while it is detached
+    /// from the oplog. It can lag the oplog: the caller must accept an older view.
+    pub(crate) fn attached_published_status(&self) -> Option<Arc<AgentStatusRecord>> {
+        (!self.last_known_status_detached()).then(|| self.last_known_status.load_full())
+    }
     /// The status of a generation that a caller pinned by its fingerprint. A deletion, even one
     /// that later fails, can stop the state actor of a generation that is still cached, so such
     /// a generation is refused as a deleting one instead of read, and answered as not found once
@@ -176,24 +181,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
     ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
         self.state_actor.try_status().await
-    }
-    pub(crate) async fn read_export_fork_candidate(
-        &self,
-        index: OplogIndex,
-    ) -> Result<golem_common::model::durable_stream::StreamExportForkCandidate, WorkerExecutorError>
-    {
-        if let OplogEntry::StreamSession { record, .. } = self.oplog.read(index).await?
-            && let StreamSessionRecord::ExportForkAdmitted(record) = self
-                .oplog
-                .download_payload(record)
-                .await
-                .map_err(WorkerExecutorError::runtime)?
-        {
-            return Ok(record.candidate);
-        }
-        Err(WorkerExecutorError::runtime(
-            "Fork admission index does not reference an admission record",
-        ))
     }
     pub(crate) async fn reserve_export_fork(
         self: &Arc<Self>,
@@ -626,17 +613,36 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Writes a *clean* status checkpoint *during* a long-running invocation, taken from the current
     /// committed in-memory status (the caller must only invoke this right after a durable commit, so
     /// `last_known_status` reflects the committed oplog tip).
-    pub(crate) async fn checkpoint_status_mid_invocation(&self) {
+    /// Storage runs independently of the Store so a suspended caller cannot retain a database
+    /// writer needed by the status actor.
+    pub(crate) async fn checkpoint_status_mid_invocation(self: &Arc<Self>) {
         if self.last_known_status_detached.load(Ordering::Acquire) {
             return;
         }
         let status = self.last_known_status.load_full();
-        self.status_checkpointer
-            .maybe_checkpoint(
-                &status,
-                status_checkpointer::CheckpointReason::MidInvocation,
-            )
-            .await;
+        let worker = self.clone();
+        let checkpoint = match self.tasks.spawn_metadata(async move {
+            worker
+                .status_checkpointer
+                .maybe_checkpoint(
+                    &status,
+                    status_checkpointer::CheckpointReason::MidInvocation,
+                )
+                .await;
+        }) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                debug!(agent_id = %self.owned_agent_id, error, "Skipped mid-invocation checkpoint after metadata admission closed");
+                return;
+            }
+        };
+        match checkpoint.await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => {
+                warn!(agent_id = %self.owned_agent_id, error = %error, "Mid-invocation checkpoint task was cancelled");
+            }
+        }
     }
     /// Synchronously persists any pending cached-status changes for this worker. Used at lifecycle
     /// boundaries (e.g. suspend) so the cached blob is up to date when the worker goes idle, rather

@@ -1,15 +1,15 @@
 ---
 name: golem-file-io-scala
-description: "Reading and writing files from a Scala Golem agent. Use when the user asks to read files, write files, or do filesystem operations from agent code in Scala."
+description: "Reading and writing files from a Scala Golem actor (agent). Use when the user asks to read files, write files, or do filesystem operations from actor code in Scala."
 ---
 
-# File I/O in Scala Golem Agents
+# File I/O in Scala Golem Actors
 
 ## Overview
 
-Golem Scala agents are compiled to JavaScript via Scala.js and run in a QuickJS-based WASM runtime. The runtime provides `node:fs` for filesystem operations, accessible via Scala.js JavaScript interop. Standard JVM file I/O (`java.io.File`, `java.nio.file.*`) is **not available**.
+Golem Scala actors are compiled to JavaScript via Scala.js and run in a QuickJS-based WASM runtime. The runtime provides `node:fs` for filesystem operations, accessible via Scala.js JavaScript interop. Standard JVM file I/O (`java.io.File`, `java.nio.file.*`) is **not available**.
 
-To provision files into an agent's filesystem, load the `golem-add-initial-files` skill. To understand the full runtime environment, load the `golem-js-runtime` skill.
+To provision files into an actor's filesystem, load the `golem-add-initial-files` skill. To understand the full runtime environment, load the `golem-js-runtime` skill.
 
 ## Setting Up the `node:fs` Facade
 
@@ -79,7 +79,7 @@ val files: js.Array[String] = Fs.readdirSync("/data")
 files.foreach(println)
 ```
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```scala
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
@@ -120,5 +120,5 @@ final class FileReaderAgentImpl(private val name: String) extends FileReaderAgen
 - Use `node:fs` via `@JSImport` — standard JVM file I/O (`java.io.File`, `java.nio.file.*`) does **not** work in Scala.js
 - Use **lazy val** or defer `node:fs` access to method bodies to avoid pre-initialization failures
 - Files provisioned via `golem-add-initial-files` with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each agent has its own isolated filesystem
-- File changes within an agent are persistent across invocations (durable state)
+- The filesystem is per-actor-instance — each actor has its own isolated filesystem
+- File changes within an actor are persistent across invocations (durable state)

@@ -19,22 +19,23 @@ use super::external_durable_stream::{
 };
 use super::types::{
     SecretSubstitution, SerializableHttpMethod, SerializableP3HttpRequestOptions,
-    SerializableP3HttpScheme, SerializableWebsocketReconstructionPolicy,
+    SerializableP3HttpScheme, SerializableWebsocketError,
+    SerializableWebsocketReconstructionPolicy,
 };
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::schema::{IntoTypedSchemaValue, TypedSchemaValue};
 use std::collections::HashMap;
 
 fn markers(substitutions: Vec<SecretSubstitution>) -> Vec<String> {
     substitutions
         .into_iter()
-        .map(|entry| {
-            format!(
-                "‹secret {} r{}›",
-                entry.path.join("."),
-                entry.revision.get()
-            )
-        })
+        .map(|entry| secret_revision_marker(&entry.path, entry.revision))
         .collect()
+}
+
+/// The public form of a secret read: its path and revision, never its value.
+pub fn secret_revision_marker(path: &[String], revision: AgentSecretRevision) -> String {
+    format!("‹secret {} r{}›", path.join("."), revision.get())
 }
 
 #[derive(golem_schema_derive::IntoSchema)]
@@ -59,6 +60,7 @@ pub struct PublicWebsocketConnect {
     headers: Option<Vec<(String, String)>>,
     reconstruction_policy: SerializableWebsocketReconstructionPolicy,
     substitutions: Vec<String>,
+    refused: Option<SerializableWebsocketError>,
 }
 
 #[derive(golem_schema_derive::IntoSchema)]
@@ -106,6 +108,7 @@ pub fn host_request_to_public_value(request: HostRequest) -> Result<TypedSchemaV
             headers: inner.headers,
             reconstruction_policy: inner.reconstruction_policy,
             substitutions: markers(inner.substitutions),
+            refused: inner.refused,
         }
         .into_typed_schema_value(),
         HostRequest::DurableStreamRead(inner) => PublicDurableStreamRead {

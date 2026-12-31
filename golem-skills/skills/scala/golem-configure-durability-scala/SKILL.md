@@ -1,22 +1,22 @@
 ---
 name: golem-configure-durability-scala
-description: "Choosing between durable and ephemeral agents in a Scala Golem project. Use when the user asks about agent durability modes, making an agent stateless, or configuring agent persistence."
+description: "Choosing between durable and ephemeral actors (agents) in a Scala Golem project. Use when the user asks about actor durability modes, making an actor stateless, or configuring actor persistence."
 ---
 
-# Configuring Agent Durability (Scala)
+# Configuring Actor Durability (Scala)
 
-## Durable Agents (Default)
+## Durable Actors (Default)
 
-By default, all Golem agents are **durable**:
+By default, all Golem actors are **durable**:
 
 - State persists across invocations, failures, and restarts
 - Every side effect is recorded in an **oplog** (operation log)
-- On failure, the agent is transparently recovered by replaying the oplog
+- On failure, the actor is transparently recovered by replaying the oplog
 - No special code needed — durability is automatic
 
-> **You cannot opt out of oplog writes for a durable agent.** Do not skip persistence to reduce replay cost. Use **durable with periodic snapshots** instead (see below); snapshots do not reduce stored oplog volume.
+> **You cannot opt out of oplog writes for a durable actor.** Do not skip persistence to reduce replay cost. Use **durable with periodic snapshots** instead (see below); snapshots do not reduce stored oplog volume.
 
-A standard durable agent:
+A standard durable actor:
 
 ```scala
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
@@ -58,9 +58,9 @@ trait HeartbeatAgent extends BaseAgent { ... }
 
 See [`golem-custom-snapshot-scala`](../golem-custom-snapshot-scala/SKILL.md) for snapshotting modes and `Snapshotted[S]` / custom binary save/load hooks.
 
-## Ephemeral Agents
+## Ephemeral Actors
 
-Use **ephemeral** mode for stateless, per-invocation agents where persistence is not needed:
+Use **ephemeral** mode for stateless, per-invocation actors where persistence is not needed:
 
 - State is discarded after each invocation completes
 - An oplog is written for inspection. If the executor restarts while preparing an invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
@@ -84,8 +84,8 @@ trait StatelessHandler extends BaseAgent {
 | Stateless request processor, transformer | **Ephemeral** |
 | Long-running saga or multi-step pipeline | **Durable** (default) |
 | Pure computation, no side effects worth persisting | **Ephemeral** |
-| Agent that calls external APIs with at-least-once semantics | **Durable** (default) |
-| Long-running agent with heartbeats, polling, or recurring tasks | **Durable + periodic snapshots** |
-| Any durable agent whose oplog grows so large that replay is slow | **Durable + periodic snapshots** |
+| Actor that calls external APIs with at-least-once semantics | **Durable** (default) |
+| Long-running actor with heartbeats, polling, or recurring tasks | **Durable + periodic snapshots** |
+| Any durable actor whose oplog grows so large that replay is slow | **Durable + periodic snapshots** |
 
-When in doubt, use the default (durable). Ephemeral mode is an optimization for agents that genuinely don't need persistence. Add periodic snapshots whenever recovery time matters — see [`golem-custom-snapshot-scala`](../golem-custom-snapshot-scala/SKILL.md).
+When in doubt, use the default (durable). Ephemeral mode is an optimization for actors that genuinely don't need persistence. Add periodic snapshots whenever recovery time matters — see [`golem-custom-snapshot-scala`](../golem-custom-snapshot-scala/SKILL.md).

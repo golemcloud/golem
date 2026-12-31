@@ -206,6 +206,7 @@ async fn agent_type_path(
 ///|
 /// Creates an agent and returns after its initialization. A keyed create of a
 /// current key raises [BridgeError::Conflict].
+#alias(create_actor)
 pub async fn create_agent(
   configuration : Configuration,
   agent_type_name : String,
@@ -275,6 +276,7 @@ pub async fn agent_id(resolved : ResolvedAgent) -> AgentId raise {
 
 ///|
 /// Invokes a method on a resolved agent.
+#alias(invoke_actor)
 pub async fn invoke_agent(
   resolved : ResolvedAgent,
   method_name : String,

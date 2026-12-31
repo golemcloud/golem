@@ -46,12 +46,12 @@ The server settings are shared by all binaries. Choices use lowercase values. Sw
 | `state_store`, `postgres.*`, `data_dir` | Select `sqlite` or `postgres`. SQLite files stay below `data_dir`; PostgreSQL uses a separate schema for each store. |
 | `blob_store`, `data_disk.blob_root` | Select `data_disk` or `s3`. A failed external store stops startup; it does not select local storage. |
 | `object_storage.*` | S3 region, endpoint, path style, credentials, components bucket and data bucket. |
-| `cache.enabled`, `cache.*` | Enable Redis, default `false`. Redis holds cache namespaces and gateway sessions, not the selected agent state store. Set `host`, `port` and the other Redis fields directly under `[cache]`. |
+| `cache.enabled`, `cache.*` | Enable Redis, default `false`. Redis holds cache namespaces and gateway sessions, not the selected actor state store. Set `host`, `port` and the other Redis fields directly under `[cache]`. |
 | `retained_update_snapshots` | Number of update snapshots to keep, default `2`. |
 | `internal_grpc_tls.*` | `enabled`, `cert_file`, `key_file`, `ca_cert_file` and optional `server_name`. Internal mTLS is off by default. |
 | `etcd.tls.*` | Paths to the CA certificate, client certificate and key for etcd. The shard manager's etcd backend remains an advanced setting. |
 | `logging.*`, `otlp.*` | Logging and OTLP export settings. |
-| `outbound_sockets.enabled` | Allow outbound agent sockets, default `false`. |
+| `outbound_sockets.enabled` | Allow outbound actor sockets, default `false`. |
 | `filesystem_snapshots.enabled`, `filesystem_snapshots.*` | Enable filesystem snapshots. The native macOS local server defaults to `true` with APFS storage; other server defaults use `false`. Set `repository_key` and the store fields directly under `[filesystem_snapshots]`. |
 
 The [single-node example](https://github.com/golemcloud/golem/blob/main/cli/golem/config/self-host-single-node.toml) and [multi-node example](https://github.com/golemcloud/golem/blob/main/cli/golem/config/self-host-multi-node.toml) contain no credentials. Supply credentials separately.
@@ -134,15 +134,14 @@ max_connections = 10
 
 The services create their schemas and tables at startup, so the database user must be able to create schemas. Set the password through `GOLEM__POSTGRES__PASSWORD`. An unavailable PostgreSQL or S3 store stops startup. It never selects local storage instead.
 
-PostgreSQL and S3 do not make all local files disposable. With filesystem snapshots enabled and no explicit repository key, the server retains `filesystem-snapshots.repository-key` in `data_dir`, also for snapshots in S3. Preserve that key with the snapshot repository, or supply and preserve an explicit `filesystem_snapshots.repository_key`. Keep any configured local state and filesystem roots too, including paths selected through the advanced channel. The remaining caches can be rebuilt. URL-backed [built-in plugins and tools](#built-in-plugins-and-tools) can need another download when their cache is lost; embedded artifacts need no download.
+PostgreSQL and S3 do not make all local files disposable. With filesystem snapshots enabled and no explicit repository key, the server retains `filesystem-snapshots.repository-key` in `data_dir`, also for snapshots in S3. Preserve that key with the snapshot repository, or supply and preserve an explicit `filesystem_snapshots.repository_key`. Keep any configured local state and filesystem roots too, including paths selected through the advanced channel. The remaining caches can be rebuilt. URL-backed [built-in plugins and functions](#built-in-plugins-and-functions) can need another download when their cache is lost; embedded artifacts need no download.
 
 <Callout type="warning">
-  Run exactly one server on one database, and deploy it stop-then-start. Two servers on the same database each run a shard manager in SQL mode, and the same agent can run twice. See [One shard manager](/next/deploy/modes#one-shard-manager).
+  Run exactly one server on one database, and deploy it stop-then-start. Two servers on the same database each run a shard manager in SQL mode, and the same actor can run twice. See [One shard manager](/next/deploy/modes#one-shard-manager).
 </Callout>
 
-## Built-in plugins and tools
-
-At every start, the registry service provisions Golem's built-in plugins and tools. The [local image build](https://github.com/golemcloud/golem/blob/main/docker-examples/README.md) enables `embed-builtin-artifacts` in the registry and all-in-one binaries. These binaries read the embedded artifacts without a GitHub download, also on a new volume. They still inspect the artifacts and provision the plugins and tools before startup completes.
+## Built-in plugins and functions
+At every start, the registry service provisions Golem's built-in plugins and functions. The [local image build](https://github.com/golemcloud/golem/blob/main/docker-examples/README.md) enables `embed-builtin-artifacts` in the registry and all-in-one binaries. These binaries read the embedded artifacts without a GitHub download, also on a new volume. They still inspect the artifacts and provision the plugins and functions before startup completes.
 
 For HTTP and HTTPS artifact URLs, the registry service uses its cache, `builtin-artifacts` in the data directory. It fetches an artifact when the cache does not have a valid copy. A release manifest can select URLs from the [golem-builtins releases](https://github.com/golemcloud/golem-builtins/releases) on GitHub. The unsupported `advanced.registry_service.builtin_artifacts.source_overrides` setting selects a URL for each overridden artifact, also in a binary with embedded artifacts. File URLs read the configured path at each start instead of using the download cache. Allow access to the configured sources. A required fetch that fails stops startup. GitHub downloads can take about a minute and need outgoing HTTPS connections to GitHub.
 
@@ -162,7 +161,7 @@ The `golemservices/golem` image runs `golem server run`. It serves everything on
 
 The router listens on all addresses, so the server does not start until the [secrets](#secrets) have secret values. Set `GOLEM_ADVANCED__SERVER__ROUTER__MANAGEMENT_HOST` to the host name of the management API. The image arguments are the arguments of `golem`, `server run` by default, so a `--config` file still works; on a platform without files, configure everything with environment variables.
 
-`/healthcheck` answers `503` while the server starts and `200` once it serves requests. Use it as the health check of the platform. Allow time to inspect and provision the [built-in plugins and tools](#built-in-plugins-and-tools). URL-backed artifacts can also need downloads; the local build embeds them instead.
+`/healthcheck` answers `503` while the server starts and `200` once it serves requests. Use it as the health check of the platform. Allow time to inspect and provision the [built-in plugins and functions](#built-in-plugins-and-functions). URL-backed artifacts can also need downloads; the local build embeds them instead.
 
 ### Volume ownership
 
@@ -212,19 +211,19 @@ In the single node mode, the state is only as durable as the volume. With `GOLEM
 | `GOLEM_LITESTREAM_REPLICA_URL` | Where the replica is: `s3://<bucket>/<path>`, or `file:///<path>`. For an S3-compatible service, give the endpoint and the region in the query, for example `s3://my-bucket/litestream?endpoint=https://fly.storage.tigris.dev&region=auto`. The query applies to every database, and percent-encoded values work |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The credentials of the replica's bucket. `LITESTREAM_ACCESS_KEY_ID` and `LITESTREAM_SECRET_ACCESS_KEY` work too |
 
-With Litestream, the worker executor keeps its key-value storage and its indexed storage in one SQLite database each, instead of one database per agent. The server then has a fixed set of six databases in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db`, `gateway-sessions.db`, `key-value-storage.db` and `indexed-storage.db`. The replica of `<data_dir>/<name>.db` is `<replica_url>/<name>.db`. Deleting an agent deletes rows, which Litestream replicates like any other write. Before the server starts, the image restores each of the six databases that the data directory does not have from the replica. So after the loss of a volume, attach an empty volume and start the container again: it restores the state that Litestream had copied.
+With Litestream, the worker executor keeps its key-value storage and its indexed storage in one SQLite database each, instead of one database per actor. The server then has a fixed set of six databases in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db`, `gateway-sessions.db`, `key-value-storage.db` and `indexed-storage.db`. The replica of `<data_dir>/<name>.db` is `<replica_url>/<name>.db`. Deleting an actor deletes rows, which Litestream replicates like any other write. Before the server starts, the image restores each of the six databases that the data directory does not have from the replica. So after the loss of a volume, attach an empty volume and start the container again: it restores the state that Litestream had copied.
 
-- **Turn Litestream on only for a new data directory.** With Litestream, the server does not read the databases per agent in `kv-store` that it writes without Litestream, so the agents of a data directory that started without Litestream are not visible after the switch.
+- **Turn Litestream on only for a new data directory.** With Litestream, the server does not read the databases per actor in `kv-store` that it writes without Litestream, so the actors of a data directory that started without Litestream are not visible after the switch.
 - **Do not set the worker executor's storage.** The image sets `worker_executor.key_value_storage` and `worker_executor.indexed_storage` itself, and takes the data directory from `GOLEM__DATA_DIR`: do not set them, or `data_dir`, in a `--config` file or in `GOLEM__` variables.
-- **One writer for all oplogs.** One SQLite database holds the oplogs of all agents, and SQLite writes one transaction at a time. That fits a single node; for heavier load, use [managed Postgres](#managed-postgres).
+- **One writer for all oplogs.** One SQLite database holds the oplogs of all actors, and SQLite writes one transaction at a time. That fits a single node; for heavier load, use [managed Postgres](#managed-postgres).
 - The replica can be in the bucket of the blobs, under its own path, such as `litestream`. Do not give it the path of a blob kind, such as `component_uploads`.
 
 #### Litestream limits
 
 - **One server only.** Exactly one container may write to a `GOLEM_LITESTREAM_REPLICA_URL`. Two containers that replicate to the same replica corrupt it. Litestream is backup and restore: it gives no high availability and no failover to a second server.
-- **Asynchronous replication.** Litestream copies the changes about once a second by default. When the container stops abruptly and its volume is lost, the newest writes, including oplog entries, can be lost. Agents then replay from a slightly earlier point of their oplog and can run side effects again. This is weaker than the durability of Postgres in the [managed Postgres](#managed-postgres) mode or in a [fixed cluster](/next/deploy/cluster); use those for production durability.
+- **Asynchronous replication.** Litestream copies the changes about once a second by default. When the container stops abruptly and its volume is lost, the newest writes, including oplog entries, can be lost. Actors then replay from a slightly earlier point of their oplog and can run side effects again. This is weaker than the durability of Postgres in the [managed Postgres](#managed-postgres) mode or in a [fixed cluster](/next/deploy/cluster); use those for production durability.
 - **Only the SQLite databases.** Litestream does not replicate blobs. Keep the blobs in S3, for example in [one bucket](/next/operate/persistence#one-bucket-for-all-blobs), not in the local `blobs` directory of the data directory.
-- **Not the cache of the built-in plugins and tools.** Litestream does not replicate `builtin-artifacts`. A restore onto a new volume fetches URL-backed [built-in plugins and tools](#built-in-plugins-and-tools) again from their configured sources. Embedded artifacts need no download, but the server must inspect and provision them again.
+- **Not the cache of the built-in plugins and functions.** Litestream does not replicate `builtin-artifacts`. A restore onto a new volume fetches URL-backed [built-in plugins and functions](#built-in-plugins-and-functions) again from their configured sources. Embedded artifacts need no download, but the server must inspect and provision them again.
 - **Restore fills in missing databases only.** At startup, the image restores only the databases that are missing from the data directory. A restart on a volume that still has its data restores nothing, and an older replica never overwrites newer local data.
 
 ## Connect the CLI

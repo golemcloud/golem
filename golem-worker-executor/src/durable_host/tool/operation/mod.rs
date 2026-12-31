@@ -136,7 +136,7 @@ pub struct ToolOperationSetMetadata {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum OwnerFailureWinner {
+pub enum OwnerFailureWinner {
     Trap(TrapType),
     Lifecycle(InterruptKind),
     Infrastructure(WorkerExecutorError),
@@ -206,6 +206,7 @@ pub(crate) struct OwnerToolOperationContext {
     pub caller: Caller,
     pub descriptor: EntityInvocationDescriptor,
     pub input: TypedSchemaValue,
+    pub caching: Arc<super::caching::ToolCallCaching>,
 }
 
 struct RegisteredOperation {

@@ -140,31 +140,32 @@ object Transactions {
                 "attempt"    -> JsPredicateValue.integer(js.BigInt(attempt.toString)),
                 "error-kind" -> JsPredicateValue.text(kind)
               ) ++ name.toList.map(value => "transaction-name" -> JsPredicateValue.text(value))
-              val decision = try {
-                val self   = HostApi.getSelfMetadata()
-                val noun   = s"urn:agent:${JsUuid.toUuid(self.environmentId.uuid)}/${self.agentId}"
-                val policy = RetryApi.resolveRetryPolicy("saga", noun, properties)
-                RetryApi.nextRetryDelay(
-                  policy,
-                  state,
-                  (BigInt(Clock.now().toString) - started).max(0),
-                  "saga",
-                  noun,
-                  properties
-                )
-              } catch {
-                case NonFatal(e) => Left(e.getMessage)
-              }
-              decision match {
-                case Left(reason) => Future.successful(Left(TransactionFailure.RetryEvaluationFailed(failure, reason)))
-                case Right(next)  =>
-                  state = next.state
-                  next.delay match {
-                    case None        => Future.successful(Left(TransactionFailure.RetryExhausted(failure)))
-                    case Some(delay) =>
-                      FutureInterop.fromPromise(Clock.waitFor(js.BigInt(delay.toString))).flatMap(_ => loop())
-                  }
-              }
+              HostApi
+                .getSelfMetadata()
+                .map { self =>
+                  val noun   = s"urn:agent:${JsUuid.toUuid(self.environmentId.uuid)}/${self.agentId}"
+                  val policy = RetryApi.resolveRetryPolicy("saga", noun, properties)
+                  RetryApi.nextRetryDelay(
+                    policy,
+                    state,
+                    (BigInt(Clock.now().toString) - started).max(0),
+                    "saga",
+                    noun,
+                    properties
+                  )
+                }
+                .recover { case NonFatal(e) => Left(e.getMessage) }
+                .flatMap {
+                  case Left(reason) =>
+                    Future.successful(Left(TransactionFailure.RetryEvaluationFailed(failure, reason)))
+                  case Right(next) =>
+                    state = next.state
+                    next.delay match {
+                      case None        => Future.successful(Left(TransactionFailure.RetryExhausted(failure)))
+                      case Some(delay) =>
+                        FutureInterop.fromPromise(Clock.waitFor(js.BigInt(delay.toString))).flatMap(_ => loop())
+                    }
+                }
           }
       }
     }

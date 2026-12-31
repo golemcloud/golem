@@ -54,7 +54,7 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
-    let mut serial = true;
+    let mut serial = false;
     let mut a2a = None;
     let mut http = ParsedHttpMount {
         mount: None,
@@ -107,6 +107,13 @@ pub fn parse_agent_definition_attributes(
             _ if is_call_to(expr, "a2a") => Some("a2a".into()),
             _ => None,
         };
+        let key = key.map(|key| {
+            if key == "phantom_actor" {
+                "phantom_agent".to_string()
+            } else {
+                key
+            }
+        });
         if let Some(key) = key
             && !seen.insert(key)
         {
@@ -133,6 +140,7 @@ pub fn parse_agent_definition_attributes(
                 agent_is_durable = true;
                 continue;
             } else if p.path.is_ident("serial") {
+                serial = true;
                 continue;
             }
         }
@@ -763,7 +771,7 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
                     ))
                 };
             }
-            "phantom_agent" => {
+            "phantom_agent" | "phantom_actor" => {
                 return if let Expr::Lit(ExprLit {
                     lit: Lit::Bool(b), ..
                 }) = &*assign.right
@@ -1150,10 +1158,8 @@ mod tests {
     }
 
     #[test]
-    fn agents_are_serial_unless_they_opt_out() {
+    fn agents_are_concurrent_unless_they_are_serial() {
         for attrs in [
-            quote! {},
-            quote! { durable },
             quote! { serial },
             quote! { serial = true },
             quote! { ephemeral, serial },
@@ -1164,6 +1170,9 @@ mod tests {
             assert!(parsed.serial, "{attrs}");
         }
         for attrs in [
+            quote! {},
+            quote! { durable },
+            quote! { ephemeral },
             quote! { serial = false },
             quote! { ephemeral, serial = false },
         ] {
@@ -1198,6 +1207,17 @@ mod tests {
                 .to_string()
                 .contains("Unknown agent_definition parameter")
         );
+    }
+
+    #[test]
+    fn phantom_actor_option_shares_duplicate_detection() {
+        let error = parse_agent_definition_attributes(
+            quote! { phantom_agent = true, phantom_actor = true },
+            AgentDefinitionKind::Regular,
+        )
+        .err()
+        .expect("synonymous options must be duplicates");
+        assert!(error.to_string().contains("duplicate agent option"));
     }
 
     #[test]

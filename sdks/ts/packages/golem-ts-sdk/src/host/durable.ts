@@ -116,7 +116,7 @@ export function durable(
  * The body runs in its own custom durability scope. Host calls that the body starts, also after
  * an `await`, in timers or in callbacks it registers, belong to this operation, and operations it
  * starts are its children. Concurrent operations and unrelated work running during the wait keep
- * their own scopes. The operation finishes only after the operations that started inside it have
+ * their own scopes, including operations in overlapping invocations. The operation finishes only after the operations that started inside it have
  * finished, also when the body did not await them. An operation that starts after that wait
  * ended begins in the nearest enclosing operation that still waits for its children, or in the
  * invocation. Other work that the body detaches and that runs after the operation finished belongs

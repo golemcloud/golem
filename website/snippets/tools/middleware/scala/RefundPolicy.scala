@@ -14,8 +14,8 @@ final class RefundPolicy extends RefundToolMiddleware:
         else checkRateLimit(context.caller.original) //@
       _ <- if amount <= 10_000 then Future.unit else
         // the durable caller can wait for a person across restarts:
-        val approval = HostApi.createPromise() //@
         for
+          approval <- HostApi.createPromise() //@
           _ <- askFinance(approval, charge, amount)
           verdict <- HostApi.awaitPromise(approval) //@
           _ <- if approved(verdict) then Future.unit

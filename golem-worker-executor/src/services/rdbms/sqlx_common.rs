@@ -88,28 +88,29 @@ where
         let key_clone = key.clone();
         let pool_config = self.config.pool;
         let rdbms_type = self.rdbms_type.to_string();
+        // Agents share the pool of an address, so its creation must outlive the caller that
+        // starts it. An agent can be interrupted while it connects, and other agents can wait
+        // for the same pool.
         let pool = self
             .pool_cache
-            .get_or_insert_simple(&key.clone(), || {
-                Box::pin(async move {
-                    info!(
+            .get_or_insert_simple_spawned(key, move || async move {
+                info!(
+                    rdbms_type = rdbms_type,
+                    pool_key = key_clone.to_string(),
+                    "create pool, connections: {}",
+                    pool_config.max_connections
+                );
+                let result = key_clone.create_pool(&pool_config).await.map_err(|e| {
+                    error!(
                         rdbms_type = rdbms_type,
                         pool_key = key_clone.to_string(),
-                        "create pool, connections: {}",
-                        pool_config.max_connections
-                    );
-                    let result = key_clone.create_pool(&pool_config).await.map_err(|e| {
-                        error!(
-                            rdbms_type = rdbms_type,
-                            pool_key = key_clone.to_string(),
-                            "create pool, connections: {}, error: {}",
-                            pool_config.max_connections,
-                            e
-                        );
+                        "create pool, connections: {}, error: {}",
+                        pool_config.max_connections,
                         e
-                    })?;
-                    Ok(Arc::new(result))
-                })
+                    );
+                    e
+                })?;
+                Ok(Arc::new(result))
             })
             .await?;
 

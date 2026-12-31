@@ -7,9 +7,8 @@ import {
 supported_targets = "wasm-gc"
 
 // BEGIN generated backend
+
 options(
-  targets: {
-    "runtime.mbt": ["wasm-gc"],
-  },
+  targets: { "runtime.mbt": [ "wasm-gc" ] },
 )
 // END generated backend

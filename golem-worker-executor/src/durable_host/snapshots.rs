@@ -348,30 +348,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         debug!("Attempting snapshot-based recovery from oplog index {snapshot_index}");
 
-        let oplog_entry = match store
-            .as_context()
-            .data()
-            .get_public_state()
-            .oplog()
-            .read(snapshot_index)
-            .await
-        {
-            Ok(oplog_entry) => oplog_entry,
-            Err(error) => return snapshot_entry_read_failure(error),
+        let worker = store.as_context().data().get_public_state().worker();
+        let status = match worker.get_repaired_status().await {
+            Ok(status) => status,
+            Err(error) => return SnapshotRecoveryResult::Failed(error, FailureProvenance::Host),
         };
-
-        let (data_payload, mime_type) = match oplog_entry {
-            OplogEntry::Snapshot {
-                data, mime_type, ..
-            } => (data, mime_type),
-            OplogEntry::PendingUpdate {
-                description:
-                    UpdateDescription::SnapshotBased {
-                        payload, mime_type, ..
-                    },
-                ..
-            } => (payload, mime_type),
-            _ => {
+        let (data_payload, mime_type) = match worker.oplog().retained_snapshot(
+            &worker.agent_id(),
+            &status,
+            snapshot_index,
+        ) {
+            Err(error) => return snapshot_entry_read_failure(error),
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
                 let error = format!(
                     "Expected Snapshot entry at oplog index {snapshot_index}, found different entry"
                 );

@@ -62,6 +62,7 @@ mod rows {
     use integration_tests::invocation_session::{
         OutputObservation, ReattachingSession, SessionCheckpoint, StreamId,
     };
+    use integration_tests::sse::SseReader;
     use reqwest::StatusCode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1094,6 +1095,78 @@ mod rows {
         Ok(())
     }
 
+    /// One attempt of a client that keeps the last event ID to read an `sse` route to its end. The
+    /// client retries every refusal, which an `EventSource` does not. Stops early once it has
+    /// `limit` records.
+    async fn read_events(
+        context: &HttpTestContext,
+        path: &str,
+        last_event_id: &mut Option<String>,
+        records: &mut Vec<u32>,
+        limit: usize,
+    ) -> anyhow::Result<Terminal> {
+        let mut request = context.client.get(context.base_url.join(path)?);
+        if let Some(id) = &last_event_id {
+            request = request.header("last-event-id", id);
+        }
+        let response = request.send().await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "the sse route returned {}",
+            response.status()
+        );
+        let mut events = SseReader::new(response);
+        while records.len() < limit {
+            let Some(event) = events.next().await? else {
+                break;
+            };
+            last_event_id.clone_from(&event.id);
+            match event.name.as_deref() {
+                None if event.data.is_none() => {}
+                None => records.push(serde_json::from_value(event.json()?)?),
+                Some("end") => return Ok(Terminal::End),
+                Some("failure") => return Ok(Terminal::Failed(event.json()?.to_string())),
+                Some(name) => anyhow::bail!("unexpected event {name}"),
+            }
+        }
+        Ok(Terminal::Open)
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn sse_route_resumes_after_executor_kill(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let name = uuid::Uuid::new_v4();
+            let path = format!(
+                "/fault-matrix/{name}/numbered-events/{run}/{COUNT}?delay_ms={PRODUCER_DELAY_MS}"
+            );
+            let (mut id, mut records) = (None, Vec::new());
+            let open =
+                read_events(&context, &path, &mut id, &mut records, PAUSE_AFTER as usize).await?;
+            ensure!(open == Terminal::Open, "the stream ended before the fault");
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let terminal = within(PHASE, "the resumed event stream", async {
+                loop {
+                    match read_events(&context, &path, &mut id, &mut records, usize::MAX).await {
+                        Ok(Terminal::Open) => {}
+                        Ok(terminal) => return terminal,
+                        Err(error) => tracing::info!("the event stream broke: {error}"),
+                    }
+                    tokio::time::sleep(DURABLE_READ_POLL).await;
+                }
+            })
+            .await?;
+            effect.ensure_happened()?;
+            assert_resumed(run, COUNT, &Delivery::new(records, terminal))
+                .with_context(|| format!("{}: sse route executor kill", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
     /// Creates the session `location` and returns its invocation ID.
     async fn create_session(
         context: &HttpTestContext,
@@ -1207,6 +1280,119 @@ mod rows {
                 "{}: the manifest changed from {ended} to {reopened}",
                 fixture.sdk
             );
+        }
+        Ok(())
+    }
+
+    /// The status and body of a request, once the cluster answers it after a fault.
+    async fn answered(
+        context: &HttpTestContext,
+        method: reqwest::Method,
+        location: &str,
+    ) -> anyhow::Result<(StatusCode, bytes::Bytes)> {
+        within(PHASE, "the answer after the fault", async {
+            loop {
+                let sent = context
+                    .client
+                    .request(method.clone(), context.base_url.join(location)?)
+                    .send()
+                    .await;
+                match sent {
+                    Ok(response) if !response.status().is_server_error() => {
+                        return Ok::<_, anyhow::Error>((
+                            response.status(),
+                            response.bytes().await?,
+                        ));
+                    }
+                    other => {
+                        tracing::info!("the request was not answered: {other:?}");
+                        tokio::time::sleep(DURABLE_READ_POLL).await;
+                    }
+                }
+            }
+        })
+        .await?
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn durable_streams_expired_session_id_is_not_reused_after_executor_kill(
+        matrix: &Matrix,
+    ) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let session = uuid::Uuid::new_v4();
+            let location = format!(
+                "/fault-matrix/{session}/numbered/{run}/{COUNT}/invocations/{session}?delay_ms={PRODUCER_DELAY_MS}"
+            );
+            let created = context
+                .client
+                .put(context.base_url.join(&location)?)
+                .header("stream-ttl", "0")
+                .send()
+                .await?;
+            ensure!(
+                created.status() == StatusCode::CREATED,
+                "{}: session create returned {}",
+                fixture.sdk,
+                created.status()
+            );
+            let expired = answered(&context, reqwest::Method::PUT, &location).await?;
+            ensure!(
+                expired.0 == StatusCode::CONFLICT,
+                "{}: a create of an expired session returned {}",
+                fixture.sdk,
+                expired.0
+            );
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let reopened = answered(&context, reqwest::Method::PUT, &location).await?;
+            effect.ensure_happened()?;
+            ensure!(
+                reopened == expired,
+                "{}: the answer changed from {expired:?} to {reopened:?}",
+                fixture.sdk
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn durable_streams_deleted_slot_stays_deleted_after_executor_kill(
+        matrix: &Matrix,
+    ) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let mut read = open_durable_stream(&context, run, PRODUCER_DELAY_MS).await?;
+            // A slot can be deleted once the invocation has started.
+            read.read_until(&context, |read| read.records.len() >= PAUSE_AFTER as usize)
+                .await?;
+            let deleted = answered(&context, reqwest::Method::DELETE, &read.path).await?;
+            ensure!(
+                deleted.0 == StatusCode::NO_CONTENT,
+                "{}: the slot delete returned {}",
+                fixture.sdk,
+                deleted.0
+            );
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            for (method, expected) in [
+                (reqwest::Method::GET, StatusCode::GONE),
+                (reqwest::Method::PUT, StatusCode::CONFLICT),
+            ] {
+                let (status, _) = answered(&context, method.clone(), &read.path).await?;
+                ensure!(
+                    status == expected,
+                    "{}: {method} on the deleted slot returned {status}, not {expected}",
+                    fixture.sdk
+                );
+            }
+            effect.ensure_happened()?;
         }
         Ok(())
     }

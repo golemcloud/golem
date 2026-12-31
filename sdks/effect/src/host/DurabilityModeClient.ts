@@ -12,7 +12,7 @@ import * as ApiHost from "golem:api/host@1.5.0"
 
 export interface DurabilityModeClientShape {
   /** Mirrors `golem:api/host.oplogCommit`. */
-  readonly oplogCommit: (replicas: number) => void
+  readonly oplogCommit: (replicas: number) => Promise<void>
   /** Mirrors `golem:api/host.generateIdempotencyKey`. */
   readonly generateIdempotencyKey: () => ApiHost.Uuid
 }

@@ -92,6 +92,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     let key = InvocationId(uuid::Uuid::new_v4());
     let worker = executor.active_agent(&target).await.unwrap().primary();
@@ -215,6 +216,7 @@ async fn late_rejection_after_cancel(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     let owned = target.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
@@ -392,6 +394,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
@@ -523,6 +526,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         invocation_context: InvocationContextStack::fresh(),
         caller: caller.clone(),
         scope_card: None,
+        authority: None,
     };
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
@@ -592,6 +596,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
             Vec::new(),
             Default::default(),
             true,
+            None,
         ))
         .await?;
     worker
@@ -628,7 +633,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
 }
 
 /// A cancel is decided under the instance lock before a recent result is read. A running
-/// invocation with a retry marker answers the typed "cannot cancel yet", and a queued invocation
+/// invocation with a retry marker records a cancel request, and a queued invocation
 /// with a warm fail-fast error, given after an earlier invocation trapped, is withdrawn and then
 /// reads as cancelled. A terminal failure is not cancelled.
 #[test]
@@ -710,13 +715,9 @@ async fn cancel_decides_before_reading_recent_results(
             .contains_key(&running),
         "the retry marker is a recent result of the running invocation"
     );
-    let cancel_running = executor
-        .cancel_invocation(&counter_id, &running)
-        .await
-        .expect_err("a retrying invocation is still running");
     assert!(
-        format!("{cancel_running:?}").contains("CannotCancelRunningInvocation"),
-        "{cancel_running:?}"
+        executor.cancel_invocation(&counter_id, &running).await?,
+        "a retrying invocation is still running, so its cancel request is accepted"
     );
     drop(counter_worker);
 
@@ -741,6 +742,7 @@ async fn cancel_decides_before_reading_recent_results(
             AgentTypeName("ScheduledInvocationClient".to_string()),
         ),
         scope_card: None,
+        authority: None,
     };
     let worker = executor
         .active_agent(&target.clone())

@@ -29,11 +29,12 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
   methods: {
     async start({ approver }) {
       // 1. Create a promise that represents waiting for human input.
-      const approvalPromiseId = createPromise();
+      const approvalPromiseId = await createPromise();
 
       // 2. Register the pending approval with the human over agent RPC.
       //    Normally you would surface this in a UI, email, etc.
-      await HumanAgent.client.upsert({ username: approver }).requestApproval({
+      const human = await HumanAgent.client.upsert({ username: approver });
+      await human.requestApproval({
         workflowId: this.workflowId,
         promiseId: encodePromiseId(approvalPromiseId),
       });

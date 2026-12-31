@@ -44,8 +44,8 @@ pub extend QuotaToken with @schema.WireSchema::{
 
 ///|
 /// A short-lived capability that represents a pending or committed
-/// resource consumption. Drop without committing is equivalent to
-/// committing zero usage.
+/// resource consumption. Drop without committing keeps the full reserved
+/// amount charged.
 pub(all) struct Reservation {
   priv inner : @raw.Reservation
 }
@@ -72,17 +72,17 @@ pub fn QuotaToken::new(
 ///|
 /// Reserve `amount` units from the local allocation.
 ///
-/// Blocks internally until capacity is available or the resource's
+/// Waits asynchronously until capacity is available or the resource's
 /// enforcement action fires. Returns a `Reservation` handle that
-/// must be committed (or dropped) to release unused capacity.
+/// must be committed with actual usage to release unused capacity.
 ///
 /// Traps if this token has already been transferred (e.g. sent through an RPC
 /// call or returned from a method).
-pub fn QuotaToken::reserve(
+pub async fn QuotaToken::reserve(
   self : QuotaToken,
   amount : UInt64,
 ) -> Result[Reservation, FailedReservation] {
-  match self.handle.with_handle(h => @raw.reserve(h, amount)) {
+  match self.handle.with_handle_async(async fn(h) { @raw.reserve(h, amount) }) {
     Some(Ok(r)) => Ok({ inner: r, })
     Some(Err(e)) => Err({ estimated_wait_nanos: e.estimated_wait_nanos, })
     None => abort(TOKEN_CONSUMED)
@@ -146,7 +146,7 @@ pub fn QuotaToken::drop(self : QuotaToken) -> Unit {
 /// If `used` < reserved — unused capacity is returned to the pool.
 /// If `used` > reserved — the excess is deducted from the token's
 ///                         remaining allocation as "debt".
-pub fn Reservation::commit(self : Reservation, used : UInt64) -> Unit {
+pub async fn Reservation::commit(self : Reservation, used : UInt64) -> Unit {
   self.inner.commit(used)
 }
 
@@ -221,7 +221,7 @@ pub impl @schema.WireSchema for QuotaToken with fn append_wire_type(encoder) {
 /// `f` receives the reservation and returns `(used, value)` where `used` is
 /// the actual number of units consumed. The reservation is committed with
 /// `used` and `value` is returned. On reservation failure, returns `Err`.
-pub fn[T] with_reservation(
+pub async fn[T] with_reservation(
   token : QuotaToken,
   amount : UInt64,
   f : (Reservation) -> (UInt64, T),

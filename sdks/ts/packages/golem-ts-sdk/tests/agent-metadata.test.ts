@@ -73,13 +73,13 @@ describe('agent metadata (Phase 3)', () => {
     expect(get('ephemeralAgent')!.mode).toBe('ephemeral');
   });
 
-  it('marks an agent serial unless it sets serial: false', () => {
+  it('admits concurrent invocations unless the agent sets serial: true', () => {
     defineAgent({
-      name: 'serialByDefault',
+      name: 'concurrentByDefault',
       id: { name: z.string() },
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    expect(get('serialByDefault')!.serial).toBe(true);
+    expect(get('concurrentByDefault')!.serial).toBe(false);
 
     defineAgent({
       name: 'explicitlySerial',

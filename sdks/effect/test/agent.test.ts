@@ -30,9 +30,10 @@ const secretHost = vi.hoisted(() => ({
 }))
 
 vi.mock("golem:secrets/reveal@0.1.0", () => ({
-  reveal: (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
+  reveal: async (secret: unknown, expected: unknown) => secretHost.reveal(secret, expected),
   id: () => ({}),
   metadata: () => ({}),
+  verifyMac: async () => false,
 }))
 
 const Person = Schema.Struct({
@@ -140,6 +141,20 @@ const ReadOnlyCallerAgent = defineAgent({
   }),
 })
 
+defineAgent({
+  name: "ExplicitSerialAgent",
+  serial: true,
+  id: {},
+  methods: {},
+}).implement({ init: () => Effect.void, methods: () => ({}) })
+
+defineAgent({
+  name: "ExplicitConcurrentAgent",
+  serial: false,
+  id: {},
+  methods: {},
+}).implement({ init: () => Effect.void, methods: () => ({}) })
+
 /**
  * Exercises an Effect-Context-based config service from BOTH the
  * constructor and a method handler. The mocked host responds via the
@@ -212,6 +227,8 @@ describe("agent-guest exports", () => {
         "CallerAgent",
         "ConfigAgent",
         "Counter",
+        "ExplicitConcurrentAgent",
+        "ExplicitSerialAgent",
         "Greeter",
         "ReadOnlyCallerAgent",
       ])
@@ -318,12 +335,14 @@ describe("agent-guest exports", () => {
       const types = yield* Effect.sync(() => guest.discoverAgentTypes())
       const counter = types.find((t) => t.typeName === "Counter")!
 
+      expect(types.find((t) => t.typeName === "ExplicitSerialAgent")!.serial).toBe(true)
+      expect(types.find((t) => t.typeName === "ExplicitConcurrentAgent")!.serial).toBe(false)
       expect(counter).toMatchObject({
         typeName: "Counter",
         kind: "regular",
         sourceLanguage: "typescript",
         mode: "durable",
-        serial: true,
+        serial: false,
         dependencies: [],
         snapshotting: { tag: "disabled" },
         config: [],
@@ -538,14 +557,14 @@ describe("agent-guest exports", () => {
     expect(read<string>((await guest.invoke("owner", wire()))!)).toBe(userText("alice"))
   })
 
-  it("asks the host for the caller only when a handler reads it", async () => {
+  it("captures the caller for every invocation before a handler can share its context", async () => {
     __setCaller(userPrincipal("alice"))
     await guest.initialize("CallerAgent", wire())
     const afterInit = callerReads()
     await guest.invoke("unread", wire())
-    expect(callerReads()).toBe(afterInit)
-    await guest.invoke("caller", wire())
     expect(callerReads()).toBe(afterInit + 1)
+    await guest.invoke("caller", wire())
+    expect(callerReads()).toBe(afterInit + 2)
   })
 
   it("provides the invocation context to read-only handlers", async () => {
@@ -686,12 +705,12 @@ describe("agent-guest exports", () => {
   })
 
   it("reads self identity afresh within a method and snapshot, without rewriting saved state", async () => {
-    const metadata = ApiHostMock.getSelfMetadata()
+    const metadata = await ApiHostMock.getSelfMetadata()
     const parentId = "00000001-0000-8000-8000-0000000000a1"
     const childId = "00000001-0000-8000-8000-0000000000c1"
     const parent = { ...metadata, agentId: { uuid: parseUuid(parentId) } }
     const child = { ...metadata, agentId: { uuid: parseUuid(childId) } }
-    const host = vi.spyOn(ApiHostMock, "getSelfMetadata").mockReturnValue(parent)
+    const host = vi.spyOn(ApiHostMock, "getSelfMetadata").mockResolvedValue(parent)
     try {
       defineAgent({
         name: "FreshSelfIdentity",
@@ -726,7 +745,7 @@ describe("agent-guest exports", () => {
         },
       })
       await withCaller(anonymousPrincipal, () => guest.initialize("FreshSelfIdentity", wire()))
-      host.mockReturnValueOnce(parent).mockReturnValue(child)
+      host.mockResolvedValueOnce(parent).mockResolvedValue(child)
       const result = await withCaller(anonymousPrincipal, () => guest.invoke("read", wire()))
       expect(JSON.parse(read<string>(result!))).toEqual({
         saved: parentId,

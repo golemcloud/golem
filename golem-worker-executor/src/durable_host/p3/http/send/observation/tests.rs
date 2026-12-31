@@ -42,6 +42,7 @@ fn opening() -> OplogEntry {
             kind: SpanKind::Client,
         })),
         denial: None,
+        creation_record: None,
     }
 }
 
@@ -210,6 +211,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
             .unwrap();
     }
     let replay = ReplayState::new_for_owner(
+        None,
         OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
             agent_id: AgentId::from_parts(7, 1),
@@ -353,6 +355,7 @@ async fn send_observer_records_only_positive_guest_consumption() {
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
                 denial: None,
+                creation_record: None,
             })
             .await
             .unwrap();

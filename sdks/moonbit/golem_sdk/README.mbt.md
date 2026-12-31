@@ -6,6 +6,28 @@ Build durable, fault-tolerant agents on the [Golem](https://golem.cloud) platfor
 
 This SDK lets you write Golem agents in MoonBit with minimal boilerplate. Agents are compiled to WebAssembly components and run on Golem, which provides automatic durable execution, persistent state, and agent-to-agent communication.
 
+## Tasks and invocation admission
+
+`#derive.agent` admits concurrent invocations by default. Use
+`#derive.agent(serial)` or `#derive.agent(serial=true)` for serial admission.
+Serial admission does not serialize tasks within an invocation.
+An await lets other tasks access the same state. Use `@agents.Mutex`
+to protect a critical section: call `mutex.acquire()` and put
+`defer mutex.release()` before code that may suspend. The lock stays held
+across awaits.
+
+A method's `@agents.InvocationContext` can start background work with
+`ctx.spawn(async fn() { ... })`. The task belongs to that invocation and may
+continue after its result, retaining its caller and sharing `ctx.signal()`.
+When the result returns, new background host calls use the agent's own authority
+without the invocation's lent scope card or another invocation's scope card.
+Calls admitted before the result retain their admitted authority.
+The task may call `ctx.spawn` again after the result while its component task
+is active. A call from another component task raises `SpawnError` before reading
+the caller or starting work. Ordinary callback errors fail the owning component
+task after cleanup; cancellation does not become a background failure.
+Join work that must finish before the result in a local task group instead.
+
 ## WebAssembly backends
 
 The SDK supports `wasm` and the opt-in `wasm-gc` backend in the same package.
@@ -50,7 +72,13 @@ return `PersistentCard`. Match `Concrete(PermissionCard)` or
 `Template(PolymorphicPermissionCard)` to transfer a typed card. The host supplies
 the tag; the SDK does not infer it from request strings or call `inspect`.
 Both cases support `id`, `parents`, `expires_at`, `inspect`, `derive_child`,
-`install`, `revoke`, `drop`, and `is_moved` directly on the result.
+`install`, `revoke`, `drop`, and `is_moved` directly on the result. Every card
+operation except `drop` and `is_moved` is `async` and raises `Error`, as are
+`@permissions.wallet()`, `@permissions.wallet_version()`,
+`@permissions.derive_from_wallet` and `@permissions.derive_scope`; a refusal is a
+`PermissionError`. Moving or dropping a card while `id`, `parents`,
+`expires_at`, `inspect`, `derive_child` or `derive_scope` borrows it aborts the
+invocation. `revoke` and `install` move the card when they are called.
 
 Slots in persistent bounds name the eventual holder. The host checks attenuation
 for every holder. A template parent still contributes only the authority resolved
@@ -112,6 +140,23 @@ pub fn MyAgent::who_am_i(
 ```
 
 `ctx.caller().original` is the principal that started the call chain (for example the signed-in user), and `ctx.caller().immediate` is the principal that made this call. A `Principal` or `Caller` is a live value: it cannot appear in a method, constructor or tool signature or inside a value type, and the build fails with a message that points to `ctx.caller()`. To keep an identity as data, store `ctx.caller().original.principal_ref()`, a `PrincipalRef`: an issuer and a subject that grant nothing by themselves. Compare it with `equals_ref`. `PrincipalRef::parse` reads the text form `("<issuer>","<subject>")`.
+
+## Cooperative cancellation
+
+`ctx.signal()` gives the invocation's cancellation signal. A request does not interrupt a task. Call `signal.check()` to raise `@agents.Cancelled` when a request is recorded, or race `signal.cancelled()` with the work to stop. The latter waits for delivery at a guest quiescence boundary and returns `Cancelled`, which the method can raise. Returning normally after a request still completes normally. Raising `Cancelled` without a recorded request fails the invocation.
+
+```moonbit nocheck
+pub async fn MyAgent::wait_for_cancel(
+  self : Self,
+  ctx : @agents.InvocationContext,
+) -> Unit {
+  raise ctx.signal().cancelled()
+}
+```
+
+`signal.is_requested()` makes a recorded host read until it first returns true, then keeps that answer for every task sharing the signal. Keep the context and signal within their invocation, including producers of returned streams.
+
+Cancelling a task awaiting an agent RPC drops that call and requests cancellation of the target invocation. Cancelling a task awaiting a trigger or schedule handle's result only detaches that observer. Dropping such a handle never cancels its target. Put task-cancellation cleanup in `defer` or `errdefer`, because task cancellation bypasses ordinary `catch` clauses.
 
 ## Quick Start
 
@@ -189,12 +234,13 @@ Annotate structs and enums with `#derive.golem_schema` to make them usable as me
 
 ```moonbit nocheck
 ///|
+#derive(Eq)
 #derive.golem_schema
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 ///|
 #derive.golem_schema

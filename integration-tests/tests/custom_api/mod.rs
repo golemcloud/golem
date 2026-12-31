@@ -25,7 +25,9 @@ mod openapi_generation;
 mod phantom_selection;
 mod raw_http_router;
 mod readonly_http;
+mod sse_routes;
 mod stream_requests;
+mod tool_http_routes;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
 use reqwest::header::{HeaderMap, VARY};

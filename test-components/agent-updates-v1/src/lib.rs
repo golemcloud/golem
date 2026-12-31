@@ -4,6 +4,7 @@ use golem_rust::wasip3::{wit_future, wit_stream};
 use golem_rust::{ConfigSchema, agent_definition, agent_implementation, description, read_only};
 
 mod overlap_flip;
+mod sse_rename;
 mod wallet_replay;
 
 #[derive(ConfigSchema)]
@@ -18,7 +19,7 @@ pub struct CounterAgentConfig {
     pub var2: Option<String>,
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 #[description("Counter agent V1")]
 pub trait CounterAgent {
     // The agent constructor, it's parameters identify the agent
@@ -47,7 +48,7 @@ impl CounterAgent for CounterImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait Caller {
     fn new() -> Self;
     async fn call(&self, agent_id: golem_rust::AgentId) -> u32;
@@ -62,12 +63,14 @@ impl Caller for CallerImpl {
     }
 
     async fn call(&self, agent_id: golem_rust::AgentId) -> u32 {
-        let mut client = CounterAgentClient::get_by_id(&agent_id).expect("counter must exist");
+        let mut client = CounterAgentClient::get_by_id(&agent_id)
+            .await
+            .expect("counter must exist");
         client.increment().await
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
@@ -130,7 +133,7 @@ impl UpdateTest for UpdateTestImpl {
     }
 }
 
-#[agent_definition]
+#[agent_definition(serial = true)]
 pub trait RevisionEnvAgent {
     fn new() -> Self;
     fn get_revision_from_env_var(&self) -> String;
@@ -160,7 +163,7 @@ impl RevisionEnvAgent for RevisionEnvAgentImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(serial = true, snapshotting = "enabled")]
 pub trait SnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;
@@ -294,7 +297,7 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
 /// `SnapshotUpdateTest` with a snapshot larger than the executor's default
 /// `max_payload_size`, so it is stored outside the oplog and read back through a
 /// download. Only the first byte carries information.
-#[agent_definition(snapshotting = "enabled")]
+#[agent_definition(snapshotting = "enabled", serial = true)]
 pub trait ExternalSnapshotUpdateTest {
     fn new() -> Self;
     fn loaded_snapshot_revision(&self) -> u32;
