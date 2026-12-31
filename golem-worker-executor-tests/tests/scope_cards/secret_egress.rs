@@ -1861,6 +1861,7 @@ async fn send_before_and_after_a_rotation(
     let request =
         || OutgoingRequest::get(&server.authority(), "/").header("x-api-key", stand_in.clone());
     let lookups_before = fixture.environments.agent_secret_revision_calls();
+    let cache_reads_before = fixture.environments.agent_secret_cache_calls();
 
     let before_rotation = fixture.send(vec![request(); COMPLETED_SENDS / 2]).await?;
     fixture.rotate(&second)?;
@@ -1889,6 +1890,10 @@ async fn send_before_and_after_a_rotation(
         lookups_before,
         "a send at the current revision must not call the registry"
     );
+    assert!(
+        fixture.environments.agent_secret_cache_calls() > cache_reads_before,
+        "live sends must read the current secret from the cache"
+    );
     let initial_marker = substitution_marker(AgentSecretRevision::INITIAL);
     let rotated_marker = substitution_marker(AgentSecretRevision::INITIAL.next()?);
     let starts = fixture.send_starts().await?;
@@ -1916,8 +1921,9 @@ async fn send_before_and_after_a_rotation(
 
 /// D2: after a real restart, replaying the completed sends reads no secret and sends nothing.
 async fn replay_the_completed_sends(sent: RotatedSends) -> anyhow::Result<()> {
+    let lookups_before_replay = sent.fixture.environments.agent_secret_revision_calls();
+    let cache_reads_before_replay = sent.fixture.environments.agent_secret_cache_calls();
     let fixture = sent.fixture.restart().await?;
-    let lookups_before_replay = fixture.environments.agent_secret_revision_calls();
     let saved = fixture
         .executor
         .invoke_and_await_typed::<Option<String>>(
@@ -1937,6 +1943,11 @@ async fn replay_the_completed_sends(sent: RotatedSends) -> anyhow::Result<()> {
         fixture.environments.agent_secret_revision_calls(),
         lookups_before_replay,
         "replay of a completed send must not read the secret"
+    );
+    assert_eq!(
+        fixture.environments.agent_secret_cache_calls(),
+        cache_reads_before_replay,
+        "replay of a completed send must not read the secret cache"
     );
     assert_eq!(
         sent.server.count(),

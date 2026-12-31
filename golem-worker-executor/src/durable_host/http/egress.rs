@@ -174,7 +174,7 @@ pub fn http_target(
     request: &SerializableP3HttpClientSend,
 ) -> Result<NormalizedHttpTarget, NetworkTargetError> {
     let invalid = || NetworkTargetError::InvalidUrl("outgoing HTTP target".into());
-    let mut authority = request.authority.as_deref().unwrap_or("");
+    let mut authority = request.authority.as_deref().ok_or_else(invalid)?;
     if let Some(info) = user_info(authority)
         && info.has_stand_in
     {
@@ -183,6 +183,9 @@ pub fn http_target(
             return Err(invalid());
         }
         authority = info.host;
+    }
+    if authority.is_empty() {
+        return Err(invalid());
     }
     golem_common::model::card::network_target::http_target(&request_uri(request, authority))
 }
@@ -1235,6 +1238,41 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn http_targets_require_a_nonempty_authority() {
+        for authority in [
+            None,
+            Some(String::new()),
+            Some(format!("user:{}@", stand_in('a'))),
+        ] {
+            for path in [
+                None,
+                Some(""),
+                Some("/api.example.com/p"),
+                Some("//api.example.com/p"),
+            ] {
+                let mut request = head(&[], "/");
+                request.authority = authority.clone();
+                request.path_with_query = path.map(str::to_string);
+                assert_eq!(
+                    http_target(&request),
+                    Err(NetworkTargetError::InvalidUrl(
+                        "outgoing HTTP target".into()
+                    )),
+                    "a path must not supply the destination when the authority is {authority:?}"
+                );
+            }
+        }
+        for path in [None, Some("")] {
+            let mut request = head(&[], "/");
+            request.path_with_query = path.map(str::to_string);
+            let target = http_target(&request).unwrap();
+            assert_eq!(target.host, "api.example.com");
+            assert_eq!(target.port, 443);
+            assert_eq!(target.path, "/");
+        }
     }
 
     #[test]
