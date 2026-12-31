@@ -28,6 +28,7 @@ test_r::enable!();
 mod rows {
     use crate::http_test_context::HttpTestContext;
     use anyhow::{Context, ensure};
+    use futures::StreamExt;
     use golem_api_grpc::proto::golem::worker::{
         ResumeOperation, ToolByteStreamRole, invocation_response, invocation_session_completion,
         stream_terminal,
@@ -68,7 +69,13 @@ mod rows {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
     use test_r::{test, test_dep, timeout};
+    use tokio::net::TcpStream;
     use tokio::task::JoinHandle;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
     const PHASE: Duration = Duration::from_secs(120);
     const COUNT: u32 = 12;
@@ -85,6 +92,8 @@ mod rows {
     const PRODUCER_DELAY_MS: u64 = 300;
     /// The producer delay of the long-poll row, long enough that a long-poll waits at the tail.
     const LONG_POLL_PRODUCER_DELAY_MS: u64 = 1_000;
+    /// The records of a producer that runs for hours, so only the end of its output stops it.
+    const ENDLESS: u32 = 90_000;
     /// How long a session whose connection the relay dropped has to fail.
     const DROP_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1163,6 +1172,160 @@ mod rows {
             effect.ensure_happened()?;
             assert_resumed(run, COUNT, &Delivery::new(records, terminal))
                 .with_context(|| format!("{}: sse route executor kill", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
+    /// One client of the `webSocket` route, and the records that it received.
+    struct NumberedMessages {
+        socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        records: Vec<u32>,
+    }
+
+    impl NumberedMessages {
+        /// Connects to the agent `name`, which writes the records 1..=count of `run`.
+        async fn connect(
+            context: &HttpTestContext,
+            name: uuid::Uuid,
+            run: u32,
+            count: u32,
+        ) -> anyhow::Result<Self> {
+            let mut url = context.base_url.join(&format!(
+                "/fault-matrix/{name}/numbered-messages/{run}/{count}?delay_ms={PRODUCER_DELAY_MS}"
+            ))?;
+            url.set_scheme("ws")
+                .map_err(|()| anyhow::anyhow!("the base URL has no WebSocket form"))?;
+            let mut request = url.as_str().into_client_request()?;
+            request.headers_mut().insert(
+                "Host",
+                HeaderValue::from_bytes(context.host_header.as_bytes())?,
+            );
+            let (socket, _) = within(PHASE, "the handshake", connect_async(request)).await??;
+            Ok(Self {
+                socket,
+                records: Vec::new(),
+            })
+        }
+
+        /// Reads until the client has `limit` records or the connection ends.
+        async fn read(&mut self, limit: usize) -> anyhow::Result<Terminal> {
+            within(PHASE, "the messages of the route", async {
+                while self.records.len() < limit {
+                    match self.socket.next().await {
+                        Some(Ok(Message::Text(text))) => self.records.push(text.parse()?),
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(Some(frame))))
+                            if frame.code == CloseCode::Normal =>
+                        {
+                            return Ok(Terminal::End);
+                        }
+                        Some(Ok(message)) => return Ok(Terminal::Failed(message.to_string())),
+                        Some(Err(error)) => return Ok(Terminal::Failed(error.to_string())),
+                        None => return Ok(Terminal::Failed("the socket ended".into())),
+                    }
+                }
+                Ok(Terminal::Open)
+            })
+            .await?
+        }
+
+        async fn read_to_end(mut self) -> anyhow::Result<Delivery> {
+            let terminal = self.read(usize::MAX).await?;
+            Ok(Delivery::new(self.records, terminal))
+        }
+    }
+
+    /// Checks that `lost` ended without a gap, and that a new connection gets a new invocation.
+    /// The agent is serial and `lost` had an endless producer, so the new invocation runs only
+    /// after the loss ended the output of the old one.
+    async fn assert_reconnection_replaces(
+        context: &HttpTestContext,
+        name: uuid::Uuid,
+        run: u32,
+        lost: NumberedMessages,
+    ) -> anyhow::Result<()> {
+        let delivered = assert_fail_clean(run, &lost.read_to_end().await?)?;
+        ensure!(delivered >= PAUSE_AFTER as usize, "the client lost records");
+        let run = next_run();
+        let reconnected = NumberedMessages::connect(context, name, run, COUNT).await?;
+        assert_resumed(run, COUNT, &reconnected.read_to_end().await?)?;
+        Ok(())
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn web_socket_route_survives_executor_kill(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for fixture in durable_fixtures() {
+            let context = durable_context(deps, fixture).await?;
+            let run = next_run();
+            let mut messages =
+                NumberedMessages::connect(&context, uuid::Uuid::new_v4(), run, COUNT).await?;
+            let open = messages.read(PAUSE_AFTER as usize).await?;
+            ensure!(
+                open == Terminal::Open,
+                "the connection ended before the fault"
+            );
+            let before = kill_executors(deps).await?;
+            let effect = restart_executors(deps, before).await?;
+            let delivery = messages.read_to_end().await?;
+            effect.ensure_happened()?;
+            assert_resumed(run, COUNT, &delivery)
+                .with_context(|| format!("{}: webSocket route executor kill", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn web_socket_route_fails_clean_on_client_drop(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        let relayed = Arc::new(RelayedWorkerService::start(deps.worker_service()).await?);
+        let view = deps.with_worker_service(relayed.clone());
+        for fixture in durable_fixtures() {
+            let context = durable_context(&view, fixture).await?;
+            let (name, run) = (uuid::Uuid::new_v4(), next_run());
+            let mut messages = NumberedMessages::connect(&context, name, run, ENDLESS).await?;
+            let open = messages.read(PAUSE_AFTER as usize).await?;
+            ensure!(
+                open == Terminal::Open,
+                "the connection ended before the fault"
+            );
+            let resets = relayed.drop_connections().await;
+            InjectorEffect::ClientDropped { resets }.ensure_happened()?;
+            assert_reconnection_replaces(&context, name, run, messages)
+                .await
+                .with_context(|| format!("{}: webSocket route client drop", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn web_socket_route_fails_clean_on_worker_service_restart(
+        matrix: &Matrix,
+    ) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        let service = Arc::new(RestartableWorkerService::start(deps).await?);
+        let view = deps.with_worker_service(service.clone());
+        for fixture in durable_fixtures() {
+            let context = durable_context(&view, fixture).await?;
+            let (name, run) = (uuid::Uuid::new_v4(), next_run());
+            let mut messages = NumberedMessages::connect(&context, name, run, ENDLESS).await?;
+            let open = messages.read(PAUSE_AFTER as usize).await?;
+            ensure!(
+                open == Terminal::Open,
+                "the connection ended before the fault"
+            );
+            let before = service.pid().context("the service is not running")?;
+            service.restart().await;
+            let after = service.pid().context("the service did not restart")?;
+            InjectorEffect::WorkerServiceRestarted { before, after }.ensure_happened()?;
+            assert_reconnection_replaces(&context, name, run, messages)
+                .await
+                .with_context(|| {
+                    format!("{}: webSocket route worker-service restart", fixture.sdk)
+                })?;
         }
         Ok(())
     }
