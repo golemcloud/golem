@@ -2176,6 +2176,18 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Holds the next external-payload download of the agent, whatever its payload, like
+    /// `gate_next_oplog_payload_read`. A gate for a specific payload takes precedence.
+    pub fn gate_next_oplog_payload_read_of_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.gate_next_oplog_payload_read(agent_id, PayloadId(Uuid::nil()))
+    }
+
     /// Holds one actual oplog-service delete call before storage changes. The receipt
     /// observes dependency entry, not native filesystem Pending or completed deletion.
     pub fn gate_next_oplog_delete(
@@ -8227,12 +8239,16 @@ impl Oplog for TestOplog {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, RawOplogPayloadDownloadError> {
-        let gate = self
-            .additional_test_deps
-            .oplog_payload_read_gates
-            .lock()
-            .unwrap()
-            .remove(&(self.owned_agent_id.clone(), payload_id.0));
+        let gate = {
+            let mut gates = self
+                .additional_test_deps
+                .oplog_payload_read_gates
+                .lock()
+                .unwrap();
+            gates
+                .remove(&(self.owned_agent_id.clone(), payload_id.0))
+                .or_else(|| gates.remove(&(self.owned_agent_id.clone(), Uuid::nil())))
+        };
         if let Some(OplogReadGate {
             entered_tx,
             mut release_rx,

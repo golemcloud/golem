@@ -661,6 +661,56 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
     Ok(())
 }
 
+/// An interrupt of a never-started target before its deadline is ignored: the constructor
+/// reservation is due, but it is not work that runs before the scheduled method. The target
+/// keeps no `Interrupted` entry and runs its constructor and the method once when it is due.
+#[test]
+#[timeout("3m")]
+async fn interrupt_before_the_deadline_of_a_scheduled_ephemeral_target_is_ignored(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let name = "interrupt-before-deadline";
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(12);
+    schedule(&executor, &component, name, 0, due).await?;
+    let target = ephemeral_target(&executor, &component).await?;
+
+    executor.interrupt(&target).await?;
+    assert!(
+        jiff::Timestamp::now() < due,
+        "the interrupt must precede the deadline"
+    );
+    let interrupted = |oplog: &[PublicOplogEntryWithIndex]| {
+        oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Interrupted(_)))
+            .count()
+    };
+    assert_eq!(
+        interrupted(&executor.get_oplog(&target, OplogIndex::INITIAL).await?),
+        0,
+        "the interrupt before the deadline must be ignored"
+    );
+
+    wait_for_effects(&executor, &component, name, (1, 1)).await?;
+    assert!(
+        jiff::Timestamp::now() >= due,
+        "the target must not run before its deadline"
+    );
+    let after = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    assert_eq!(interrupted(&after), 0);
+    assert_eq!(shape(&after).scheduled_starts, 1);
+    Ok(())
+}
+
 /// Handle cancellation across an executor restart withdraws the scheduled work and the
 /// constructor reservation of the never-started target. An inspection of the withdrawn target is
 /// answered, and the due wake runs nothing.
