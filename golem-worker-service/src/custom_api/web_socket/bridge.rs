@@ -95,7 +95,8 @@ pub async fn serve(
         Box::pin(sink),
         config.keep_alive_interval,
         config.max_pong_timeout,
-    );
+    )
+    .pause_pong_timeout_between_reads();
     let HttpSession {
         input, mut events, ..
     } = session;

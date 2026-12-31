@@ -124,6 +124,17 @@ fn input_unread(sequence: u64) -> InvocationResponse {
     end
 }
 
+fn message_limit(max_message_size: usize) -> InvocationSessionConfig {
+    InvocationSessionConfig {
+        websocket: WebSocketTransportLimits {
+            max_message_size,
+            max_frame_size: max_message_size,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 struct Connection {
     executor: Harness,
     requests: InvocationRequestStream,
@@ -147,7 +158,7 @@ impl Connection {
             limits,
             inputs(input_names, numbers()),
             outputs,
-            1024,
+            message_limit(1024),
         )
         .await
     }
@@ -158,7 +169,7 @@ impl Connection {
         limits: HttpSessionLimits,
         inputs: ItemStreams,
         outputs: ItemStreams,
-        max_message_size: usize,
+        config: InvocationSessionConfig,
     ) -> Self {
         let input_count = inputs.len() as u64;
         let mut start = start();
@@ -169,18 +180,10 @@ impl Connection {
         });
         let mut executor = harness(attempts);
         let session = connect_with(&executor, start, limits);
-        let bridge = Mutex::new(Some((session, inputs, outputs)));
+        let bridge = Mutex::new(Some((session, inputs, outputs, config)));
         let endpoint = poem::endpoint::make(move |request: poem::Request| {
-            let (session, inputs, outputs) = bridge.lock().unwrap().take().unwrap();
+            let (session, inputs, outputs, config) = bridge.lock().unwrap().take().unwrap();
             async move {
-                let config = InvocationSessionConfig {
-                    websocket: WebSocketTransportLimits {
-                        max_message_size,
-                        max_frame_size: max_message_size,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
                 poem::web::websocket::WebSocket::from_request(&request, &mut Default::default())
                     .await
                     .unwrap()
@@ -395,7 +398,7 @@ async fn an_item_above_the_durable_stream_limit_closes_with_1009_and_is_not_sent
         limits(),
         inputs(&["in"], SchemaType::stream(Some(SchemaType::string()))),
         outputs(&[]),
-        2 * LIMIT,
+        message_limit(2 * LIMIT),
     )
     .await;
     // The limit is on the encoded item, which is a few bytes longer than its text.
@@ -459,6 +462,37 @@ async fn an_executor_that_does_not_acknowledge_stops_the_client() {
             .await;
         assert_eq!(sent_item(&mut connection.requests).await.2, item(value));
     }
+}
+
+#[test]
+#[test_timeout("20s")]
+async fn a_pong_that_waits_behind_an_unacknowledged_item_is_not_late() {
+    const PONG_TIMEOUT: Duration = Duration::from_millis(500);
+    let limits = HttpSessionLimits {
+        retained_input_frames: 1,
+        ..limits()
+    };
+    let config = InvocationSessionConfig {
+        keep_alive_interval: Duration::from_millis(50),
+        max_pong_timeout: PONG_TIMEOUT,
+        ..message_limit(1024)
+    };
+    let mut connection =
+        Connection::open_streams(1, limits, inputs(&["in"], numbers()), outputs(&[]), config).await;
+    // The first item takes the only room, because the executor does not acknowledge it yet.
+    connection.say("0").await;
+    assert_eq!(sent_item(&mut connection.requests).await.2, item(0));
+    assert!(matches!(connection.heard().await, ClientMessage::Ping(_)));
+    // The client library writes its Pong after this item, and the bridge waits for room before it
+    // reads that far.
+    connection.say("1").await;
+    tokio::time::sleep(PONG_TIMEOUT * 2).await;
+
+    connection.respond(ack(0, 0)).await;
+    assert_eq!(sent_item(&mut connection.requests).await.2, item(1));
+    connection.say("2").await;
+    connection.respond(ack(0, 1)).await;
+    assert_eq!(sent_item(&mut connection.requests).await.2, item(2));
 }
 
 #[test]
