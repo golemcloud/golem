@@ -67,7 +67,10 @@ fn definition() -> AgentType {
         serial: true,
         http_mount: None,
         a2a: None,
-        snapshotting: Snapshotting::Enabled(SnapshottingConfig::Default),
+        snapshotting: Snapshotting::Enabled(EnabledSnapshotting {
+            trigger: SnapshottingConfig::Default,
+            kind: None,
+        }),
         config: vec![],
     }
 }

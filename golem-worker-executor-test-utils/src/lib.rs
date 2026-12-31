@@ -8129,7 +8129,7 @@ impl Oplog for TestOplog {
         status: &AgentStatusRecord,
         oplog_index: OplogIndex,
     ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
-        let Some((mut data, mime)) = self
+        let Some(mut state) = self
             .oplog
             .retained_snapshot(agent_id, status, oplog_index)?
         else {
@@ -8155,7 +8155,7 @@ impl Oplog for TestOplog {
             .unwrap()
             .get(&(self.owned_agent_id.agent_id, oplog_index))
         {
-            data = OplogPayload::External {
+            *state.payload_mut() = OplogPayload::External {
                 payload_id: payload_id.clone(),
                 md5_hash: Vec::new(),
                 cached: None,
@@ -8168,9 +8168,9 @@ impl Oplog for TestOplog {
             .unwrap()
             .contains(&(self.owned_agent_id.agent_id, oplog_index))
         {
-            data = OplogPayload::Inline(Box::new(Vec::new()));
+            *state.payload_mut() = OplogPayload::Inline(Box::new(Vec::new()));
         }
-        Ok(Some((data, mime)))
+        Ok(Some(state))
     }
 
     async fn read_exact(

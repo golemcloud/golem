@@ -28,7 +28,7 @@ mod tests {
     };
     use golem_rust::golem_agentic::golem::agent::common::{
         AgentConfigDeclaration, AgentConfigSource, AgentMode, AgentType, AgentTypeKind,
-        CachePolicy, Snapshotting, SnapshottingConfig,
+        CachePolicy, EnabledSnapshotting, Snapshotting, SnapshottingConfig,
     };
     use golem_rust::golem_schema::http::wit::wire::{DurableStreamSlotSource, HttpRouteMode};
     use golem_rust::schema::VariantValuePayload;
@@ -2169,7 +2169,10 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::Default)
+                    Snapshotting::Enabled(EnabledSnapshotting {
+                        trigger: SnapshottingConfig::Default,
+                        kind: None,
+                    })
                 ),
                 "Enabled should use Default config"
             );
@@ -2179,7 +2182,10 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::Periodic(5000000000))
+                    Snapshotting::Enabled(EnabledSnapshotting {
+                        trigger: SnapshottingConfig::Periodic(5000000000),
+                        kind: None,
+                    })
                 ),
                 "Periodic should have correct duration"
             );
@@ -2189,7 +2195,10 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(10))
+                    Snapshotting::Enabled(EnabledSnapshotting {
+                        trigger: SnapshottingConfig::EveryNInvocation(10),
+                        kind: None,
+                    })
                 ),
                 "EveryNInvocation should have correct count"
             );

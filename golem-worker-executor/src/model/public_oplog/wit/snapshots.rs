@@ -186,3 +186,93 @@ impl From<crate::preview2::golem_api_1_x::host::Snapshot> for RawSnapshotData {
         }
     }
 }
+
+pub(super) fn hash_to_wit(hash: golem_common::base_model::diff::Hash) -> Vec<u8> {
+    hash.into_blake3().as_bytes().to_vec()
+}
+
+fn hash_from_wit(bytes: &[u8], what: &str) -> Result<golem_common::base_model::diff::Hash, String> {
+    Ok(golem_common::base_model::diff::Hash::new(
+        blake3::Hash::from_slice(bytes).map_err(|err| format!("Invalid {what}: {err}"))?,
+    ))
+}
+
+pub(super) fn runtime_image_binding_to_wit(
+    binding: RuntimeImageBinding,
+) -> oplog::RuntimeImageBinding {
+    oplog::RuntimeImageBinding {
+        component_revision: binding.component_revision.into(),
+        wasm_hash: hash_to_wit(binding.wasm_hash),
+        format_version: binding.format_version,
+    }
+}
+
+fn runtime_image_binding_from_wit(
+    binding: oplog::RuntimeImageBinding,
+) -> Result<RuntimeImageBinding, String> {
+    Ok(RuntimeImageBinding {
+        component_revision: binding.component_revision.try_into()?,
+        wasm_hash: hash_from_wit(&binding.wasm_hash, "runtime image Wasm hash")?,
+        format_version: binding.format_version,
+    })
+}
+
+pub(super) fn runtime_image_base_to_wit(base: RuntimeImageBase) -> oplog::RuntimeImageBase {
+    match base {
+        RuntimeImageBase::Full(_) => oplog::RuntimeImageBase::Full,
+        RuntimeImageBase::Link(link) => oplog::RuntimeImageBase::Link(link.base.into()),
+    }
+}
+
+fn runtime_image_base_from_wit(base: oplog::RuntimeImageBase) -> RuntimeImageBase {
+    match base {
+        oplog::RuntimeImageBase::Full => RuntimeImageBase::Full(Empty {}),
+        oplog::RuntimeImageBase::Link(base) => RuntimeImageBase::Link(RuntimeImageLink {
+            base: golem_common::model::OplogIndex::from_u64(base),
+        }),
+    }
+}
+
+pub(super) fn raw_snapshot_state_to_wit(
+    state: SnapshotState,
+) -> Result<oplog::RawSnapshotState, String> {
+    Ok(match state {
+        SnapshotState::Application { data, mime_type } => {
+            oplog::RawSnapshotState::Application(oplog::RawApplicationSnapshot {
+                data: oplog_payload_to_wit(data)?,
+                mime_type,
+            })
+        }
+        SnapshotState::RuntimeImage {
+            payload,
+            size,
+            base,
+            binding,
+            digest,
+        } => oplog::RawSnapshotState::RuntimeImage(oplog::RawRuntimeImage {
+            payload: oplog_payload_to_wit(payload)?,
+            size,
+            base: runtime_image_base_to_wit(base),
+            binding: runtime_image_binding_to_wit(*binding),
+            digest: hash_to_wit(*digest),
+        }),
+    })
+}
+
+pub(super) fn raw_snapshot_state_from_wit(
+    state: oplog::RawSnapshotState,
+) -> Result<SnapshotState, String> {
+    Ok(match state {
+        oplog::RawSnapshotState::Application(application) => SnapshotState::Application {
+            data: oplog_payload_from_wit(application.data),
+            mime_type: application.mime_type,
+        },
+        oplog::RawSnapshotState::RuntimeImage(image) => SnapshotState::RuntimeImage {
+            payload: oplog_payload_from_wit(image.payload),
+            size: image.size,
+            base: runtime_image_base_from_wit(image.base),
+            binding: Box::new(runtime_image_binding_from_wit(image.binding)?),
+            digest: Box::new(hash_from_wit(&image.digest, "runtime image digest")?),
+        },
+    })
+}

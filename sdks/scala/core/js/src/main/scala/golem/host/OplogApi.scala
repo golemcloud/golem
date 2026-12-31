@@ -341,6 +341,45 @@ object OplogApi {
     notBefore: Option[ContextApi.DateTime]
   )
 
+  /** What a snapshot holds. */
+  sealed trait SnapshotState extends Product with Serializable
+  object SnapshotState {
+
+    /** The state that the agent's `save-snapshot` hook returned. */
+    final case class Application(data: Array[Byte], mimeType: String) extends SnapshotState
+
+    /**
+     * An image of the agent's Wasm runtime state, described without its bytes.
+     * `digest` is the BLAKE3 hash of the image bytes.
+     */
+    final case class RuntimeImage(
+      binding: RuntimeImageBinding,
+      base: RuntimeImageBase,
+      size: BigInt,
+      digest: Array[Byte]
+    ) extends SnapshotState
+  }
+
+  /**
+   * What a runtime image belongs to: it restores only into the same component
+   * revision and Wasm, with a decoder of the same image format.
+   */
+  final case class RuntimeImageBinding(componentRevision: Long, wasmHash: Array[Byte], formatVersion: Long)
+
+  /** What a runtime image is stored against. */
+  sealed trait RuntimeImageBase extends Product with Serializable
+  object RuntimeImageBase {
+
+    /** The image stands alone. */
+    case object Full extends RuntimeImageBase
+
+    /**
+     * The image holds the changes since the image of the snapshot at this oplog
+     * index.
+     */
+    final case class Link(base: OplogIndex) extends RuntimeImageBase
+  }
+
   sealed trait UpdateDescription extends Product with Serializable
   object UpdateDescription {
     case object AutoUpdate                                                                extends UpdateDescription
@@ -688,8 +727,7 @@ object OplogApi {
     }
     final case class Snapshot(
       ts: ContextApi.DateTime,
-      data: Array[Byte],
-      mimeType: String,
+      state: SnapshotState,
       filesystemSnapshot: Option[String]
     ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -893,8 +931,7 @@ object OplogApi {
           val sp = v.asInstanceOf[JsSnapshotParameters]
           Snapshot(
             ts = parseDateTime(sp.timestamp),
-            data = new scala.scalajs.js.typedarray.Int8Array(sp.data.data.buffer).toArray,
-            mimeType = sp.data.mimeType,
+            state = parseSnapshotState(sp.state),
             filesystemSnapshot = sp.filesystemSnapshot.toOption
           )
         case "snapshot-confirmed" =>
@@ -1060,6 +1097,35 @@ object OplogApi {
         throw new IllegalArgumentException(s"Unknown PublicPrincipal tag: $other")
     }
   }
+
+  private def parseSnapshotState(raw: JsSnapshotState): SnapshotState =
+    raw.tag match {
+      case "application" =>
+        val data = raw.asInstanceOf[JsSnapshotStateApplication].value
+        SnapshotState.Application(
+          data = new scala.scalajs.js.typedarray.Int8Array(data.data.buffer).toArray,
+          mimeType = data.mimeType
+        )
+      case "runtime-image" =>
+        val image   = raw.asInstanceOf[JsSnapshotStateRuntimeImage].value
+        val binding = image.binding
+        SnapshotState.RuntimeImage(
+          binding = RuntimeImageBinding(
+            componentRevision = BigInt(binding.componentRevision.toString).toLong,
+            wasmHash = new scala.scalajs.js.typedarray.Int8Array(binding.wasmHash.buffer).toArray,
+            formatVersion = binding.formatVersion.toLong
+          ),
+          base = image.base.tag match {
+            case "full" => RuntimeImageBase.Full
+            case "link" =>
+              RuntimeImageBase.Link(BigInt(image.base.asInstanceOf[JsRuntimeImageBaseLink].value.toString))
+            case other => throw new IllegalArgumentException(s"Unknown runtime image base: $other")
+          },
+          size = BigInt(image.size.toString),
+          digest = new scala.scalajs.js.typedarray.Int8Array(image.digest.buffer).toArray
+        )
+      case other => throw new IllegalArgumentException(s"Unknown snapshot state: $other")
+    }
 
   private def parseDateTime(raw: JsDatetime): ContextApi.DateTime = {
     val secs  = BigInt(raw.seconds.toString)

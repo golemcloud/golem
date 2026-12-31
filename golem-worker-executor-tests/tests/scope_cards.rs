@@ -65,7 +65,7 @@ use golem_common::model::oplog::{
     HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
     HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
     OplogEntry, OplogIndex, PublicAgentInvocation, PublicAgentInvocationResult, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicQueuedCardEvent, PublicSnapshotData,
+    PublicOplogEntryWithIndex, PublicQueuedCardEvent, PublicSnapshotData, PublicSnapshotState,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -12520,6 +12520,9 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
         .expect("saved snapshot");
     let PublicOplogEntry::Snapshot(snapshot) = &snapshot.entry else {
         unreachable!()
+    };
+    let PublicSnapshotState::Application(snapshot) = &snapshot.state else {
+        panic!("expected an application snapshot")
     };
     let PublicSnapshotData::Raw(snapshot) = &snapshot.data else {
         panic!("expected raw Rust snapshot")

@@ -73,6 +73,7 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // Unit is the empty input/output marker. Go has no arity overloading, so a
@@ -142,16 +143,21 @@ func SnapshotEveryN(n uint16) SnapshotPolicy {
 }
 
 func (p SnapshotPolicy) toWit() common.Snapshotting {
+	var trigger common.SnapshottingConfig
 	switch p.kind {
 	case snapDefault:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigDefault())
+		trigger = common.MakeSnapshottingConfigDefault()
 	case snapPeriodic:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigPeriodic(p.amount))
+		trigger = common.MakeSnapshottingConfigPeriodic(p.amount)
 	case snapEveryN:
-		return common.MakeSnapshottingEnabled(common.MakeSnapshottingConfigEveryNInvocation(uint16(p.amount)))
+		trigger = common.MakeSnapshottingConfigEveryNInvocation(uint16(p.amount))
 	default:
 		return common.MakeSnapshottingDisabled()
 	}
+	return common.MakeSnapshottingEnabled(common.EnabledSnapshotting{
+		Trigger: trigger,
+		Kind:    witTypes.None[common.SnapshotKind](),
+	})
 }
 
 // Snapshotter lets an agent's state control its own snapshot serialization.

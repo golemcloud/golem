@@ -664,6 +664,7 @@ impl UpdateFields {
             (
                 OplogEntry::Snapshot {
                     timestamp,
+                    state,
                     filesystem_snapshot,
                     bootstrap,
                     ..
@@ -686,6 +687,7 @@ impl UpdateFields {
                     component_revision: self.component_revision,
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                     bootstrap: bootstrap.clone(),
+                    kind: state.kind(),
                 });
             }
             (

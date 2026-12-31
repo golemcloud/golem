@@ -4812,10 +4812,10 @@ async fn single_manual_update() {
     .unwrap()
     .unwrap();
     let promoted = rebuilt.authoritative_snapshot.as_ref().unwrap().index;
-    assert_eq!(
-        rebuilt.history.snapshot_payload(promoted).unwrap().1,
-        "application/octet-stream"
-    );
+    assert!(matches!(
+        rebuilt.history.snapshot_state(promoted),
+        Some(golem_common::model::oplog::SnapshotState::Application { mime_type, .. }) if mime_type == "application/octet-stream"
+    ));
 
     run_test_case(test_case).await;
 }
@@ -6421,6 +6421,7 @@ async fn a_new_snapshot_keeps_a_confirmed_candidate_as_the_previous_usable_snaps
             component_revision: ComponentRevision::new(1).unwrap(),
             filesystem_snapshot: Some(first),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
     run_test_case(test_case).await;
@@ -6441,6 +6442,7 @@ async fn a_new_snapshot_keeps_a_candidate_without_a_name_as_the_previous_usable_
             component_revision: ComponentRevision::new(1).unwrap(),
             filesystem_snapshot: None,
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
     run_test_case(test_case).await;
@@ -6532,6 +6534,7 @@ async fn a_record_that_reuses_the_name_of_the_candidate_keeps_that_candidate_as_
             component_revision: ComponentRevision::new(1).unwrap(),
             filesystem_snapshot: Some(name),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
     run_test_case(test_case).await;
@@ -6736,6 +6739,7 @@ async fn automatic_strategy_refines_admission_in_place_and_freezes_selection() {
                 component_revision: ComponentRevision::new(1).unwrap(),
                 filesystem_snapshot: None,
                 bootstrap: None,
+                kind: golem_common::model::RecordedSnapshotKind::Application,
             },
         )
     );
@@ -6808,6 +6812,7 @@ async fn snapshot_assisted_selection_survives_outcome_revert_and_checkpoint_fold
         component_revision: ComponentRevision::new(1).unwrap(),
         filesystem_snapshot: None,
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     });
     assert_eq!(
         Some(snapshot_assisted_pending_details(&expected.pending_updates[0]).2),
@@ -6904,6 +6909,7 @@ async fn snapshot_assisted_selection_survives_successful_outcome_revert() {
             component_revision: source_revision,
             filesystem_snapshot: None,
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }
     );
     run_test_case(test_case).await;
@@ -6977,6 +6983,7 @@ async fn snapshot_assisted_selection_freezes_source_revision_start_index() {
             component_revision: ComponentRevision::new(2).unwrap(),
             filesystem_snapshot: None,
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }
     );
     run_test_case(test_case).await;
@@ -8478,8 +8485,10 @@ impl TestCaseBuilder {
         self.add(
             OplogEntry::Snapshot {
                 timestamp,
-                data: OplogPayload::Inline(Box::new(vec![])),
-                mime_type: "application/octet-stream".to_string(),
+                state: golem_common::model::oplog::SnapshotState::Application {
+                    data: OplogPayload::Inline(Box::new(vec![])),
+                    mime_type: "application/octet-stream".to_string(),
+                },
                 active_cards: Vec::new(),
                 wallet_generation: 0,
                 filesystem_snapshot: filesystem_snapshot.clone(),
@@ -8494,6 +8503,7 @@ impl TestCaseBuilder {
                         component_revision: last.component_revision,
                         filesystem_snapshot: last.files.name().cloned(),
                         bootstrap: None,
+                        kind: golem_common::model::RecordedSnapshotKind::Application,
                     });
                 }
                 status.last_automatic_snapshot = Some(AutomaticSnapshot {
@@ -8502,6 +8512,7 @@ impl TestCaseBuilder {
                     component_revision: status.component_revision,
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                     bootstrap: None,
+                    kind: golem_common::model::RecordedSnapshotKind::Application,
                 });
                 status.invocations_since_snapshot = 0;
                 status
@@ -12052,8 +12063,10 @@ fn card_revoked_entry_is_recorded_even_in_deleted_region() {
 fn update_fields_snapshot(filesystem_snapshot: Option<FilesystemSnapshotName>) -> OplogEntry {
     OplogEntry::Snapshot {
         timestamp: Timestamp::from(1_000),
-        data: OplogPayload::Inline(Box::new(vec![])),
-        mime_type: "application/octet-stream".to_string(),
+        state: golem_common::model::oplog::SnapshotState::Application {
+            data: OplogPayload::Inline(Box::new(vec![])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards: Vec::new(),
         wallet_generation: 0,
         filesystem_snapshot,
@@ -12098,6 +12111,82 @@ fn empty_update_fields() -> super::UpdateFields {
 }
 
 #[test]
+fn update_fields_record_the_kind_of_each_snapshot_entry_and_the_base_of_a_link() {
+    let runtime_image = |base| OplogEntry::Snapshot {
+        timestamp: Timestamp::from(1_000),
+        state: golem_common::model::oplog::SnapshotState::RuntimeImage {
+            payload: OplogPayload::Inline(Box::new(vec![1, 2])),
+            size: 2,
+            base,
+            binding: Box::new(golem_common::model::oplog::RuntimeImageBinding {
+                component_revision: ComponentRevision::new(3).unwrap(),
+                wasm_hash: golem_common::model::diff::Hash::empty(),
+                format_version: 1,
+            }),
+            digest: Box::new(golem_common::model::diff::Hash::new(blake3::hash(&[1, 2]))),
+        },
+        active_cards: Vec::new(),
+        wallet_generation: 0,
+        filesystem_snapshot: None,
+        bootstrap: None,
+    };
+    let entries = [
+        (
+            2,
+            runtime_image(golem_common::model::oplog::RuntimeImageBase::Full(
+                golem_schema::Empty {},
+            )),
+        ),
+        (
+            4,
+            runtime_image(golem_common::model::oplog::RuntimeImageBase::Link(
+                golem_common::model::oplog::RuntimeImageLink {
+                    base: OplogIndex::from_u64(2),
+                },
+            )),
+        ),
+        (6, update_fields_snapshot(None)),
+    ];
+
+    let mut fields = empty_update_fields();
+    let mut kinds = Vec::new();
+    for (index, entry) in &entries {
+        fields = fields
+            .after(
+                OplogIndex::from_u64(*index),
+                entry,
+                &super::update_queue::UpdateStep::Unchanged,
+            )
+            .unwrap();
+        kinds.push(
+            fields
+                .last_automatic_snapshot
+                .as_ref()
+                .map(|snapshot| (snapshot.index, snapshot.kind)),
+        );
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            Some((
+                OplogIndex::from_u64(2),
+                golem_common::model::RecordedSnapshotKind::RuntimeImage { base: None }
+            )),
+            Some((
+                OplogIndex::from_u64(4),
+                golem_common::model::RecordedSnapshotKind::RuntimeImage {
+                    base: Some(OplogIndex::from_u64(2))
+                }
+            )),
+            Some((
+                OplogIndex::from_u64(6),
+                golem_common::model::RecordedSnapshotKind::Application
+            )),
+        ]
+    );
+}
+
+#[test]
 fn update_fields_after_snapshot_entries_keep_one_candidate_and_its_usable_predecessor() {
     let first = FilesystemSnapshotName::periodic();
     let second = FilesystemSnapshotName::periodic();
@@ -12136,6 +12225,7 @@ fn update_fields_after_snapshot_entries_keep_one_candidate_and_its_usable_predec
             component_revision: ComponentRevision::new(3).unwrap(),
             files: SnapshotFiles::Unconfirmed(second),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
     assert_eq!(
@@ -12145,6 +12235,7 @@ fn update_fields_after_snapshot_entries_keep_one_candidate_and_its_usable_predec
             component_revision: ComponentRevision::new(3).unwrap(),
             filesystem_snapshot: Some(first),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
 }
@@ -12216,8 +12307,10 @@ fn update_fields_carry_the_bootstrap_ranges_of_snapshots_and_snapshot_based_upda
     };
     let snapshot_with_bootstrap = OplogEntry::Snapshot {
         timestamp: Timestamp::from(1_000),
-        data: OplogPayload::Inline(Box::new(vec![])),
-        mime_type: "application/octet-stream".to_string(),
+        state: golem_common::model::oplog::SnapshotState::Application {
+            data: OplogPayload::Inline(Box::new(vec![])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards: Vec::new(),
         wallet_generation: 0,
         filesystem_snapshot: None,
@@ -12260,6 +12353,7 @@ fn update_fields_carry_the_bootstrap_ranges_of_snapshots_and_snapshot_based_upda
             component_revision: ComponentRevision::new(3).unwrap(),
             filesystem_snapshot: None,
             bootstrap: Some(snapshot_bootstrap),
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
 
@@ -12660,8 +12754,10 @@ mod region_fold {
         let update_range = region(31, 37);
         let snapshot = OplogEntry::Snapshot {
             timestamp: Timestamp::from(1_000),
-            data: OplogPayload::Inline(Box::new(vec![])),
-            mime_type: "application/octet-stream".to_string(),
+            state: golem_common::model::oplog::SnapshotState::Application {
+                data: OplogPayload::Inline(Box::new(vec![])),
+                mime_type: "application/octet-stream".to_string(),
+            },
             active_cards: Vec::new(),
             wallet_generation: 0,
             filesystem_snapshot: None,
@@ -12927,6 +13023,7 @@ mod region_fold {
                     component_revision: revision(1),
                     filesystem_snapshot: None,
                     bootstrap: None,
+                    kind: golem_common::model::RecordedSnapshotKind::Application,
                 },
             }
         ));

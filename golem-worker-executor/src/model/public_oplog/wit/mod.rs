@@ -32,7 +32,10 @@ use cards::{
     public_invocation_wallet_pin_to_wit, queued_card_event_to_wit, raw_queued_card_event_from_wit,
     raw_queued_card_event_to_wit,
 };
-use snapshots::multipart_to_raw;
+use snapshots::{
+    hash_to_wit, multipart_to_raw, raw_snapshot_state_from_wit, raw_snapshot_state_to_wit,
+    runtime_image_base_to_wit, runtime_image_binding_to_wit,
+};
 use tracing::{
     log_trace_context_from_wit, log_trace_context_to_wit, public_span_attributes_to_wit,
     public_span_finished_to_wit, public_span_started_to_wit, raw_span_attributes_from_wit,
@@ -93,10 +96,12 @@ use golem_common::model::Timestamp;
 use golem_common::model::oplog::{
     AgentInvocationOutputParameters, AgentTerminatedByQuotaError, EphemeralCannotSuspendError,
     EphemeralFuelExhaustedError, EphemeralSleepTooLongError, FallibleResultParameters,
-    JsonSnapshotData, MultipartPartData, MultipartSnapshotData, PublicOplogEntry,
-    PublicSnapshotData, PublicUpdateDescription, RawSnapshotData, ReadOnlyViolationError,
-    ReplayDivergence, ReplayHostCall, ReplayStart, ReplayStep, SaveSnapshotResultParameters,
-    SnapshotBasedUpdateParameters, StartIdentityField, UpdateFailureClass,
+    JsonSnapshotData, MultipartPartData, MultipartSnapshotData, PublicApplicationSnapshot,
+    PublicOplogEntry, PublicRuntimeImage, PublicSnapshotData, PublicSnapshotState,
+    PublicUpdateDescription, RawSnapshotData, ReadOnlyViolationError, ReplayDivergence,
+    ReplayHostCall, ReplayStart, ReplayStep, RuntimeImageBase, RuntimeImageBinding,
+    RuntimeImageLink, SaveSnapshotResultParameters, SnapshotBasedUpdateParameters, SnapshotState,
+    StartIdentityField, UpdateFailureClass,
 };
 use golem_common::model::quota::ResourceName;
 use golem_common::schema::{

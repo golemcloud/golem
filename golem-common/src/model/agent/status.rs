@@ -919,6 +919,19 @@ pub struct AutomaticSnapshot {
     pub files: SnapshotFiles,
     /// The bootstrap range that the entry names.
     pub bootstrap: Option<OplogRegion>,
+    /// What the entry holds.
+    pub kind: RecordedSnapshotKind,
+}
+
+/// What an automatic snapshot entry holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub enum RecordedSnapshotKind {
+    /// The state that the agent's `save-snapshot` hook returned.
+    Application,
+    /// An image of the agent's Wasm runtime state. `base` is the index of the entry that holds
+    /// the base image of a link, and `None` for a full image.
+    RuntimeImage { base: Option<OplogIndex> },
 }
 
 /// The filesystem snapshot that an automatic snapshot entry names, with its confirmation. Only a
@@ -971,6 +984,7 @@ impl AutomaticSnapshot {
             component_revision: self.component_revision,
             filesystem_snapshot,
             bootstrap: self.bootstrap,
+            kind: self.kind,
         })
     }
 }
@@ -989,6 +1003,8 @@ pub struct UsableAutomaticSnapshot {
     pub filesystem_snapshot: Option<FilesystemSnapshotName>,
     /// The bootstrap range that the entry names.
     pub bootstrap: Option<OplogRegion>,
+    /// What the entry holds.
+    pub kind: RecordedSnapshotKind,
 }
 
 /// Whether a webhook accepts requests.
@@ -1190,8 +1206,7 @@ pub struct PendingInvocationContext {
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct SnapshotRecord {
-    pub data: oplog::OplogPayload<Vec<u8>>,
-    pub mime_type: String,
+    pub state: oplog::SnapshotState,
     pub active_cards: Vec<crate::model::card::StoredCard>,
     pub wallet_generation: u64,
 }
@@ -1209,17 +1224,18 @@ pub struct WorkerHistory {
 }
 
 impl WorkerHistory {
-    pub fn snapshot_payload(
-        &self,
-        index: OplogIndex,
-    ) -> Option<(&oplog::OplogPayload<Vec<u8>>, &str)> {
+    /// The snapshot that the automatic snapshot or snapshot-based update at `index` holds.
+    pub fn snapshot_state(&self, index: OplogIndex) -> Option<oplog::SnapshotState> {
         if let Some(snapshot) = self.snapshots.get(&index) {
-            return Some((&snapshot.data, &snapshot.mime_type));
+            return Some(snapshot.state.clone());
         }
         match &self.updates.get(&index)?.0 {
             oplog::UpdateDescription::SnapshotBased {
                 payload, mime_type, ..
-            } => Some((payload, mime_type)),
+            } => Some(oplog::SnapshotState::Application {
+                data: payload.clone(),
+                mime_type: mime_type.clone(),
+            }),
             _ => None,
         }
     }
@@ -2304,6 +2320,9 @@ impl PendingUpdateKind {
                     component_revision: *snapshot_revision,
                     filesystem_snapshot: filesystem_snapshot.clone(),
                     bootstrap: snapshot_bootstrap.clone(),
+                    // A snapshot-assisted update selects only application snapshots: a runtime
+                    // image is bound to the revision that took it.
+                    kind: RecordedSnapshotKind::Application,
                 },
             })),
             oplog::UpdateDescription::SnapshotBased {

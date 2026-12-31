@@ -813,7 +813,44 @@ impl Display for SystemVariable {
 #[cfg_attr(feature = "full", desert(evolution()))]
 pub enum Snapshotting {
     Disabled(Empty),
-    Enabled(SnapshottingConfig),
+    Enabled(EnabledSnapshotting),
+}
+
+/// The periodic snapshots of an agent type: when the agent takes one, and what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct EnabledSnapshotting {
+    pub trigger: SnapshottingConfig,
+    /// `None` means the server default.
+    pub kind: Option<SnapshotKind>,
+}
+
+impl EnabledSnapshotting {
+    /// Snapshots on `trigger`, of the kind that the server default gives.
+    pub fn with_default_kind(trigger: SnapshottingConfig) -> Self {
+        Self {
+            trigger,
+            kind: None,
+        }
+    }
+}
+
+/// What a periodic snapshot of an agent holds.
+#[derive(
+    Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema,
+)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec, poem_openapi::Enum))]
+pub enum SnapshotKind {
+    /// The state that the agent's `save-snapshot` hook returns.
+    Application,
+    /// An image of the agent's Wasm runtime state.
+    RuntimeImage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -1023,7 +1060,9 @@ mod tests {
             SnapshottingConfig::EveryNInvocation(SnapshottingEveryNInvocation { count: 5 }),
         ] {
             let agent = AgentTypeSchema {
-                snapshotting: Snapshotting::Enabled(config.clone()),
+                snapshotting: Snapshotting::Enabled(EnabledSnapshotting::with_default_kind(
+                    config.clone(),
+                )),
                 ..mock_agent_type(AgentMode::Ephemeral, vec![mock_method("do", None)])
             };
             let msg = agent
@@ -1040,7 +1079,9 @@ mod tests {
     #[test]
     fn validate_accepts_durable_agent_with_enabled_snapshotting() {
         let agent = AgentTypeSchema {
-            snapshotting: Snapshotting::Enabled(SnapshottingConfig::Default(Empty {})),
+            snapshotting: Snapshotting::Enabled(EnabledSnapshotting::with_default_kind(
+                SnapshottingConfig::Default(Empty {}),
+            )),
             ..mock_agent_type(AgentMode::Durable, vec![mock_method("do", None)])
         };
         assert!(agent.validate().is_ok());
