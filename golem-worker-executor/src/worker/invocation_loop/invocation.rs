@@ -259,7 +259,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         // before its `AgentInvocationStarted`. The invocation stays pending; the `Interrupted`
         // entry keeps it from running before a resume, and its waiters are told as for an
         // interrupt of a running agent.
-        if matches!(kind, InterruptKind::Interrupt(_)) && idle_with_due_invocations(&status) {
+        if matches!(kind, InterruptKind::Interrupt(_))
+            && self.parent.idle_with_due_invocations(&status)
+        {
             match self
                 .parent
                 .add_and_commit_oplog(OplogEntry::interrupted())

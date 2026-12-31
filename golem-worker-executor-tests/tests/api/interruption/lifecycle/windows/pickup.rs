@@ -31,15 +31,32 @@ fn invocation_starts(oplog: &[PublicOplogEntryWithIndex]) -> usize {
         .count()
 }
 
-/// A durable counter that ran one increment and is idle again: its component, its ID, the number
-/// of `AgentInvocationStarted` entries, and the oplog index of the next invocation's
-/// `PendingAgentInvocation`, which the invocation loop reads to hydrate the invocation it takes.
+/// An executor that stores every payload outside the oplog. The invocation loop then downloads
+/// the request of the invocation it takes to hydrate it, and
+/// `gate_next_oplog_payload_read_of_agent` can hold it there, before `AgentInvocationStarted`.
+async fn start_with_external_payloads(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+) -> anyhow::Result<TestWorkerExecutor> {
+    golem_worker_executor_test_utils::start_with_overrides(
+        deps,
+        context,
+        golem_worker_executor_test_utils::TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.oplog.max_payload_size = 1)),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// A durable counter that ran one increment and is idle again: its component, its ID, and the
+/// number of `AgentInvocationStarted` entries.
 async fn idle_counter(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_counters: &PrecompiledComponent,
     name: &ParsedAgentKey,
-) -> anyhow::Result<(ComponentDto, OwnedAgentId, usize, OplogIndex)> {
+) -> anyhow::Result<(ComponentDto, OwnedAgentId, usize)> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
@@ -52,8 +69,7 @@ async fn idle_counter(
         .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
         .await?;
     let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-    let pending_index = OplogIndex::from_u64(oplog.len() as u64 + 1);
-    Ok((component, id, invocation_starts(&oplog), pending_index))
+    Ok((component, id, invocation_starts(&oplog)))
 }
 
 fn spawn_increment(
@@ -149,12 +165,12 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_external_payloads(deps, &context).await?;
     let name = agent_key!("Counter", "interrupt-during-hydration");
-    let (component, id, started_before, pending_index) =
+    let (component, id, started_before) =
         idle_counter(&executor, &context, agent_counters, &name).await?;
 
-    let (entered, release) = executor.gate_next_oplog_read(&id.agent_id, pending_index);
+    let (entered, release) = executor.gate_next_oplog_payload_read_of_agent(&id.agent_id);
     let taken = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
     tokio::time::timeout(Duration::from_secs(10), entered)
         .await
@@ -218,12 +234,12 @@ async fn cancel_then_interrupt_during_hydration_keeps_the_taken_invocation_from_
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_external_payloads(deps, &context).await?;
     let name = agent_key!("Counter", "cancel-then-interrupt-during-hydration");
-    let (component, id, started_before, pending_index) =
+    let (component, id, started_before) =
         idle_counter(&executor, &context, agent_counters, &name).await?;
 
-    let (entered, release) = executor.gate_next_oplog_read(&id.agent_id, pending_index);
+    let (entered, release) = executor.gate_next_oplog_payload_read_of_agent(&id.agent_id);
     let key = IdempotencyKey::fresh();
     let invocation = spawn_increment(&executor, &component, &name, &key);
     tokio::time::timeout(Duration::from_secs(10), entered)
@@ -285,12 +301,12 @@ async fn interrupt_then_cancel_during_hydration_keeps_the_taken_invocation_from_
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_external_payloads(deps, &context).await?;
     let name = agent_key!("Counter", "interrupt-then-cancel-during-hydration");
-    let (component, id, started_before, pending_index) =
+    let (component, id, started_before) =
         idle_counter(&executor, &context, agent_counters, &name).await?;
 
-    let (entered, release) = executor.gate_next_oplog_read(&id.agent_id, pending_index);
+    let (entered, release) = executor.gate_next_oplog_payload_read_of_agent(&id.agent_id);
     let key = IdempotencyKey::fresh();
     let invocation = spawn_increment(&executor, &component, &name, &key);
     tokio::time::timeout(Duration::from_secs(10), entered)
@@ -370,7 +386,7 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
     )
     .await?;
     let name = agent_key!("Counter", "interrupt-unloaded-with-pending");
-    let (component, id, started_before, _) =
+    let (component, id, started_before) =
         idle_counter(&executor, &context, agent_counters, &name).await?;
     let worker = executor
         .production_active_agent(&id)
@@ -538,5 +554,82 @@ async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
         executor.get_worker_metadata(&id).await?.status,
         AgentStatus::Interrupted
     );
+    Ok(())
+}
+
+/// An interrupt while the invocation loop waits for the delayed retry of an invocation it took
+/// but could not hydrate. The request payload of the invocation does not download, so the loop
+/// records an infrastructure failure and sleeps before the retry. The agent is `Retrying` with the
+/// invocation pending and no running invocation. The interrupt must make the agent `Interrupted` and tell the waiter,
+/// as for an interrupt of a running agent. Once the payload downloads again, the invocation must
+/// run once after a resume.
+#[test]
+#[timeout("2m")]
+async fn interrupt_during_the_retry_delay_of_an_unhydrated_invocation_tells_its_waiter(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let overrides = golem_worker_executor_test_utils::TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.oplog.max_payload_size = 1;
+            config.retry = golem_common::model::retry_policy::RetryConfig {
+                max_attempts: 100,
+                min_delay: Duration::from_secs(60),
+                max_delay: Duration::from_secs(60),
+                multiplier: 1.0,
+                max_jitter_factor: None,
+            };
+        })),
+        ..Default::default()
+    };
+    let executor =
+        golem_worker_executor_test_utils::start_with_overrides(deps, &context, overrides).await?;
+    let name = agent_key!("Counter", "interrupt-during-retry-delay");
+    let (component, id, started_before) =
+        idle_counter(&executor, &context, agent_counters, &name).await?;
+
+    executor.set_oplog_download_outage(&id.agent_id, true);
+    let taken = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while executor.oplog_download_outage_hits(&id.agent_id).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the loop did not try to hydrate the invocation")?;
+    // The loop records the failure and then sleeps for the whole retry delay of a minute, so the
+    // interrupt reaches it in the delay.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&id))
+        .await
+        .context("the interrupt did not complete")??;
+    executor
+        .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
+        .await?;
+    assert_interrupted(taken, "the invocation that did not hydrate").await?;
+    assert_eq!(
+        executor
+            .get_worker_metadata(&id)
+            .await?
+            .pending_invocation_count,
+        1
+    );
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before,
+        "an invocation started before the resume"
+    );
+
+    executor.set_oplog_download_outage(&id.agent_id, false);
+    executor.resume(&id, false).await?;
+    let result = executor
+        .invoke_and_await_agent(&component, &name, "increment", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+    assert_eq!(result, 3, "the held increment runs once, after the resume");
     Ok(())
 }

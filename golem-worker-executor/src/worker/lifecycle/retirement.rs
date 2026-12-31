@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::idle_with_due_invocations;
 use crate::worker::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,7 +385,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // invocations; its `Interrupted` entry keeps them from running before a resume, and their
         // waiters are told as for an interrupt of a running agent.
         let idle_with_work = matches!(pending.kind, InterruptKind::Interrupt(_))
-            && idle_with_due_invocations(&status);
+            && self.idle_with_due_invocations(&status);
         if !idle_with_work
             && !matches!(
                 status.status,

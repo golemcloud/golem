@@ -45,7 +45,6 @@ use crate::worker::interrupt::Interrupts;
 use crate::worker::invocation::{
     InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_primary_live, lower_invocation,
 };
-use crate::worker::lifecycle::idle_with_due_invocations;
 use crate::worker::monthly_limits::ExecutionWindow;
 use crate::worker::resident_queue::ResidentQueue;
 use crate::worker::status_checkpointer;
@@ -1304,6 +1303,19 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                             self.parent
                                                 .store_queued_invocation_failures(
                                                     Some(&settling),
+                                                    &TrapType::Interrupt(kind),
+                                                )
+                                                .await;
+                                        } else if matches!(kind, InterruptKind::Interrupt(_)) {
+                                            // No invocation runs: the retry follows a failure
+                                            // before `Started`, such as a failed hydration of the
+                                            // taken invocation, which leaves the agent `Retrying`
+                                            // with the invocation pending. The agent is now
+                                            // `Interrupted`, so the waiters of the pending
+                                            // invocations are told, as for a running agent.
+                                            self.parent
+                                                .store_queued_invocation_failures(
+                                                    None,
                                                     &TrapType::Interrupt(kind),
                                                 )
                                                 .await;

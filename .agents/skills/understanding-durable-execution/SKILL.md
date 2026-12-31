@@ -4258,7 +4258,10 @@ Only a status of `Running`, `Suspended` or `Retrying`, or `Idle` with due pendin
 (below), lets the interrupt through; then the invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
 runs the attempt again. The trap path is the same for all three purposes.
-An idle status does not ignore an interrupt when the agent has due pending invocations.
+An idle status does not ignore an interrupt when the agent has due pending invocations. A
+pending manual update does not count, and neither does the constructor reservation of an ephemeral
+agent that never began executing: that agent does not start before its scheduled method is due, so
+an interrupt before the deadline stays ignored.
 `Worker::interrupt` reads both from one status snapshot (`idle_with_due_invocations`), because
 `AgentInvocationStarted` moves the status to `Running` and removes the pending entry in one fold.
 This includes an invocation the inner loop took but has not started: it stays pending until
@@ -4269,7 +4272,8 @@ for `Running`. Taken after `Started`, it reaches the guest at its next epoch che
 invocation ends `Interrupted`. Taken before, the loop stops without starting it. Whichever side
 claims the terminal stop writes `Interrupted` for an idle agent with due pending invocations and
 fails their waiters with the interrupt, as an interrupt of a running agent does: the loop in
-`record_retry_interrupt_failure`; the loop of an agent without a Store, such as one waiting for its
+`record_retry_interrupt_failure`, or in the wait of a delayed retry after a failed hydration of
+the taken invocation, where the agent is `Retrying` with no running invocation; the loop of an agent without a Store, such as one waiting for its
 permit, in `handle_unloaded_interrupt` or `interrupted_before_instance`; or
 `commit_pending_terminal_stop` in the retiring owner when no loop claimed it. A durable agent keeps the pending invocations, and a
 resume runs them. An ephemeral agent is fail-stop, so the interrupt is terminal for it even before

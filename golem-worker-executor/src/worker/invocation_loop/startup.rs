@@ -99,8 +99,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
             }
             InterruptKind::Interrupt(_) => {
-                let idle_with_work =
-                    idle_with_due_invocations(&*self.parent.get_last_known_status().await);
+                let idle_with_work = self
+                    .parent
+                    .idle_with_due_invocations(&*self.parent.get_last_known_status().await);
                 if self
                     .parent
                     .add_and_commit_oplog(OplogEntry::interrupted())
