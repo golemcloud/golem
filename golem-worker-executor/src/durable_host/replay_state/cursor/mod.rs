@@ -36,7 +36,7 @@ use super::{
     Ordering, OrderingPoints, OwnedAgentId, PublishedPosition, QuotaClass, RecordedBoundary,
     ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent, ReplayOverlap, ReplayStarts,
     ReplayState, ReplayStep, ReplayToLiveOutcome, ReplayTransitionPhase, Resolution, RetainedStart,
-    RetainedStartCounts, ScannedRecoveryMetadata, SettledAt, StartClaimAttempt,
+    RetainedStartCounts, ScannedRecoveryMetadata, SettledAt, StartClaimAttempt, StreamActivations,
     StreamObservationOwner, StreamObservationPositions, TerminalRead, ToolAttachmentReconstruction,
     TransactionMarkers, WalkPark, WorkerExecutorError, debug, warn,
 };

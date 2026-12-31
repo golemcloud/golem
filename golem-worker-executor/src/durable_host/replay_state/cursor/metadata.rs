@@ -241,6 +241,7 @@ impl ReplayState {
             completion_markers,
             ordering_points,
             cancel_deliveries,
+            stream_activations,
             stream_observations,
             transaction_markers,
             claim_delta,
@@ -318,6 +319,7 @@ impl ReplayState {
             completion_markers: std::sync::Mutex::new(completion_markers),
             ordering_points: std::sync::Mutex::new(ordering_points),
             cancel_deliveries: std::sync::Mutex::new(cancel_deliveries),
+            stream_activations: std::sync::Mutex::new(stream_activations),
             transaction_markers: std::sync::Mutex::new(transaction_markers),
             tool_attachment_reconstruction: std::sync::Mutex::new(tool_attachment_reconstruction),
             attachment_validation_slot: tokio::sync::Semaphore::new(1),
@@ -370,6 +372,7 @@ impl ReplayState {
         let mut markers = CompletionMarkers::default();
         let mut ordering_points = OrderingPoints::new();
         let mut cancel_deliveries = CancelDeliveries::new();
+        let mut stream_activations = StreamActivations::default();
         let mut stream_observations = StreamObservationPositions::new();
         let mut transaction_markers = TransactionMarkers::new();
         let mut claim_delta = facts::ClaimDelta::default();
@@ -877,6 +880,11 @@ impl ReplayState {
                                 )));
                             }
                         }
+                        if let StreamSessionRecord::AttachmentActivated(record) = &record
+                            && !skipped_regions.is_in_deleted_region(marker_idx)
+                        {
+                            stream_activations.record(&record.key, marker_idx);
+                        }
                         let observation = match record {
                             StreamSessionRecord::ConsumerItemValue(record) => {
                                 Some(record.observation)
@@ -932,6 +940,7 @@ impl ReplayState {
             completion_markers: markers,
             ordering_points,
             cancel_deliveries,
+            stream_activations,
             stream_observations,
             transaction_markers,
             claim_delta,
@@ -1161,6 +1170,7 @@ impl ReplayState {
                         .truncate_after(new_target);
                     cursor.ordering_points.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.cancel_deliveries.lock().unwrap().retain(|_, index| *index <= new_target);
+                    cursor.stream_activations.lock().unwrap().truncate_after(new_target);
                     cursor.stream_observations.lock().unwrap().retain(|index, _| *index <= new_target);
                     cursor.transaction_markers.lock().unwrap().retain(|_, entries| {
                         entries.retain(|index, _| *index <= new_target);
@@ -1177,6 +1187,7 @@ impl ReplayState {
                         completion_markers: additions,
                         ordering_points,
                         cancel_deliveries,
+                        stream_activations,
                         stream_observations,
                         transaction_markers,
                         claim_delta,
@@ -1242,6 +1253,7 @@ impl ReplayState {
                     }
                     points.extend(ordering_points);
                     cancellations.extend(cancel_deliveries);
+                    cursor.stream_activations.lock().unwrap().extend(stream_activations);
                     cursor.history.extend(history);
                     let st = &mut *tx.st;
                     st.facts.extend(claim_delta, &invocation_boundaries, &stream_observations, &st.skipped_regions, &st.custom_subtrees, &st.starts);

@@ -32,12 +32,13 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{
     Cancellable, CompletionDelivery, DurableCallSession, TeardownProbe,
 };
-use crate::durable_host::durable_session::{StreamSession, strip_streams};
+use crate::durable_host::durable_session::{SessionValue, StreamSession, strip_streams};
 use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::{InvocationResultWithMetadata, RpcError};
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
+use crate::worker::Worker;
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
@@ -51,7 +52,7 @@ use golem_common::model::oplog::payload::denied;
 use golem_common::model::oplog::payload::types::RecordedRpcResult;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::model::oplog::{
-    AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource, HostRequest,
+    AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource, HostRequest, OplogEntry,
 };
 use golem_common::model::{
     AgentFingerprint, InvocationRequestKey, OplogIndex, OwnedAgentId, OwnedInvocationId, ShardId,
@@ -137,33 +138,151 @@ async fn resolve<U: Send + 'static, Ctx: WorkerCtx>(
     call: RpcCall,
 ) -> anyhow::Result<CallOutcome> {
     let (scope_card, streaming_origin) = call.lending(accessor, &mut handle).await?;
-    let resolution = call.replay_deferred(accessor, handle).await?;
-    match resolution {
+    let mut bound =
+        bind_recorded_input(accessor, &mut handle, &call, streaming_origin.as_ref()).await?;
+    let outcome = resolve_bound(
+        accessor,
+        handle,
+        call,
+        scope_card,
+        streaming_origin,
+        &mut bound,
+    )
+    .await;
+    // Only a drop of the call during the wait withdraws its inputs, not a failure of the wait.
+    disarm(&mut bound);
+    outcome
+}
+
+async fn resolve_bound<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    handle: InvokeAndAwaitCall,
+    call: RpcCall,
+    scope_card: Option<ScopeCard>,
+    streaming_origin: Option<StreamInvocationId>,
+    bound: &mut Option<BoundInput>,
+) -> anyhow::Result<CallOutcome> {
+    match call.replay_deferred(accessor, handle).await? {
         CallResolution::Recorded((response, delivery, completed)) => {
+            disarm(bound);
             replay_completed(
                 accessor,
                 call,
                 completed,
                 streaming_origin,
+                bound.is_some(),
                 response,
                 delivery,
             )
             .await
         }
         CallResolution::Live(handle) => {
-            invoke_live(accessor, handle, call, scope_card, streaming_origin).await
+            invoke_live(accessor, handle, call, scope_card, streaming_origin, bound).await
+        }
+    }
+}
+
+/// The input streams that a call bound before its dispatch.
+struct BoundInput {
+    /// Taken by the dispatch, if the call goes live.
+    value: Option<SessionValue>,
+    /// Withdraws the inputs when the guest drops the call, until the dispatch does.
+    withdrawal: PendingWithdrawal,
+}
+
+fn disarm(bound: &mut Option<BoundInput>) {
+    if let Some(bound) = bound {
+        bound.withdrawal.disarm();
+    }
+}
+
+/// Binds the input streams of a replaying call again, if the recorded run bound all of them.
+///
+/// The guest writes an input between its other host calls, and a write ends only when the input
+/// takes the item. The history after the call's `Start` can therefore hold completions that the
+/// guest consumes only after such a write. Unless the delivery of the result is recorded too, the
+/// wait for the call's recorded result does not end before the replay passes them, so the inputs
+/// must take items during that wait.
+///
+/// Until every input has its mapping, no input took an item, so a call without them binds its
+/// inputs after the wait. The result keeps no session: what follows the wait opens its own, with
+/// the authority of that point.
+async fn bind_recorded_input<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    handle: &mut InvokeAndAwaitCall,
+    call: &RpcCall,
+    streaming_origin: Option<&StreamInvocationId>,
+) -> anyhow::Result<Option<BoundInput>> {
+    let Some(origin) = streaming_origin.filter(|_| !handle.is_live()) else {
+        return Ok(None);
+    };
+    let Some(fingerprint) = call
+        .recorded_fingerprint(accessor, handle)
+        .await
+        .map_err(|error| handle.trap(error))?
+    else {
+        return Ok(None);
+    };
+    let auth_ctx = with_import_access(accessor, |mut access| access.get().agent_auth_ctx());
+    let streams = open_streams_at(
+        accessor,
+        call.remote_agent_id(),
+        &call.final_id(fingerprint),
+        fingerprint,
+        origin.clone(),
+        auth_ctx,
+    )
+    .await
+    .map_err(|error| handle.trap(error))?;
+    let prepared = call.prepared();
+    if !streams
+        .has_recorded_agent_input(
+            &prepared.input_value,
+            &prepared.remote_agent_type.schema,
+            &rpc_input_root(prepared),
+        )
+        .await
+        .map_err(|error| handle.trap(error.into_trap()))?
+    {
+        return Ok(None);
+    }
+    // A call that recorded its result no longer withdrew its inputs when the guest dropped it.
+    let replay_state = with_import_access(accessor, |mut access| {
+        access.get().state.replay_state.clone()
+    });
+    let completed = matches!(
+        replay_state
+            .visible_terminal_entry(handle.start_index())
+            .await
+            .map_err(|error| handle.trap(error))?,
+        Some(OplogEntry::End { .. })
+    );
+    let mut withdrawal =
+        PendingWithdrawal::of_inputs(accessor, handle.teardown_probe(), streams.clone());
+    if completed {
+        withdrawal.disarm();
+    }
+    match materialize_input(accessor, &streams, prepared).await {
+        Ok(value) => Ok(Some(BoundInput {
+            value: Some(value),
+            withdrawal,
+        })),
+        Err(error) => {
+            withdrawal.disarm();
+            Err(handle.trap(error))
         }
     }
 }
 
 /// The outcome of a completed call. Live, every call that was not denied bound and pumped its
 /// input streams before its result was recorded, whether that result is a value or an error, so
-/// the replay binds them again.
+/// the replay binds them again, unless they are `bound` already.
 async fn replay_completed<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     call: RpcCall,
     completed: CompletedReplay,
     streaming_origin: Option<StreamInvocationId>,
+    bound: bool,
     response: HostResponseGolemRpcInvokeAndAwait,
     delivery: CompletionDelivery,
 ) -> anyhow::Result<CallOutcome> {
@@ -186,7 +305,9 @@ async fn replay_completed<U: Send + 'static, Ctx: WorkerCtx>(
             auth_ctx,
         )
         .await?;
-        materialize_input(accessor, &opened, call.prepared()).await?;
+        if !bound {
+            materialize_input(accessor, &opened, call.prepared()).await?;
+        }
         streams = Some(opened);
     }
     Ok(CallOutcome {
@@ -205,6 +326,7 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
     call: RpcCall,
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
+    bound: &mut Option<BoundInput>,
 ) -> anyhow::Result<CallOutcome> {
     let worker = with_import_access(accessor, |mut access| access.get().public_state.worker());
     let status = worker
@@ -290,6 +412,7 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
                 &final_id,
                 scope_card,
                 streaming_origin,
+                bound,
                 existing,
                 request,
                 request_digest,
@@ -335,6 +458,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     final_id: &OwnedInvocationId,
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
+    bound: &mut Option<BoundInput>,
     existing: Option<(OplogIndex, Box<AwaitedRpcBinding>)>,
     request: HostRequest,
     request_digest: [u8; 32],
@@ -347,6 +471,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         fingerprint,
         final_id,
         streaming_origin.clone(),
+        bound,
         &auth_ctx,
     )
     .await?;
@@ -515,6 +640,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         caller.clone(),
         proof.is_none(),
     );
+    disarm(bound);
     if let Some(proof) = &proof {
         handle
             .set_cancellation_recorder(worker.rpc_cancellation_recorder(Some(proof.binding_index)));
@@ -533,8 +659,8 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
 }
 
 /// Opens the stream session of a call whose `Start` recorded a streaming origin and binds its
-/// input streams, for the task that dispatches it. A streaming method without a recorded origin
-/// traps.
+/// input streams, unless they are in `bound` already, for the task that dispatches it. A
+/// streaming method without a recorded origin traps.
 async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut InvokeAndAwaitCall,
@@ -542,6 +668,7 @@ async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
     fingerprint: AgentFingerprint,
     final_id: &OwnedInvocationId,
     streaming_origin: Option<StreamInvocationId>,
+    bound: &mut Option<BoundInput>,
     auth_ctx: &AuthCtx,
 ) -> anyhow::Result<Option<DurableStreamingTaskParams>> {
     let origin = match streaming_origin {
@@ -561,9 +688,24 @@ async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
     )
     .await
     .map_err(|error| handle.trap(error))?;
-    let input = materialize_input(accessor, &streams, call.prepared())
-        .await
-        .map_err(|error| handle.trap(error))?;
+    let input = match bound.as_mut().and_then(|bound| bound.value.take()) {
+        Some(input) => input,
+        None => {
+            // A replay withdraws the inputs that it finds mapped when the guest drops the call,
+            // so the recorded run has to do it from the mapping on, not only from the dispatch.
+            *bound = Some(BoundInput {
+                value: None,
+                withdrawal: PendingWithdrawal::of_inputs(
+                    accessor,
+                    handle.teardown_probe(),
+                    streams.clone(),
+                ),
+            });
+            materialize_input(accessor, &streams, call.prepared())
+                .await
+                .map_err(|error| handle.trap(error))?
+        }
+    };
     let attempt_id = streams
         .caller_attempt_id()
         .await
@@ -715,7 +857,7 @@ async fn materialize_input<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     streams: &StreamSession,
     prepared: &PreparedRpcInvocation,
-) -> anyhow::Result<crate::durable_host::durable_session::SessionValue> {
+) -> anyhow::Result<SessionValue> {
     let caller_revision =
         with_import_access(accessor, |mut access| access.get().component_revision());
     streams
@@ -737,6 +879,25 @@ struct PendingWithdrawal {
 }
 
 impl PendingWithdrawal {
+    /// Withdraws only the input streams of `streams`.
+    fn of_inputs<U: Send + 'static, Ctx: WorkerCtx>(
+        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+        teardown: TeardownProbe,
+        streams: StreamSession,
+    ) -> Self {
+        let worker = with_import_access(accessor, |mut access| {
+            Arc::downgrade(&access.get().public_state.worker())
+        });
+        Self {
+            teardown,
+            armed: Some(Box::new(move || {
+                if let Some(worker) = worker.upgrade() {
+                    withdraw_inputs(&worker, streams);
+                }
+            })),
+        }
+    }
+
     fn arm<U: Send + 'static, Ctx: WorkerCtx>(
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         handle: &InvokeAndAwaitCall,
@@ -757,11 +918,7 @@ impl PendingWithdrawal {
                     return;
                 };
                 if let Some(streams) = streams {
-                    worker.spawn_rpc_cleanup(async move {
-                        if let Err(error) = streams.cancel_unbound_rpc_inputs(&[]).await {
-                            tracing::info!(%error, "Best-effort cancellation of unbound RPC inputs failed");
-                        }
-                    });
+                    withdraw_inputs(&worker, streams);
                 }
                 if cancel_invocation {
                     worker.spawn_rpc_cleanup(async move {
@@ -777,6 +934,14 @@ impl PendingWithdrawal {
     fn disarm(&mut self) {
         self.armed = None;
     }
+}
+
+fn withdraw_inputs<Ctx: WorkerCtx>(worker: &Worker<Ctx>, streams: StreamSession) {
+    worker.spawn_rpc_cleanup(async move {
+        if let Err(error) = streams.cancel_unbound_rpc_inputs(&[]).await {
+            tracing::info!(%error, "Best-effort cancellation of unbound RPC inputs failed");
+        }
+    });
 }
 
 impl Drop for PendingWithdrawal {

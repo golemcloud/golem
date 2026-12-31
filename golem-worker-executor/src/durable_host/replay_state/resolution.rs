@@ -309,6 +309,35 @@ impl ReplayState {
             .insert((invocation_id, body), marker_index);
     }
 
+    /// Waits until the replay passes the first recorded attachment to the stream registered at
+    /// `registration`, or `ended_unread`, the position of a recorded terminal that no item
+    /// precedes, if that comes first. Returns at once when the visible history holds neither, and
+    /// when the primary Store is live.
+    pub async fn await_stream_opened(
+        &self,
+        registration: OplogIndex,
+        ended_unread: Option<OplogIndex>,
+    ) {
+        let activation = self
+            .cursor
+            .stream_activations
+            .lock()
+            .unwrap()
+            .first_of_stream_registered_at(registration);
+        let Some(opened) = activation.into_iter().chain(ended_unread).min() else {
+            return;
+        };
+        loop {
+            let progress = self.cursor.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            if self.is_live_published() || self.cursor.last_replayed_index() >= opened {
+                return;
+            }
+            progress.await;
+        }
+    }
+
     /// Waits until the primary Store published live admission.
     pub async fn await_live_published(&self) {
         loop {

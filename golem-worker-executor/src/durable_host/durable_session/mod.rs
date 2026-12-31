@@ -52,7 +52,7 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::base_model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, DurableStreamHandle,
-    InputStreamHighWater, LocalStreamReaderId, MAX_NEW_STREAM_HANDLES_PER_VALUE,
+    InputStreamHighWater, LocalStreamId, LocalStreamReaderId, MAX_NEW_STREAM_HANDLES_PER_VALUE,
     MAX_PACKED_U8_STREAM_ITEM_SIZE, STREAM_CONSUMER_RECORD_FORMAT_VERSION, SessionFailure,
     SessionStreamRole, StreamAttachmentKey, StreamBindingRecord, StreamCallerAttemptRecord,
     StreamCancellationRequest, StreamConsumerCancelAppliedRecord, StreamConsumerCancelIntentRecord,
@@ -174,8 +174,12 @@ pub struct StreamSession {
     auth_ctx: Option<Arc<AuthCtx>>,
     runtime_source: Option<RuntimeSource>,
     require_root_attachment_before_production: bool,
+    replay_state: Option<ReplayState>,
     next_transport_stream_id: Arc<AtomicU64>,
     session_lock: Arc<Mutex<()>>,
+    /// Held while [`Self::materialize_agent_input`] binds the root inputs, which goes on when its
+    /// caller is dropped. A withdrawal of the inputs waits for it, so that it finds all of them.
+    input_binding: Arc<Mutex<()>>,
     attachment_epoch: u64,
     attachment_attempt_id: Option<AttemptId>,
     entity_parent_start_index: Option<OplogIndex>,
@@ -258,8 +262,10 @@ impl StreamSession {
             auth_ctx: None,
             runtime_source: None,
             require_root_attachment_before_production: false,
+            replay_state: None,
             next_transport_stream_id: Arc::new(AtomicU64::new(next_transport_stream_id)),
             session_lock,
+            input_binding: Arc::new(Mutex::new(())),
             attachment_epoch,
             attachment_attempt_id: None,
             entity_parent_start_index: None,
@@ -387,6 +393,13 @@ impl StreamSession {
             .as_ref()
             .map(RuntimeSource::external_activity)
             .or_else(|| endpoint.external_activity())
+    }
+
+    /// Makes the root inputs take their items no earlier in the replay of the owner than they
+    /// did in the recorded run.
+    pub(crate) fn with_replay_state(mut self, replay_state: ReplayState) -> Self {
+        self.replay_state = Some(replay_state);
+        self
     }
 
     /// Requires durable root attachment activation before open output production.

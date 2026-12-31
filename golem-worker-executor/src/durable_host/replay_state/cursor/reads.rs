@@ -919,6 +919,23 @@ impl ReplayState {
         }
     }
 
+    /// Returns the index of the first recorded `Start` of the host-internal call `claim`, with its
+    /// replay-visible terminal. Claims neither, and finds the `Start` of a cancelled parent too,
+    /// which no claim can take.
+    pub(crate) async fn recorded_child_terminal(
+        &self,
+        claim: &StartClaim,
+    ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
+        let start = self.cursor.state.lock().await.facts.first_child(claim);
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        Ok(self
+            .visible_terminal_entry(start)
+            .await?
+            .map(|terminal| (start, terminal)))
+    }
+
     /// Waits until the replay cursor is blocked on a record in `root`'s call tree that no still
     /// running reconstructed entity body or live resolver awaiter can consume. This turns a body
     /// that returned before replaying its recorded subtree into permanent structural divergence

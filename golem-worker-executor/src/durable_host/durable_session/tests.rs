@@ -29,9 +29,10 @@ use golem_common::base_model::component::ComponentRevision;
 use golem_common::base_model::durable_stream::{
     AttachmentId, LocalStreamId, LocalStreamReaderId, MAX_STREAM_VALUE_TRAVERSAL_DEPTH,
     PersistedInvocationTarget, PersistedStreamInvocationDescriptor, ResumeAttemptDescriptor,
-    StartAttemptDescriptor, StreamAttachmentKey, StreamId, StreamInvocationId, StreamOffset,
-    StreamRegistrationInvocation, StreamSessionAttachedRecord, StreamSessionExpiryPolicy,
-    StreamSessionFinishedRecord, StreamSessionMapping, StreamSessionPreparedRecord,
+    StartAttemptDescriptor, StreamAttachmentActivatedRecord, StreamAttachmentKey, StreamId,
+    StreamInvocationId, StreamOffset, StreamRegistrationInvocation, StreamSessionAttachedRecord,
+    StreamSessionExpiryPolicy, StreamSessionFinishedRecord, StreamSessionMapping,
+    StreamSessionPreparedRecord,
 };
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::oplog::OplogEntry;
@@ -3329,14 +3330,13 @@ async fn concurrent_nested_mapping_reuses_identity_before_commit_callback_finish
     );
 }
 
-async fn activate_test_root_attachment(
-    producer: &DurableStreamStore,
+fn root_attachment_key(
     identity: &TestIdentity,
     handle: &DurableStreamHandle,
-) {
+) -> StreamAttachmentKey {
     let mut consumer_invocation = identity.invocation.clone();
     consumer_invocation.callee = crate::test_agent_id("distinct-root-consumer");
-    let attachment = StreamAttachmentKey {
+    StreamAttachmentKey {
         attachment_id: AttachmentId::primary(
             identity.environment_id,
             &identity.agent_id,
@@ -3353,7 +3353,15 @@ async fn activate_test_root_attachment(
         consumer: consumer_invocation.callee,
         expected_consumer_fingerprint: consumer_invocation.callee_fingerprint,
         consumer_invocation,
-    };
+    }
+}
+
+async fn activate_test_root_attachment(
+    producer: &DurableStreamStore,
+    identity: &TestIdentity,
+    handle: &DurableStreamHandle,
+) {
+    let attachment = root_attachment_key(identity, handle);
     let now = Timestamp::now_utc().to_millis();
     producer
         .prepare_attachment(attachment.clone(), now)
@@ -3432,6 +3440,194 @@ async fn an_input_drain_of_a_lost_store_leaves_the_rebuilt_source_alone() {
         !rebuilt.source_cancellation().is_cancelled(),
         "the drain of the lost Store cancelled the rebuilt source"
     );
+}
+
+/// What the recorded run did with the input before the checkpoint that the replay has to pass.
+enum RecordedInput {
+    /// The target attached and read an item.
+    Read,
+    /// As `Read`, in the source that the producer was forked from.
+    ReadBeforeFork,
+    /// The input ended before a target attached.
+    EndedUnread,
+}
+
+async fn assert_replayed_input_opens_at_its_recorded_position(recorded: RecordedInput) {
+    fn checkpoint(name: &str) -> OplogEntry {
+        OplogEntry::RemoveRetryPolicy {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            name: name.to_string(),
+            invocation_id: None,
+        }
+    }
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    oplog.add(checkpoint("first")).await.unwrap();
+    let producer = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let handle = producer
+        .register(
+            None,
+            registration(
+                &identity,
+                StreamRegistrationCoordinate::Root {
+                    invocation_id: identity.invocation.clone(),
+                    root_kind: StreamRootKind::MethodInput,
+                    recursive_value_path: vec![],
+                },
+                StreamSourceKind::AgentHostedInput,
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    oplog
+        .add(checkpoint("before the target reads"))
+        .await
+        .unwrap();
+    match recorded {
+        RecordedInput::Read => {
+            activate_test_root_attachment(&producer, &identity, &handle).await;
+            producer
+                .write_items(
+                    None,
+                    handle.stream_id,
+                    0,
+                    StreamItemsPayload::PackedU8(vec![41]),
+                )
+                .await
+                .unwrap();
+        }
+        RecordedInput::ReadBeforeFork => {
+            let StreamRecordReference::Local(LocalStreamId(registration)) = producer
+                .local_binding(0, &handle, SessionStreamRole::Input)
+                .await
+                .unwrap()
+                .source
+            else {
+                panic!("the producer registered the stream");
+            };
+            let source = crate::test_agent_id("fork-source");
+            let source_fingerprint = AgentFingerprint::new();
+            let mut key = root_attachment_key(&identity, &handle);
+            key.stream_id = StreamId::derive(
+                identity.environment_id,
+                &source,
+                source_fingerprint,
+                registration,
+            );
+            key.producer = source;
+            key.expected_producer_fingerprint = source_fingerprint;
+            let record =
+                StreamSessionRecord::AttachmentActivated(StreamAttachmentActivatedRecord {
+                    format_version: DURABLE_STREAM_FORMAT_VERSION,
+                    key,
+                    activated_at_millis: 0,
+                });
+            let summary = golem_common::model::oplog::DurableStreamEventSummary::session(&record);
+            oplog
+                .add(OplogEntry::stream_session(
+                    None,
+                    OplogPayload::Inline(Box::new(record)),
+                    summary,
+                    None,
+                ))
+                .await
+                .unwrap();
+            producer
+                .write_items(
+                    None,
+                    handle.stream_id,
+                    0,
+                    StreamItemsPayload::PackedU8(vec![41]),
+                )
+                .await
+                .unwrap();
+        }
+        RecordedInput::EndedUnread => {
+            producer
+                .end(
+                    None,
+                    handle.stream_id,
+                    0,
+                    StreamTerminalAuthor::Protocol,
+                    StreamTerminal::Finished,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    oplog.add(checkpoint("last")).await.unwrap();
+    let replay = ReplayState::new_for_owner(
+        None,
+        OwnedAgentId {
+            environment_id: identity.environment_id,
+            agent_id: identity.agent_id,
+        },
+        oplog.clone(),
+        golem_common::model::regions::DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        oplog.current_oplog_index().await,
+        None,
+        false,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    let streams = StreamSession::new(
+        producer,
+        oplog.clone(),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+        [],
+    )
+    .with_replay_state(replay.clone())
+    .require_root_attachment_before_production();
+    let mut admission =
+        tokio::spawn(async move { streams.wait_for_input_admission(&handle).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut admission)
+            .await
+            .is_err(),
+        "the input opened before the replay reached its record"
+    );
+    replay.get_oplog_entry(None).await.unwrap();
+    assert!(
+        replay.has_replay_remaining(),
+        "the replay reached its end, which opens every input"
+    );
+    tokio::time::timeout(Duration::from_secs(5), admission)
+        .await
+        .expect("the input stayed closed after the replay passed its record")
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_replayed_input_takes_no_item_before_the_recorded_attachment() {
+    assert_replayed_input_opens_at_its_recorded_position(RecordedInput::Read).await;
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_replayed_input_of_a_fork_takes_no_item_before_the_attachment_of_its_source() {
+    assert_replayed_input_opens_at_its_recorded_position(RecordedInput::ReadBeforeFork).await;
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_replayed_input_that_ended_unread_refuses_no_write_before_its_terminal() {
+    assert_replayed_input_opens_at_its_recorded_position(RecordedInput::EndedUnread).await;
 }
 
 async fn assert_local_nested_stream_drains_after_root_admission(root_kind: StreamRootKind) {
@@ -14904,7 +15100,7 @@ async fn completed_input_reconstruction_reuses_only_matching_registrations() {
     .unwrap();
     let session = StreamSession::new(producer, oplog.clone(), key, [])
         .with_consumer_journal(Arc::new(TestConsumerJournal(oplog.clone())));
-    for mode in ["same", "new-coordinate", "changed-schema"] {
+    for mode in ["same", "newer-revision", "new-coordinate", "changed-schema"] {
         let (consumer, stream) =
             output_stream_pair(1, Arc::new(|| false), Box::pin(std::future::pending())).unwrap();
         drop(consumer);
@@ -14919,11 +15115,15 @@ async fn completed_input_reconstruction_reuses_only_matching_registrations() {
             ),
             _ => (SchemaValue::Stream(stream), graph.clone()),
         };
+        let revision = match mode {
+            "newer-revision" => ComponentRevision::INITIAL.next().unwrap(),
+            _ => ComponentRevision::INITIAL,
+        };
         let result = session
-            .materialize_agent_input(&value, &graph, &graph.root, ComponentRevision::INITIAL)
+            .materialize_agent_input(&value, &graph, &graph.root, revision)
             .await;
         match mode {
-            "same" => assert_eq!(result.unwrap().mappings, original.mappings),
+            "same" | "newer-revision" => assert_eq!(result.unwrap().mappings, original.mappings),
             "new-coordinate" => assert!(result.err().unwrap().contains("SessionFinished")),
             "changed-schema" => assert!(result.err().unwrap().contains("RegistrationDivergence")),
             _ => unreachable!(),

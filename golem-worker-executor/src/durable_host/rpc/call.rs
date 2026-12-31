@@ -43,6 +43,7 @@ use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
 use golem_common::model::invocation_context::SpanId;
+use golem_common::model::oplog::host_functions::GolemRpcWasmRpcPrepareInvocation;
 use golem_common::model::oplog::{
     DurableFunctionType, HostPayloadPair, HostRequestGolemRpcInvoke,
     HostRequestGolemRpcPrepareInvocation, OplogIndex,
@@ -512,6 +513,36 @@ impl RpcCall {
     /// The call-tree ancestry that the call carries to its target.
     pub fn ancestors(&self) -> &InvocationAncestors {
         &self.ancestors
+    }
+
+    /// The fingerprint of the target that the recorded run of this replaying call reached, if it
+    /// reached one. Claims nothing of an ephemeral target's preparation, which the call claims
+    /// once its own outcome is known.
+    pub async fn recorded_fingerprint<U, Ctx, Pair>(
+        &self,
+        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+        handle: &DurableCallSession<Pair, Cancellable>,
+    ) -> Result<Option<AgentFingerprint>, WorkerExecutorError>
+    where
+        U: Send + 'static,
+        Ctx: WorkerCtx,
+        Pair: HostPayloadPair,
+    {
+        if self.known_fingerprint.is_some() {
+            return Ok(self.known_fingerprint);
+        }
+        let (replay_state, oplog) = with_import_access(accessor, |mut access| {
+            let state = &access.get().state;
+            (state.replay_state.clone(), state.oplog.clone())
+        });
+        let prepared = handle
+            .recorded_host_internal_response::<GolemRpcWasmRpcPrepareInvocation>(
+                &replay_state,
+                &oplog,
+                &DurableFunctionType::WriteRemote,
+            )
+            .await?;
+        Ok(prepared.and_then(|response| response.result.ok()))
     }
 
     /// How the call retries a transient failure of its dispatch.
