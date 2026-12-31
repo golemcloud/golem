@@ -465,8 +465,9 @@ pub(crate) trait PeriodicSnapshotHost {
 /// How a periodic snapshot ended.
 #[derive(Debug)]
 pub(crate) enum PeriodicResult<Stop> {
-    /// The loop continues: the record is written and its upload runs, or the snapshot was
-    /// skipped.
+    /// The record is written and its upload runs.
+    Written,
+    /// The snapshot was skipped.
     Continue,
     /// The save hook of the guest ended the snapshot.
     Guest(Stop),
@@ -537,7 +538,7 @@ pub(crate) async fn periodic_snapshot<Host: PeriodicSnapshotHost>(
     match written {
         Ok(()) => {
             plan.written(host);
-            PeriodicResult::Continue
+            PeriodicResult::Written
         }
         Err(failure) => {
             match &failure {
@@ -1342,9 +1343,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
         )
     }
+    /// The name of the record whose upload a loaded agent waits for before it ends its generation
+    /// to reload from its newest automatic snapshot record, which a start selects only once
+    /// confirmed: the candidate of a start now. `None` when the start has no such candidate.
+    pub(crate) fn upload_before_a_reload(&self) -> Option<FilesystemSnapshotName> {
+        self.selection_in_memory(&self.last_known_status.load())
+            .candidate
+    }
     /// Waits, before a loaded agent ends the generation with `mark` to start the automatic update
-    /// at the head of its queue, for the upload of the record `name` that
-    /// [`Self::upload_before_an_update`] gives, as a start of an unloaded agent does before it
+    /// at the head of its queue, or to reload from its newest record, for the upload of the
+    /// record `name` that [`Self::upload_before_an_update`] or [`Self::upload_before_a_reload`]
+    /// gives, as a start of an unloaded agent does before it
     /// takes its permits. The upload confirms its record as the generation that took it. When the
     /// store holds the whole snapshot, the generation with `mark` confirms it too, which changes
     /// nothing when the upload already did. The wait ends at `confirmation_wait` or at a terminal

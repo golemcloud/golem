@@ -202,6 +202,9 @@ pub struct InvocationLoop<Ctx: WorkerCtx> {
     /// a snapshot. The next snapshot of the `EveryNInvocation` policy is due `count` invocations
     /// after it.
     pub(super) snapshot_given_up_at: u64,
+    /// Whether the generation ends to reload the agent from the automatic snapshot that it just
+    /// wrote while socket parents were open.
+    pub(super) reload_from_snapshot: bool,
     pub(super) unload_request: Arc<StdMutex<Option<UnloadRequest>>>,
     pub idle_since_millis: Arc<AtomicU64>,
     pub start_attempt: Uuid,
@@ -735,6 +738,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
                         last_periodic_attempt: &mut self.last_periodic_attempt,
                         snapshot_given_up_at: &mut self.snapshot_given_up_at,
+                        reload_from_snapshot: &mut self.reload_from_snapshot,
                         snapshot_pause: SnapshotPause::default(),
                         last_state_change,
                         idle_snapshot_task: None,
@@ -1036,11 +1040,19 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 hook.unload_deadline(&self.owned_agent_id, unload_request.deadline)
             });
             let unload_hook = hook.map(|hook| (self.owned_agent_id.clone(), hook));
-            // An automatic update that restarts the agent in place selects its record when this
-            // generation ends; the newest record counts only once its upload confirmed it. The
-            // unload deadline moves by the time of the wait, so the wait does not use it up.
+            // An automatic update that restarts the agent in place, and a reload from the snapshot
+            // just written, select their record when this generation ends; the newest record
+            // counts only once its upload confirmed it. The unload deadline moves by the time of
+            // the wait, so the wait does not use it up.
+            let reload = std::mem::take(&mut self.reload_from_snapshot);
             let upload = matches!(final_decision, Some(RetryDecision::Immediate))
-                .then(|| self.parent.upload_before_an_update())
+                .then(|| {
+                    if reload {
+                        self.parent.upload_before_a_reload()
+                    } else {
+                        self.parent.upload_before_an_update()
+                    }
+                })
                 .flatten()
                 .and_then(|name| Some((name, self.filesystem_snapshot_slot.generation()?)));
             let deadline = match upload {
@@ -1442,6 +1454,8 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     last_periodic_attempt: &'a mut Option<Timestamp>,
     /// `InvocationLoop::snapshot_given_up_at`.
     snapshot_given_up_at: &'a mut u64,
+    /// `InvocationLoop::reload_from_snapshot`.
+    reload_from_snapshot: &'a mut bool,
     /// The admission pause of the automatic snapshot that is due.
     snapshot_pause: SnapshotPause,
     /// The index of the `AgentInvocationFinished` entry of the last invocation of the Store that

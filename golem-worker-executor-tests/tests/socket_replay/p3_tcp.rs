@@ -15,7 +15,7 @@
 //! Preview 3 TCP sockets across a crash and a replay.
 
 use super::*;
-use golem_test_framework::dsl::{spin_until, within};
+use golem_test_framework::dsl::{poll_until, spin_until, within};
 use golem_test_framework::oplog::{Calls, Count, OplogRules, Terminals};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
@@ -458,13 +458,195 @@ async fn p3_tcp_interleaved_receives_replay_to_their_own_sockets(
     session.finish().await
 }
 
-/// An open P3 TCP receive stream holds a live durable call, so the agent never takes a snapshot
-/// while it is open: the periodic snapshot is skipped and a manual update fails with "cannot take
-/// a snapshot for the update". Once the socket is closed, both work again. SK-16 (GOL-2122)
-/// changes this to snapshot-then-reload.
+/// An automatic snapshot taken while a P3 TCP connection is open reloads the agent from it: the
+/// peer sees the connection close, and the agent goes on with the state its load hook restored.
+/// The next request reconnects, and a crash after that recovers from the snapshot without a
+/// divergence and without sending again.
 #[test]
 #[timeout("3m")]
-async fn an_open_p3_tcp_receive_stream_blocks_snapshots_and_manual_updates(
+async fn an_automatic_snapshot_with_an_open_p3_tcp_connection_reloads_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let peer = TcpPeer::start(b"", Reply::Fixed("pong 1")).await?;
+    let mut session = Session::start(
+        deps,
+        &context,
+        host_api_tests,
+        sockets_and_snapshots(),
+        "p3-tcp-reload",
+    )
+    .await?;
+    let first: u32 = session.call("mark", data_value!()).await?;
+    assert_eq!(first, 1);
+    let before_connect = session.wait_for_snapshot_after_call("mark").await?;
+
+    let connected: Result<(), String> = session
+        .call("p3_tcp_connect", data_value!("a".to_string(), peer.port))
+        .await?;
+    assert_eq!(connected, Ok(()));
+    session.wait_for_snapshot_after(before_connect).await?;
+
+    // The reload after the snapshot of the connect.
+    peer.wait_until("the reload closes the connection", |connections| {
+        connections.len() == 1 && connections[0].closed
+    })
+    .await?;
+    let mark: u32 = session.call("mark", data_value!()).await?;
+    assert_eq!(
+        mark, 1,
+        "the reloaded agent has only the state that its load hook restored"
+    );
+    let receive: Result<Vec<u8>, String> = session
+        .call("p3_tcp_receive", data_value!("a".to_string(), 1u32))
+        .await?;
+    assert_eq!(receive, Err("slot a holds no P3 TCP socket".to_string()));
+
+    // The next request reconnects.
+    let response: Result<Vec<u8>, String> = session
+        .call(
+            "p3_tcp_conversation",
+            data_value!(peer.port, b"ping-5c1d\n".to_vec()),
+        )
+        .await?;
+    assert_eq!(response, Ok(b"pong 1\n".to_vec()));
+
+    // A crash after that recovers from the snapshot, with no divergence and no repeated send.
+    session.restart_executor().await?;
+    let log: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
+    assert_eq!(log, vec![received("conversation", b"pong 1\n")]);
+    assert_eq!(
+        session
+            .executor()
+            .rejected_automatic_snapshots(&session.worker_id.agent_id)
+            .await?,
+        Default::default(),
+        "recovery from the snapshots taken with an open connection does not diverge"
+    );
+    assert_eq!(
+        peer.connections(),
+        vec![
+            Connection {
+                received: Vec::new(),
+                closed: true,
+            },
+            Connection {
+                received: b"ping-5c1d\n".to_vec(),
+                closed: true,
+            },
+        ],
+        "the recovery neither connects nor sends again"
+    );
+    assert_eq!(
+        session
+            .starts("sockets::types::tcp-socket::connect")
+            .await?,
+        2
+    );
+    session.finish().await
+}
+
+/// Control: an agent without open sockets takes its automatic snapshots without a reload.
+#[test]
+#[timeout("3m")]
+async fn an_automatic_snapshot_without_open_sockets_does_not_reload_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let session = Session::start(
+        deps,
+        &context,
+        host_api_tests,
+        sockets_and_snapshots(),
+        "p3-tcp-no-reload",
+    )
+    .await?;
+
+    let first: u32 = session.call("mark", data_value!()).await?;
+    assert_eq!(first, 1);
+    session.wait_for_snapshot_after_call("mark").await?;
+    let second: u32 = session.call("mark", data_value!()).await?;
+    assert_eq!(
+        second, 2,
+        "the agent keeps the state that its snapshot does not hold"
+    );
+    session.finish().await
+}
+
+/// A snapshot-based manual update accepts an open P3 TCP connection, because the old instance
+/// never runs again. The update keeps the receive history through the save and load hooks, the
+/// old connection closes, and the new revision reconnects.
+#[test]
+#[timeout("3m")]
+async fn a_manual_update_with_an_open_p3_tcp_connection_succeeds(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let kept = TcpPeer::start(b"abc", Reply::Silent).await?;
+    let next = TcpPeer::start(b"", Reply::Fixed("pong 1")).await?;
+    let session = Session::start(
+        deps,
+        &context,
+        host_api_tests,
+        sockets(),
+        "p3-tcp-manual-update",
+    )
+    .await?;
+
+    let _: Result<(), String> = session
+        .call("p3_tcp_connect", data_value!("a".to_string(), kept.port))
+        .await?;
+    let first: Result<Vec<u8>, String> = session
+        .call("p3_tcp_receive", data_value!("a".to_string(), 3u32))
+        .await?;
+    assert_eq!(first, Ok(b"abc".to_vec()));
+
+    let target = session
+        .executor()
+        .update_component(&session.component.id, "golem_it_host_api_tests_release")
+        .await?;
+    session
+        .executor()
+        .manual_update_worker(&session.worker_id, target.revision, false)
+        .await?;
+    assert_eq!(session.update_outcome(0).await?, Ok(()));
+    kept.wait_until("the update closes the old connection", |connections| {
+        connections.len() == 1 && connections[0].closed
+    })
+    .await?;
+    let log: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
+    assert_eq!(log, vec![received("a", b"abc")]);
+
+    let response: Result<Vec<u8>, String> = session
+        .call(
+            "p3_tcp_conversation",
+            data_value!(next.port, b"ping\n".to_vec()),
+        )
+        .await?;
+    assert_eq!(
+        response,
+        Ok(b"pong 1\n".to_vec()),
+        "the new revision reconnects"
+    );
+    assert_eq!(kept.connections().len(), 1);
+    session.finish().await
+}
+
+/// A reload whose snapshot does not load rejects it, and the start falls back to the earlier
+/// snapshot and replays the connect after it. The replayed receive stream has no connection, so
+/// the next read completes with `connection-broken`, and Golem does not reconnect.
+#[test]
+#[timeout("3m")]
+async fn a_rejected_reload_snapshot_loses_the_open_p3_tcp_connection(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -477,60 +659,55 @@ async fn an_open_p3_tcp_receive_stream_blocks_snapshots_and_manual_updates(
         &context,
         host_api_tests,
         sockets_and_snapshots(),
-        "p3-tcp-snapshot",
+        "p3-tcp-rejected-reload",
     )
     .await?;
+    let () = session
+        .call("fail_loads_with_open_sockets", data_value!())
+        .await?;
+    session
+        .wait_for_snapshot_after_call("fail_loads_with_open_sockets")
+        .await?;
 
-    let _: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
-    let baseline = session.wait_for_snapshot_after_call("received").await?;
-
-    let _: Result<(), String> = session
+    let connected: Result<(), String> = session
         .call("p3_tcp_connect", data_value!("a".to_string(), peer.port))
         .await?;
-    let first: Result<Vec<u8>, String> = session
+    assert_eq!(connected, Ok(()));
+    let rejected = poll_until(WAIT, POLL_INTERVAL, "a rejected snapshot", || async {
+        let rejected = session
+            .executor()
+            .rejected_automatic_snapshots(&session.worker_id.agent_id)
+            .await?;
+        Ok(if rejected.is_empty() {
+            Err("no rejected snapshot".to_string())
+        } else {
+            Ok(rejected)
+        })
+    })
+    .await?;
+    assert_eq!(rejected.len(), 1);
+    peer.wait_until("the reload closes the connection", |connections| {
+        connections.len() == 1 && connections[0].closed
+    })
+    .await?;
+
+    let receive: Result<Vec<u8>, String> = session
         .call("p3_tcp_receive", data_value!("a".to_string(), 3u32))
         .await?;
-    assert_eq!(first, Ok(b"abc".to_vec()));
-    // The loop decides on the snapshot of an invocation before it starts the next one.
-    let _: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
-    let _: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
     assert_eq!(
-        session.snapshots().await?,
-        baseline,
-        "no snapshot while the receive stream is open"
+        receive,
+        Err("ErrorCode::ConnectionBroken".to_string()),
+        "the replayed connection is lost"
     );
-
-    let target = session
-        .executor()
-        .update_component(&session.component.id, "golem_it_host_api_tests_release")
-        .await?;
-    session
-        .executor()
-        .manual_update_worker(&session.worker_id, target.revision, false)
-        .await?;
-    let refused = session.update_outcome(0).await?;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|details| details.contains("cannot take a snapshot for the update")),
-        "the manual update is refused while the socket is open: {refused:?}"
+    assert_eq!(peer.connections().len(), 1, "Golem never reconnects");
+    assert_eq!(
+        session
+            .starts("sockets::types::tcp-socket::connect")
+            .await?,
+        1
     );
-
     let closed: bool = session.call("close", data_value!("a".to_string())).await?;
     assert!(closed);
-    let _: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
-    session.wait_for_snapshot_after(baseline).await?;
-    session
-        .executor()
-        .manual_update_worker(&session.worker_id, target.revision, false)
-        .await?;
-    assert_eq!(session.update_outcome(1).await?, Ok(()));
-    let log: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;
-    assert_eq!(
-        log,
-        vec![received("a", b"abc")],
-        "the update keeps the receive history through the save and load hooks"
-    );
     session.finish().await
 }
 

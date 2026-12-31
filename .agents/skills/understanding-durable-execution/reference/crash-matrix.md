@@ -152,6 +152,7 @@ owns the one replay/tool-generation reset. Acceptance and typed notification are
 | After `SuccessfulUpdate` | New revision loaded on every later reconstruction; automatic snapshots from the old revision fail the revision filter and are ignored | `SuccessfulUpdate`, revision-scoped snapshots |
 | `SnapshotBased` update pending across a crash | Save hook already ran and payload is recorded; the new instance must be live at `prepare_instance`, then `finalize_pending_snapshot_update` loads it | Recorded snapshot payload |
 | Snapshot requested at an unsafe boundary | Rejected with the blocking `SnapshotBoundaryConditions` reason; never partially taken | Boundary predicate |
+| Automatic snapshot with open P3 TCP parents and nothing in flight | Taken; the agent reloads from it at once, so its connections close | `TakenSnapshot::Reload`, reconnect in guest code |
 
 ## Filesystem snapshot clean-up (`worker/mod.rs` delete and revert, `services/worker.rs` recovery, `services/worker_fork.rs`, `filesystem_snapshot/backend/rustic/repository_namespace`, `filesystem_snapshot/backend/rustic/snapshot_deletion`)
 

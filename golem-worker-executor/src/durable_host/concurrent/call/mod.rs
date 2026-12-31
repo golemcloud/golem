@@ -161,6 +161,13 @@ impl LiveCallPermit {
         counter.fetch_add(1, Ordering::AcqRel);
         Self(counter)
     }
+
+    /// Counts the call on `counter` from now on instead of on its current counter.
+    fn count_on(&mut self, counter: &Arc<AtomicUsize>) {
+        if !Arc::ptr_eq(&self.0, counter) {
+            *self = Self::new(counter.clone());
+        }
+    }
 }
 
 impl Clone for LiveCallPermit {
@@ -782,6 +789,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub(crate) fn is_persisted(&self) -> bool {
         self.state.has_recorded_start()
+    }
+
+    /// Counts the live permit of this call on `counter` instead of the in-flight host calls.
+    pub(crate) fn count_permit_on(&mut self, counter: &Arc<AtomicUsize>) {
+        self.state.count_permit_on(counter);
     }
 
     pub(crate) fn take_historical_reconstruction(&mut self) -> Option<HistoricalReconstruction> {

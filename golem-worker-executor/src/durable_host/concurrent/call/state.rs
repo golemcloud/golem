@@ -410,6 +410,20 @@ impl<P: DropPolicy> SessionState<P> {
         self.execution().and_then(|call| call.guard.permit.clone())
     }
 
+    /// Counts the permits of the call, if it holds any, on `counter` from now on: its own and
+    /// the one its drop context keeps for an unfinished drop.
+    pub fn count_permit_on(&mut self, counter: &Arc<std::sync::atomic::AtomicUsize>) {
+        if let Some(guard) = self.guard_mut() {
+            let dropped = guard
+                .context
+                .as_mut()
+                .and_then(|context| context.call.live_call_permit.as_mut());
+            for permit in guard.permit.as_mut().into_iter().chain(dropped) {
+                permit.count_on(counter);
+            }
+        }
+    }
+
     pub fn take_historical_reconstruction(&mut self) -> Option<HistoricalReconstruction> {
         match &mut self.0 {
             Phase::Replaying(call) => call.claim.take_historical_reconstruction(),

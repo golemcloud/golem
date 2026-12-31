@@ -385,12 +385,27 @@ pub trait SocketSession {
     fn sends(&self) -> Vec<Result<(), String>>;
     /// Drops the socket in `slot` and its streams.
     fn close(&self, slot: String) -> bool;
+    /// Counts the calls of `mark` on this instance and returns the count. The snapshot does not
+    /// keep it, so an instance restored from a snapshot counts from zero again.
+    fn mark(&self) -> u32;
+    /// Makes the load hook fail for every snapshot that this instance saves while it holds a P3
+    /// TCP socket.
+    fn fail_loads_with_open_sockets(&self);
+}
+
+/// What the save hook keeps.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSession {
+    received: Vec<(String, Vec<u8>)>,
+    fail_load: bool,
 }
 
 pub struct SocketSessionImpl {
     slots: RefCell<HashMap<String, Slot>>,
     received: RefCell<Vec<(String, Vec<u8>)>>,
     sends: RefCell<Vec<Result<(), String>>>,
+    marks: std::cell::Cell<u32>,
+    fail_loads_with_open_sockets: std::cell::Cell<bool>,
 }
 
 impl SocketSessionImpl {
@@ -453,6 +468,8 @@ impl SocketSession for SocketSessionImpl {
             slots: RefCell::new(HashMap::new()),
             received: RefCell::new(Vec::new()),
             sends: RefCell::new(Vec::new()),
+            marks: std::cell::Cell::new(0),
+            fail_loads_with_open_sockets: std::cell::Cell::new(false),
         }
     }
 
@@ -1455,18 +1472,40 @@ impl SocketSession for SocketSessionImpl {
         self.slots.borrow_mut().remove(&slot).is_some()
     }
 
+    fn mark(&self) -> u32 {
+        self.marks.set(self.marks.get() + 1);
+        self.marks.get()
+    }
+
+    fn fail_loads_with_open_sockets(&self) {
+        self.fail_loads_with_open_sockets.set(true);
+    }
+
     /// Keeps the receive history. The native sockets cannot be saved, so a restored agent has
     /// empty slots.
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&*self.received.borrow()).map_err(error)
+        let open_p3_tcp = self
+            .slots
+            .borrow()
+            .values()
+            .any(|slot| matches!(slot, Slot::P3Tcp { .. }));
+        serde_json::to_vec(&SavedSession {
+            received: self.received.borrow().clone(),
+            fail_load: self.fail_loads_with_open_sockets.get() && open_p3_tcp,
+        })
+        .map_err(error)
     }
 
     async fn load_snapshot(
         bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
+        let saved: SavedSession = serde_json::from_slice(&bytes).map_err(error)?;
+        if saved.fail_load {
+            return Err("the snapshot was saved with an open P3 TCP socket".to_string());
+        }
         let restored = Self::new(String::new());
-        *restored.received.borrow_mut() = serde_json::from_slice(&bytes).map_err(error)?;
+        *restored.received.borrow_mut() = saved.received;
         Ok(restored)
     }
 }
