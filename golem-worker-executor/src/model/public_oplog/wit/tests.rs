@@ -188,6 +188,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
                     record: golem_common::base_model::InvocationCreationRecord(vec![1, 0, 255]),
                 },
             )),
+            tool_contract: Some(Box::new(OplogIndex::from_u64(7))),
         },
         OplogEntry::End {
             timestamp: finished_at,
@@ -196,6 +197,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             forced_commit: false,
             span_finished: Some(finished.clone()),
             span_attributes: Some(terminal_attributes.clone()),
+            tool_contract: None,
         },
         OplogEntry::Cancelled {
             timestamp: cancelled_at,

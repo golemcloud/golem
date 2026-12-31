@@ -265,6 +265,7 @@ async fn revert_marker_requires_adjacent_matching_revert() {
                 entity_parent_start_index: None,
                 summary: None,
                 record: fixture.oplog.upload_payload(&marker).await.unwrap(),
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -368,6 +369,7 @@ async fn lineage_skips_deleted_stream_payloads_without_downloading_them() {
                     .upload_payload(&StreamSessionRecord::Prepared(prepared(&key)))
                     .await
                     .unwrap(),
+                tool_contract: None,
             },
             7 => {
                 let mut discarded = registration.clone();
@@ -391,6 +393,7 @@ async fn lineage_skips_deleted_stream_payloads_without_downloading_them() {
                         .upload_payload(&StreamSessionRecord::Prepared(discarded))
                         .await
                         .unwrap(),
+                    tool_contract: None,
                 }
             }
             9 => {
@@ -405,6 +408,7 @@ async fn lineage_skips_deleted_stream_payloads_without_downloading_them() {
                         .upload_payload(&StreamSessionRecord::ForkCut(discarded))
                         .await
                         .unwrap(),
+                    tool_contract: None,
                 }
             }
             _ => OplogEntry::grow_memory(0),
@@ -435,6 +439,7 @@ async fn lineage_skips_deleted_stream_payloads_without_downloading_them() {
                 .upload_payload(&StreamSessionRecord::ForkCut(marker))
                 .await
                 .unwrap(),
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -492,6 +497,7 @@ async fn lineage_loader_finds_marker_after_chunk_boundary_without_a_cache() {
                     .upload_payload(&StreamSessionRecord::Prepared(prepared(&key)))
                     .await
                     .unwrap(),
+                tool_contract: None,
             },
             1025 => OplogEntry::StreamSession {
                 timestamp: Timestamp::now_utc(),
@@ -501,6 +507,7 @@ async fn lineage_loader_finds_marker_after_chunk_boundary_without_a_cache() {
                     .upload_payload(&StreamSessionRecord::ForkCut(cut.clone()))
                     .await
                     .unwrap(),
+                tool_contract: None,
             },
             _ => OplogEntry::grow_memory(0),
         };
@@ -575,6 +582,7 @@ async fn lineage_completion_validation_observes_the_marker_boundary() {
                     entity_parent_start_index: None,
                     summary: None,
                     record: oplog.upload_payload(&session).await.unwrap(),
+                    tool_contract: None,
                 }
             } else {
                 OplogEntry::grow_memory(0)
@@ -618,6 +626,7 @@ async fn service_lineage_loader_matches_open_oplog_across_chunk_boundary() {
                     .upload_payload(&StreamSessionRecord::Prepared(prepared(&key)))
                     .await
                     .unwrap(),
+                tool_contract: None,
             },
             1025 => OplogEntry::StreamSession {
                 timestamp: Timestamp::now_utc(),
@@ -628,6 +637,7 @@ async fn service_lineage_loader_matches_open_oplog_across_chunk_boundary() {
                     .upload_payload(&StreamSessionRecord::ForkCut(cut.clone()))
                     .await
                     .unwrap(),
+                tool_contract: None,
             },
             _ => OplogEntry::grow_memory(0),
         };
@@ -699,6 +709,7 @@ async fn suffix_discovery_is_fixed_to_its_horizon_and_finds_a_later_marker() {
                 entity_parent_start_index: None,
                 summary: None,
                 record: fixture.oplog.upload_payload(&marker).await.unwrap(),
+                tool_contract: None,
             })
             .await
             .unwrap(),
@@ -841,6 +852,7 @@ async fn an_undecodable_lineage_record_keeps_its_index_and_class() {
                 bytes: vec![255, 7, 7],
                 cached: None,
             },
+            tool_contract: None,
         })
         .await
         .unwrap();

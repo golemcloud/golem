@@ -20,7 +20,7 @@ use golem_common::model::{
     OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingInvocations, PendingUpdateKind,
     PendingUpdateRef, ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig,
     RetryPolicyState, RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp,
-    UsableAutomaticSnapshot,
+    ToolResultContractRef, UsableAutomaticSnapshot,
 };
 use golem_common::serialization::decode;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -456,6 +456,8 @@ fn update_status_with_precomputed_regions(
             }
         }
     }
+    let tool_result_contracts =
+        calculate_tool_result_contracts(last_known.tool_result_contracts, &new_entries)?;
     let entity_replay_progress = entity_replay::calculate_entity_replay_progress(
         last_known.entity_replay_progress,
         skipped_regions,
@@ -634,6 +636,7 @@ fn update_status_with_precomputed_regions(
         received_card_transfers,
         source_card_transfers,
         secret_stand_ins,
+        tool_result_contracts,
         entity_replay_progress,
         tool_creation_records,
         resolved_names,
@@ -879,6 +882,34 @@ fn fold_history(
             _ => {}
         }
     }
+}
+
+/// The tool result contracts and their last uses after `new_entries`, also those in deleted regions.
+fn calculate_tool_result_contracts(
+    mut contracts: BTreeMap<OplogIndex, ToolResultContractRef>,
+    new_entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> Result<BTreeMap<OplogIndex, ToolResultContractRef>, String> {
+    for (index, entry) in new_entries {
+        if let OplogEntry::ToolResultContract { digest, .. } = entry {
+            contracts.insert(
+                *index,
+                ToolResultContractRef {
+                    digest: *digest,
+                    last_use: None,
+                },
+            );
+        } else if let Some(contract) = entry.tool_contract() {
+            contracts
+                .get_mut(&contract)
+                .ok_or_else(|| {
+                    format!(
+                        "the entry at {index} names no earlier tool result contract at {contract}"
+                    )
+                })?
+                .last_use = Some(*index);
+        }
+    }
+    Ok(contracts)
 }
 
 /// The fields of the status that the component updates and the automatic snapshot entries decide.

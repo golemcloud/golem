@@ -313,6 +313,7 @@ fn tool_call_start(request: OplogPayload<HostRequest>) -> OplogEntry {
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 

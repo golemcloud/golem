@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { createOutput, ToolRpc } from 'golem:tool/host@0.1.0';
-import type { InvocationResult, TypedSchemaValue } from 'golem:tool/host@0.1.0';
+import type { SchemaValueTree, TypedSchemaValue } from 'golem:tool/host@0.1.0';
 import { KeyValue, err, ok, s, tool, toolDefinition } from '../src';
 import {
   createToolClientRuntime,
@@ -30,7 +30,7 @@ import {
   type SettledToolResult,
 } from '../src/internal/tool/startedToolInvocation';
 import { encodeTool } from '../src/internal/tool';
-import { getExtendedToolDefinition, withWireValueOwnership } from '../src/tool';
+import { getExtendedToolDefinition, withWireTreeOwnership } from '../src/tool';
 import type { PermissionCard } from '../src/host/permissions';
 import { fakeRawCard } from './permissionCardTestSupport';
 import { ToolType } from '../src/toolReflection';
@@ -38,22 +38,22 @@ import { relinquishSchemaValueCapabilities } from '../src/schema/codec';
 import { currentImportSignal } from './mocks/importAbort';
 
 function nativeCall(operation: {
-  get(): Promise<InvocationResult>;
+  get(): Promise<SchemaValueTree | undefined>;
   cancel(): void;
   [Symbol.dispose]?: () => void;
-}): Promise<InvocationResult> {
+}): Promise<SchemaValueTree | undefined> {
   const signal = currentImportSignal();
   const abort = () => operation.cancel();
   signal?.addEventListener('abort', abort, { once: true });
-  const discard = async (result?: InvocationResult, error?: unknown) => {
+  const discard = async (result?: SchemaValueTree, error?: unknown) => {
     const rpc = error as RpcError | undefined;
-    const payload =
-      result?.result ??
+    const value =
+      result ??
       (rpc?.tag === 'remote-tool-error' && rpc.val.tag === 'custom-error'
-        ? rpc.val.val.payload
+        ? rpc.val.val.payload.value
         : undefined);
-    if (signal?.aborted && payload)
-      await withWireValueOwnership(payload, () => {
+    if (signal?.aborted && value)
+      await withWireTreeOwnership(value, () => {
         throw signal.reason;
       }).catch(() => {});
   };
@@ -132,7 +132,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
               tag: 'remote-tool-error',
               val: { tag: 'custom-error', val: { name: 'denied', payload } },
             };
-          return { result: payload };
+          return payload.value;
         }),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
@@ -203,7 +203,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
   it.each(['success', 'custom-error'])(
     'retains the unclaimed %s until collect returns, not until internal result settlement',
     async (kind) => {
-      const terminal = gate<InvocationResult>();
+      const terminal = gate<SchemaValueTree>();
       const outputEnd = gate<void>();
       const secret = { [Symbol.dispose]: vi.fn() };
       const payload = {
@@ -242,7 +242,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         () => raw.cancel(),
       );
       const collected = invocation.collect();
-      if (kind === 'success') terminal.resolve({ result: payload });
+      if (kind === 'success') terminal.resolve(payload.value);
       else
         terminal.reject({
           tag: 'remote-tool-error',
@@ -277,14 +277,9 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
       const secret = { [Symbol.dispose]: vi.fn() };
       const resultError = new Error('result failure');
       const future = {
-        get: vi.fn(async (): Promise<InvocationResult> => {
+        get: vi.fn(async (): Promise<SchemaValueTree> => {
           if (resultFails) throw resultError;
-          return {
-            result: {
-              graph: schemaGraphToWit({ defs: new Map(), root: t.secret(t.string()) }),
-              value: { root: 0, valueNodes: [{ tag: 'secret-value', val: secret }] },
-            },
-          };
+          return { root: 0, valueNodes: [{ tag: 'secret-value', val: secret }] };
         }),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
@@ -376,7 +371,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
               tag: 'remote-tool-error',
               val: { tag: 'custom-error', val: { name: 'denied', payload } },
             };
-          return { result: payload };
+          return payload.value;
         }),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
@@ -588,7 +583,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
   it.each(['unobserved', 'during-get', 'after-terminal', 'custom-error'] as const)(
     'detaches generated-wrapper ownership %s and releases late capabilities',
     async (phase) => {
-      const terminal = gate<InvocationResult>();
+      const terminal = gate<SchemaValueTree>();
       const future = {
         get: vi.fn(() => terminal.promise),
         cancel: vi.fn(),
@@ -640,7 +635,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
             ? expect(invocation.result).rejects.toThrow('observer is detached')
             : undefined;
         if (phase === 'after-terminal') {
-          terminal.resolve({ result: payload });
+          terminal.resolve(payload.value);
           // The mapped terminal exists, but the caller has not claimed it.
           await flush();
         }
@@ -654,7 +649,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
               tag: 'remote-tool-error',
               val: { tag: 'custom-error', val: { name: 'denied', payload } },
             });
-          else terminal.resolve({ result: payload });
+          else terminal.resolve(payload.value);
         }
         await rejected;
         await flush();
@@ -677,15 +672,13 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
       const dispose = vi.fn();
       const permission = fakeRawCard({ [Symbol.dispose]: dispose });
       const future = {
-        get: vi.fn(async () => ({
-          result: {
-            graph: schemaGraphToWit({
-              defs: new Map(),
-              root: t.permissionCard({ polymorphic: false }),
-            }),
-            value: { root: 0, valueNodes: [{ tag: 'permission-card-handle', val: permission }] },
-          } as unknown as TypedSchemaValue,
-        })),
+        get: vi.fn(
+          async () =>
+            ({
+              root: 0,
+              valueNodes: [{ tag: 'permission-card-handle', val: permission }],
+            }) as unknown as SchemaValueTree,
+        ),
         cancel: vi.fn(),
         [Symbol.dispose]: vi.fn(),
       };
@@ -703,8 +696,8 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
       // The decoder and the result observer both reject the card when the decoder fails; when
       // the mapper fails after decoding, only the observer does.
       const mapped = mapSettledToolResult(raw.settledResult, (value) => {
-        card = withWireValueOwnership(value.result!, (lift) => {
-          const lifted = permissionCardFromSchemaValue(lift().value);
+        card = withWireTreeOwnership(value!, (lift) => {
+          const lifted = permissionCardFromSchemaValue(lift());
           if (failure === 'inside') {
             card = lifted;
             throw new Error('mapping failed');
@@ -748,7 +741,11 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
 
   it('forwards detach across deferred admission without cancelling the admitted invocation', async () => {
     const admission = gate<ReturnType<typeof startedToolInvocation<string>>>();
-    const future = { get: vi.fn(async () => ({})), cancel: vi.fn(), [Symbol.dispose]: vi.fn() };
+    const future = {
+      get: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+      [Symbol.dispose]: vi.fn(),
+    };
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return { invokeAndAwait: () => nativeCall(future) } as unknown as ToolRpc;
     });

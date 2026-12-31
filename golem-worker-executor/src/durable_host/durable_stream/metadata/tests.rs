@@ -589,6 +589,7 @@ async fn persisted_metadata_restores_entity_attribution() {
             role: SessionStreamRole::Output,
         }],
         entity_parent_start_index,
+        None,
     )
     .await
     .unwrap();
@@ -637,6 +638,7 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
             vec![29],
             Vec::new(),
             attribution,
+            None,
         )
         .await
         .unwrap();
@@ -734,6 +736,7 @@ async fn remote_result_replay_downloads_the_payload_without_retaining_a_decoded_
                 vec![byte; 256],
                 vec![],
                 None,
+                None,
             )
             .await
     };
@@ -770,7 +773,7 @@ async fn cached_result_replay_checks_retention_before_downloading() {
     let session = fixture.identity.invocation.clone();
     let register = async |producer: Arc<DurableStreamStore>| {
         producer
-            .register_result_streams(None, session.clone(), vec![17; 256], vec![], None)
+            .register_result_streams(None, session.clone(), vec![17; 256], vec![], None, None)
             .await
     };
     let result = register(fixture.producer().await).await.unwrap();
@@ -837,7 +840,14 @@ async fn incomplete_result_evidence_cannot_authorize_a_second_append() {
     let identity = &fixture.identity;
     let register = async |producer: Arc<DurableStreamStore>| {
         producer
-            .register_result_streams(None, identity.invocation.clone(), vec![7], vec![], None)
+            .register_result_streams(
+                None,
+                identity.invocation.clone(),
+                vec![7],
+                vec![],
+                None,
+                None,
+            )
             .await
     };
     let first = register(fixture.producer().await).await.unwrap();
@@ -1937,6 +1947,7 @@ async fn persisted_fork_projection_keeps_prefix_locators_and_post_marker_appends
                 crate::services::worker_fork::lineage::tests::prepared(&source.invocation),
             ))),
             summary: None,
+            tool_contract: None,
         },
         OplogEntry::StreamRegistered {
             timestamp: Timestamp::now_utc(),
@@ -1963,12 +1974,14 @@ async fn persisted_fork_projection_keeps_prefix_locators_and_post_marker_appends
                 },
             ))),
             summary: None,
+            tool_contract: None,
         },
         OplogEntry::StreamSession {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
             summary: None,
+            tool_contract: None,
         },
         items(
             7,
@@ -2149,6 +2162,7 @@ async fn cold_fork_terminal_reads_use_owner_relative_identity() {
                 ),
             ))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2190,6 +2204,7 @@ async fn cold_fork_terminal_reads_use_owner_relative_identity() {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2360,6 +2375,7 @@ async fn raw_and_indexed_controls_discard_nested_descendants_at_a_fork() {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(StreamSessionRecord::ForkCut(cut))),
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2534,6 +2550,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                     entity_parent_start_index: None,
                     record: OplogPayload::Inline(Box::new(record)),
                     summary: None,
+                    tool_contract: None,
                 })
                 .await
                 .unwrap();
@@ -2735,6 +2752,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                             }),
                         )),
                         summary: None,
+                        tool_contract: None,
                     })
                     .await
                     .unwrap();
@@ -3236,7 +3254,7 @@ async fn cancelled_control_query_drains_detached_index_catch_up() {
     assert!(matches!(record, OplogPayload::External { .. }));
     fixture
         .oplog
-        .add(OplogEntry::stream_session(None, record, None))
+        .add(OplogEntry::stream_session(None, record, None, None))
         .await
         .expect("oplog write");
     fixture

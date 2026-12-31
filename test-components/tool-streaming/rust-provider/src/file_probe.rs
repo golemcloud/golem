@@ -64,11 +64,10 @@ async fn call(script: String) -> String {
         .await;
     match result {
         Ok(result) => {
-            let value = golem_rust::decode_typed_schema_value_owned(
-                result.result.expect("the file probe returns a result"),
-            )
-            .expect("decode the file probe result");
-            String::from_value(value.value()).expect("the file probe result is a string")
+            let value =
+                golem_rust::decode_schema_value(result.expect("the file probe returns a result"))
+                    .expect("decode the file probe result");
+            String::from_value(&value).expect("the file probe result is a string")
         }
         Err(error) => format!("failed:{error:?}"),
     }

@@ -813,6 +813,7 @@ async fn diverge_at_first_initializer_call(
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             },
         )
         .await?;

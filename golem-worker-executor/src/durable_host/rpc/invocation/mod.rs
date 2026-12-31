@@ -14,11 +14,12 @@
 
 //! The `golem:agent/host.invocation` resource: a handle that locates an accepted invocation by
 //! its ID. Rebuilding, reading and dropping a handle are local. `status`, `await` and `cancel`
-//! are durable remote calls that the target authorizes; their recorded results replay without
-//! contacting the target. An operational failure, such as an unreachable target or an
-//! unestablished owner, is retried in the call under the agent's retry policy: the operations
-//! locate the invocation by its ID and never admit work, so asking again is safe. Once the
-//! retries are exhausted, the failure traps and leaves the call's `Start` incomplete for repair.
+//! are durable remote calls that the target authorizes; their recorded results replay
+//! without contacting the target. An operational
+//! failure, such as an unreachable target or an unestablished owner, is retried in the call under
+//! the agent's retry policy: the operations locate the invocation by its ID and never admit work,
+//! so asking again is safe. Once the retries are exhausted, the failure traps and leaves the
+//! call's `Start` incomplete for repair.
 
 use super::values::{deliver_rpc_result, schema_value_to_wire_output};
 use super::{
@@ -37,12 +38,14 @@ use crate::preview2::golem::agent::host::HostInvocation;
 use crate::preview2::golem::agent::host::HostInvocationWithStore;
 use crate::preview2::golem::agent::host::InvocationStatus;
 use crate::preview2::golem::agent::host::RpcError;
+use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
+use crate::worker::tool_result_contracts::{EncodedContract, ToolContractUse, ToolResultContracts};
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::worker::{InvocationSessionResult, invocation_session_result};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationHandleOperation, InvocationHandleSuccess, InvocationLifecycleState,
-    invocation_handle_success,
+    HandleToolSuccess, HandleToolValue, InvocationHandleOperation, InvocationHandleSuccess,
+    InvocationLifecycleState, invocation_handle_success,
 };
 use golem_common::model::InvocationId;
 use golem_common::model::OplogIndex;
@@ -52,7 +55,7 @@ use golem_common::model::caller::Caller;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
-use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+use golem_common::model::oplog::payload::types::RecordedInvocationOutput;
 use golem_common::model::oplog::types::{SerializableInvocationStatus, SerializableRpcError};
 use golem_common::model::oplog::{
     DurableFunctionType, HostPayloadPair, HostRequestGolemRpcInvocationHandle,
@@ -60,9 +63,11 @@ use golem_common::model::oplog::{
     HostResponseGolemRpcInvocationStatus,
 };
 use golem_common::schema::schema_value::SchemaValue;
+use golem_schema::schema::wit::encode_value_with_streams;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
 impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
@@ -135,26 +140,43 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
         let (response, delivery) = match replay_call_deferred(accessor, handle).await? {
             CallResolution::Recorded(recorded) => recorded,
             CallResolution::Live(mut handle) => {
+                let contracts = accessor.with(|mut access| {
+                    let worker = access.get().public_state.worker();
+                    worker.tool_result_contracts().clone()
+                });
                 // `await` never admits work, so repairing an incomplete call asks the target
                 // again without triggering the invocation a second time.
-                let result = observe_outcome(
+                let observed = observe_outcome(
                     accessor,
                     &mut handle,
                     &id,
                     InvocationHandleOperation::Await,
+                    &contracts.known_digests(),
                     await_outcome,
                 )
                 .await?;
+                let (result, contract) = match observed {
+                    Ok(observed) => {
+                        let (output, contract) = recorded_output(observed, &contracts)
+                            .await
+                            .map_err(|error| handle.trap(error))?;
+                        (Ok(output), contract)
+                    }
+                    Err(error) => (Err(error), None),
+                };
                 let result = admit_output_secret_holds(accessor, result)
                     .await
-                    .map_err(|error| handle.trap(error))?;
+                    .map_err(|error| handle.trap(error))?
+                    .map_err(SerializableRpcError::from);
+                // A refused secret replaces the value, and an error names no contract.
+                if let (Ok(_), Some(contract)) = (&result, contract) {
+                    handle.set_tool_contract(contract);
+                }
                 handle
                     .complete_access_deferred(
                         accessor,
                         accessor.getter(),
-                        HostResponseGolemRpcInvocationAwait {
-                            result: result.map_err(SerializableRpcError::from),
-                        },
+                        HostResponseGolemRpcInvocationAwait { result },
                     )
                     .await?
             }
@@ -206,7 +228,7 @@ where
     match replay_call(accessor, handle).await? {
         CallResolution::Recorded(response) => Ok(response),
         CallResolution::Live(mut handle) => {
-            let result = observe_outcome(accessor, &mut handle, &id, operation, split).await?;
+            let result = observe_outcome(accessor, &mut handle, &id, operation, &[], split).await?;
             Ok(handle
                 .complete_access(
                     accessor,
@@ -219,7 +241,7 @@ where
 }
 
 /// Starts the durable call of a handle operation under the calling agent's authority, or claims
-/// its recorded `Start`.
+/// its recorded `Start`, which must name the same invocation.
 async fn start_handle_call<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     id: &OwnedInvocationId,
@@ -230,17 +252,32 @@ where
     Ctx: WorkerCtx,
     Pair: HostPayloadPair<Req = HostRequestGolemRpcInvocationHandle>,
 {
-    Ok(
-        DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority(
-            accessor,
-            accessor.getter(),
-            function_type,
-            HostRequestGolemRpcInvocationHandle {
-                invocation_id: id.clone(),
-            },
-        )
-        .await?,
+    let mut handle = DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority(
+        accessor,
+        accessor.getter(),
+        function_type,
+        HostRequestGolemRpcInvocationHandle {
+            invocation_id: id.clone(),
+        },
     )
+    .await?;
+    if !handle.is_live() {
+        let recorded = handle
+            .recorded_request_access(accessor, accessor.getter())
+            .await
+            .map_err(|error| handle.trap(error))?;
+        if recorded.invocation_id != *id {
+            return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                handle.start_index(),
+                format!(
+                    "a handle operation on invocation {}",
+                    recorded.invocation_id
+                ),
+                format!("a handle operation on invocation {id}"),
+            )));
+        }
+    }
+    Ok(handle)
 }
 
 /// Asks the target about the invocation and returns the result to record. An operational failure
@@ -251,6 +288,7 @@ async fn observe_outcome<U, Ctx, Pair, T>(
     handle: &mut DurableCallSession<Pair, Cancellable>,
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
+    known_contracts: &[[u8; 32]],
     split: fn(Observed) -> Result<Result<T, InternalRpcError>, WorkerExecutorError>,
 ) -> anyhow::Result<Result<T, InternalRpcError>>
 where
@@ -269,6 +307,7 @@ where
             operation,
             handle.agent_auth_ctx().clone(),
             caller.clone(),
+            known_contracts,
         )
         .await
         .map_err(|interrupt| handle.trap(interrupt))?;
@@ -337,6 +376,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     operation: InvocationHandleOperation,
     auth: AuthCtx,
     caller: Caller,
+    known_contracts: &[[u8; 32]],
 ) -> Result<Observed, golem_common::model::InterruptKind> {
     let (rpc, ancestors) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
@@ -348,7 +388,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
             .then(|| Box::new((id.clone(), auth.clone(), caller.clone()))),
     );
     suspendable(accessor, awaited, async move {
-        rpc.invocation_handle(id, &caller, &ancestors, operation, &auth)
+        rpc.invocation_handle(id, &caller, &ancestors, operation, &auth, known_contracts)
             .await
     })
     .await
@@ -409,11 +449,20 @@ fn status_outcome(
     }
 }
 
+/// The structured terminal of an invocation as its target sent it.
+#[derive(Debug, PartialEq)]
+enum ObservedOutput {
+    Agent(SchemaValue),
+    /// `None` when the command declares no result.
+    Tool(Option<HandleToolValue>),
+}
+
 fn await_outcome(
     observed: Observed,
-) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
+) -> Result<Result<ObservedOutput, InternalRpcError>, WorkerExecutorError> {
     match outcome(observed)? {
         Ok(invocation_handle_success::Result::Output(output)) => awaited_output(output),
+        Ok(invocation_handle_success::Result::ToolSuccess(success)) => awaited_tool_value(success),
         Ok(_) => Err(mismatched("await")),
         Err(error) => Ok(Err(error)),
     }
@@ -422,36 +471,32 @@ fn await_outcome(
 /// The structured terminal of an invocation, without its stream attachments.
 fn awaited_output(
     output: InvocationSessionResult,
-) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
+) -> Result<Result<ObservedOutput, InternalRpcError>, WorkerExecutorError> {
     if !output.new_stream_mappings.is_empty() {
-        return Ok(Err(InternalRpcError::ProtocolError {
-            details: "an invocation handle cannot await a streaming result".to_string(),
-        }));
+        return Ok(Err(streaming_result()));
     }
     match output.result {
-        Some(invocation_session_result::Result::MethodResult(value)) => Ok(Ok(
-            SerializableInvocationOutput::Agent(SchemaValue::try_from(value).map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "invocation handle returned an undecodable result: {error}"
-                ))
-            })?),
-        )),
-        Some(invocation_session_result::Result::NoResult(_)) => Ok(Ok(
-            SerializableInvocationOutput::Agent(SchemaValue::Tuple {
+        Some(invocation_session_result::Result::MethodResult(value)) => {
+            Ok(Ok(ObservedOutput::Agent(decoded_value(value)?)))
+        }
+        Some(invocation_session_result::Result::NoResult(_)) => {
+            Ok(Ok(ObservedOutput::Agent(SchemaValue::Tuple {
                 elements: Vec::new(),
-            }),
-        )),
+            })))
+        }
         Some(invocation_session_result::Result::ToolResult(value)) => {
             let result = golem_common::model::oplog::PublicExternalToolResult::try_from(value)
                 .map_err(WorkerExecutorError::runtime)?;
-            Ok(match result {
-                golem_common::model::oplog::PublicExternalToolResult::Success(value) => {
-                    Ok(SerializableInvocationOutput::Tool(value))
+            match result {
+                golem_common::model::oplog::PublicExternalToolResult::Success(_) => {
+                    Err(WorkerExecutorError::runtime(
+                        "invocation handle returned a tool success without its contract digest",
+                    ))
                 }
                 golem_common::model::oplog::PublicExternalToolResult::Failure(error) => {
-                    Err(error.into())
+                    Ok(Err(error.into()))
                 }
-            })
+            }
         }
         None => Err(WorkerExecutorError::runtime(
             "invocation handle returned an output without a result",
@@ -459,17 +504,84 @@ fn awaited_output(
     }
 }
 
+/// The value of a successful tool, without its stream attachments.
+fn awaited_tool_value(
+    success: HandleToolSuccess,
+) -> Result<Result<ObservedOutput, InternalRpcError>, WorkerExecutorError> {
+    let invocation = success.invocation.ok_or_else(|| {
+        WorkerExecutorError::runtime("invocation handle returned a tool success of no invocation")
+    })?;
+    Ok(if invocation.new_stream_mappings.is_empty() {
+        Ok(ObservedOutput::Tool(success.value))
+    } else {
+        Err(streaming_result())
+    })
+}
+
+fn streaming_result() -> InternalRpcError {
+    InternalRpcError::ProtocolError {
+        details: "an invocation handle cannot await a streaming result".to_string(),
+    }
+}
+
+fn decoded_value(
+    value: golem_schema::proto::golem::schema::SchemaValue,
+) -> Result<SchemaValue, WorkerExecutorError> {
+    SchemaValue::try_from(value).map_err(|error| {
+        WorkerExecutorError::runtime(format!(
+            "invocation handle returned an undecodable result: {error}"
+        ))
+    })
+}
+
+/// The output to record, and the contract that the `End` of a tool value names. The target leaves
+/// out a contract that `contracts`, those of the awaiting owner, already has.
+async fn recorded_output(
+    observed: ObservedOutput,
+    contracts: &Arc<ToolResultContracts>,
+) -> Result<(RecordedInvocationOutput, Option<ToolContractUse>), WorkerExecutorError> {
+    let sent = match observed {
+        ObservedOutput::Agent(value) => return Ok((RecordedInvocationOutput::Agent(value), None)),
+        ObservedOutput::Tool(None) => return Ok((RecordedInvocationOutput::Tool(None), None)),
+        ObservedOutput::Tool(Some(sent)) => sent,
+    };
+    let malformed = |what: &str| {
+        WorkerExecutorError::runtime(format!(
+            "invocation handle returned a tool value with {what}"
+        ))
+    };
+    let value = decoded_value(sent.value.ok_or_else(|| malformed("no value"))?)?;
+    let digest = sent
+        .contract_digest
+        .try_into()
+        .map_err(|_| malformed("an invalid contract digest"))?;
+    let contract = match sent.contract {
+        Some(contract) => {
+            let contract = EncodedContract::received(contract, digest)
+                .await
+                .map_err(WorkerExecutorError::runtime)?;
+            if contract.contract().result.is_none() {
+                return Err(malformed("the contract of a command without a result"));
+            }
+            ToolContractUse::of_encoded(contracts.clone(), Arc::new(contract))
+        }
+        None => ToolContractUse::of_recorded(contracts, &digest)
+            .ok_or_else(|| malformed("no contract"))?,
+    };
+    Ok((RecordedInvocationOutput::Tool(Some(value)), Some(contract)))
+}
+
 /// Admit secret handles in both successful values and declared tool error payloads before
 /// recording the result that the guest can observe.
 async fn admit_output_secret_holds<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    result: Result<SerializableInvocationOutput, InternalRpcError>,
-) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
+    result: Result<RecordedInvocationOutput, InternalRpcError>,
+) -> Result<Result<RecordedInvocationOutput, InternalRpcError>, WorkerExecutorError> {
     use golem_common::model::oplog::types::SerializableToolError;
 
     let value = match &result {
-        Ok(SerializableInvocationOutput::Agent(value)) => Some(value),
-        Ok(SerializableInvocationOutput::Tool(value)) => value.result.as_ref().map(|v| v.value()),
+        Ok(RecordedInvocationOutput::Agent(value)) => Some(value),
+        Ok(RecordedInvocationOutput::Tool(value)) => value.as_ref(),
         Err(InternalRpcError::RemoteToolError { error }) => match error.as_ref() {
             SerializableToolError::CustomError(error) => Some(error.payload.value()),
             _ => None,
@@ -485,24 +597,27 @@ async fn admit_output_secret_holds<U: Send + 'static, Ctx: WorkerCtx>(
 }
 
 fn output_to_wire<Ctx: WorkerCtx>(
-    result: Result<SerializableInvocationOutput, SerializableRpcError>,
+    result: Result<RecordedInvocationOutput, SerializableRpcError>,
     ctx: &mut DurableWorkerCtx<Ctx>,
     call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<core_wire::InvocationOutput, RpcError>> {
     match result {
-        Ok(SerializableInvocationOutput::Agent(value)) => Ok(Ok(
-            core_wire::InvocationOutput::Agent(schema_value_to_wire_output(
+        Ok(RecordedInvocationOutput::Agent(value)) => Ok(Ok(core_wire::InvocationOutput::Agent(
+            schema_value_to_wire_output(
                 &value,
                 &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
-            )?),
-        )),
-        Ok(SerializableInvocationOutput::Tool(result)) => {
-            Ok(crate::durable_host::tool::project_tool_response_value(
-                Ok(result),
-                &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
-            )
-            .map(core_wire::InvocationOutput::Tool))
-        }
+            )?,
+        ))),
+        Ok(RecordedInvocationOutput::Tool(value)) => Ok(value
+            .map(|value| {
+                encode_value_with_streams(
+                    &value,
+                    &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+                )
+            })
+            .transpose()
+            .map(core_wire::InvocationOutput::Tool)
+            .map_err(|error| RpcError::ProtocolError(error.to_string()))),
         Err(error) => Ok(Err(
             InternalRpcError::from(error).into_wit_for_reply(ctx, call_start)
         )),

@@ -1257,6 +1257,8 @@ declare module 'golem:api/oplog@1.5.0' {
     denial?: string;
     /** The creation record of a tool invocation, in the encoding of the host. */
     creationRecord?: Uint8Array;
+    /** The `tool-result-contract` entry with the schema of the tool result in this entry */
+    toolContract?: OplogIndex;
   };
   export type RawEndParameters = {
     timestamp: Datetime;
@@ -1265,6 +1267,8 @@ declare module 'golem:api/oplog@1.5.0' {
     forcedCommit: boolean;
     spanFinished?: SpanFinished;
     spanAttributes?: SpanAttributes;
+    /** The `tool-result-contract` entry with the schema of the tool result in this entry */
+    toolContract?: OplogIndex;
   };
   export type RawCancelledParameters = {
     timestamp: Datetime;
@@ -1371,6 +1375,16 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     record: OplogPayload;
     summary?: DurableStreamEventSummary;
+  };
+  /**
+   * A raw durable stream session record, stored inline or in external payload storage.
+   */
+  export type RawStreamSessionParameters = {
+    timestamp: Datetime;
+    record: OplogPayload;
+    summary?: DurableStreamEventSummary;
+    /** The `tool-result-contract` entry with the schema of the tool result in this entry */
+    toolContract?: OplogIndex;
   };
   /**
    * The command of an external tool that a request runs
@@ -1496,6 +1510,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * When false, this entry closes the invocation.
      */
     awaitsSettlement: boolean;
+    /** The `tool-result-contract` entry with the schema of the tool result in this entry */
+    toolContract?: OplogIndex;
   };
   export type RawAgentInvocationFailedParameters = {
     timestamp: Datetime;
@@ -1748,6 +1764,17 @@ declare module 'golem:api/oplog@1.5.0' {
     schema: SchemaGraph;
     creatingInvocationId: Uuid;
     creationCardId?: CardId;
+  };
+  export type RawToolResultContractParameters = {
+    timestamp: Datetime;
+    /** The SHA-256 of the serialized contract */
+    digest: Uint8Array;
+    contract: OplogPayload;
+  };
+  export type ToolResultContractParameters = {
+    timestamp: Datetime;
+    /** `none` when the tool declares no result */
+    result?: SchemaGraph;
   };
   export type WebhookClosedParameters = {
     timestamp: Datetime;
@@ -2021,7 +2048,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** Records durable Stream Session state and consumer-journal facts */
   {
     tag: 'stream-session'
-    val: RawDurableStreamRecordParameters
+    val: RawStreamSessionParameters
   } |
   /**
    * The successful completion of the durable host call started by the matching `start`
@@ -2121,6 +2148,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'awaited-rpc'
     val: RawAwaitedRpcParameters
+  } |
+  /** The declared result schema of a tool, which later entries name instead of repeating it */
+  {
+    tag: 'tool-result-contract'
+    val: RawToolResultContractParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2475,6 +2507,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'awaited-rpc'
     val: AwaitedRpcParameters
+  } |
+  /** The declared result schema of a tool */
+  {
+    tag: 'tool-result-contract'
+    val: ToolResultContractParameters
   };
   /**
    * The kind of an entity that runs inside an agent

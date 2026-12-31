@@ -259,12 +259,12 @@ func localCall(
 	return toolCall{
 		stdout: replay(streams.Stdout, stdout),
 		stderr: replay(streams.Stderr, stderr),
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+		wait: func() (toolResult, *types.RpcError) {
 			if res.Tag() == witTypes.ResultErr {
 				e := types.MakeRpcErrorRemoteToolError(res.Err())
-				return witTypes.None[types.TypedSchemaValue](), &e
+				return toolResult{}, &e
 			}
-			return res.Ok().Result, nil
+			return typedResult(res.Ok().Result), nil
 		},
 		cancel: func() {},
 	}

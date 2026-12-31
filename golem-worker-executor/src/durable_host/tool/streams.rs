@@ -35,7 +35,7 @@ use golem_common::model::durable_stream::{
 use golem_common::model::entity::EntityInvocationScope;
 use golem_common::model::oplog::payload::HostResponseEntityInvocation;
 use golem_common::model::oplog::payload::types::RecordedToolResult;
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::schema::{SchemaGraph, SchemaValue, TypedSchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::Future;
 use std::sync::Arc;
@@ -179,15 +179,13 @@ impl MaterializeResponse {
         let result = async {
             let response =
                 materialize_response(&streams, revision, response, &output_tasks).await?;
-            super::encode_tool_terminal(
-                super::SerializableToolOperationTerminal {
+            Ok(HostResponseEntityInvocation {
+                terminal: super::SerializableToolOperationTerminal {
                     body_execution: super::SerializableEntityBodyExecution::Executed,
                     result: response,
                     admission_refusal: None,
                 },
-                "failed to encode durable tool operation terminal",
-            )
-            .await
+            })
         }
         .await;
         let _ = completed.send(result);
@@ -259,36 +257,45 @@ fn payload(response: &mut ToolInvokeResponse) -> Option<&mut TypedSchemaValue> {
     }
 }
 
+/// The typed result of a recorded terminal. `declared` is the schema of a success.
 pub(super) async fn restore_response(
     streams: &StreamSession,
     response: RecordedToolResult,
+    declared: Option<&SchemaGraph>,
 ) -> Result<ToolInvokeResponse, WorkerExecutorError> {
+    let resolve = async |reference| {
+        streams
+            .resolve_remote_result(&reference)
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+    };
     match response {
-        RecordedToolResult::Inline(result) => super::response::decode_tool_result(result),
-        RecordedToolResult::Remote {
-            reference,
-            graph,
-            custom_error,
-        } => {
-            let value = streams
-                .resolve_remote_result(&reference)
-                .await
-                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-            let value = TypedSchemaValue::new(graph, value);
-            Ok(match custom_error {
-                Some(name) => Err(SerializableToolRpcError::RemoteToolError(Box::new(
-                    SerializableToolError::CustomError(Box::new(
-                        super::SerializableCustomToolError {
-                            name,
-                            payload: value,
-                        },
-                    )),
+        RecordedToolResult::RemoteSuccess(reference) => {
+            let declared = declared.ok_or_else(|| {
+                WorkerExecutorError::runtime("recorded tool result has no declared schema")
+            })?;
+            Ok(Ok(super::SerializableToolInvocationResult {
+                result: Some(Box::new(TypedSchemaValue::new(
+                    declared.clone(),
+                    resolve(reference).await?,
                 ))),
-                None => Ok(super::SerializableToolInvocationResult {
-                    result: Some(Box::new(value)),
-                }),
-            })
+            }))
         }
+        RecordedToolResult::RemoteCustomError {
+            reference,
+            name,
+            graph,
+        } => Ok(Err(SerializableToolRpcError::RemoteToolError(Box::new(
+            SerializableToolError::CustomError(Box::new(super::SerializableCustomToolError {
+                name,
+                payload: TypedSchemaValue::new(*graph, resolve(reference).await?),
+            })),
+        )))),
+        inline => super::response::decode_tool_result(
+            inline
+                .into_inline(declared)
+                .map_err(WorkerExecutorError::runtime)?,
+        ),
     }
 }
 
@@ -323,13 +330,16 @@ pub(super) async fn materialize_response(
             .ok_or_else(|| {
                 WorkerExecutorError::runtime("materialized tool result has no journal record")
             })?;
-        return Ok(RecordedToolResult::Remote {
-            reference,
-            graph,
-            custom_error,
+        return Ok(match custom_error {
+            Some(name) => RecordedToolResult::RemoteCustomError {
+                reference,
+                name,
+                graph: Box::new(graph),
+            },
+            None => RecordedToolResult::RemoteSuccess(reference),
         });
     }
-    Ok(RecordedToolResult::Inline(match response {
+    Ok(RecordedToolResult::inline(match response {
         Ok(result) => Ok(SerializableToolStructuredResult {
             result: result
                 .result

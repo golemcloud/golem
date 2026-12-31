@@ -67,7 +67,7 @@ func startToolCallHost(
 			e := res.Err()
 			return toolOutcome{err: &e}
 		}
-		return toolOutcome{result: res.Ok().Result}
+		return toolOutcome{result: toolResult{value: res.Ok()}}
 	}, cancellation.Cancel, stdout, stderr), nil
 }
 

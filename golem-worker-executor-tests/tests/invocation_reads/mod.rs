@@ -172,6 +172,7 @@ pub(super) async fn handle_request(
             caller: Some(caller.clone().into()),
             auth_ctx: Some(auth.clone().into()),
             operation: operation as i32,
+            known_contract_digests: Vec::new(),
         })
         .await?
         .into_inner()
@@ -207,6 +208,50 @@ pub(super) fn handle_error(result: &response::Result) -> Option<WorkerExecutorEr
         response::Result::Failure(error) => WorkerExecutorError::try_from(error.clone()).ok(),
         response::Result::Success(_) => None,
     }
+}
+
+/// The invocation result that an await answered with. A tool value gets its schema back from the
+/// contract in the answer.
+pub fn awaited_result(
+    answer: Option<success::Result>,
+) -> anyhow::Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult> {
+    use anyhow::Context;
+    use golem_common::model::oplog::types::SerializableToolInvocationResult;
+    use golem_common::model::oplog::{PublicExternalToolResult, ToolResultContract};
+    use golem_common::schema::TypedSchemaValue;
+
+    let answer = match answer {
+        Some(success::Result::Output(output)) => return Ok(output),
+        Some(success::Result::ToolSuccess(answer)) => answer,
+        other => anyhow::bail!("expected an awaited result: {other:?}"),
+    };
+    let result = match answer.value {
+        None => None,
+        Some(sent) => {
+            let contract: ToolResultContract = golem_common::serialization::deserialize(
+                &sent.contract.context("the answer holds no contract")?,
+            )
+            .map_err(anyhow::Error::msg)?;
+            Some(Box::new(TypedSchemaValue::new(
+                contract.result.context("the contract declares no result")?,
+                sent.value
+                    .context("the answer holds no value")?
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?,
+            )))
+        }
+    };
+    let result = PublicExternalToolResult::Success(SerializableToolInvocationResult { result });
+    Ok(
+        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+            result: Some(invocation_session_result::Result::ToolResult(
+                result.try_into().map_err(anyhow::Error::msg)?,
+            )),
+            ..answer
+                .invocation
+                .context("the answer names no invocation")?
+        },
+    )
 }
 
 /// The answer of a successful handle operation.

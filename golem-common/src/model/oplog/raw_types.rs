@@ -52,10 +52,38 @@ pub struct ReturnedValue {
     pub stream_bindings: Vec<crate::model::durable_stream::StreamBindingRecord>,
 }
 
+/// The result schema that a tool declares. `None` means that the tool declares no result, which
+/// differs from a declared empty result.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ToolResultContract {
+    pub result: Option<crate::schema::SchemaGraph>,
+}
+
+impl ToolResultContract {
+    /// The serialized contract and its digest.
+    pub fn encode(&self) -> Result<(Vec<u8>, [u8; 32]), String> {
+        let bytes = crate::serialization::serialize(self)?;
+        let digest = Self::digest_of(&bytes);
+        Ok((bytes, digest))
+    }
+
+    /// The SHA-256 of `bytes`, a serialized contract.
+    pub fn digest_of(bytes: &[u8]) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes).into()
+    }
+
+    /// The SHA-256 of the serialized contract.
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        self.encode().map(|(_, digest)| digest)
+    }
+}
+
 /// A completed invocation owns its scalar payload or refers to its stream-bearing return.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub enum FinishedResult {
-    Payload(OplogPayload<crate::model::AgentInvocationResult>),
+    Payload(OplogPayload<crate::model::RecordedInvocationResult>),
     Returned(OplogIndex),
 }
 

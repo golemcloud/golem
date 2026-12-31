@@ -105,7 +105,7 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
     SnapshotAssistedUpdateDetails, UpdateDescription, host_functions::HostFunctionName,
     types::ObjectMetadata, types::SerializableEntityBodyExecution,
-    types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
+    types::SerializableP3HttpBodyChunk,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_service_support::config::{DbSqliteConfig, RedisConfig};
@@ -121,7 +121,7 @@ use golem_common::model::{
     ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
 };
 use golem_common::resource_runtime::ResourceTypeId;
-use golem_common::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
@@ -10379,14 +10379,7 @@ impl EntityInvocationBodyHook for TestEntityInvocationBodyHook {
         if !self.divergences.lock().unwrap().remove(&self.agent_id) {
             return;
         }
-        if let Ok(value) = &response.result {
-            let mut terminal = SerializableToolOperationTerminal::from_value(value.value())
-                .expect("completed tool reconstruction response has a valid terminal");
-            terminal.body_execution = SerializableEntityBodyExecution::Skipped;
-            response.result = Ok(terminal
-                .into_typed_schema_value()
-                .expect("encode divergent completed tool reconstruction terminal"));
-        }
+        response.terminal.body_execution = SerializableEntityBodyExecution::Skipped;
     }
 }
 
@@ -10945,11 +10938,19 @@ impl RpcDecorator for ObservedAwaits {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
     > {
-        let handled = inner.invocation_handle(invocation_id, caller, ancestors, operation, auth);
+        let handled = inner.invocation_handle(
+            invocation_id,
+            caller,
+            ancestors,
+            operation,
+            auth,
+            known_contracts,
+        );
         if operation
             == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await
         {
@@ -11861,6 +11862,7 @@ impl RpcDecorator for WakeRecording {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -11872,7 +11874,14 @@ impl RpcDecorator for WakeRecording {
             std::future::pending::<()>().await;
         }
         inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contracts,
+            )
             .await
     }
 }
@@ -12038,6 +12047,7 @@ impl Rpc for HeldCancelRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
@@ -12050,7 +12060,14 @@ impl Rpc for HeldCancelRpc {
             let _ = released.wait_for(|released| *released).await;
         }
         self.inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contracts,
+            )
             .await
     }
 

@@ -40,7 +40,7 @@ use golem_common::model::component::ComponentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{AgentError, LogLevel, OplogErrorKind};
 use golem_common::model::{AgentFingerprint, AgentMetadata, AgentStatusRecord, OwnedAgentId};
-use golem_common::model::{AgentInvocationPayload, RetryConfig};
+use golem_common::model::{AgentInvocationPayload, RecordedInvocationResult, RetryConfig};
 use golem_common::schema::{BinaryValuePayload, FromSchema, IntoTypedSchemaValue, SchemaValue};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
@@ -6830,6 +6830,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
             42,
             ComponentRevision::INITIAL,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -6962,18 +6963,20 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
             result: golem_common::model::oplog::FinishedResult::Payload(result),
             ..
         } => {
-            let result: AgentInvocationResult = oplog_service
+            let result: RecordedInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
                 .unwrap();
             match result {
-                AgentInvocationResult::AgentMethod { output } => match output {
-                    SchemaValue::Record { fields } => match fields.into_iter().next() {
-                        Some(SchemaValue::String(value)) => value,
-                        _ => panic!("unexpected element"),
-                    },
-                    _ => panic!("unexpected data value"),
-                },
+                RecordedInvocationResult::Other(AgentInvocationResult::AgentMethod { output }) => {
+                    match output {
+                        SchemaValue::Record { fields } => match fields.into_iter().next() {
+                            Some(SchemaValue::String(value)) => value,
+                            _ => panic!("unexpected element"),
+                        },
+                        _ => panic!("unexpected data value"),
+                    }
+                }
                 _ => panic!("unexpected result"),
             }
         }
@@ -9115,6 +9118,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
             42,
             ComponentRevision::INITIAL,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -9247,18 +9251,20 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
             result: golem_common::model::oplog::FinishedResult::Payload(result),
             ..
         } => {
-            let result: AgentInvocationResult = oplog_service
+            let result: RecordedInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
                 .unwrap();
             match result {
-                AgentInvocationResult::AgentMethod { output } => match output {
-                    SchemaValue::Record { fields } => match fields.into_iter().next() {
-                        Some(SchemaValue::Binary(BinaryValuePayload { bytes, .. })) => bytes,
-                        _ => panic!("unexpected element"),
-                    },
-                    _ => panic!("unexpected data value"),
-                },
+                RecordedInvocationResult::Other(AgentInvocationResult::AgentMethod { output }) => {
+                    match output {
+                        SchemaValue::Record { fields } => match fields.into_iter().next() {
+                            Some(SchemaValue::Binary(BinaryValuePayload { bytes, .. })) => bytes,
+                            _ => panic!("unexpected element"),
+                        },
+                        _ => panic!("unexpected data value"),
+                    }
+                }
                 _ => panic!("unexpected result"),
             }
         }
@@ -9405,6 +9411,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         }
         .rounded();
         oplog.add(entry.clone()).await.unwrap();
@@ -15418,6 +15425,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -15507,6 +15515,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -15562,6 +15571,7 @@ fn reserved_start_entry_builder(
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 

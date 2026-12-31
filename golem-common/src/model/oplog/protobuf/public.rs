@@ -780,6 +780,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .map(|id| crate::model::card::CardId(id.into())),
                 },
             )),
+            oplog_entry::Entry::ToolResultContract(value) => {
+                Ok(PublicOplogEntry::ToolResultContract(
+                    crate::model::oplog::public_oplog_entry::ToolResultContractParams {
+                        timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                        result: value.result.map(TryInto::try_into).transpose()?,
+                    },
+                ))
+            }
             oplog_entry::Entry::WebhookClosed(value) => Ok(PublicOplogEntry::WebhookClosed(
                 crate::model::oplog::public_oplog_entry::WebhookClosedParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1721,6 +1729,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                     )),
                 }
             }
+            PublicOplogEntry::ToolResultContract(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::ToolResultContract(
+                        golem_api_grpc::proto::golem::worker::ToolResultContractParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            result: params.result.map(Into::into),
+                        },
+                    )),
+                }
+            }
             PublicOplogEntry::WebhookClosed(params) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::WebhookClosed(
@@ -2413,7 +2431,10 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .span_started
                         .map(public_span_started_to_raw)
                         .map(Box::new),
-                    denial: start.denial, creation_record: None, })
+                    denial: start.denial,
+                    creation_record: None,
+                    tool_contract: None,
+                })
             }
             PublicOplogEntry::End(end) => {
                 // The public type carries the response as a `ValueAndType`, but we cannot map it
@@ -2432,6 +2453,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     forced_commit: end.forced_commit,
                     span_finished: end.span_finished.map(public_span_finished_to_raw),
                     span_attributes: end.span_attributes.map(public_span_attributes_to_raw),
+                    tool_contract: None,
                 })
             }
             PublicOplogEntry::Cancelled(cancelled) => {
@@ -2481,14 +2503,18 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
             PublicOplogEntry::AgentInvocationFinished(finished) => {
                 let raw_result = public_agent_invocation_result_to_raw(finished.result)?;
+                if raw_result.tool_schema().is_some() {
+                    return Err("Converting a tool result from public to raw oplog entry needs its ToolResultContract entry".to_string());
+                }
                 Ok(OplogEntry::AgentInvocationFinished {
                     timestamp: finished.timestamp,
                     invocation_id: finished.invocation_id,
-                    result: crate::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(raw_result))),
+                    result: crate::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(raw_result.into()))),
                     method_name: finished.method_name,
                     consumed_fuel: finished.consumed_fuel,
                     component_revision: finished.component_revision,
                     awaits_settlement: finished.awaits_settlement,
+                    tool_contract: None,
                 })
             }
             PublicOplogEntry::AgentInvocationFailed(p) => Ok(OplogEntry::AgentInvocationFailed {
@@ -2797,6 +2823,14 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .into(),
                 ),
             },
+            PublicOplogEntry::ToolResultContract(p) => {
+                let contract = crate::model::oplog::ToolResultContract { result: p.result };
+                Ok(OplogEntry::ToolResultContract {
+                    timestamp: p.timestamp,
+                    digest: contract.digest()?,
+                    contract: OplogPayload::Inline(Box::new(contract)),
+                })
+            }
             PublicOplogEntry::WebhookClosed(p) => Ok(OplogEntry::WebhookClosed {
                 timestamp: p.timestamp,
                 number: p.number,
@@ -2955,6 +2989,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     entity_parent_start_index: None,
                     summary: DurableStreamEventSummary::session(&record),
                     record: OplogPayload::Inline(Box::new(record)),
+                    tool_contract: None,
                 })
             }
         }.map(Self::Other)

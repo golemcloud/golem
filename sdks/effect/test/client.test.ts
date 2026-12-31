@@ -478,11 +478,13 @@ describe("Client 1.6 durable lifecycle", () => {
     }),
   )
 
-  it.effect("the live RPC wrapper rejects a tool output with a typed protocol error", () =>
+  it.effect("the live RPC wrapper releases and rejects a tool output", () =>
     Effect.gen(function* () {
+      const resource = { [Symbol.dispose]: vi.fn() }
+      const tree = { root: 0, valueNodes: [{ tag: "secret-value", val: resource }] }
       const raw = {
         id: () => metadata("rebuilt").invocationId,
-        await_: async () => ({ tag: "tool", val: undefined }),
+        await_: async () => ({ tag: "tool", val: tree }),
       }
       const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
       yield* Effect.gen(function* () {
@@ -497,6 +499,7 @@ describe("Client 1.6 durable lifecycle", () => {
             cause: { tag: "protocol-error", val: "expected an agent invocation output, got tool" },
           }),
         )
+        expect(resource[Symbol.dispose]).toHaveBeenCalledOnce()
       }).pipe(
         Effect.scoped,
         Effect.provide(RpcLive),

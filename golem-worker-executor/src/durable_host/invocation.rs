@@ -14,8 +14,11 @@
 
 use super::*;
 use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
+use crate::services::oplog::OplogError;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use golem_common::model::durable_stream::SessionFailure;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::ToolResultContract;
 use golem_common::schema::SchemaValue;
 
 pub(super) fn stream_session_failure(
@@ -2140,6 +2143,25 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .durable_stream_sessions
                 .get(&invocation_id)
                 .is_some_and(|session| session.prepared.is_some() && session.finished.is_none());
+            let refused = |err: OplogError| match err.into_refusal() {
+                Ok(refusal) => self.public_state.worker().refused_by(refusal),
+                Err(err) => {
+                    panic!("could not encode function result for {full_function_name}: {err}")
+                }
+            };
+            let tool_contract = match output.result.tool_schema() {
+                Some(schema) => {
+                    let worker = self.public_state.worker();
+                    let contract = ToolContractUse::new(
+                        worker.tool_result_contracts().clone(),
+                        ToolResultContract {
+                            result: Some(schema.clone()),
+                        },
+                    );
+                    Some(contract.record(&worker.oplog()).await.map_err(refused)?)
+                }
+                None => None,
+            };
             let finished_index = self
                 .public_state
                 .worker()
@@ -2152,14 +2174,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                     consumed_fuel,
                     component_revision,
                     at_return,
+                    tool_contract,
                 )
                 .await
-                .map_err(|err| match err.into_refusal() {
-                    Ok(refusal) => self.public_state.worker().refused_by(refusal),
-                    Err(err) => {
-                        panic!("could not encode function result for {full_function_name}: {err}")
-                    }
-                })?;
+                .map_err(refused)?;
 
             let commit_level = match self.public_state.worker().agent_mode() {
                 AgentMode::Durable => CommitLevel::Always,

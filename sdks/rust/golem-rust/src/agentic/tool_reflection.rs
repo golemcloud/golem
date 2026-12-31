@@ -744,27 +744,21 @@ impl ToolCommand {
             ),
         )
     }
+
     fn decode_result(
         &self,
         result: InvocationResult,
     ) -> Result<Option<SchemaValue>, ToolError<ReflectedToolCustomError>> {
         match (self.output_schema(), result.result) {
             (None, None) => Ok(None),
-            (Some(schema), Some(value))
-                if is_equivalent_cross_graph(
-                    value.graph(),
-                    &value.graph().root,
-                    schema.graph(),
-                    schema.root(),
-                ) =>
-            {
+            (Some(schema), Some(value)) => {
                 schema
-                    .validate_value(value.value())
+                    .validate_value(&value)
                     .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))?;
-                Ok(Some(value.into_parts().1))
+                Ok(Some(value))
             }
             _ => Err(ToolError::MalformedRemoteOutput(
-                "missing, unexpected, or mismatched structured result".to_string(),
+                "missing or unexpected structured result".to_string(),
             )),
         }
     }
@@ -1236,20 +1230,10 @@ fn decode_caller_owned_result(
     let value = result.result.ok_or_else(|| {
         ToolError::MalformedRemoteOutput("tool returned unit instead of a value".to_string())
     })?;
-    if !is_equivalent_cross_graph(
-        value.graph(),
-        &value.graph().root,
-        expected.graph(),
-        expected.root(),
-    ) {
-        return Err(ToolError::MalformedRemoteOutput(
-            "tool result schema does not match the caller-owned definition".to_string(),
-        ));
-    }
     expected
-        .validate_value(value.value())
+        .validate_value(&value)
         .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))?;
-    Ok(value.into_parts().1)
+    Ok(value)
 }
 
 pub struct DynamicToolClient {
@@ -1543,35 +1527,25 @@ mod tests {
         value: String,
     }
 
-    #[derive(crate::IntoSchema)]
-    struct RemoteResult {
-        value: String,
-    }
-
     #[test]
-    fn caller_owned_results_compare_resolved_graphs() {
+    fn caller_owned_results_match_the_defined_output() {
         let definition = ToolClientCommandDefinition {
             path: vec!["run".to_string()].into(),
             input: SchemaRef::new(SchemaGraph::empty()),
             output: Some(schema_for::<CallerResult>().unwrap()),
         };
-        let graph = crate::schema::try_into_schema_graph::<RemoteResult>().unwrap();
-        let result = InvocationResult {
-            result: Some(TypedSchemaValue::new(
-                graph,
-                RemoteResult {
-                    value: "ok".to_string(),
-                }
-                .to_value(),
-            )),
-        };
-        assert_eq!(
-            decode_caller_owned_result(&definition, result).unwrap(),
-            CallerResult {
-                value: "ok".to_string(),
-            }
-            .to_value()
-        );
+        let value = CallerResult {
+            value: "ok".to_string(),
+        }
+        .to_value();
+        let decode = |result| decode_caller_owned_result(&definition, InvocationResult { result });
+        assert_eq!(decode(Some(value.clone())).unwrap(), value);
+        for malformed in [None, Some(SchemaValue::String("ok".to_string()))] {
+            assert!(matches!(
+                decode(malformed),
+                Err(ToolError::MalformedRemoteOutput(_))
+            ));
+        }
     }
 
     #[test]
@@ -1670,13 +1644,7 @@ mod tests {
         ));
         assert!(matches!(
             command.decode_result(InvocationResult {
-                result: Some(TypedSchemaValue::new(
-                    SchemaGraph {
-                        defs: Vec::new(),
-                        root: SchemaType::string()
-                    },
-                    SchemaValue::String("wrong".to_string()),
-                )),
+                result: Some(SchemaValue::String("wrong".to_string())),
             }),
             Err(ToolError::MalformedRemoteOutput(_))
         ));
@@ -1695,47 +1663,6 @@ mod tests {
             }],
             root: SchemaType::ref_to(TypeId::new(id)),
         }
-    }
-
-    #[test]
-    fn reflected_result_checks_definitions_behind_identical_reference_ids() {
-        let mut tool = sample();
-        let expected = named_record_graph("example.Result", "old_field");
-        let definition = Arc::make_mut(&mut tool.definition);
-        definition.schema = expected.clone();
-        definition.commands.nodes[1]
-            .body
-            .as_mut()
-            .unwrap()
-            .result
-            .as_mut()
-            .unwrap()
-            .type_ = expected.root.clone();
-        tool.schema = Arc::new(expected);
-        let command = tool.command(&["run"]).unwrap();
-        let remote_value = SchemaValue::Record {
-            fields: vec![SchemaValue::String("value".to_string())],
-        };
-        assert!(matches!(
-            command.decode_result(InvocationResult {
-                result: Some(TypedSchemaValue::new(
-                    named_record_graph("example.Result", "new_field"),
-                    remote_value.clone(),
-                )),
-            }),
-            Err(ToolError::MalformedRemoteOutput(_))
-        ));
-        assert_eq!(
-            command
-                .decode_result(InvocationResult {
-                    result: Some(TypedSchemaValue::new(
-                        named_record_graph("remote.Result", "old_field"),
-                        remote_value.clone(),
-                    )),
-                })
-                .unwrap(),
-            Some(remote_value)
-        );
     }
 
     #[test]

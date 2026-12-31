@@ -12,7 +12,7 @@ package golem.reflection
 
 import golem.FutureInterop
 import golem.host.ToolWireInterop
-import golem.host.js.tool.JsInvocationResult
+import golem.host.js.schema.JsSchemaValueTree
 import golem.schema._
 import golem.schema.SchemaTypeBody.{BoolType, ListType, OptionType, RecordType, RefType, S32Type, StringType, U32Type}
 import golem.schema.SchemaValue._
@@ -387,7 +387,7 @@ object ToolReflectionSpec extends ZIOSpecDefault {
       ZIO.fromFuture { implicit ec =>
         val global        = js.Dynamic.global.globalThis
         val previous      = global.selectDynamic("__golemScalaTestHost")
-        val pending       = Promise[JsInvocationResult]()
+        val pending       = Promise[js.UndefOr[JsSchemaValueTree]]()
         var cancellations = 0
         val rpc           = js.Dynamic.literal("invokeAndAwait" -> js.Any.fromFunction5 {
           (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) =>
@@ -413,7 +413,7 @@ object ToolReflectionSpec extends ZIOSpecDefault {
         packed.detach()
         dynamic.detach()
         Future.sequence(List(value.result.failed, packed.result.failed, dynamic.result.failed)).transform { outcome =>
-          pending.trySuccess(JsInvocationResult(js.undefined))
+          pending.trySuccess(js.undefined)
           global.updateDynamic("__golemScalaTestHost")(previous)
           outcome.map(errors =>
             assertTrue(
@@ -611,36 +611,17 @@ object ToolReflectionSpec extends ZIOSpecDefault {
         command.packJson(Json.Object("message" -> Json.Number(BigDecimal(4)))).isLeft
       )
     },
-    test("missing and mismatched remote values are malformed output") {
-      val command = sample().command(List("run")).toOption.get
-      val wrong   = TypedSchemaValue(SchemaGraph(ListMap.empty, SchemaType(SchemaTypeBody.S32Type(None))), S32Value(1))
+    test("a reflected result must be present and fit the discovered output") {
+      val command                               = sample().command(List("run")).toOption.get
+      def malformed(value: Option[SchemaValue]) =
+        command.decodeResult(value).left.toOption.exists(_.isInstanceOf[ToolError.MalformedRemoteOutput])
       assertTrue(
-        command
-          .decodeResult(ToolInvokeResult(None))
-          .left
-          .toOption
-          .exists(_.isInstanceOf[ToolError.MalformedRemoteOutput]),
-        command
-          .decodeResult(ToolInvokeResult(Some(wrong)))
-          .left
-          .toOption
-          .exists(_.isInstanceOf[ToolError.MalformedRemoteOutput])
+        command.decodeResult(Some(StringValue("hello"))) == Right(Some(StringValue("hello"))),
+        malformed(None),
+        malformed(Some(S32Value(1)))
       )
     },
-    test("result graph comparison resolves references structurally") {
-      def graph(id: String, field: String) = SchemaGraph(
-        ListMap(id -> SchemaTypeDef(SchemaType(RecordType(List(NamedFieldType(field, SchemaType(StringType))))))),
-        SchemaType(RefType(id))
-      )
-      val command     = sample(graph("Expected", "name")).command(List("run")).toOption.get
-      val sameIdWrong = TypedSchemaValue(graph("Expected", "password"), RecordValue(List(StringValue("hello"))))
-      val otherIdSame = TypedSchemaValue(graph("Equivalent", "name"), RecordValue(List(StringValue("hello"))))
-      assertTrue(
-        command.decodeResult(ToolInvokeResult(Some(sameIdWrong))).isLeft,
-        command.decodeResult(ToolInvokeResult(Some(otherIdSame))).isRight
-      )
-    },
-    test("deep result and declared error graphs remain structurally comparable") {
+    test("deep declared error graphs remain structurally comparable") {
       def nested(depth: Int, leaf: SchemaType): SchemaType =
         (0 until depth).foldLeft(leaf)((current, _) => SchemaType(ListType(current)))
       def value(depth: Int): SchemaValue =
@@ -659,8 +640,6 @@ object ToolReflectionSpec extends ZIOSpecDefault {
         val wrongError = command.mapFailure(
           ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError("declared", wrong))
         )
-        command.decodeResult(ToolInvokeResult(Some(matching))).isRight &&
-        command.decodeResult(ToolInvokeResult(Some(wrong))).isLeft &&
         matchedError == ToolError.Tool(NamedToolError("declared", matching)) &&
         wrongError.isInstanceOf[ToolError.MalformedRemoteOutput]
       })

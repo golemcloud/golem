@@ -11,6 +11,7 @@
 
 use super::argv::{self, ParsedToolArguments};
 use super::{ProcessExitStatus, Tool};
+use crate::schema::graph::reachable_defs;
 use crate::schema::render::json_value::to_json_value_redacted;
 use crate::{IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,8 @@ pub enum ParsedProcessCommand {
         stdin: bool,
         stdout: bool,
         stderr: bool,
+        /// The declared result, or `None` when the command declares none.
+        result: Option<Box<SchemaGraph>>,
         result_is_status: bool,
         errors: BTreeMap<String, u8>,
     },
@@ -62,6 +65,12 @@ pub fn parse_command(
                 stdin: body.stdin.is_some(),
                 stdout: body.stdout.is_some(),
                 stderr: body.stderr.is_some(),
+                result: body.result.as_ref().map(|result| {
+                    Box::new(SchemaGraph {
+                        defs: reachable_defs(&tool.schema, &result.type_),
+                        root: result.type_.clone(),
+                    })
+                }),
                 result_is_status,
                 errors: body
                     .errors
@@ -113,7 +122,8 @@ pub struct ProcessResult {
     pub stdout: Option<Vec<u8>>,
 }
 
-/// Render an already decoded result without revealing opaque capabilities.
+/// Render an already decoded result without revealing opaque capabilities. `declared` is the
+/// result that the command declares, which `result_is_status` describes.
 ///
 /// The caller must retain an earlier stream failure or cancellation status in
 /// preference to this status. A decoding failure is a command failure, not a
@@ -121,23 +131,20 @@ pub struct ProcessResult {
 pub fn render_result(
     stdout: bool,
     result_is_status: bool,
-    value: Option<&TypedSchemaValue>,
+    declared: Option<&SchemaGraph>,
+    value: Option<&SchemaValue>,
 ) -> Result<ProcessResult, String> {
     if stdout && !result_is_status {
         return Ok(ProcessResult::default());
     }
-    let Some(typed) = value else {
-        return if result_is_status {
-            Err("result: missing ProcessExitStatus".into())
-        } else {
-            Ok(ProcessResult::default())
-        };
+    let (declared, value) = match (declared, value) {
+        (Some(declared), Some(value)) => (declared, value),
+        (None, None) => return Ok(ProcessResult::default()),
+        (Some(_), None) => return Err("result: missing the declared result".into()),
+        (None, Some(_)) => return Err("result: the command declares no result".into()),
     };
     if result_is_status {
-        if !process_status_type(typed.graph(), typed.root_type())? {
-            return Err("result: expected named ProcessExitStatus".into());
-        }
-        let SchemaValue::Record { fields } = typed.value() else {
+        let SchemaValue::Record { fields } = value else {
             return Err("result: expected ProcessExitStatus record".into());
         };
         let [SchemaValue::U8(exit_code)] = fields.as_slice() else {
@@ -148,7 +155,7 @@ pub fn render_result(
             stdout: None,
         });
     }
-    let json = to_json_value_redacted(typed.graph(), typed.root_type(), typed.value())
+    let json = to_json_value_redacted(declared, &declared.root, value)
         .map_err(|error| format!("result: {error:?}"))?;
     let stdout = match json {
         serde_json::Value::String(text) => text.into_bytes(),
@@ -191,7 +198,7 @@ mod tests {
                 .unwrap();
             for stdout in [false, true] {
                 assert_eq!(
-                    render_result(stdout, true, Some(&value)).unwrap(),
+                    render_result(stdout, true, Some(value.graph()), Some(value.value())).unwrap(),
                     ProcessResult {
                         exit_code,
                         stdout: None
@@ -204,17 +211,22 @@ mod tests {
             SchemaValue::String("text".into()),
         );
         assert_eq!(
-            render_result(true, false, Some(&value)).unwrap(),
+            render_result(true, false, Some(value.graph()), Some(value.value())).unwrap(),
             ProcessResult::default()
         );
         assert_eq!(
-            render_result(false, false, Some(&value)).unwrap().stdout,
+            render_result(false, false, Some(value.graph()), Some(value.value()))
+                .unwrap()
+                .stdout,
             Some(b"text".to_vec())
         );
-        assert!(render_result(true, true, Some(&value)).is_err());
-        assert!(render_result(false, true, None).is_err());
+        assert!(render_result(true, true, Some(value.graph()), Some(value.value())).is_err());
+        for result_is_status in [false, true] {
+            assert!(render_result(false, result_is_status, Some(value.graph()), None).is_err());
+        }
+        assert!(render_result(false, false, None, Some(value.value())).is_err());
         assert_eq!(
-            render_result(false, false, None).unwrap(),
+            render_result(false, false, None, None).unwrap(),
             ProcessResult::default()
         );
     }
@@ -278,7 +290,9 @@ mod tests {
             },
         );
         assert_eq!(
-            render_result(false, false, Some(&value)).unwrap().stdout,
+            render_result(false, false, Some(value.graph()), Some(value.value()))
+                .unwrap()
+                .stdout,
             Some(b"{\"credential\":\"<redacted: secret>\"}\n".to_vec())
         );
         assert_eq!(

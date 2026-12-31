@@ -435,12 +435,12 @@ impl HandleProbe for HandleProbeImpl {
         let (error, payload) = match invocation.await_().await {
             Ok(host::InvocationOutput::Tool(Some(payload))) => (None, payload),
             Err(host::RpcError::RemoteToolError(wire::ToolError::CustomError(error))) => {
-                (Some(error.name), error.payload)
+                (Some(error.name), error.payload.value)
             }
             Err(error) => return rpc_answer::<()>(Err(error)),
             Ok(output) => panic!("expected a tool payload, got {output:?}"),
         };
-        let (secret,): (GuestSecretHandle,) = direct::decode(payload.value)
+        let (secret,): (GuestSecretHandle,) = direct::decode(payload)
             .expect("the tool payload must preserve its secret handle");
         let secret_id = secret
             .with_handle(|handle| types::id(handle).bytes)

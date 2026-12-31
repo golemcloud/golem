@@ -1450,6 +1450,7 @@ pub(super) mod read_error_tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             });
         }
         let snapshot = OplogIndex::from_u64(entries.len() as u64);
@@ -1510,6 +1511,7 @@ pub(super) mod read_error_tests {
                         cached: None,
                     },
                     summary: None,
+                    tool_contract: None,
                 },
                 OplogEntry::grow_memory(6),
             ],

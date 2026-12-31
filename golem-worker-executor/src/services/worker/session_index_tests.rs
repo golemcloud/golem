@@ -2028,6 +2028,7 @@ async fn a_retained_unreadable_session_entry_fails_the_lookup_without_an_append(
                 cached: None,
             },
             summary: None,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -5116,12 +5117,15 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
             .add(OplogEntry::agent_invocation_finished(
                 InvocationId::new(),
                 golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                    Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                    Box::new(
+                        golem_common::model::AgentInvocationResult::AgentInitialization.into(),
+                    ),
                 )),
                 None,
                 0,
                 ComponentRevision::INITIAL,
                 true,
+                None,
             ))
             .await
             .unwrap();
@@ -5182,12 +5186,13 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
         .add(OplogEntry::agent_invocation_finished(
             scalar_session,
             golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(
-                golem_common::model::AgentInvocationResult::AgentInitialization,
+                golem_common::model::AgentInvocationResult::AgentInitialization.into(),
             ))),
             None,
             0,
             ComponentRevision::INITIAL,
             true,
+            None,
         ))
         .await
         .unwrap();
@@ -5269,12 +5274,15 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
                 OplogEntry::agent_invocation_finished(
                     key,
                     golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
-                        Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                        Box::new(
+                            golem_common::model::AgentInvocationResult::AgentInitialization.into(),
+                        ),
                     )),
                     None,
                     0,
                     ComponentRevision::INITIAL,
                     true,
+                    None,
                 )
             })
             .await
@@ -5521,6 +5529,7 @@ fn status_fold_tracks_local_lifecycle_without_retaining_caller_results() {
                 bytes: serialize(&record).unwrap(),
                 cached: None,
             },
+            None,
             None,
         )
     };
@@ -6339,6 +6348,7 @@ async fn raw_authority_preserves_history_and_buffer_read_errors() {
                 bytes,
                 cached: None,
             },
+            None,
             None,
         ))
         .await

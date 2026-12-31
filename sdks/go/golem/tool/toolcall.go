@@ -62,7 +62,7 @@ const (
 	// error cases; match it with the case's Match.
 	CallDeclaredError
 	// CallInvalidResult means the tool failed without a declared case, or
-	// returned a result that does not decode.
+	// reported its own result as invalid.
 	CallInvalidResult
 	// CallUnknownTool means no tool of that name is reachable.
 	CallUnknownTool
@@ -75,7 +75,8 @@ const (
 	// CallResourceExhausted means a quota or limit stopped the call.
 	CallResourceExhausted
 	// CallProtocolError means the runtime and the tool disagreed on the
-	// wire.
+	// wire, or the tool's result does not fit the result that the client
+	// declares.
 	CallProtocolError
 	// CallInternalError means the tool's component failed.
 	CallInternalError
@@ -264,20 +265,37 @@ func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallErr
 type toolCall struct {
 	stdout *byteReader
 	stderr *byteReader
-	wait   func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError)
+	wait   func() (toolResult, *types.RpcError)
 	cancel func()
 	drop   func()
 }
 
+// toolResult is the result of a call, whose value is none for a command that
+// declares no result. The layer beneath a middleware returns a value with its
+// schema; a client's call returns the value alone.
+type toolResult struct {
+	value  witTypes.Option[types.SchemaValueTree]
+	schema types.SchemaGraph
+}
+
+// typedResult is a result that the layer beneath a middleware returned.
+func typedResult(result witTypes.Option[types.TypedSchemaValue]) toolResult {
+	if result.IsNone() {
+		return toolResult{}
+	}
+	typed := result.Some()
+	return toolResult{value: witTypes.Some(typed.Value), schema: typed.Graph}
+}
+
 type toolOutcome struct {
-	result   witTypes.Option[types.TypedSchemaValue]
+	result   toolResult
 	err      *types.RpcError
 	relayErr error
 }
 
 func (r toolOutcome) dispose() {
-	if r.result.IsSome() {
-		witschema.ReleaseTree(r.result.Some().Value)
+	if r.result.value.IsSome() {
+		witschema.ReleaseTree(r.result.value.Some())
 	}
 	if r.err != nil && r.err.Tag() == types.RpcErrorRemoteToolError {
 		e := r.err.RemoteToolError()
@@ -314,7 +332,7 @@ func guardCancel(c toolCall) toolCall {
 			}
 		}
 	}
-	c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+	c.wait = func() (toolResult, *types.RpcError) {
 		defer func() {
 			r := recover()
 			func() {
@@ -466,17 +484,23 @@ func (ce *commandEntry) finish(target string, call toolCall) (reflect.Value, err
 	if rpcErr != nil {
 		return reflect.Value{}, toolCallErrorFromWit(target, ce.node.path, *rpcErr)
 	}
-	if res.IsNone() {
+	return ce.decodeResult(target, res.value)
+}
+
+// decodeResult decodes a result as the command's result type, and gives the
+// capabilities of a value it refuses back to the host.
+func (ce *commandEntry) decodeResult(target string, value witTypes.Option[types.SchemaValueTree]) (reflect.Value, error) {
+	if value.IsNone() {
 		if ce.outType == reflect.TypeFor[golem.Unit]() {
 			return reflect.New(ce.outType).Elem(), nil
 		}
-		return reflect.Value{}, ce.callError(target, CallInvalidResult, "the command returned no result")
+		return reflect.Value{}, ce.callError(target, CallProtocolError, "the command returned nothing but declares a result")
 	}
-	tree := res.Some().Value
+	tree := value.Some()
 	return witschema.DecodeOwned(tree, func() (reflect.Value, error) {
 		if ce.outType == reflect.TypeFor[golem.Unit]() {
 			engine.ReleaseCardsIn(tree.ValueNodes, link.ReleaseCard)
-			return reflect.Value{}, ce.callError(target, CallInvalidResult, "the command returned a value but declares none")
+			return reflect.Value{}, ce.callError(target, CallProtocolError, "the command returned a value but declares none")
 		}
 		out := reflect.New(ce.outType).Elem()
 		dec := engine.Decoder{Nodes: tree.ValueNodes}
@@ -485,7 +509,7 @@ func (ce *commandEntry) finish(target string, call toolCall) (reflect.Value, err
 			// its node is marked taken, so the tree's release drops only its
 			// other capabilities.
 			dec.ReleaseCards(link.ReleaseCard)
-			return reflect.Value{}, ce.callError(target, CallInvalidResult, "%v", err)
+			return reflect.Value{}, ce.callError(target, CallProtocolError, "the command returned an undecodable value: %v", err)
 		}
 		dec.ReleaseRest(link.ReleaseCard)
 		return out, nil
@@ -563,7 +587,7 @@ func newInvocation[O any](call toolCall, finish func(toolCall) (O, error)) *Invo
 			return zero, r.relayErr
 		}
 		c := call
-		c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) { return r.result, r.err }
+		c.wait = func() (toolResult, *types.RpcError) { return r.result, r.err }
 		return finish(c)
 	}
 	i.result.Dispose = func(r toolOutcome) { r.dispose() }

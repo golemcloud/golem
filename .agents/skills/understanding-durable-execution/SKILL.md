@@ -2228,6 +2228,20 @@ order and skips hints. Key kinds:
   are `hint: true`, not call terminals. The raw begin entry requires `original_begin_index`:
   the owning transaction scope's `Start`. The scope's durable `End` response is
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
+- `ToolResultContract { digest, contract }` (hint): the declared result schema of a tool, or that the
+  tool declares no result. `Start`, `End`, `AgentInvocationFinished` and `StreamSession` can name it by
+  index in `tool_contract`, outside their payloads. The writer appends the contract before the entry
+  that names it, so a crash can leave an unused contract but never a missing one; the status fold
+  refuses an entry that names no earlier contract. `AgentStatusRecord.tool_result_contracts` keeps each
+  contract with its last use, also in reverted regions. `worker/tool_result_contracts.rs` finds or
+  appends a contract by digest. Its index starts from the status and follows uncommitted appends;
+  concurrent first uses can append the same contract twice. Nothing removes a contract today. A
+  retention cut must keep each contract that a kept entry names, also when the contract lies before
+  the cut, and a read of a kept contract below the retained start must succeed. The cut must commit
+  and fold the pending entries first, and then remove the dropped contracts from the status and from
+  the worker's index together. No writer may find a contract and append the entry that names it
+  while the cut does this. A status rebuild must get the kept contracts and their last uses from
+  what the cut retains.
 - `PendingUpdate`, `SuccessfulUpdate`, `FailedUpdate`, `Snapshot` (hint).
 - Lifecycle hints: `Suspend`, `Error`, `RecoverySucceeded`, `Interrupted`, `Resumed`, `Exited`,
   `Restart`, `SimulatedCrash`, `ResumeRequested`.

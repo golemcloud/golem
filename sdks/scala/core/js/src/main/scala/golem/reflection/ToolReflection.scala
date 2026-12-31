@@ -412,17 +412,21 @@ final class ToolCommand private[reflection] (
     case ToolRpcFailure.RemoteToolError(error) => ToolError.RemoteTool(error)
   }
 
-  private[reflection] def decodeResult(value: ToolInvokeResult): Either[ToolError[Nothing], Option[SchemaValue]] =
-    (result, value.result) match {
-      case (None, None) => Right(None)
-      case (Some(schema), Some(payload))
-          if ToolGraphs.schemaShapesMatch(payload.graph, SchemaGraph(schema.graph.defs, schema.root)) =>
+  private[reflection] def decodeResult(
+    value: Option[SchemaValue]
+  ): Either[ToolError[Nothing], Option[SchemaValue]] =
+    (result, value) match {
+      case (None, None)                  => Right(None)
+      case (Some(schema), Some(payload)) =>
         schema
-          .validateValue(payload.value)
+          .validateValue(payload)
           .left
           .map(issues => ToolError.MalformedRemoteOutput(issues.map(_.message).mkString("; ")))
           .map(Some(_))
-      case _ => Left(ToolError.MalformedRemoteOutput("missing, unexpected, or mismatched structured result"))
+      case (None, Some(_)) =>
+        Left(ToolError.MalformedRemoteOutput("command that declares no result returned a value"))
+      case (Some(_), None) =>
+        Left(ToolError.MalformedRemoteOutput("command that declares a result returned no value"))
     }
 
   def invokeValue(
@@ -533,9 +537,9 @@ final class ToolCommand private[reflection] (
     valueHandle(ToolRpcClient.get(id, error => Right(error)))
 
   private def valueHandle(
-    handle: Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]
+    handle: Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]
   ): Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
-    ToolRpcClient.mapAccepted(handle)(value => value.result.foreach(result => SchemaWire.releaseOwned(result.value))) {
+    ToolRpcClient.mapAccepted(handle)(_.foreach(SchemaWire.releaseOwned(_))) {
       case Left(ToolError.Tool(error)) =>
         Left(mapFailure(ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(error.name, error.payload))))
       case Left(error)  => Left(error)
@@ -599,7 +603,12 @@ final case class ReflectedToolJsonInvocation(
     ToolReflectionFailures.collect(stdout, stderr, result)
 }
 
-/** Fully dynamic tool calls accept only caller-packed values. */
+/**
+ * Fully dynamic tool calls accept only caller-packed values. A result is the
+ * bare value, without its schema, and `None` for a command that declares no
+ * result: discover the tool type to interpret the value with
+ * [[ToolCommand.result]].
+ */
 final class DynamicToolClient(val toolName: String) {
   def functionName: String                  = toolName
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
@@ -621,7 +630,7 @@ final class DynamicToolClient(val toolName: String) {
     path: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Future[Either[ToolError[NamedToolError], ToolInvokeResult]] =
+  ): Future[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
     ToolReflectionFailures.attempt(ToolRpcClient.tryTransport(toolName).left.map(mapFailure)) match {
       case Left(failure)    => Future.successful(Left(failure))
       case Right(transport) =>
@@ -654,29 +663,29 @@ final class DynamicToolClient(val toolName: String) {
     path: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]]] =
     ToolRpcClient.trigger(toolName, path, input, stdin, error => Right(error))
 
   def schedule(
     at: Datetime,
     path: List[String],
     input: TypedSchemaValue
-  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]]] =
     ToolRpcClient.schedule(toolName, at, path, input, error => Right(error))
 
-  def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]] =
+  def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
     ToolRpcClient.get(id, error => Right(error))
 }
 
 final case class DynamicToolInvocation(
   stdout: Option[ToolInputStream],
   stderr: Option[ToolInputStream],
-  result: Future[Either[ToolError[NamedToolError], ToolInvokeResult]],
+  result: Future[Either[ToolError[NamedToolError], Option[SchemaValue]]],
   cancel: () => Unit,
   detach: () => Unit = () => ()
 ) {
   def collect()(implicit
     ec: ExecutionContext
-  ): Future[CollectedToolInvocation[NamedToolError, ToolInvokeResult]] =
+  ): Future[CollectedToolInvocation[NamedToolError, Option[SchemaValue]]] =
     ToolReflectionFailures.collect(stdout, stderr, result)
 }

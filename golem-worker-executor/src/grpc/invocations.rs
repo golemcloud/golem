@@ -310,6 +310,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             golem::workerexecutor::v1::InvocationHandleOperation::try_from(request.operation)
                 .map_err(|_| WorkerExecutorError::invalid_request("invalid handle operation"))?;
         let ancestors = super::extract_ancestors(&request.ancestors)?;
+        let known_contracts = request
+            .known_contract_digests
+            .into_iter()
+            .map(|digest| {
+                digest.try_into().map_err(|_| {
+                    WorkerExecutorError::invalid_request("invalid known_contract_digests")
+                })
+            })
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
         self.rpc()
             .invocation_handle(
                 &OwnedInvocationId::new(target.agent_id, key),
@@ -317,6 +326,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 &ancestors,
                 operation,
                 &auth,
+                &known_contracts,
             )
             .await
     }

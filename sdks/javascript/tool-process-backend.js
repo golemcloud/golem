@@ -339,7 +339,7 @@ function invocation(runtimeProcess, command, args, options) {
 function shellOutput(rendered, terminal) {
   if (terminal.tag !== "ok" || rendered.exitCode !== 0) return rendered;
   try {
-    // The host renders typed results with capability redaction. Bash streams
+    // The host renders results with capability redaction. Bash streams
     // both channels; its two-field result carries the status.
     const result = JSON.parse(Buffer.from(rendered.stdout).toString("utf8"));
     if (

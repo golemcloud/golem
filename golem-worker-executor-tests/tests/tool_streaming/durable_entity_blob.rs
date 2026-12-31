@@ -915,13 +915,16 @@ async fn capture_snapshot(
             OplogEntry::AgentInvocationFinished {
                 invocation_id,
                 result,
+                tool_contract,
                 ..
             } => Some(RecordedPayload::Result(Box::new(
                 resolve_finished_result(
                     &oplog,
+                    id,
                     OplogIndex::from_u64(offset as u64 + 1),
                     *invocation_id,
                     result.clone(),
+                    *tool_contract,
                 )
                 .await?,
             ))),

@@ -6,7 +6,6 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func TestNativeCallStartsBeforeWaitAndDetachDoesNotCancel(t *testing.T) {
@@ -16,7 +15,7 @@ func TestNativeCallStartsBeforeWaitAndDetachDoesNotCancel(t *testing.T) {
 		close(entered)
 		<-settle
 		defer close(finished)
-		return toolOutcome{result: witTypes.None[types.TypedSchemaValue]()}
+		return toolOutcome{}
 	}, func() { cancelled.Add(1) }, nil, nil)
 	<-entered
 	call.drop()

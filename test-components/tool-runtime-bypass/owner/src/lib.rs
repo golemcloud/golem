@@ -85,15 +85,8 @@ async fn permission_probe_outcome(command: &str, path: &str) -> String {
         .invoke_and_await(vec![command.to_string()], input, None, None, None)
         .await
     {
-        Ok(result) => match result
-            .result
-            .as_ref()
-            .map(|value| golem_rust::decode_typed_schema_value(value))
-        {
-            Some(Ok(value)) => match value.value() {
-                golem_rust::SchemaValue::String(outcome) => outcome.clone(),
-                other => format!("unexpected:{other:?}"),
-            },
+        Ok(result) => match result.map(golem_rust::decode_schema_value) {
+            Some(Ok(golem_rust::SchemaValue::String(outcome))) => outcome,
             other => format!("unexpected:{other:?}"),
         },
         Err(RpcError::Denied(_)) => "denied".to_string(),

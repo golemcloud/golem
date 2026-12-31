@@ -1,4 +1,3 @@
-import type * as Common from "golem:tool/common@0.1.0"
 import type * as Core from "golem:core/types@2.0.0"
 import { Cause, Effect, Exit, Option } from "effect"
 import { abandonGuestQuotaTokenWireHandle } from "../schema-model/quotaTokenHandle.js"
@@ -17,17 +16,17 @@ export const decodedToolFailure = <E extends object>(error: E): E => {
 }
 
 export function discardRejectedPayload<A, E, R>(
-  payload: Common.TypedSchemaValue | undefined,
+  value: Core.SchemaValueTree | undefined,
   decode: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> {
   return Effect.onExit(decode, (exit) =>
     Exit.isFailure(exit) &&
-    payload &&
+    value &&
     !Option.match(Cause.findErrorOption(exit.cause), {
       onNone: () => false,
       onSome: (error) => typeof error === "object" && error !== null && decodedFailures.has(error),
     })
-      ? Effect.promise(() => discardSchemaValueTree(payload.value))
+      ? Effect.promise(() => discardSchemaValueTree(value))
       : Effect.void,
   )
 }

@@ -91,6 +91,7 @@ async fn recorded_call(max_payload_size: usize) -> Call {
             durable_function_type: DurableFunctionType::ReadLocal,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         },
         |_| Ok((HostRequest::NoInput(HostRequestNoInput {}), None)),
         |_, _| {},
@@ -185,6 +186,7 @@ async fn failed_effect_receipt_checks_only_the_assigned_slot_in_the_original_inc
             forced_commit: false,
             span_finished: None,
             span_attributes: None,
+            tool_contract: None,
         };
         // Leave a sibling ahead of the terminal in the writer queue without polling its receipt.
         let sibling = oplog.enqueue_add(OplogEntry::grow_memory(13));

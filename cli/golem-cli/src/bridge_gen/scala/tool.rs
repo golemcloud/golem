@@ -594,10 +594,10 @@ impl ScalaToolBridgeGenerator {
     ) -> anyhow::Result<()> {
         match &body.result {
             Some(result) => {
-                let dec = self.inner.decode_expr("__typed.value", &result.type_, 0)?;
+                let dec = self.inner.decode_expr("__value", &result.type_, 0)?;
                 writer.line("for {");
                 writer.indent();
-                writer.line("__typed <- __result.result.toRight(_root_.golem.tool.ToolClientRuntime.protocolError(\"tool result did not contain a value\"))");
+                writer.line("__value <- __result.toRight(_root_.golem.tool.ToolClientRuntime.protocolError(\"tool result did not contain a value\"))");
                 writer.line(format!("__decoded <- decodeResultValue({dec})"));
                 writer.dedent();
                 writer.line("} yield __decoded");
@@ -605,7 +605,7 @@ impl ScalaToolBridgeGenerator {
             None => {
                 writer.line("for {");
                 writer.indent();
-                writer.line("_ <- if (__result.result.isDefined) _root_.scala.Left(_root_.golem.tool.ToolClientRuntime.protocolError(\"tool result unexpectedly contained a value\")) else _root_.scala.Right(())");
+                writer.line("_ <- if (__result.isDefined) _root_.scala.Left(_root_.golem.tool.ToolClientRuntime.protocolError(\"tool result unexpectedly contained a value\")) else _root_.scala.Right(())");
                 writer.dedent();
                 writer.line("} yield ()");
             }
@@ -1174,6 +1174,8 @@ mod tests {
             "ToolRpcClient.schedule[_root_.golem.bridge.client.grep.GrepError](\"grep\", __at",
             "ToolRpcClient.completeAcceptance[",
             "ToolRpcClient.decodeInvocation[",
+            "__value <- __result.toRight(",
+            "if (__result.isDefined) _root_.scala.Left(",
             "object Codecs",
         ] {
             assert!(source.contains(shape), "missing {shape}:\n{source}");

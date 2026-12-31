@@ -74,7 +74,7 @@ export const exchangeQuota = (token: Quota.QuotaToken) =>
     )
     const terminal = yield* started.result
     if (!terminal.result) return yield* Effect.die("quota exchange returned no result")
-    const output = yield* outputCodec.decode(terminal.result.value)
+    const output = yield* outputCodec.decode(terminal.result)
     return output
   }).pipe(
     Effect.provideService(ToolTransport, loopbackTransport({ tag: "anonymous" })),

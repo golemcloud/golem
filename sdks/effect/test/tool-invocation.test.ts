@@ -211,10 +211,7 @@ describe("accepted tool invocations", () => {
     const raw = {
       id: () => ({ owner, id: uuid }),
       status: async () => "completed",
-      await_: async (): Promise<Core.InvocationOutput> => ({
-        tag: "tool",
-        val: payload,
-      }),
+      await_: async () => ({ tag: "tool", val: payload.value }),
       cancel: async () => false,
       [Symbol.dispose]: vi.fn(),
     }
@@ -245,36 +242,24 @@ describe("accepted tool invocations", () => {
     expect(raw[Symbol.dispose]).toHaveBeenCalledTimes(3)
   })
 
-  it("disposes unexpected generated unit payloads before the decoder can adopt them", async () => {
-    const resource = { [Symbol.dispose]: vi.fn() }
-    const result = {
-      ...payload,
-      value: { root: 0, valueNodes: [{ tag: "secret-value", val: resource }] },
-    }
+  it.each([
+    { name: "a missing value", output: { tag: "tool", val: undefined }, returns: true },
+    { name: "an unexpected value", output: { tag: "tool", val: payload.value }, returns: false },
+    { name: "an agent output", output: { tag: "agent", val: payload.value }, returns: true },
+  ])("refuses $name", async ({ output, returns }) => {
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async () => ({ tag: "tool", val: result }),
+      await_: async () => output,
       [Symbol.dispose]: vi.fn(),
     }
-    const runtime = createToolClientRuntime("probe")
-    await Effect.runPromise(
+    const method = client(
+      toolDefinition("probe").body((body) => (returns ? body.returns(Schema.String) : body)),
+    )
+    const failure = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const handle = yield* runtime.accept!(
-            [],
-            { graph: schemaGraphFromWit(input.graph), value: v.record([]) },
-            undefined,
-            undefined,
-            () =>
-              Effect.fail({
-                tag: "rpc" as const,
-                error: { tag: "protocol-error" as const, val: "unexpected tool result" },
-              }),
-            () => {
-              throw new Error("unexpected error")
-            },
-          )
-          yield* Effect.flip(handle.awaitResult)
+          const handle = yield* method.trigger({})
+          return yield* Effect.flip(handle.awaitResult)
         }),
       ).pipe(
         Effect.provideService(
@@ -283,13 +268,58 @@ describe("accepted tool invocations", () => {
         ),
       ),
     )
-    expect(resource[Symbol.dispose]).toHaveBeenCalledOnce()
+    expect(failure).toMatchObject(
+      output.tag === "agent"
+        ? { _tag: "ToolClientError", cause: { tag: "protocol-error" } }
+        : { _tag: "ToolClientError", phase: "result" },
+    )
   })
+
+  it.each(["tool", "agent"])(
+    "disposes an %s output that a generated client rejects",
+    async (tag) => {
+      const resource = { [Symbol.dispose]: vi.fn() }
+      const value = { root: 0, valueNodes: [{ tag: "secret-value", val: resource }] }
+      const raw = {
+        id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
+        await_: async () => ({ tag, val: value }),
+        [Symbol.dispose]: vi.fn(),
+      }
+      const runtime = createToolClientRuntime("probe")
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* runtime.accept!(
+              [],
+              { graph: schemaGraphFromWit(input.graph), value: v.record([]) },
+              undefined,
+              undefined,
+              () =>
+                Effect.fail({
+                  tag: "rpc" as const,
+                  error: { tag: "protocol-error" as const, val: "unexpected tool result" },
+                }),
+              () => {
+                throw new Error("unexpected error")
+              },
+            )
+            yield* Effect.flip(handle.awaitResult)
+          }),
+        ).pipe(
+          Effect.provideService(
+            ToolClient,
+            ToolClient.of({ rpc: () => ({ trigger: async () => raw }) } as never),
+          ),
+        ),
+      )
+      expect(resource[Symbol.dispose]).toHaveBeenCalledOnce()
+    },
+  )
 
   it("decodes a declared error on an accepted invocation", async () => {
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async (): Promise<Core.InvocationOutput> => {
+      await_: async () => {
         throw {
           tag: "remote-tool-error",
           val: {

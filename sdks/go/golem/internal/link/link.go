@@ -119,11 +119,12 @@ var (
 	DiscoverTools func()
 	// StartToolCall starts a call of a tool command through the host, with
 	// streams a tool.Streams. It returns the running *tool.Invocation[O], whose
-	// result is finish's: O is golem.Option[golem.TypedValue] when dynamic, and
-	// any otherwise. A host failure is a *tool.CallError.
+	// result is finish's: O is golem.Option[schema.SchemaValue] when dynamic,
+	// and any otherwise. finish owns the value it gets. A host failure is a
+	// *tool.CallError.
 	StartToolCall func(
 		toolName string, path []string, input types.TypedSchemaValue, stdin io.Reader, streams any, dynamic bool,
-		finish func(witTypes.Option[types.TypedSchemaValue]) (any, error),
+		finish func(witTypes.Option[types.SchemaValueTree]) (any, error),
 	) (any, error)
 	// ToolMetadata reads a tool.Metadata: the tool's lookup name and published
 	// metadata.

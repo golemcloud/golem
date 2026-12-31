@@ -57,12 +57,20 @@ impl RpcDecorator for HoldResponseRpc {
         ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
+        known_contracts: &[[u8; 32]],
     ) -> Result<
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         let result = inner
-            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
+            .invocation_handle(
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+                known_contracts,
+            )
             .await;
         if operation
             == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel

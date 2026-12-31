@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type * as Common from "golem:tool/common@0.1.0"
+import type * as Core from "golem:core/types@2.0.0"
 import { Effect, Result, Schema, Scope } from "effect"
 import { c, compileDefinition, toolDefinition } from "../src/internal/tool/model.js"
 import { DynamicToolClient, ToolType } from "../src/ToolReflection.js"
@@ -33,7 +34,7 @@ describe("native tool reflection", () => {
         owner: { tag: "tool", val: "effect-reflection" },
         id: { highBits: 1n, lowBits: 2n },
       }),
-      await_: async () => ({ tag: "tool", val: payload }),
+      await_: async () => ({ tag: "tool", val: payload.value }),
       [Symbol.dispose]: vi.fn(),
     }
     const trigger = vi.fn(async () => raw)
@@ -137,13 +138,9 @@ describe("native tool reflection", () => {
       "result",
       "dynamic",
       "custom",
-      "acceptedWrongGraph",
-      "reconstructedWrongGraph",
       "acceptedMalformedError",
       "reconstructedMalformedError",
       "acceptedJson",
-      "acceptedUnit",
-      "reconstructedUnit",
     ].flatMap((mode) => [
       { mode, tag: "secret-value", schema: ToolSchema.Secret(Schema.String) },
       { mode, tag: "quota-token-handle", schema: ToolSchema.QuotaToken() },
@@ -156,11 +153,7 @@ describe("native tool reflection", () => {
     ]),
   )("releases only undisclosed $tag payloads: $mode", async ({ mode, tag, schema }) => {
     const definition = toolDefinition("ownership").body((body) =>
-      body
-        .returns(mode.endsWith("Unit") ? Schema.Void : schema)
-        .error("custom", schema)
-        .output()
-        .stderr(),
+      body.returns(schema).error("custom", schema).output().stderr(),
     )
     const registration = { ...registered, definition: compileDefinition(definition).wire }
     const dispose = vi.fn()
@@ -176,9 +169,15 @@ describe("native tool reflection", () => {
     Object.assign(raw, { [Symbol.dispose]: dispose })
     const payload: Common.TypedSchemaValue = {
       graph: Effect.runSync(compile(schema)).schemaGraph,
-      value: { root: 0, valueNodes: [{ tag, val: raw } as never] },
+      value:
+        mode === "rejected"
+          ? {
+              root: 1,
+              valueNodes: [{ tag, val: raw } as never, { tag: "list-value", val: [0] }],
+            }
+          : { root: 0, valueNodes: [{ tag, val: raw } as never] },
     }
-    if (mode === "rejected" || mode.endsWith("WrongGraph") || mode.endsWith("MalformedError"))
+    if (mode.endsWith("MalformedError"))
       payload.graph = schemaGraphToWit({ defs: new Map(), root: t.bool() })
     const rawInvocation = {
       id: () => ({ owner: { tag: "tool", val: "ownership" }, id: { highBits: 1n, lowBits: 2n } }),
@@ -188,7 +187,7 @@ describe("native tool reflection", () => {
             tag: "remote-tool-error",
             val: { tag: "custom-error", val: { name: "custom", payload } },
           }
-        return { tag: "tool", val: payload }
+        return { tag: "tool", val: payload.value }
       },
       [Symbol.dispose]: vi.fn(),
     }
@@ -204,7 +203,7 @@ describe("native tool reflection", () => {
                   tag: "remote-tool-error",
                   val: { tag: "custom-error", val: { name: "custom", payload } },
                 } as const)
-              : Effect.succeed({ result: payload }),
+              : Effect.succeed(payload.value),
           stdout: ["stdout", "bothOutputs", "collect", "result", "dynamic", "custom"].includes(mode)
             ? failedOutput()
             : undefined,
@@ -402,7 +401,7 @@ describe("native tool reflection", () => {
       start: (_tool, _path, input) => {
         sent.push(input)
         return Effect.succeed({
-          result: Effect.succeed({ result: undefined }),
+          result: Effect.succeed(undefined),
           cancel: Effect.void,
           detach: Effect.void,
         })
@@ -466,12 +465,7 @@ describe("native tool reflection", () => {
       start: (_tool, _path, input) => {
         sent.push(input)
         return Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: codec.schemaGraph,
-              value: Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>),
-            },
-          }),
+          result: Effect.succeed(Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>)),
           cancel: Effect.void,
           detach: Effect.void,
         })
@@ -596,12 +590,7 @@ describe("native tool reflection", () => {
     const transport = ToolTransport.of({
       start: () =>
         Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: codec.schemaGraph,
-              value: Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>),
-            },
-          }),
+          result: Effect.succeed(Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>)),
           cancel: Effect.sync(cancel),
           detach: Effect.sync(detach),
         }),
@@ -721,39 +710,92 @@ describe("native tool reflection", () => {
     expect(rpc).not.toHaveBeenCalled()
   })
 
-  it("rejects a remote result whose graph differs from the declaration", async () => {
-    const codec = Effect.runSync(compile(Schema.String))
+  it.each([
+    {
+      name: "a value of another type",
+      value: { root: 0, valueNodes: [{ tag: "bool-value" as const, val: true }] },
+    },
+    { name: "a missing value", value: undefined },
+  ])("refuses $name for the discovered output", async ({ value }) => {
     const transport = ToolTransport.of({
       start: () =>
         Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: schemaGraphToWit({ defs: new Map(), root: t.bool() }),
-              value: Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>),
-            },
-          }),
+          result: Effect.succeed(value),
           cancel: Effect.void,
           detach: Effect.void,
         }),
     })
-    const host = ToolClient.of({
-      getAllTools: async () => [registered],
-      getTool: async () => registered,
-      createStdin: vi.fn() as never,
-      createStdinFromStream: vi.fn() as never,
-      createOutput: vi.fn() as never,
-      rpc: vi.fn() as never,
-      createRpc: vi.fn() as never,
-    })
-    const call = new ToolType(registered).client
-      .command([])
-      .invokeJson({ name: "hello" })
-      .pipe(
-        Effect.provideService(ToolTransport, transport),
-        Effect.provideService(ToolClient, host),
-        Effect.flip,
+    const raw = {
+      id: () => ({
+        owner: { tag: "tool", val: "effect-reflection" },
+        id: { highBits: 1n, lowBits: 2n },
+      }),
+      await_: async () => ({ tag: "tool", val: value }),
+      [Symbol.dispose]: vi.fn(),
+    }
+    const host = ToolClient.of({ createRpc: () => ({ trigger: async () => raw }) } as never)
+    const command = new ToolType(registered).client.command([])
+    const provide = <A, E>(call: Effect.Effect<A, E, ToolClient | Scope.Scope>) =>
+      Effect.runPromise(
+        call.pipe(
+          Effect.provideService(ToolTransport, transport),
+          Effect.provideService(ToolClient, host),
+          Effect.scoped,
+          Effect.flip,
+        ),
       )
-    await expect(Effect.runPromise(call)).resolves.toMatchObject({ phase: "output" })
+    await expect(provide(command.invokeJson({ name: "hello" }))).resolves.toMatchObject({
+      phase: "output",
+    })
+    await expect(
+      provide(
+        command.triggerJson({ name: "hello" }).pipe(Effect.flatMap((handle) => handle.awaitResult)),
+      ),
+    ).resolves.toMatchObject({ phase: "output" })
+  })
+
+  it("returns bare values from dynamic clients", async () => {
+    const value: Core.SchemaValueTree = {
+      root: 0,
+      valueNodes: [{ tag: "string-value", val: "done" }],
+    }
+    const raw = {
+      id: () => ({
+        owner: { tag: "tool", val: "effect-reflection" },
+        id: { highBits: 1n, lowBits: 2n },
+      }),
+      await_: async () => ({ tag: "tool", val: value }),
+      [Symbol.dispose]: vi.fn(),
+    }
+    const input = {
+      graph: schemaGraphToWit({ defs: new Map(), root: t.record([]) }),
+      value: { root: 0, valueNodes: [{ tag: "record-value" as const, val: [] }] },
+    }
+    const dynamic = new DynamicToolClient("effect-reflection")
+    const results = await Effect.runPromise(
+      Effect.gen(function* () {
+        const handle = yield* dynamic.trigger([], input)
+        return [yield* dynamic.invoke([], input), yield* handle.awaitResult]
+      }).pipe(
+        Effect.provideService(
+          ToolTransport,
+          ToolTransport.of({
+            start: () =>
+              Effect.succeed({
+                result: Effect.succeed(value),
+                cancel: Effect.void,
+                detach: Effect.void,
+              }),
+          }),
+        ),
+        Effect.provideService(
+          ToolClient,
+          ToolClient.of({ createRpc: () => ({ trigger: async () => raw }) } as never),
+        ),
+        Effect.scoped,
+      ),
+    )
+    expect(results).toEqual([value, value])
   })
 
   it("constructs definition-owned and caller-defined typed clients", () => {
@@ -889,12 +931,7 @@ describe("declared defaults in canonical JSON input", () => {
       start: (_tool, _path, input) => {
         sent.push(input)
         return Effect.succeed({
-          result: Effect.succeed({
-            result: {
-              graph: codec.schemaGraph,
-              value: Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>),
-            },
-          }),
+          result: Effect.succeed(Effect.runSync(codec.encode("ok") as Effect.Effect<any, any>)),
           cancel: Effect.void,
           detach: Effect.void,
         })

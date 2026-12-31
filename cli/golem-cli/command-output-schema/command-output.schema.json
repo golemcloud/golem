@@ -8848,6 +8848,7 @@
         { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntryWebhookCreated" },
         { "$ref": "#/definitions/PublicOplogEntryPromiseCreated" },
+        { "$ref": "#/definitions/PublicOplogEntryToolResultContract" },
         { "$ref": "#/definitions/PublicOplogEntryWebhookClosed" },
         { "$ref": "#/definitions/PublicOplogEntryPromiseCompleted" },
         { "$ref": "#/definitions/PublicOplogEntryWebhookGate" },
@@ -9358,6 +9359,12 @@
       "type": "object",
       "required": ["type", "timestamp", "number", "schema", "creatingInvocationId"],
       "properties": { "type": { "const": "PromiseCreated" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "schema": { "$ref": "#/definitions/SchemaGraph" }, "creatingInvocationId": { "type": "string" }, "creationCardId": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/CardId" }] } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryToolResultContract": {
+      "type": "object",
+      "required": ["type", "timestamp"],
+      "properties": { "type": { "const": "ToolResultContract" }, "timestamp": { "type": "string" }, "result": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/SchemaGraph" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntryWebhookClosed": {

@@ -17,12 +17,12 @@ use serde::Deserialize;
 use super::{
     SerializableDiscoveredTools, SerializableToolPositionalRequest, SerializableToolResultValue,
 };
-use crate::schema::TypedSchemaValue;
 use crate::schema::conversion::{FromSchemaError, IntoSchema, SchemaBuilder, value_kind};
 use crate::schema::metadata::TypeId;
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
 use crate::schema::tool::DiscoveredTool;
+use crate::schema::{SchemaGraph, TypedSchemaValue};
 
 impl IntoSchema for super::PublicRpcResponse {
     fn type_id() -> TypeId {
@@ -51,6 +51,72 @@ impl IntoSchema for super::PublicRpcResponse {
         SchemaValue::Record {
             fields: vec![self.result.to_value()],
         }
+    }
+}
+
+impl IntoSchema for super::PublicInvocationAwait {
+    fn type_id() -> TypeId {
+        TypeId::new("golem_common.model.oplog.payload.HostResponseGolemRpcInvocationAwait")
+    }
+
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        let id = Self::type_id();
+        if !builder.is_registered(&id) {
+            builder.reserve(id.clone());
+            let body =
+                SchemaType::record_from_fields(
+                    [
+                        (
+                            "result",
+                            <Result<
+                                super::SerializableInvocationOutput,
+                                super::SerializableRpcError,
+                            >>::register_in(builder),
+                        ),
+                    ],
+                );
+            builder.commit(
+                id.clone(),
+                Some("HostResponseGolemRpcInvocationAwait".into()),
+                Default::default(),
+                body,
+            );
+        }
+        SchemaType::ref_to(id)
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        SchemaValue::Record {
+            fields: vec![self.result.to_value()],
+        }
+    }
+}
+
+impl super::RecordedInvocationOutput {
+    /// Whether the output is a tool value whose schema the record leaves out.
+    pub fn has_declared_schema(&self) -> bool {
+        matches!(self, Self::Tool(Some(_)))
+    }
+
+    /// The typed output, with `declared` as the schema of a tool value.
+    pub fn into_output(
+        self,
+        declared: Option<SchemaGraph>,
+    ) -> Result<super::SerializableInvocationOutput, String> {
+        Ok(match self {
+            Self::Agent(value) => super::SerializableInvocationOutput::Agent(value),
+            Self::Tool(value) => {
+                super::SerializableInvocationOutput::Tool(super::SerializableToolInvocationResult {
+                    result: match value {
+                        Some(value) => Some(Box::new(TypedSchemaValue::new(
+                            declared.ok_or("recorded tool result has no declared schema")?,
+                            value,
+                        ))),
+                        None => None,
+                    },
+                })
+            }
+        })
     }
 }
 
@@ -116,26 +182,57 @@ impl super::RecordedRpcResult {
     }
 }
 
-impl From<Result<super::SerializableToolStructuredResult, super::SerializableToolRpcError>>
-    for super::RecordedToolResult
-{
-    fn from(
-        value: Result<super::SerializableToolStructuredResult, super::SerializableToolRpcError>,
+impl super::SerializableToolOperationTerminal {
+    /// The terminal of a call that failed with `error`, without an admission refusal.
+    pub fn failed(
+        body_execution: super::SerializableEntityBodyExecution,
+        error: super::SerializableToolRpcError,
     ) -> Self {
-        Self::Inline(value)
+        Self {
+            body_execution,
+            result: super::RecordedToolResult::Failure(error),
+            admission_refusal: None,
+        }
     }
 }
 
 impl super::RecordedToolResult {
+    /// The recorded form of a result without streams, whose success has the declared schema.
+    pub fn inline(
+        result: Result<super::SerializableToolStructuredResult, super::SerializableToolRpcError>,
+    ) -> Self {
+        match result {
+            Ok(result) => Self::Success(result.result.map(|value| value.value.into_parts().1)),
+            Err(error) => Self::Failure(error),
+        }
+    }
+
+    /// Whether the result is a value whose schema the record leaves out.
+    pub fn has_declared_schema(&self) -> bool {
+        matches!(self, Self::Success(Some(_)) | Self::RemoteSuccess(_))
+    }
+
+    /// The typed result, with `declared` as the schema of a success. A result that holds a stream
+    /// needs its stream session instead.
     pub fn into_inline(
         self,
+        declared: Option<&SchemaGraph>,
     ) -> Result<
         Result<super::SerializableToolStructuredResult, super::SerializableToolRpcError>,
         String,
     > {
         match self {
-            Self::Inline(value) => Ok(value),
-            Self::Remote { .. } => {
+            Self::Success(None) => Ok(Ok(super::SerializableToolStructuredResult { result: None })),
+            Self::Success(Some(value)) => {
+                let schema = declared.ok_or("recorded tool result has no declared schema")?;
+                Ok(Ok(super::SerializableToolStructuredResult {
+                    result: Some(SerializableToolResultValue {
+                        value: TypedSchemaValue::new(schema.clone(), value),
+                    }),
+                }))
+            }
+            Self::Failure(error) => Ok(Err(error)),
+            Self::RemoteSuccess(_) | Self::RemoteCustomError { .. } => {
                 Err("tool result reference requires its stream session".to_string())
             }
         }

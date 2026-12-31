@@ -292,6 +292,7 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
         runtime_teardown: Arc::new(|| false),
         tool_trap_disposal: Arc::new(AtomicBool::new(false)),
         entity_admission: false,
+        tool_contract: None,
         requires_agent_authority: false,
         agent_auth_ctx: None,
         drop_sink: Some(sink),
@@ -925,9 +926,7 @@ async fn tool_trap_disposal_entity_admission_records_typed_skipped_cancellation(
             .unwrap();
         let expected = crate::durable_host::entity::cancelled_tool_terminal(
             SerializableEntityBodyExecution::Skipped,
-        )
-        .await
-        .unwrap();
+        );
         assert!(
             matches!(oplog.read(TEST_READ, OplogIndex::INITIAL).await.unwrap(),
             OplogEntry::Cancelled { start_index, partial: Some(OplogPayload::Inline(payload)), span_finished: Some(_), .. }
@@ -1113,6 +1112,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                         span_started: None,
                         denial: None,
                         creation_record: None,
+                        tool_contract: None,
                     })
                     .await
                     .unwrap(),
@@ -1132,6 +1132,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -1143,6 +1144,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -1321,6 +1323,7 @@ fn clock_start(
         span_started: None,
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -1336,6 +1339,7 @@ fn clock_end(start_index: u64) -> OplogEntry {
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     }
 }
 

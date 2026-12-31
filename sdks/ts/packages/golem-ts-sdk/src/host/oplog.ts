@@ -46,6 +46,7 @@ export type WebhookDeliveryParameters = OplogTypes.WebhookDeliveryParameters;
 export type PendingInvocationRemovalReason = OplogTypes.PendingInvocationRemovalReason;
 export type WebhookCreatedParameters = OplogTypes.WebhookCreatedParameters;
 export type PromiseCreatedParameters = OplogTypes.PromiseCreatedParameters;
+export type ToolResultContractParameters = OplogTypes.ToolResultContractParameters;
 export type WebhookClosedParameters = OplogTypes.WebhookClosedParameters;
 export type PromiseCompletedParameters = OplogTypes.PromiseCompletedParameters;
 export type WebhookGateParameters = OplogTypes.WebhookGateParameters;
@@ -170,6 +171,7 @@ export type RawHostStreamFrameParameters = OplogTypes.RawHostStreamFrameParamete
 export type DurableStreamOutcome = OplogTypes.DurableStreamOutcome;
 export type DurableStreamEventSummary = OplogTypes.DurableStreamEventSummary;
 export type RawDurableStreamRecordParameters = OplogTypes.RawDurableStreamRecordParameters;
+export type RawStreamSessionParameters = OplogTypes.RawStreamSessionParameters;
 export type RawAgentInvocationStartedParameters = OplogTypes.RawAgentInvocationStartedParameters;
 export type RawAgentInvocationFinishedParameters = OplogTypes.RawAgentInvocationFinishedParameters;
 export type RawErrorParameters = OplogTypes.RawErrorParameters;
@@ -289,7 +291,8 @@ export type PublicOplogEntry =
   | { tag: 'resume-requested'; val: ResumeRequestedParameters }
   | { tag: 'invocation-cancel-requested'; val: InvocationCancelRequestedParameters }
   | { tag: 'invocation-cancel-delivered'; val: InvocationCancelDeliveredParameters }
-  | { tag: 'awaited-rpc'; val: AwaitedRpcParameters };
+  | { tag: 'awaited-rpc'; val: AwaitedRpcParameters }
+  | { tag: 'tool-result-contract'; val: ToolResultContractParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
 export type AttributedPublicOplogEntry = {

@@ -1060,6 +1060,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 entity_parent_start_index: None,
                 record,
                 summary,
+                tool_contract: None,
             })
             .await?;
 
@@ -1723,6 +1724,14 @@ mod tests {
             &self,
             _: OplogPayload<T>,
         ) -> anyhow::Result<T> {
+            panic!("an entry with a requester downloads no payload")
+        }
+
+        async fn download_bytes(
+            &self,
+            _: golem_common::model::oplog::PayloadId,
+            _: Vec<u8>,
+        ) -> Result<Vec<u8>, crate::services::oplog::RawOplogPayloadDownloadError> {
             panic!("an entry with a requester downloads no payload")
         }
     }

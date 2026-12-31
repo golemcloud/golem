@@ -13,19 +13,21 @@
 // limitations under the License.
 
 use super::{
-    Accessor, Arc, AttachmentController, AttachmentObserver, DurableWorkerCtx, FromSchema, HasSelf,
-    HostResponseEntityInvocation, InvocationResult, ModelTypedSchemaValue,
-    SerializableCustomToolError, SerializableEntityBodyExecution, SerializableToolError,
-    SerializableToolInvocationResult, SerializableToolOperationTerminal,
-    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
-    ToolError, ToolInputDecodeFailure, ToolInvokeResponse, ToolOutputContract, TypedSchemaValue,
-    WitRpcError, WorkerCtx, WorkerExecutorError, decode_graph, decode_value_with, encode_graph,
-    encode_tool_terminal, encode_value_with_streams, is_equivalent_cross_graph, validate_graph,
-    validate_value,
+    Accessor, Arc, AttachmentController, AttachmentObserver, DurableWorkerCtx, HasSelf,
+    HostResponseEntityInvocation, ModelTypedSchemaValue, SerializableCustomToolError,
+    SerializableEntityBodyExecution, SerializableToolError, SerializableToolInvocationResult,
+    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
+    SerializableToolStructuredResult, ToolError, ToolInputDecodeFailure, ToolInvokeResponse,
+    ToolOutputContract, TypedSchemaValue, WitRpcError, WorkerCtx, WorkerExecutorError,
+    decode_graph, decode_value_with, encode_graph, encode_value_with_streams,
+    is_equivalent_cross_graph, validate_graph, validate_value,
 };
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::services::HasWorker;
 use golem_common::model::OplogIndex;
+use golem_common::model::oplog::payload::types::RecordedToolResult;
+use golem_common::schema::SchemaGraph;
+use golem_schema::schema::wit::wire::SchemaValueTree;
 
 pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
     value: TypedSchemaValue,
@@ -93,58 +95,68 @@ pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
     }
 }
 
-pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
+/// The typed result of a call to the next layer, which middleware can return as its own.
+pub(super) fn project_underlying_response<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     response: ToolInvokeResponse,
-    resolver: &mut StoreValueResolver<'_, Ctx>,
-) -> Result<Option<TypedSchemaValue>, WitRpcError> {
-    response
-        .map_err(|error| project_tool_rpc_error(error, resolver))
-        .and_then(|response| {
-            response
-                .result
-                .as_ref()
-                .map(|value| encode_typed_tool_value(value, resolver))
-                .transpose()
-                .map_err(WitRpcError::ProtocolError)
-        })
+    start: Option<OplogIndex>,
+) -> Result<Option<TypedSchemaValue>, WitRpcError>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    project_response(accessor, response, start, encode_typed_tool_value)
 }
 
+/// The value of the result of a tool call. The caller knows its declared type.
 pub(super) fn project_tool_response<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     response: ToolInvokeResponse,
     start: Option<OplogIndex>,
-    slot: u64,
-) -> Result<InvocationResult, WitRpcError>
+) -> Result<Option<SchemaValueTree>, WitRpcError>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+{
+    project_response(accessor, response, start, |result, resolver| {
+        encode_value_with_streams(result.value(), resolver).map_err(|error| error.to_string())
+    })
+}
+
+fn project_response<U, Ctx, T>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    response: ToolInvokeResponse,
+    start: Option<OplogIndex>,
+    encode: impl FnOnce(&ModelTypedSchemaValue, &mut StoreValueResolver<'_, Ctx>) -> Result<T, String>,
+) -> Result<Option<T>, WitRpcError>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
     accessor.with(|mut access| {
-        let mut resolver = StoreValueResolver::for_tool_reply(access.get(), start, slot);
-        let result = project_tool_response_value(response, &mut resolver)?;
-        Ok(InvocationResult {
-            result,
-            stdout: None,
-            stderr: None,
-        })
+        let mut resolver = StoreValueResolver::for_tool_reply(access.get(), start, 0);
+        response
+            .map_err(|error| project_tool_rpc_error(error, &mut resolver))?
+            .result
+            .map(|result| encode(&result, &mut resolver))
+            .transpose()
+            .map_err(WitRpcError::ProtocolError)
     })
 }
 
+/// The result of a recorded terminal that needs no stream session. `declared` is the schema of a
+/// success.
 pub(super) fn decode_tool_terminal(
-    response: golem_common::model::oplog::HostResponseEntityInvocation,
+    response: HostResponseEntityInvocation,
+    declared: Option<&SchemaGraph>,
 ) -> Result<ToolInvokeResponse, WorkerExecutorError> {
-    let value = response.result.map_err(|error| {
-        WorkerExecutorError::runtime(format!("entity invocation terminal failed: {error}"))
-    })?;
-    let terminal =
-        SerializableToolOperationTerminal::from_value(value.value()).map_err(|error| {
-            WorkerExecutorError::runtime(format!("invalid durable tool terminal: {error}"))
-        })?;
-    let result = terminal
-        .result
-        .into_inline()
-        .map_err(WorkerExecutorError::runtime)?;
-    decode_tool_result(result)
+    decode_tool_result(
+        response
+            .terminal
+            .result
+            .into_inline(declared)
+            .map_err(WorkerExecutorError::runtime)?,
+    )
 }
 
 pub(super) fn decode_tool_result(
@@ -218,13 +230,13 @@ impl ToolCancelledResult {
                             actual,
                         )
                     })?;
-                decode_tool_terminal(response)?
+                response.terminal.result
             }
             _ => return Ok(SerializableToolRpcError::Cancelled),
         };
         // Any other recorded result diverges at the exact terminal validation of the replay.
         Ok(match recorded {
-            Err(recorded) if recorded == rejection => rejection,
+            RecordedToolResult::Failure(recorded) if recorded == rejection => rejection,
             _ => SerializableToolRpcError::Cancelled,
         })
     }
@@ -341,12 +353,16 @@ pub(super) fn validate_declared_tool_error(
     SerializableToolRpcError::RemoteToolError(tool_error)
 }
 
+/// Checks a successful result against the declared schema and returns its value with that schema.
+///
+/// The provider's schema can differ from the declared one in metadata, such as doc comments. Only
+/// the declared schema is recorded, so a live caller must not see the provider's.
 pub(super) fn validate_declared_tool_result(
     result: Option<ModelTypedSchemaValue>,
     contract: &ToolOutputContract,
 ) -> Result<Option<ModelTypedSchemaValue>, SerializableToolRpcError> {
-    match (result.as_ref(), contract.result.as_ref()) {
-        (None, None) => Ok(result),
+    match (result, contract.result.as_ref()) {
+        (None, None) => Ok(None),
         (Some(value), Some(declared))
             if is_equivalent_cross_graph(
                 value.graph(),
@@ -355,7 +371,8 @@ pub(super) fn validate_declared_tool_result(
                 &declared.root,
             ) && validate_value(value.graph(), &value.graph().root, value.value()).is_ok() =>
         {
-            Ok(result)
+            let (_, value) = value.into_parts();
+            Ok(Some(ModelTypedSchemaValue::new(declared.clone(), value)))
         }
         _ => Err(SerializableToolRpcError::RemoteToolError(Box::new(
             SerializableToolError::InvalidResult(
@@ -371,37 +388,41 @@ pub(super) fn validate_native_tool_output(
 ) -> Result<SerializableToolStructuredResult, SerializableToolRpcError> {
     match result {
         Ok(result) => {
+            let invalid_payload = |_| {
+                SerializableToolRpcError::RemoteToolError(Box::new(
+                    SerializableToolError::InvalidResult(
+                        "native tool returned an invalid result payload".to_string(),
+                    ),
+                ))
+            };
             let typed = result
                 .result
-                .clone()
                 .map(SerializableToolResultValue::into_typed)
                 .transpose()
-                .map_err(|_| {
-                    SerializableToolRpcError::RemoteToolError(Box::new(
-                        SerializableToolError::InvalidResult(
-                            "native tool returned an invalid result payload".to_string(),
-                        ),
-                    ))
-                })?;
-            validate_declared_tool_result(typed, contract)?;
-            Ok(result)
+                .map_err(invalid_payload)?;
+            Ok(SerializableToolStructuredResult {
+                result: validate_declared_tool_result(typed, contract)?
+                    .as_ref()
+                    .map(SerializableToolResultValue::from_typed)
+                    .transpose()
+                    .map_err(invalid_payload)?,
+            })
         }
         Err(error) => Err(validate_declared_tool_error(error, contract, false)),
     }
 }
 
-pub(super) async fn encode_tool_operation_terminal(
+/// The response of a body that ran and returned `result`, whose success has the declared schema.
+pub(super) fn executed_tool_response(
     result: Result<SerializableToolStructuredResult, SerializableToolRpcError>,
-) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        SerializableToolOperationTerminal {
+) -> HostResponseEntityInvocation {
+    HostResponseEntityInvocation {
+        terminal: SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Executed,
-            result: result.into(),
+            result: RecordedToolResult::inline(result),
             admission_refusal: None,
         },
-        "failed to encode durable tool operation terminal",
-    )
-    .await
+    }
 }
 
 pub(super) fn output_limit_error(
@@ -443,17 +464,4 @@ pub(super) fn publish_output_completions(
     if stderr_completion_only && let Some(stderr) = stderr {
         stderr.publish_completion();
     }
-}
-
-pub(super) fn terminal_from_response(
-    response: &HostResponseEntityInvocation,
-) -> Result<Arc<SerializableToolOperationTerminal>, WorkerExecutorError> {
-    let value = response.result.as_ref().map_err(|error| {
-        WorkerExecutorError::runtime(format!("entity invocation terminal failed: {error}"))
-    })?;
-    SerializableToolOperationTerminal::from_value(value.value())
-        .map(Arc::new)
-        .map_err(|error| {
-            WorkerExecutorError::runtime(format!("invalid durable tool terminal: {error}"))
-        })
 }

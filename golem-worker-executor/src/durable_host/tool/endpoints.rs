@@ -28,6 +28,9 @@ use super::{
     WorkerExecutorError, attachment_pair, authorize_live_permissions_at_serialized_access_with,
     discard_producer, durability, input, mpsc, oneshot, secret_hold_targets_for_value,
 };
+use crate::worker::tool_result_contracts::ToolContractUse;
+use golem_common::model::oplog::ToolResultContract;
+use golem_common::model::oplog::payload::types::RecordedSecretHoldValue;
 
 impl<Ctx: WorkerCtx> ToolStdinStreamPumpTask<Ctx> {
     pub(super) fn spawn<U: Send + 'static>(
@@ -305,13 +308,13 @@ pub(super) async fn admit_tool_response_secret_holds_owned<Ctx: WorkerCtx>(
     parent_start_index: Option<golem_common::model::oplog::OplogIndex>,
     owner: Option<(&super::execution::ToolResultCall, bool)>,
 ) -> anyhow::Result<ToolInvokeResponse> {
-    let value = match &response {
-        Ok(result) => result.result.as_deref(),
+    let (value, declared) = match &response {
+        Ok(result) => (result.result.as_deref(), true),
         Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
-            SerializableToolError::CustomError(value) => Some(&value.payload),
-            _ => None,
+            SerializableToolError::CustomError(value) => (Some(&value.payload), false),
+            _ => (None, false),
         },
-        _ => None,
+        _ => (None, false),
     };
     let Some(value) = value else {
         return Ok(response);
@@ -321,9 +324,26 @@ pub(super) async fn admit_tool_response_secret_holds_owned<Ctx: WorkerCtx>(
     }
 
     let request = HostRequestGolemToolResponseSecretHoldAdmission {
-        value: value.clone(),
+        value: if declared {
+            RecordedSecretHoldValue::Success(value.value().clone())
+        } else {
+            RecordedSecretHoldValue::CustomError(Box::new(value.clone()))
+        },
+    };
+    let tool_contract = if declared {
+        let contracts = accessor.with_tool(|mut access| {
+            let worker = access.get().public_state.worker();
+            worker.tool_result_contracts().clone()
+        });
+        let contract = ToolResultContract {
+            result: Some(value.graph().clone()),
+        };
+        Some(ToolContractUse::new(contracts, contract))
+    } else {
+        None
     };
     let options = crate::durable_host::concurrent::AccessClaimOptions {
+        tool_contract: tool_contract.clone(),
         invocation_id,
         parent_start_index,
         incomplete_repair_authorized_by_scope: parent_start_index.is_some(),
@@ -370,6 +390,7 @@ pub(super) async fn admit_tool_response_secret_holds_owned<Ctx: WorkerCtx>(
             owner.host_internal_owner(),
             completed,
             request,
+            tool_contract,
             DurableFunctionType::ReadLocal,
             live_action,
         ).await?

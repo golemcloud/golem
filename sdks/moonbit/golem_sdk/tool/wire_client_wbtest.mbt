@@ -1,45 +1,40 @@
 ///|
-test "concrete client decoding does not consult a supplied result graph" {
-  let payload : @types.TypedSchemaValue = {
-    graph: { type_nodes: [], defs: [], root: 731, },
-    value: @schema.into_wire(
-      (Some([Ok(17U), Err("no")]) : Array[Result[UInt32, String]]?),
+test "concrete client decodes a bare value" {
+  let result : Result[Array[Result[UInt32, String]]?, ToolError[NoToolError]] = decode_wire_result_value(
+    Some(
+      @schema.into_wire(
+        (Some([Ok(17U), Err("no")]) : Array[Result[UInt32, String]]?),
+      ),
     ),
-  }
-  let result : Result[Array[Result[UInt32, String]]?, ToolError[NoToolError]] = decode_wire_result_value({
-      result: Some(payload),
-      stdout: None,
-      stderr: None,
-    },
   )
   guard result is Ok(Some([Ok(17U), Err("no")])) else {
-    fail("concrete decoder must consume the wire nodes, not the graph")
+    fail("the bare value did not decode")
   }
 }
 
 ///|
-test "concrete client rejects mismatched values and out-of-bounds children" {
-  let graph : @types.SchemaGraph = { type_nodes: [], defs: [], root: 0, }
-  let wrong : Result[UInt32, ToolError[NoToolError]] = decode_wire_result_value({
-      result: Some({
-        graph,
-        value: { value_nodes: [@types.StringValue("17")], root: 0, },
-      }),
-      stdout: None,
-      stderr: None,
-    },
+test "missing, unexpected and undecodable results are protocol errors" {
+  let missing : Result[UInt32, ToolError[NoToolError]] = decode_wire_result_value(
+    None,
+  )
+  assert_true(missing is Err(Rpc(Protocol(_))))
+  let wrong : Result[UInt32, ToolError[NoToolError]] = decode_wire_result_value(
+    Some({ value_nodes: [@types.StringValue("17")], root: 0, }),
   )
   assert_true(wrong is Err(Rpc(Protocol(_))))
-  let invalid_child : Result[Array[UInt32], ToolError[NoToolError]] = decode_wire_result_value({
-      result: Some({
-        graph,
-        value: { value_nodes: [@types.ListValue([19])], root: 0, },
-      }),
-      stdout: None,
-      stderr: None,
-    },
+  let invalid_child : Result[Array[UInt32], ToolError[NoToolError]] = decode_wire_result_value(
+    Some({ value_nodes: [@types.ListValue([19])], root: 0, }),
   )
   assert_true(invalid_child is Err(Rpc(Protocol(_))))
+  reset_tool_client_resource_drop_counts()
+  let unexpected : Result[Unit, ToolError[NoToolError]] = decode_wire_result_empty(
+    Some({
+      value_nodes: [@types.SecretValue(@types.Secret::Secret(42))],
+      root: 0,
+    }),
+  )
+  assert_true(unexpected is Err(Rpc(Protocol(_))))
+  assert_eq(tool_client_host_count(0), 1)
 }
 
 ///|

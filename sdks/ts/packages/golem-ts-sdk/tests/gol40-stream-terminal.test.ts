@@ -17,7 +17,7 @@ it('encodes a native schema stream for a command that also declares stdout', asy
     },
     settledResult: Promise.resolve({
       status: 'fulfilled' as const,
-      value: { result: undefined },
+      value: undefined,
     }),
     cancel() {},
   }));

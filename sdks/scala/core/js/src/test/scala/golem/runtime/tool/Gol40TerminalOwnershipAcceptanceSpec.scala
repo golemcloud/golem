@@ -12,11 +12,10 @@ package golem.runtime.tool
 
 import golem.FutureInterop
 import golem.host.SchemaWireInterop
-import golem.host.js.schema.JsTypedSchemaValue
-import golem.host.js.tool.JsInvocationResult
+import golem.host.js.schema.{JsSchemaValueTree, JsTypedSchemaValue}
 import golem.runtime.tool.client.{JsToolRpcTransport, JsWireToolRpcTransport}
 import golem.runtime.tool.host.ToolHostApi
-import golem.schema.{AgentStream, IntoSchema}
+import golem.schema.{AgentStream, IntoSchema, SchemaValue}
 import golem.schema.wire.SchemaWire
 import golem.tool.{ToolResultDetached, ToolRpcFailure, WireToolRpcFailure}
 import zio.ZIO
@@ -36,7 +35,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
     val importing           = Promise[Unit]()
     val abandoned           = Promise[Unit]()
     val encoded             = Promise[JsTypedSchemaValue]()
-    val owner               = Promise[JsInvocationResult]()
+    val owner               = Promise[js.UndefOr[JsSchemaValueTree]]()
     private val input       = SchemaWire.typedSchemaValueToWit(IntoSchema[String].toTyped("input"))
     val jsInput             = SchemaWireInterop.typedToJs(input)
     if (!deferEncoding) encoded.success(jsInput)
@@ -96,7 +95,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
         .start(Nil, input, None, stdout = true, stderr = true)
         .toOption
         .get
-    def finish(): Unit = { owner.success(JsInvocationResult(js.undefined)); () }
+    def finish(): Unit = { owner.success(js.undefined); () }
     def admit(): Unit  = { encoded.success(jsInput); () }
   }
 
@@ -104,7 +103,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
     test("model transport eagerly imports with a narrow signal and preserves explicit cancellation") {
       val entered = Promise[Unit]()
       var aborted = 0
-      val owner   = Promise[JsInvocationResult]()
+      val owner   = Promise[js.UndefOr[JsSchemaValueTree]]()
       val native  = js.Dynamic.global.__golemImportAbort
       val rpc     = js.Dynamic.literal(
         "invokeAndAwait" -> js.Any.fromFunction5 { (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) =>
@@ -122,7 +121,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
         _      <- ZIO.fromFuture(_ => entered.future)
         _       = started.cancel()
         result <- ZIO.fromFuture(_ => started.result)
-        _       = owner.success(JsInvocationResult(js.undefined))
+        _       = owner.success(js.undefined)
       } yield assertTrue(narrow, result == Left(ToolRpcFailure.Cancelled("tool invocation cancelled")), aborted == 1)
     },
     test("explicit cancellation aborts the import, not independent output readers") {
@@ -209,7 +208,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
       val rpc   = js.Dynamic.literal("invokeAndAwait" -> js.Any.fromFunction5 {
         (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) =>
           imports += 1
-          js.Promise.resolve(JsInvocationResult(js.undefined))
+          js.Promise.resolve(js.undefined)
       })
       val transport = new JsWireToolRpcTransport(
         rpc.asInstanceOf[ToolHostApi.RawToolRpc],
@@ -244,15 +243,15 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
       } yield assertTrue(result == after, result.isRight, fixture.cancellations == 0)
     },
     test("foreign cancellation remains a failed Future, while decode and ordinary failures are protocol errors") {
-      val malformed = SchemaWireInterop.typedToJs(SchemaWire.typedSchemaValueToWit(IntoSchema[String].toTyped("hello")))
-      malformed.value.valueNodes(0).asInstanceOf[js.Dynamic].updateDynamic("tag")("not-a-schema-value")
+      val malformed = SchemaWireInterop.valueTreeToJs(SchemaWire.schemaValueToWit(SchemaValue.StringValue("hello")))
+      malformed.valueNodes(0).asInstanceOf[js.Dynamic].updateDynamic("tag")("not-a-schema-value")
       ZIO
         .foreach(List("invoke", "decode", "cancel")) { mode =>
           val error =
             if (mode == "cancel") new java.util.concurrent.CancellationException("real cancel")
             else new IllegalArgumentException("invoke failed")
           val fixture = new Fixture(failure = if (mode == "decode") None else Some(error))
-          if (mode == "decode") fixture.owner.success(JsInvocationResult(malformed))
+          if (mode == "decode") fixture.owner.success(malformed)
           ZIO.fromFuture(_ => fixture.started.result).either.map { result =>
             assertTrue(
               if (mode == "cancel") result == Left(error)
@@ -277,13 +276,13 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
             encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(typed))
             _       <- ZIO.fromFuture(_ => fixture.importing.future)
             _        = if (detach) fixture.started.detach()
-            _        = fixture.owner.success(JsInvocationResult(encoded))
+            _        = fixture.owner.success(encoded.value)
             result  <- ZIO.fromFuture(_ => fixture.started.result).either
             _       <- if (detach) ZIO.unit
                  else
                    ZIO.succeed {
                      SchemaWire.releaseOwned(
-                       SchemaWire.typedSchemaValueFromWit(result.toOption.get.toOption.get.result.get).value
+                       SchemaWire.schemaValueFromWit(result.toOption.get.toOption.get.result.get)
                      )
                    }
             _ <- ZIO.fromFuture(_ => released.future)

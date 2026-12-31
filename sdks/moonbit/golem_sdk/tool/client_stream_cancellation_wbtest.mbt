@@ -209,7 +209,7 @@ test "client input encoding preserves cancellation and drops input and stdin" {
     @async-core.with_task_group(async fn(group) {
       let invoke = group.spawn(async fn() {
         ignore(started_promise.complete(()))
-        let result : Result[InvocationResult, ToolError[String]] = invoke_and_await(
+        let result : Result[@model.SchemaValue?, ToolError[String]] = invoke_and_await(
           rpc,
           [],
           input,
@@ -440,7 +440,7 @@ test "detach releases unclaimed cached capabilities but not delivered capabiliti
           match invocation.get() {
             Ok(result) => {
               assert_false(custom)
-              @model.drop_wit_capabilities(result.result.unwrap().value)
+              @model.drop_wit_capabilities(result.unwrap())
             }
             Err(UnknownToolError(_, payload)) => {
               assert_true(custom)

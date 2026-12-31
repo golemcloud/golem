@@ -601,7 +601,12 @@ const importObject = {
         memory.setInt32(ret + 40, toolReplyNode, true)
         memory.setInt32(ret + 44, 1, true)
       } else {
-        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(None)
+        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool
+        if (toolHostMode === 16) {
+          memory.setUint8(ret + 8, 1) // Some(schema-value-tree)
+          memory.setInt32(ret + 12, toolReplyNode, true)
+          memory.setInt32(ret + 16, 1, true)
+        }
       }
       return 2
     },
@@ -1095,22 +1100,22 @@ for (const imported of WebAssembly.Module.imports(module)) {
         case "[async-lower][method]tool-rpc.invoke-and-await": {
           resourceDrops["native-tool-call"]++
           const resultPtr = args[1]
-          new Uint8Array(instance.exports.memory.buffer, resultPtr, 56).fill(0)
+          new Uint8Array(instance.exports.memory.buffer, resultPtr, 52).fill(0)
           if (toolHostMode >= 4 && toolHostMode <= 7) {
             const custom = toolHostMode === 5 || toolHostMode === 7
-            const payload = custom ? resultPtr + 20 : resultPtr + 8
+            const value = custom ? resultPtr + 40 : resultPtr + 8
             if (custom) {
               memory.setUint8(resultPtr, 1)
               memory.setUint8(resultPtr + 4, 5)
               memory.setUint8(resultPtr + 8, 5)
               memory.setInt32(resultPtr + 12, toolReplyEmpty[2], true)
+              memory.setInt32(resultPtr + 20, toolReplyEmpty[0], true)
+              memory.setInt32(resultPtr + 28, toolReplyEmpty[1], true)
             } else {
               memory.setUint8(resultPtr + 4, 1)
             }
-            memory.setInt32(payload, toolReplyEmpty[0], true)
-            memory.setInt32(payload + 8, toolReplyEmpty[1], true)
-            memory.setInt32(payload + 20, toolReplyNode, true)
-            memory.setInt32(payload + 24, 1, true)
+            memory.setInt32(value, toolReplyNode, true)
+            memory.setInt32(value + 4, 1, true)
             if (toolHostMode <= 5) {
               toolPendingGet = true
               return (901 << 4) | 1
@@ -1129,8 +1134,6 @@ for (const imported of WebAssembly.Module.imports(module)) {
           } else {
             memory.setUint8(resultPtr, 0)
             memory.setUint8(resultPtr + 4, 0)
-            memory.setUint8(resultPtr + 40, 0)
-            memory.setUint8(resultPtr + 48, 0)
           }
           resourceDrops["native-tool-terminal"]++
           return 2

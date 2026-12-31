@@ -834,11 +834,32 @@ message InvocationHandleRequest {
   // invocation that has not started is refused when it would wait for an invocation of this
   // call tree.
   golem.worker.InvocationAncestors ancestors = 7;
+  // The 32-byte digests of tool result contracts that the oplog of the awaiting owner holds. The
+  // answer to an await leaves out a contract with one of these digests. They grant no authority.
+  repeated bytes known_contract_digests = 8;
+}
+
+// A successful tool result. Its schema is the result contract of the tool, which the answer holds
+// only when the awaiting owner does not have it.
+message HandleToolSuccess {
+  // The execution metadata and the stream mappings of the invocation, without its result.
+  golem.worker.InvocationSessionResult invocation = 1;
+  // Absent when the command declares no result.
+  HandleToolValue value = 2;
+}
+
+message HandleToolValue {
+  golem.schema.SchemaValue value = 1;
+  // The SHA-256 of the serialized contract.
+  bytes contract_digest = 2;
+  // The serialized contract, absent when known_contract_digests has contract_digest.
+  optional bytes contract = 3;
 }
 
 message InvocationHandleSuccess {
   oneof result {
     InvocationLifecycleState status = 1;
+    // The result of an agent method, or the error of a tool.
     golem.worker.InvocationSessionResult output = 2;
     bool cancelled = 3;
     golem.common.Empty not_found = 4;
@@ -847,6 +868,7 @@ message InvocationHandleSuccess {
     // The answer to REGISTER_WAITER: true when the caller is registered, false when the
     // invocation has finished and the caller is not registered.
     bool waiter_registered = 6;
+    HandleToolSuccess tool_success = 7;
   }
 }
 

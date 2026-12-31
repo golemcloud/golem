@@ -44,12 +44,14 @@ import (
 //
 // A handle is a handle, not data, so it cannot be sent: send its [Invocation.ID].
 type Invocation[Out any] struct {
-	id         InvocationID
-	method     string
-	ops        link.InvocationOps
-	decode     func(witTypes.Option[types.SchemaValueTree]) (Out, error)
-	decodeTool func(witTypes.Option[types.TypedSchemaValue]) (Out, error)
-	toolError  func(types.RpcError) error
+	id     InvocationID
+	method string
+	ops    link.InvocationOps
+	// tool marks the handle of a tool invocation, whose failures toolError
+	// decodes.
+	tool      bool
+	decode    func(witTypes.Option[types.SchemaValueTree]) (Out, error)
+	toolError func(types.RpcError) error
 }
 
 // invocationish recognises an Invocation of any result type, which the codec
@@ -73,8 +75,9 @@ func newInvocation[Out any](ops link.InvocationOps, method string, decode func(t
 
 // NewToolInvocation binds the SDK tool decoder to an accepted invocation.
 // SDK tool clients use this constructor for both admission and reconstruction.
-func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.RpcError) error) *Invocation[Out] {
-	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, decodeTool: decode, toolError: toolError}
+// decode owns the value it gets, none for a command that declares no result.
+func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.SchemaValueTree]) (Out, error), toolError func(types.RpcError) error) *Invocation[Out] {
+	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, tool: true, decode: decode, toolError: toolError}
 }
 
 // InvocationOpsForID reconstructs the host operations without resubmitting work.
@@ -110,34 +113,30 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // AwaitResult has no cancellation context. Use Cancel to request cancellation
 // of the invocation, or MethodDef.Call for a context-bound awaited call.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
+	var zero Out
 	res := i.ops.Await()
 	if res.IsErr() {
-		var zero Out
 		return zero, i.rpcError(res.Err())
 	}
 	output := res.Ok()
-	if i.decodeTool != nil {
-		if output.Tag() != types.InvocationOutputTool {
-			if value := output.Agent(); value.IsSome() {
-				witschema.ReleaseTree(value.Some())
-			}
-			var zero Out
-			return zero, &RemoteCallError{Target: i.target(), Method: i.method, Kind: RemoteProtocolError, Message: "expected a tool invocation output, got agent"}
-		}
-		return i.decodeTool(output.Tool())
+	fromTool := output.Tag() == types.InvocationOutputTool
+	var value witTypes.Option[types.SchemaValueTree]
+	if fromTool {
+		value = output.Tool()
+	} else {
+		value = output.Agent()
 	}
-	if output.Tag() != types.InvocationOutputAgent {
-		result := output.Tool()
-		if result.IsSome() {
-			witschema.ReleaseTree(result.Some().Value)
+	if fromTool != i.tool {
+		if value.IsSome() {
+			witschema.ReleaseTree(value.Some())
 		}
-		var zero Out
-		return zero, &RemoteCallError{
-			Target: i.target(), Method: i.method, Kind: RemoteProtocolError,
-			Message: "expected an agent invocation output, got tool",
+		message := "expected an agent invocation output, got tool"
+		if i.tool {
+			message = "expected a tool invocation output, got agent"
 		}
+		return zero, i.rpcError(types.MakeRpcErrorProtocolError(message))
 	}
-	return i.decode(output.Agent())
+	return i.decode(value)
 }
 
 // Cancel withdraws the invocation if it has not started yet, and returns true.

@@ -495,10 +495,10 @@ func (inv *middlewareInvocation) startRaw(input types.TypedSchemaValue) (*Invoca
 		if rpcErr != nil {
 			return golem.None[golem.TypedValue](), toolCallErrorFromWit(tool, path, *rpcErr)
 		}
-		if res.IsNone() {
+		if res.value.IsNone() {
 			return golem.None[golem.TypedValue](), nil
 		}
-		return golem.Some(typedValue(res.Some())), nil
+		return golem.Some(typedValue(types.TypedSchemaValue{Graph: res.schema, Value: res.value.Some()})), nil
 	})
 	started.passThrough = inv
 	return started, nil
