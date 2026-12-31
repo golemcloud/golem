@@ -38,8 +38,8 @@
 use crate::durable_host::replay_state::InvocationOverlap;
 use golem_common::base_model::{AncestorInvocation, LocalAncestors};
 use golem_common::model::{
-    AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
-    Timestamp,
+    AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, PendingInvocations,
+    RunningInvocations, Timestamp,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -172,7 +172,7 @@ impl AdmissionPolicy {
     /// The pending invocation to start next. `pending` is in arrival order.
     pub fn next<'a>(
         &self,
-        pending: &'a [PendingInvocationRef],
+        pending: &'a PendingInvocations,
         occupancy: Occupancy,
         now: Timestamp,
     ) -> Admission<'a> {
@@ -182,7 +182,7 @@ impl AdmissionPolicy {
         let next = if first_due.operation == Some(InvocationOperation::Constructor) {
             first_due
         } else {
-            first_manual_update(pending).unwrap_or(first_due)
+            pending.first_manual_update().unwrap_or(first_due)
         };
         // The loop applies a pending update before it asks, so no update is pending here.
         match self.wait(
@@ -379,15 +379,10 @@ impl AdmissionPolicy {
     }
 }
 
-/// The first pending manual update, in arrival order. A manual update is always due.
-fn first_manual_update(pending: &[PendingInvocationRef]) -> Option<&PendingInvocationRef> {
-    pending.iter().find(|pending| pending.is_manual_update())
-}
-
 /// Whether an update holds the start of every other invocation: an accepted manual update that
 /// drains the agent, or an update that the next generation of the agent applies.
 fn update_pending(status: &AgentStatusRecord) -> bool {
-    !status.pending_updates.is_empty() || first_manual_update(&status.pending_invocations).is_some()
+    !status.pending_updates.is_empty() || status.pending_invocations.first_manual_update().is_some()
 }
 
 /// The admission pause of an automatic snapshot, which is taken only while the agent is idle.
@@ -962,6 +957,10 @@ mod tests {
 
     const NOW: u64 = 2000;
 
+    fn queued<const N: usize>(pending: [PendingInvocationRef; N]) -> PendingInvocations {
+        Vec::from(pending).into()
+    }
+
     fn started(admission: Admission<'_>) -> Option<u64> {
         match admission {
             Admission::Start(pending) => Some(pending.oplog_index.as_u64()),
@@ -975,7 +974,7 @@ mod tests {
             NonZeroUsize::new(3).unwrap(),
             InvocationOverlap::Overlapping,
         );
-        let queue = [pending(5, None), pending(6, None)];
+        let queue = queued([pending(5, None), pending(6, None)]);
         let now = Timestamp::from(NOW);
         for occupancy in [
             Occupancy::Idle,
@@ -1010,16 +1009,16 @@ mod tests {
             operation: Some(operation),
             ..pending(5, None)
         };
-        let tool = [
+        let tool = queued([
             with_operation(InvocationOperation::Tool("tool:t/run".to_string())),
             pending(6, None),
-        ];
+        ]);
         assert_eq!(started(policy.next(&tool, running(1), now)), Some(5));
         assert_eq!(
             policy.next(&tool, running(2), now),
             Admission::Wait(AdmissionWait::RunningBoundFull)
         );
-        let internal = [with_operation(InvocationOperation::Internal)];
+        let internal = queued([with_operation(InvocationOperation::Internal)]);
         assert_eq!(
             policy.next(&internal, running(1), now),
             Admission::Wait(AdmissionWait::RunsAlone)
@@ -1034,7 +1033,7 @@ mod tests {
     fn a_serial_agent_starts_an_invocation_only_while_idle() {
         let policy =
             AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), InvocationOverlap::Serial);
-        let queue = [pending(5, None)];
+        let queue = queued([pending(5, None)]);
         let now = Timestamp::from(NOW);
         assert_eq!(started(policy.next(&queue, Occupancy::Idle, now)), Some(5));
         for occupancy in [Occupancy::BackgroundWork, running(1)] {
@@ -1054,11 +1053,11 @@ mod tests {
         );
         let now = Timestamp::from(NOW);
         // A scheduled invocation that is not due yet does not hold the ones behind it.
-        let queue = [
+        let queue = queued([
             pending(4, Some(NOW + 1)),
             pending(5, None),
             pending(6, None),
-        ];
+        ]);
         assert_eq!(started(policy.next(&queue, running(1), now)), Some(5));
         assert_eq!(
             started(policy.next(&queue, running(1), Timestamp::from(NOW + 1))),
@@ -1071,6 +1070,7 @@ mod tests {
             [manual_update(5), pending(6, None)],
             [pending(4, None), manual_update(5)],
         ] {
+            let queue = queued(queue);
             assert_eq!(
                 policy.next(&queue, running(1), now),
                 Admission::Wait(AdmissionWait::UpdateWaitsForIdle)
@@ -1086,11 +1086,15 @@ mod tests {
             ..pending(4, None)
         };
         assert_eq!(
-            started(policy.next(&[constructor, manual_update(5)], Occupancy::Idle, now)),
+            started(policy.next(
+                &queued([constructor, manual_update(5)]),
+                Occupancy::Idle,
+                now
+            )),
             Some(4)
         );
         assert_eq!(
-            policy.next(&[pending(4, Some(NOW + 1))], Occupancy::Idle, now),
+            policy.next(&queued([pending(4, Some(NOW + 1))]), Occupancy::Idle, now),
             Admission::NothingDue
         );
     }
@@ -1136,7 +1140,7 @@ mod tests {
     #[test]
     fn the_constructor_run_holds_the_gate_on_every_agent_until_its_result() {
         let now = Timestamp::from(NOW);
-        let queue = [pending(5, None)];
+        let queue = queued([pending(5, None)]);
         let mut constructing = started_invocations(&[InvocationOperation::Constructor]);
         for overlap in [InvocationOverlap::Overlapping, InvocationOverlap::Serial] {
             let policy = AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), overlap);
@@ -1153,7 +1157,7 @@ mod tests {
             }
             assert_eq!(
                 policy.next(
-                    &[manual_update(5)],
+                    &queued([manual_update(5)]),
                     Occupancy::new(&constructing, false),
                     now
                 ),
@@ -1633,10 +1637,10 @@ mod tests {
                     constructing_occupancy,
                 ] {
                     for operation in &operations {
-                        let queue = [PendingInvocationRef {
+                        let queue = queued([PendingInvocationRef {
                             operation: Some(operation.clone()),
                             ..pending(5, None)
-                        }];
+                        }]);
                         assert_eq!(
                             policy.would_wait(&[], operation, false, false, occupancy, now),
                             matches!(policy.next(&queue, occupancy, now), Admission::Wait(_)),

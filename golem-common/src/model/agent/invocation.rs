@@ -1441,10 +1441,10 @@ impl PendingInvocationRef {
 /// Admission reads the list on every new request and on every pass of the invocation loop. So
 /// that those reads do not scan the list, which holds every scheduled invocation that is not
 /// due yet, it keeps a summary beside the list: the entries due without a deadline, the sorted
-/// deadlines of the scheduled entries, and how many entries list invocations of their own agent.
-/// Manual updates count in neither the pending bound nor the summary. The summary is derived
-/// from the list: every change goes through this type, and the stored form is the list alone,
-/// encoded as a plain list.
+/// deadlines of the scheduled entries, how many entries list invocations of their own agent, and
+/// how many are manual updates. Manual updates do not count in the pending bound. The summary is
+/// derived from the list: every change goes through this type, and the stored form is the list
+/// alone, encoded as a plain list.
 #[derive(Clone, Default)]
 pub struct PendingInvocations {
     list: Vec<PendingInvocationRef>,
@@ -1459,6 +1459,7 @@ struct PendingSummary {
     deadlines: Deadlines,
     /// Entries whose call tree lists an invocation of their own agent.
     listing_own_agent: usize,
+    manual_updates: usize,
 }
 
 /// The deadlines of the scheduled entries. They are in ascending order, except after a
@@ -1543,6 +1544,7 @@ impl PendingSummary {
             change(&mut self.listing_own_agent);
         }
         if pending.is_manual_update() {
+            change(&mut self.manual_updates);
             return None;
         }
         if pending.not_before.is_none() {
@@ -1628,6 +1630,13 @@ impl PendingInvocations {
             ..
         } = &self.summary;
         *unscheduled >= bound || *unscheduled + deadlines.due(now) >= bound
+    }
+
+    /// The first manual update, in arrival order. It reads the list only when there is one.
+    pub fn first_manual_update(&self) -> Option<&PendingInvocationRef> {
+        (self.summary.manual_updates > 0)
+            .then(|| self.list.iter().find(|pending| pending.is_manual_update()))
+            .flatten()
     }
 
     /// Whether an entry's call tree lists an invocation of its own agent. Only such an entry can
@@ -2343,6 +2352,10 @@ mod pending_invocations_tests {
                 prop_assert_eq!(
                     pending.any_lists_own_agent(),
                     pending.iter().any(|entry| !entry.ancestors_here.is_empty())
+                );
+                prop_assert_eq!(
+                    pending.first_manual_update(),
+                    pending.iter().find(|entry| entry.is_manual_update())
                 );
             }
         }

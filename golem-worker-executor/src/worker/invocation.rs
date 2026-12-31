@@ -170,10 +170,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         // A manual update that was accepted after the loop selected this invocation holds it, as
         // in `AdmissionPolicy::next`.
         if operation != golem_common::model::InvocationRequestOperation::AgentInitialization
-            && status
-                .pending_invocations
-                .iter()
-                .any(|pending| pending.is_manual_update())
+            && status.pending_invocations.first_manual_update().is_some()
         {
             return Ok(None);
         }

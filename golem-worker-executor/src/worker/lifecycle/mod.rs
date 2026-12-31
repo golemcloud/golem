@@ -1455,11 +1455,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .unwrap()
             .activity
             .instance_starts(!status.running.is_empty());
-        if status
-            .pending_invocations
-            .iter()
-            .any(|pending| pending.is_manual_update())
-        {
+        if status.pending_invocations.first_manual_update().is_some() {
             let worker = self.clone();
             self.tasks.spawn(async move {
                 if let Err(error) = worker.begin_deferred_update_drains(&status).await {
