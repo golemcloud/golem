@@ -17,8 +17,11 @@ use super::*;
 pub(super) type P3WriteFutureResult =
     wasmtime::Result<Result<(usize, WritePlacement), types::ErrorCode>>;
 
+/// The write task's report of a chunk. The error of a chunk is a trap.
+type FilesystemWriteReport = wasmtime::Result<(usize, FilesystemWriteResult)>;
+
 pub struct FilesystemWriteChunk {
-    result_tx: tokio::sync::oneshot::Sender<(usize, FilesystemWriteResult)>,
+    result_tx: tokio::sync::oneshot::Sender<FilesystemWriteReport>,
     bytes: Bytes,
 }
 
@@ -35,19 +38,18 @@ pub struct FilesystemWriteConsumer {
 }
 
 struct PendingFilesystemWriteChunk {
-    result_rx: tokio::sync::oneshot::Receiver<(usize, FilesystemWriteResult)>,
+    result_rx: tokio::sync::oneshot::Receiver<FilesystemWriteReport>,
 }
 
 impl PendingFilesystemWriteChunk {
     /// Polls the write task's report of the chunk. A task that drops the chunk without a report
     /// is an error.
-    fn poll_result(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<wasmtime::Result<(usize, FilesystemWriteResult)>> {
+    fn poll_result(&mut self, cx: &mut Context<'_>) -> Poll<FilesystemWriteReport> {
         Pin::new(&mut self.result_rx).poll(cx).map(|result| {
-            result.map_err(|_| {
-                wasmtime::Error::msg("filesystem write task dropped before reporting its effect")
+            result.unwrap_or_else(|_| {
+                Err(wasmtime::Error::msg(
+                    "filesystem write task dropped before reporting its effect",
+                ))
             })
         })
     }
@@ -291,12 +293,16 @@ async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
                 order,
                 chunk.bytes.clone(),
             )
-            .await?
+            .await
             {
-                Ok(written) => written,
-                Err(error) => {
+                Ok(Ok(written)) => written,
+                Ok(Err(error)) => {
                     result = Err(FilesystemWriteFailure::Guest(error));
                     0
+                }
+                Err(trap) => {
+                    let _ = chunk.result_tx.send(Err(copy_stream_trap(&trap)));
+                    return Err(trap);
                 }
             }
         } else {
@@ -306,14 +312,21 @@ async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
         let delivery = tokio::select! {
             biased;
             () = chunk.result_tx.closed() => None,
-            delivery = order.delivery() => Some(delivery.map_err(wasmtime::Error::from)?),
+            delivery = order.delivery() => Some(delivery),
         };
         let Some(delivery) = delivery else {
             return Err(wasmtime::Error::msg(
                 "filesystem write progress could not be delivered",
             ));
         };
-        let _ = chunk.result_tx.send((written_len, result.clone()));
+        let delivery = match delivery {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                let _ = chunk.result_tx.send(Err(error.clone().into()));
+                return Err(error.into());
+            }
+        };
+        let _ = chunk.result_tx.send(Ok((written_len, result.clone())));
         delivery.delivered().await.map_err(wasmtime::Error::from)?;
     }
 

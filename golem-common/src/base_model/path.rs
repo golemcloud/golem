@@ -67,6 +67,28 @@ impl CanonicalFilePath {
     pub fn extend(&mut self, path: &str) -> Result<(), String> {
         self.0.push_checked(path).map_err(|e| e.to_string())
     }
+
+    /// Whether the path is `/etc/<owner>`, or lies below it. Golem supplies the files there, so an
+    /// agent type or a tool cannot have its own initial files in the directory with its name.
+    pub fn is_in_config_directory_of(&self, owner: &str) -> bool {
+        self.0
+            .starts_with(Utf8UnixPathBuf::from("/etc").join(owner))
+    }
+
+    /// Whether the path is `/tmp/<tool>`, `/etc/<tool>` or `/mnt/<tool>`, or lies below one of
+    /// them. A call of the tool has its own directories there, which hide the files of the agent.
+    pub fn is_in_private_directory_of(&self, tool: &str) -> bool {
+        ["/tmp", "/etc", "/mnt"]
+            .iter()
+            .any(|root| self.0.starts_with(Utf8UnixPathBuf::from(root).join(tool)))
+    }
+
+    /// Whether a file at the path is hidden from every call of `tool`. That is also a file at
+    /// `/tmp`, `/etc` or `/mnt` itself, because a call has a directory there.
+    pub fn is_file_hidden_from(&self, tool: &str) -> bool {
+        matches!(self.as_abs_str(), "/tmp" | "/etc" | "/mnt")
+            || self.is_in_private_directory_of(tool)
+    }
 }
 
 impl Serialize for CanonicalFilePath {

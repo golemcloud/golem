@@ -579,6 +579,7 @@ impl DeploymentWriteService {
         let mut warnings: Vec<super::DeployValidationWarning> = Vec::new();
 
         deployment_context.validate_static_config(&mut errors);
+        deployment_context.validate_agent_initial_files(&mut errors);
 
         if data.replace_incompatible_agent_secrets && compatibility_check_enabled {
             errors.push(DeployValidationError::ResetOverrideRequiresCompatibilityCheckDisabled);

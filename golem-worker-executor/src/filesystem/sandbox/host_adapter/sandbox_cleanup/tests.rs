@@ -169,7 +169,7 @@ async fn unmanaged_creation_serializes_the_same_native_name() {
     let parent = tempfile::tempdir().unwrap();
     let provisioning = unmanaged_provisioning(parent.path().to_path_buf());
     let first = provisioning.create_fresh(name()).await.unwrap();
-    let probe = FilesystemLeaseProbe::install(first.root());
+    let probe = FilesystemLeaseProbe::install(first.root().parent().unwrap());
     let mut second = Box::pin(provisioning.create_fresh(name()));
     assert!(futures::poll!(second.as_mut()).is_pending());
     assert_eq!(probe.state.attempted.available_permits(), 1);
@@ -307,7 +307,7 @@ async fn production_adapter_uses_concrete_static_dispatch_for_creation_and_delet
         error.to_string(),
         format!(
             "failed to install limits without quota authority at {}",
-            rejected_root.display()
+            rejected_root.join("agent").display()
         )
     );
     assert!(!rejected_root.exists());
@@ -387,7 +387,7 @@ async fn deletion_revokes_only_its_generation_root_and_retains_exclusive_ownersh
     .await
     .unwrap();
     let released_root = filesystem.root_directory_state();
-    let lease_probe = FilesystemLeaseProbe::install(filesystem.root());
+    let lease_probe = FilesystemLeaseProbe::install(filesystem.root().parent().unwrap());
     let second = tokio::spawn(async move {
         <SandboxFilesystem as SandboxFilesystemAdapter>::create_fresh(
             provisioning,

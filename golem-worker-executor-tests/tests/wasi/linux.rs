@@ -683,7 +683,8 @@ async fn physical_pressure_unloads_loaded_idle_and_retries_safe_write(
     let victim_path = root
         .join(context.default_environment_id.to_string())
         .join(format!("{:08x}", victim_worker.agent_id.type_tag()))
-        .join(agent_path_segment(&victim_worker.agent_id));
+        .join(agent_path_segment(&victim_worker.agent_id))
+        .join("agent");
     assert!(victim_path.is_dir(), "the victim did not use the XFS root");
     create_allocated_file(
         &victim_path.join("pressure-allocation"),
@@ -707,7 +708,8 @@ async fn physical_pressure_unloads_loaded_idle_and_retries_safe_write(
     let trigger_path = root
         .join(context.default_environment_id.to_string())
         .join(format!("{:08x}", trigger_worker.agent_id.type_tag()))
-        .join(agent_path_segment(&trigger_worker.agent_id));
+        .join(agent_path_segment(&trigger_worker.agent_id))
+        .join("agent");
     assert!(
         trigger_path.is_dir(),
         "the trigger did not use the XFS root"

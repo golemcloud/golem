@@ -26,6 +26,7 @@ use golem_common::model::{AgentEvent, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_component_host::extraction::extract_component_metadata;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
@@ -127,13 +128,16 @@ async fn peer_invocations(
         .count())
 }
 
-/// Starts an executor with the `ToolStreamingCaller` agent and the tools of the streaming provider
-/// bound to it. Agents take no snapshots.
+/// Starts an executor with the caller component and the tools of the streaming provider. The agent
+/// type `agent_type` can call the tools, and `tool` can use the files of the agent. Agents take no
+/// snapshots.
 async fn start_with_streaming_tools(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    agent_type: &str,
+    tool: &str,
 ) -> anyhow::Result<(TestWorkerExecutor, ComponentDto)> {
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
@@ -178,14 +182,84 @@ async fn start_with_streaming_tools(
             .provider_name("golem-it:tool-streaming-rust-provider")
             .tools(metadata.tools)
             .filesystem_access(
-                "capable-streaming",
+                tool,
                 golem_common::model::tool::ToolFilesystemAccess::Allowed,
             )
-            .bound_to("ToolStreamingCaller")
+            .bound_to(agent_type)
             .build(),
         ),
     );
     Ok((executor, component))
+}
+
+/// The cut is the terminal of a tool that wrote a file, so the history does not hold the removal
+/// of its private directories. The fork removes them with its own sandbox, and records nothing.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_at_the_terminal_of_a_tool_records_no_removal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (executor, component) = start_with_streaming_tools(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "FileProbeCaller",
+        "file-probe",
+    )
+    .await?;
+    let agent = agent_key!("FileProbeCaller", "removal-cut");
+    let source_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let outcomes: Vec<String> = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "run_in_tools",
+            data_value!(vec!["write /tmp/file-probe/file x".to_string()]),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(outcomes, ["ok"]);
+    let oplog = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
+    let start = oplog.starts_of("golem::entity::invoke")[0].oplog_index;
+    let cut = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) if end.start_index == start => Some(entry.oplog_index),
+            _ => None,
+        })
+        .expect("the tool ended");
+    assert!(
+        oplog.iter().any(|entry| entry.oplog_index > cut
+            && matches!(
+                &entry.entry,
+                PublicOplogEntry::FilesystemOrderingPoint(point) if point.anchor == start
+            )),
+        "the source recorded the removal after the cut"
+    );
+
+    let fork = executor.fork_worker_never_live(&source_id, cut).await?;
+    executor
+        .auto_update_worker(&fork, component.revision, false)
+        .await?;
+    let outcomes = settled_update_outcomes(&executor, &fork, cut).await?;
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PublicOplogEntryWithIndex {
+                entry: PublicOplogEntry::SuccessfulUpdate(_),
+                ..
+            }]
+        ),
+        "{outcomes:?}"
+    );
+    let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
+    assert_eq!(non_update_entries(&oplog, cut), Vec::<String>::new());
+    Ok(())
 }
 
 /// A source has three calls that do not end at the cut: an RPC call, an HTTP request and a
@@ -202,8 +276,15 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, component) =
-        start_with_streaming_tools(last_unique_id, deps, provider, caller).await?;
+    let (executor, component) = start_with_streaming_tools(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "ToolStreamingCaller",
+        "capable-streaming",
+    )
+    .await?;
 
     let http_peer = TcpPeer::silent().await?;
     let peer_name = format!("e1c-peer-{}", uuid::Uuid::new_v4());
@@ -316,8 +397,15 @@ async fn an_open_tool_body_alone_of_a_never_live_fork_settles_with_one_outcome(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, component) =
-        start_with_streaming_tools(last_unique_id, deps, provider, caller).await?;
+    let (executor, component) = start_with_streaming_tools(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "ToolStreamingCaller",
+        "capable-streaming",
+    )
+    .await?;
     let agent = agent_key!(
         "ToolStreamingCaller",
         format!("e1d-{}", uuid::Uuid::new_v4())

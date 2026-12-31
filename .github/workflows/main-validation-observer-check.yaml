@@ -1,0 +1,52 @@
+name: Main validation observer check
+
+# The observer's completion plugin cannot report that it is not loaded. This check compares
+# GitHub with the public dashboard and posts to Slack when a completed attempt stays
+# unpublished, and again when the dashboard catches up. It reads no observer state and
+# never wakes the observer. The Actions cache remembers which attempts it already posted.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: main-validation-observer-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'golemcloud/golem'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    env:
+      OBSERVER_CHECK_STATE: .observer-check/alerted.json
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/main-validation
+      - uses: oven-sh/setup-bun@v2
+      - name: Install the pinned observer tooling
+        run: npm ci --ignore-scripts --prefix .github/main-validation
+      - name: Restore the posted alerts
+        uses: actions/cache/restore@v4
+        with:
+          path: .observer-check
+          key: main-validation-observer-check-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: main-validation-observer-check-
+      - name: Alert on completed attempts missing from the dashboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_DASHBOARD_URL: ${{ vars.CI_DASHBOARD_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.MAIN_VALIDATION_OBSERVER_SLACK_WEBHOOK_URL }}
+        run: bun .github/main-validation/observer/check-observer.ts
+      - name: Save the posted alerts
+        uses: actions/cache/save@v4
+        with:
+          path: .observer-check
+          key: main-validation-observer-check-${{ github.run_id }}-${{ github.run_attempt }}

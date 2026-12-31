@@ -274,6 +274,16 @@ fn deploy_diff_http_route_mode_tracks_method_streams() {
         assert!(route_mode_change.contains("-  routeMode: Rest"));
         assert!(route_mode_change.contains("+  routeMode: DurableStreams"));
     }
+
+    // Each endpoint of a method shows its own mode.
+    let mut sse = output_stream.clone();
+    sse.http_endpoint.push(HttpEndpointDetails {
+        mode: Some(golem_schema::http::HttpRouteMode::Sse),
+        ..sse.http_endpoint[0].clone()
+    });
+    let rendered = display_method(&SourceLanguage::TypeScript, &empty_graph, &sse);
+    assert_eq!(rendered.http[0].route_mode, "DurableStreams");
+    assert_eq!(rendered.http[1].route_mode, "Sse");
 }
 
 fn secret_dto(

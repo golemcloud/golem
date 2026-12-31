@@ -21,6 +21,7 @@ use super::super::sandbox_paths::{
     ResolvedPathEntry, SandboxPath, SandboxResolvedPathTarget, split_path_target,
 };
 use super::is_read_only_file;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,10 +50,37 @@ pub(in crate::filesystem::sandbox) fn resolve_host_path_target(
             mode: name_mode,
         },
     };
-    let entry = match parent.symlink_metadata(&name) {
+    let entry = resolved_entry(&parent, &name, || {
+        parent
+            .metadata(&name)
+            .map(|metadata| is_read_only_file(&metadata))
+    })?;
+    Ok(SandboxResolvedPathTarget {
+        parent: SandboxDirectory {
+            handle: NativeDirectoryHandle::Host(parent),
+            path: parent_path,
+            directory_id: name_comparison_key.parent.clone(),
+        },
+        name: name.into_boxed_os_str(),
+        parent_byte_exact_lookup_proven: name_comparison_key.name.mode
+            == NativeNameComparisonMode::Exact,
+        name_comparison_key,
+        entry,
+        confined: false,
+    })
+}
+
+/// The entry `name` in `parent`. `referent_read_only` tells whether the object that a symlink at
+/// the entry leads to is a read-only file.
+pub(in crate::filesystem::sandbox) fn resolved_entry(
+    parent: &cap_std::fs::Dir,
+    name: &OsStr,
+    referent_read_only: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<ResolvedPathEntry> {
+    Ok(match parent.symlink_metadata(name) {
         Ok(metadata) if metadata.is_symlink() => {
-            let referent_read_only = match parent.metadata(&name) {
-                Ok(metadata) => Ok(is_read_only_file(&metadata)),
+            let referent_read_only = match referent_read_only() {
+                Ok(read_only) => Ok(read_only),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(Arc::new(error)),
             };
@@ -67,18 +95,6 @@ pub(in crate::filesystem::sandbox) fn resolve_host_path_target(
         Ok(_) => ResolvedPathEntry::Other,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ResolvedPathEntry::Missing,
         Err(error) => return Err(error),
-    };
-    Ok(SandboxResolvedPathTarget {
-        parent: SandboxDirectory {
-            handle: NativeDirectoryHandle::Host(parent),
-            path: parent_path,
-            directory_id: name_comparison_key.parent.clone(),
-        },
-        name: name.into_boxed_os_str(),
-        parent_byte_exact_lookup_proven: name_comparison_key.name.mode
-            == NativeNameComparisonMode::Exact,
-        name_comparison_key,
-        entry,
     })
 }
 

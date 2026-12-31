@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionExpiryPolicy,
     StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
     append_to_stream_slot_response, create_stream_session_response, fork_stream_slot_response,
-    read_stream_slot_response, stream_slot_item,
+    read_stream_slot_response, stream_slot_invocation_outcome::Outcome, stream_slot_item,
 };
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
@@ -35,7 +35,8 @@ use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::{
-    DurableStreamReadRequest, StreamAttachmentControlRequest, StreamSessionRecord,
+    DurableStreamReadRequest, StreamAttachmentControlRequest, StreamError, StreamSessionRecord,
+    StreamTerminal,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -46,7 +47,7 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, ScanCursor,
     ScheduleId, ScheduledAction, ShardId, Timestamp,
 };
-use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::serialization::{deserialize, serialize};
 use golem_common::{agent_key, data_value};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
@@ -1679,6 +1680,174 @@ async fn concurrent_export_forks_of_one_offset_admit_exactly_one(
         1,
         "{results:?}"
     );
+    Ok(())
+}
+
+/// The reads of one output slot of an ended invocation that await its outcome.
+struct OutcomeReads {
+    /// The read from the start of the stream.
+    page: ReadStreamSlotSuccess,
+    /// The read after the last item of `page`.
+    end: ReadStreamSlotSuccess,
+}
+
+/// Runs `method` with `input` in a session, and reads its output slot `output` twice after the
+/// invocation ended.
+async fn read_after_invocation(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    method: &str,
+    input: TypedSchemaValue,
+    output: &str,
+) -> anyhow::Result<OutcomeReads> {
+    let agent = executor
+        .start_agent(&component.id, agent_key!("DurableStreamAgent", method))
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let mut start = executor
+        .invocation(component, method)
+        .on_agent(&agent)
+        .idempotency_key(&IdempotencyKey::new(slot.session.clone()))
+        .input(input)?
+        .build()?;
+    start.auth_ctx = Some(AuthCtx::System.into());
+    start.attempt_id = Some(Uuid::new_v4().into());
+    let created = create_session(
+        executor,
+        CreateStreamSessionRequest {
+            invocation: Some(start),
+            ..slot.create(executor, component, None)?
+        },
+    )
+    .await?;
+    let read_from = |from_offset: Vec<u8>| ReadStreamSlotRequest {
+        slot: output.into(),
+        expected_method: method.into(),
+        invocation_key: created.invocation_key,
+        from_offset,
+        max_items: 100,
+        wait_millis: 1_000,
+        await_outcome: true,
+        ..slot.read(StreamSlotReadAdmission::Continuation)
+    };
+    within(READY_TIMEOUT, "the invocation to end", async {
+        let mut offset = Vec::new();
+        loop {
+            let read = read_success(executor, read_from(offset)).await?;
+            if read.outcome.is_some() {
+                return anyhow::Ok(());
+            }
+            offset = read.next_offset;
+        }
+    })
+    .await??;
+    let page = read_success(executor, read_from(Vec::new())).await?;
+    let end = read_success(executor, read_from(page.next_offset.clone())).await?;
+    Ok(OutcomeReads { page, end })
+}
+
+/// Checks that `page` has all `items` of the closed stream and nothing about how it ended. The
+/// items and the end can each be as large as an item may be, so one message may not hold both.
+fn assert_page_without_end(page: &ReadStreamSlotSuccess, items: usize) {
+    assert_eq!(page.items.len(), items);
+    assert!(page.closed && page.up_to_date);
+    assert_eq!(page.terminal, None);
+    assert_eq!(page.outcome, None);
+    assert_eq!(page.value_parts, None);
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_outcome_read_returns_the_value_parts_after_the_last_item(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let input = data_value!(3u32, 0u64);
+    let OutcomeReads { page, end } =
+        read_after_invocation(&executor, &component, "sse_report", input, "items").await?;
+
+    assert_page_without_end(&page, 3);
+    assert_eq!(end.items, vec![]);
+    let parts = TypedSchemaValue::try_from(end.value_parts.expect("the result has other fields"))
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        parts.value(),
+        &SchemaValue::Record {
+            fields: vec![SchemaValue::String("reporter".into()), SchemaValue::U32(3)],
+        }
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_outcome_read_returns_a_declared_failure_after_the_last_item(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let input = data_value!(3u32);
+    let OutcomeReads { page, end } =
+        read_after_invocation(&executor, &component, "sse_failing", input, "$result").await?;
+
+    assert_page_without_end(&page, 3);
+    assert_eq!(end.items, vec![]);
+    let terminal = StreamTerminal::try_from(end.terminal.expect("the stream failed"))
+        .map_err(anyhow::Error::msg)?;
+    let StreamTerminal::Failed(StreamError::Failed(failure)) = terminal else {
+        panic!("{terminal:?}");
+    };
+    assert_eq!(failure.value(), &SchemaValue::String("out of paper".into()));
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_outcome_read_of_a_failed_stream_returns_no_value_parts(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, component).await?;
+    let input = data_value!(3u32, 4u32);
+    let OutcomeReads { page, end } =
+        read_after_invocation(&executor, &component, "sse_failing_report", input, "items").await?;
+
+    assert_page_without_end(&page, 3);
+    let outcome = end.outcome.and_then(|outcome| outcome.outcome);
+    assert!(
+        matches!(outcome, Some(Outcome::Completed(_))),
+        "the method itself succeeds: {outcome:?}"
+    );
+    let terminal = StreamTerminal::try_from(end.terminal.expect("the stream failed"))
+        .map_err(anyhow::Error::msg)?;
+    assert!(
+        matches!(terminal, StreamTerminal::Failed(StreamError::Failed(_))),
+        "{terminal:?}"
+    );
+    assert_eq!(end.value_parts, None);
     Ok(())
 }
 

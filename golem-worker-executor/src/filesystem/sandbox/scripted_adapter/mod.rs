@@ -29,7 +29,7 @@ use super::{
     DeleteError, InstalledLimits, LinkGroup, SandboxAttributes, SandboxDirectoryEntry,
     SandboxFilesystemAdapter, SandboxFilesystemAllocationReader, SandboxFlushLevel, SandboxFollow,
     SandboxOpenOptions, SandboxReadRange, SandboxSymlinkTarget, SandboxTimeChanges,
-    SandboxWriteAttempt, SandboxWritePlacement, SeedEntry,
+    SandboxWriteAttempt, SandboxWritePlacement, SeedEntry, ToolView,
 };
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::host_directories::HostPath;
@@ -443,6 +443,26 @@ impl SandboxFilesystemAdapter for ScriptedSandboxFilesystem {
             state: provisioning.state,
             accounting: provisioning.accounting,
         })
+    }
+
+    fn tool_view(&self, tool: &str, sees_agent_files: bool) -> Arc<ToolView> {
+        Arc::new(ToolView::without_storage(tool, sees_agent_files))
+    }
+
+    fn tool_view_root(
+        &self,
+        _view: Arc<ToolView>,
+    ) -> Result<SandboxDirectory, FilesystemStorageError> {
+        Err(scripted_handle_error(
+            "open the root of a scripted tool view",
+        ))
+    }
+
+    async fn remove_private_directories(
+        &self,
+        _view: Arc<ToolView>,
+    ) -> Result<(), FilesystemStorageError> {
+        Ok(())
     }
 
     fn open(
@@ -870,6 +890,7 @@ pub(in crate::filesystem::sandbox) fn scripted_path_resolution(
     ));
     let parent_key = SandboxDirectoryId(parent_identity);
     Ok(SandboxResolvedPathTarget {
+        confined: false,
         parent: SandboxDirectory::scripted_with_identity(
             programmed.parent_identity,
             format!("programmed-directory-{}", programmed.parent_identity),
@@ -896,7 +917,7 @@ pub(in crate::filesystem::sandbox) fn scripted_sandbox_path(
         SandboxPathBase::Directory(directory) => {
             ScriptedSandboxPathBase::Directory(match &directory.handle {
                 NativeDirectoryHandle::Scripted(id) => *id,
-                NativeDirectoryHandle::Host(_) => {
+                NativeDirectoryHandle::Host(_) | NativeDirectoryHandle::View(_) => {
                     panic!("scripted adapter received a production native directory")
                 }
             })
@@ -922,7 +943,7 @@ pub(in crate::filesystem::sandbox) fn default_scripted_path_resolution(
     let (base_id, base_identity) = match target.base {
         SandboxPathBase::Directory(directory) => match directory.handle {
             NativeDirectoryHandle::Scripted(id) => (id, directory.directory_id.0),
-            NativeDirectoryHandle::Host(_) => {
+            NativeDirectoryHandle::Host(_) | NativeDirectoryHandle::View(_) => {
                 return Err(scripted_handle_error("resolve scripted namespace target"));
             }
         },
@@ -942,6 +963,7 @@ pub(in crate::filesystem::sandbox) fn default_scripted_path_resolution(
     };
     let parent_key = SandboxDirectoryId(parent_identity.clone());
     Ok(SandboxResolvedPathTarget {
+        confined: false,
         parent: SandboxDirectory::scripted_with_identity(
             parent_handle,
             match parent_identity {
@@ -1001,6 +1023,7 @@ impl SandboxFile {
                 Arc::new(AppendCoordinatorRegistry::default()),
             ),
             permissions: SandboxFilePermissions::Writable,
+            private: None,
         }
     }
 }
@@ -1056,6 +1079,7 @@ impl SandboxHandle {
             path: PathBuf::from(format!("<scripted-file-{id}>")),
             append_coordination: NativeAppendCoordination::new(identity.clone(), coordinators),
             permissions: SandboxFilePermissions::Writable,
+            private: None,
         };
         (
             Self::File(file(first_id, Arc::clone(&coordinators))),
