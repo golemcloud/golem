@@ -39,7 +39,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn release(&mut self, path: String) -> anyhow::Result<()> {
         self.observe_function_call("golem::file-lock::locks", "release");
         if let Some(holder) = &self.file_locks {
-            holder.release(&FileLockPath::new(&path));
+            holder.release(&self.file_lock_path(&path));
         }
         Ok(())
     }
@@ -50,7 +50,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         store: &Accessor<U, Self>,
         path: String,
     ) -> anyhow::Result<Result<(), LockError>> {
-        let lock_path = FileLockPath::new(&path);
+        let lock_path = store.with(|mut access| {
+            durable_worker_ctx::<Ctx, U>(access.data_mut()).file_lock_path(&path)
+        });
         let response = DurableCallSession::<GolemFileLockAcquire, NotCancellable>::invoke_access(
             store,
             durable_worker_ctx::<Ctx, U>,
@@ -92,6 +94,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    fn file_lock_path(&self, path: &str) -> FileLockPath {
+        match self.filesystem_generation_handle.tool_view() {
+            Some(view) => FileLockPath::in_view(path, view),
+            None => FileLockPath::new(path),
+        }
+    }
+
     /// The Store's registration in the owner's lock table, made at its first acquire.
     fn file_lock_holder(&mut self) -> &FileLockHolder {
         let holder = match self.file_locks.take() {

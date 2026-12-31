@@ -2066,6 +2066,7 @@ impl UnmanagedAgents {
             .join(agent.environment_id.to_string())
             .join(format!("{:08x}", agent.agent_id.type_tag()))
             .join(agent_path_segment(&agent.agent_id))
+            .join("agent")
     }
 
     /// Starts a resident filesystem with the baseline of `files` and `restore`.

@@ -166,7 +166,28 @@ pub(crate) fn edit_namespace<Adapter: SandboxFilesystemAdapter>(
     authorize_namespace_edit(&edit)?;
     let lease = generation_handle.lease_call(
         &generation.registry,
-        match edit {
+        match &edit {
+            NamespaceEdit::Insert {
+                destination: target,
+                ..
+            }
+            | NamespaceEdit::Remove { target, .. }
+                if target.sandbox.is_confined_to_scratch() =>
+            {
+                CallEffect::Read
+            }
+            NamespaceEdit::Link {
+                source,
+                destination,
+            }
+            | NamespaceEdit::Move {
+                source,
+                destination,
+            } if source.sandbox.is_confined_to_scratch()
+                && destination.sandbox.is_confined_to_scratch() =>
+            {
+                CallEffect::Read
+            }
             NamespaceEdit::Insert { .. } | NamespaceEdit::Remove { .. } => CallEffect::Changes,
             NamespaceEdit::Link { .. } | NamespaceEdit::Move { .. } => CallEffect::ChoosesTimes,
         },
@@ -237,6 +258,9 @@ fn authorize_writable_target<Adapter: SandboxFilesystemAdapter>(
     target: &SandboxResolvedPathTarget,
     follow: SandboxFollow,
 ) -> Result<(), Error> {
+    if target.lies_in_read_only_view() {
+        return Err(Error::Access(AccessError::ReadOnly));
+    }
     match target.is_read_only_file(follow) {
         Ok(read_only) => refuse_read_only_change(read_only),
         Err(source) => Err(classify_query_error(generation, source)),

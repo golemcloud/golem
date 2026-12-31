@@ -248,6 +248,16 @@ impl ReplayState {
         }
     }
 
+    /// Whether the visible oplog holds the ordering point `point` of the operation anchored at
+    /// `anchor`.
+    pub fn has_filesystem_ordering_point(&self, anchor: OplogIndex, point: u64) -> bool {
+        self.cursor
+            .ordering_points
+            .lock()
+            .unwrap()
+            .contains_key(&(anchor, point))
+    }
+
     /// The recorded `InvocationCancelDelivered` marker of `invocation_id` in the Store that `body`
     /// names (`None` for the primary Store), when the visible oplog holds one.
     pub fn cancel_delivery_marker(

@@ -13,16 +13,32 @@
 // limitations under the License.
 
 use super::*;
+use crate::filesystem::sandbox::ViewRefusal;
 
 fn p3_agent_storage_error(error: FilesystemStorageError) -> FilesystemError {
     if error.is_sandbox_escape() {
         return types::ErrorCode::Access.into();
     }
-    match error.io_error() {
-        Some(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            types::ErrorCode::CrossDevice.into()
+    if let Some(refusal) = error.view_refusal() {
+        return match refusal {
+            ViewRefusal::ReadOnly => types::ErrorCode::ReadOnly,
+            ViewRefusal::Busy => types::ErrorCode::Busy,
+            ViewRefusal::LeavesScratch => types::ErrorCode::NotPermitted,
         }
-        Some(error) => types::ErrorCode::from(error).into(),
+        .into();
+    }
+    match error.io_error() {
+        // The sandbox gives these kinds without an errno too, and `ErrorCode::from` needs one.
+        Some(error) => match error.kind() {
+            std::io::ErrorKind::CrossesDevices => types::ErrorCode::CrossDevice,
+            std::io::ErrorKind::NotADirectory => types::ErrorCode::NotDirectory,
+            std::io::ErrorKind::IsADirectory => types::ErrorCode::IsDirectory,
+            std::io::ErrorKind::InvalidFilename if error.raw_os_error().is_none() => {
+                types::ErrorCode::NameTooLong
+            }
+            _ => types::ErrorCode::from(error),
+        }
+        .into(),
         None => FilesystemError::trap(wasmtime::Error::msg(error.to_string())),
     }
 }
@@ -50,7 +66,7 @@ pub(super) fn p3_agent_error(error: AgentFilesystemError) -> FilesystemError {
         | AgentFilesystemError::InitialFileFailed(_)
         | AgentFilesystemError::InitialFileRefused { .. }
         | AgentFilesystemError::RuntimeInvalidated) => {
-            FilesystemError::trap(wasmtime::Error::msg(error.to_string()))
+            FilesystemError::trap(agent_filesystem_trap(error))
         }
     }
 }
@@ -141,6 +157,19 @@ pub(super) fn p3_agent_open_request(
                 | types::DescriptorFlags::DATA_INTEGRITY_SYNC
                 | types::DescriptorFlags::REQUESTED_WRITE_SYNC,
         ),
+    }
+}
+
+/// The trap of a file stream for its second receiver: the guest can wait for the data and for the
+/// result of the stream, and each of them can stop it. The copy keeps the type of an interrupt and
+/// of an executor error, which decide how the agent goes on.
+pub(super) fn copy_stream_trap(trap: &wasmtime::Error) -> wasmtime::Error {
+    if let Some(kind) = trap.downcast_ref::<InterruptKind>() {
+        wasmtime::Error::from(*kind)
+    } else if let Some(error) = trap.downcast_ref::<WorkerExecutorError>() {
+        wasmtime::Error::from(error.clone())
+    } else {
+        wasmtime::Error::msg(trap.to_string())
     }
 }
 

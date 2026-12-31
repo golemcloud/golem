@@ -17,7 +17,7 @@ use super::sandbox_cleanup::{
     rollback_created_filesystem, rollback_creation, verify_fresh_directory,
 };
 use super::sandbox_provisioning::SandboxFilesystemName;
-use super::{NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem};
+use super::{AGENT_DIRECTORY, NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem};
 use crate::filesystem::sandbox::FilesystemStorageError;
 use crate::filesystem::volume::FilesystemVolume;
 use golem_common::model::RetryConfig;
@@ -130,15 +130,29 @@ impl DirectoryProvisioning {
         root: PathBuf,
         lifecycle: OwnedMutexGuard<()>,
     ) -> Result<SandboxFilesystem, FilesystemStorageError> {
-        let directory =
-            match cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()) {
-                Ok(directory) => directory.into_std_file(),
+        let agent_root = root.join(AGENT_DIRECTORY);
+        if let Err(error) = tokio::fs::create_dir(&agent_root).await {
+            return Err(rollback_creation(
+                &root,
+                FilesystemStorageError::io(
+                    "create fresh agent directory",
+                    Some(&agent_root),
+                    error,
+                ),
+                &self.cleanup_retry,
+            )
+            .await);
+        }
+        let open = |path| cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority());
+        let (container, directory) =
+            match open(&root).and_then(|container| Ok((container, open(&agent_root)?))) {
+                Ok((container, directory)) => (container, directory.into_std_file()),
                 Err(error) => {
                     return Err(rollback_creation(
                         &root,
                         FilesystemStorageError::io(
-                            "open fresh runtime directory",
-                            Some(&root),
+                            "open fresh agent directory",
+                            Some(&agent_root),
                             error,
                         ),
                         &self.cleanup_retry,
@@ -146,7 +160,7 @@ impl DirectoryProvisioning {
                     .await);
                 }
             };
-        let native_root = match NativeRoot::initialize(root.clone(), directory).await {
+        let native_root = match NativeRoot::initialize(agent_root, directory, container).await {
             Ok(native_root) => native_root,
             Err(error) => {
                 return Err(rollback_creation(&root, error, &self.cleanup_retry).await);
@@ -157,7 +171,7 @@ impl DirectoryProvisioning {
             LeaseState {
                 lifecycle,
                 cleanup: NativeCleanup::Directory {
-                    path: root.clone(),
+                    path: root,
                     cleanup_retry: self.cleanup_retry.clone(),
                 },
             },

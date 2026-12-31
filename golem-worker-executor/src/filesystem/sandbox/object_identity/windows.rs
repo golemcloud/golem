@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::filesystem::sandbox::host_adapter::Place;
 use cap_fs_ext::MetadataExt as _;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -20,6 +21,8 @@ pub(in crate::filesystem::sandbox) enum NativeFileIdentity {
         volume_serial_number: u32,
         file_index: u64,
     },
+    /// A directory that a tool view puts at a place, whether or not it is on disk.
+    View { view: u64, place: Place },
     #[cfg(test)]
     Scripted(String),
 }

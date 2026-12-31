@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::host_adapter::{PrivateDirectory, ToolView, ViewDirectory};
 use super::object_identity::{NativeFileIdentity, SandboxDirectoryId};
 #[cfg(test)]
 use super::scripted_adapter::scripted_handle_error;
+use crate::filesystem::errors::OperationContext;
 use crate::filesystem::sandbox::FilesystemStorageError;
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
@@ -127,6 +129,8 @@ pub(crate) struct SandboxFile {
     pub(in crate::filesystem::sandbox) append_coordination: NativeAppendCoordination,
     /// The regular file's permissions observed when this handle was opened.
     pub(in crate::filesystem::sandbox) permissions: SandboxFilePermissions,
+    /// The private directory of a tool that the file was opened in.
+    pub(in crate::filesystem::sandbox) private: Option<PrivateDirectory>,
 }
 
 #[derive(Clone)]
@@ -154,6 +158,8 @@ pub(crate) struct SandboxDirectory {
 #[derive(Clone)]
 pub(in crate::filesystem::sandbox) enum NativeDirectoryHandle {
     Host(Arc<cap_std::fs::Dir>),
+    /// A directory that a tool opened in its view.
+    View(ViewDirectory),
     #[cfg(test)]
     Scripted(u64),
 }
@@ -250,7 +256,7 @@ impl SandboxFile {
 impl Debug for SandboxDirectory {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.handle {
-            NativeDirectoryHandle::Host(_) => formatter
+            NativeDirectoryHandle::Host(_) | NativeDirectoryHandle::View(_) => formatter
                 .debug_tuple("directory")
                 .field(&self.path.display().to_string())
                 .finish(),
@@ -268,11 +274,32 @@ impl SandboxDirectory {
     ) -> Result<&Arc<cap_std::fs::Dir>, FilesystemStorageError> {
         match &self.handle {
             NativeDirectoryHandle::Host(directory) => Ok(directory),
+            NativeDirectoryHandle::View(_) => Err(FilesystemStorageError::from(
+                OperationContext::verification(
+                    "use a directory of a tool view without the view",
+                    Some(&self.path),
+                ),
+            )),
             #[cfg(test)]
             NativeDirectoryHandle::Scripted(_) => {
                 Err(scripted_handle_error("use scripted directory"))
             }
         }
+    }
+
+    /// The directory in the view of the tool that opened it.
+    pub(in crate::filesystem::sandbox) fn view(&self) -> Option<&ViewDirectory> {
+        match &self.handle {
+            NativeDirectoryHandle::View(directory) => Some(directory),
+            NativeDirectoryHandle::Host(_) => None,
+            #[cfg(test)]
+            NativeDirectoryHandle::Scripted(_) => None,
+        }
+    }
+
+    /// The view of the tool that opened the directory.
+    pub(crate) fn tool_view(&self) -> Option<&ToolView> {
+        self.view().map(|directory| &*directory.view)
     }
 
     fn directory_id(&self) -> SandboxDirectoryId {
@@ -294,6 +321,23 @@ impl SandboxHandle {
     /// Tells whether the opened object is a regular file without write permission.
     pub(crate) fn is_read_only_file(&self) -> bool {
         matches!(self, Self::File(file) if file.permissions == SandboxFilePermissions::ReadOnly)
+    }
+
+    /// Tells whether a tool opened the object in a part of its view that it cannot change.
+    pub(crate) fn lies_in_read_only_view(&self) -> bool {
+        match self {
+            Self::File(file) => file.private.is_some_and(PrivateDirectory::is_read_only),
+            Self::Directory(directory) => directory.view().is_some_and(ViewDirectory::is_read_only),
+        }
+    }
+
+    /// Tells whether a tool opened the object in its scratch directory.
+    pub(crate) fn lies_in_scratch(&self) -> bool {
+        let private = match self {
+            Self::File(file) => file.private,
+            Self::Directory(directory) => directory.view().and_then(ViewDirectory::private),
+        };
+        private == Some(PrivateDirectory::Scratch)
     }
 }
 
