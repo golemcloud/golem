@@ -45,6 +45,50 @@ test "reflected tool acceptance and reconstruction reuse the shared invocation" 
 }
 
 ///|
+extern "wasm" fn reflected_result_node(
+  pointer : Int32,
+  types : Int32,
+  defs : Int32,
+  name : Int32,
+) = "golem:test" "tool-result-node"
+
+///|
+extern "wasm" fn reflected_store8(ptr : Int32, value : Int32) =
+  #|(func (param i32 i32) local.get 0 local.get 1 i32.store8)
+
+///|
+test "a dynamic tool client awaits the bare value" {
+  reflected_acceptance_mode(16)
+  defer reflected_acceptance_mode(0)
+  let client = DynamicToolClient::new("sample")
+  let id = @rpc.InvocationId::parse(
+    "tool:sample.00000000-0000-0011-0000-00000000001d",
+  )
+  @test_support.run_async(() => {
+    prepare_reflected_invocation_id()
+    let handle = client.get_invocation(id)
+    defer handle.drop()
+    // One lowered `schema-value-node`, whose list the bindings free.
+    let node = @gen.mbt_ffi_cabi_realloc(0, 0, 8, 32)
+    for offset in 0..<32 {
+      reflected_store8(node + offset, 0)
+    }
+    reflected_store8(node, 0x21)
+    reflected_store8(node + 8, 42)
+    reflected_result_node(node, 0, 0, 0)
+    match handle.await_result() {
+      Ok(Some(value)) => {
+        assert_true(value is Secret(_))
+        value.release_resources(@model_host.resource_drops())
+      }
+      _ => fail("the bare value did not reach the caller")
+    }
+    reflected_acceptance_mode(11)
+    assert_true(handle.await_result() is Ok(None))
+  })
+}
+
+///|
 test "reflected declared error rejection releases lifted permission cards" {
   @test_support.reset_resource_drop_counts()
   let base = sample_tool().command(["run"])

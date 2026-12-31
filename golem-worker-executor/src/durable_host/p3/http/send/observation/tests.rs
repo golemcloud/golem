@@ -43,6 +43,7 @@ fn opening() -> OplogEntry {
         })),
         denial: None,
         creation_record: None,
+        tool_contract: None,
     }
 }
 
@@ -197,6 +198,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
         forced_commit: false,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     };
     if recorded_end {
         oplog.add(end.clone()).await.unwrap();
@@ -356,6 +358,7 @@ async fn send_observer_records_only_positive_guest_consumption() {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -367,6 +370,7 @@ async fn send_observer_records_only_positive_guest_consumption() {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

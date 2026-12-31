@@ -124,6 +124,7 @@ impl DurableStreamStore {
                     entity_parent_start_index,
                     payload,
                     DurableStreamEventSummary::session(&record),
+                    None,
                 ),
                 admission,
             })

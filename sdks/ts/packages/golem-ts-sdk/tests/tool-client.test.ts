@@ -30,6 +30,7 @@ import type { ByteStreamItem } from 'golem:tool/host@0.1.0';
 import { compileSchema } from '../src/schema/adapter';
 import {
   deepEqual,
+  schemaValueToWit,
   t,
   typedSchemaValueFromWit,
   typedSchemaValueToWit,
@@ -81,7 +82,7 @@ class FakeTransport implements ToolClientTransport {
     return {
       settledResult: Promise.resolve({
         status: 'fulfilled',
-        value: { result: response.result },
+        value: response.result?.value,
       }),
       stdout: withStdout ? (response.stdout ?? streamItems(bytes())) : undefined,
       stderr: withStderr ? (response.stderr ?? streamItems(bytes())) : undefined,
@@ -536,7 +537,7 @@ describe('tool runtime client', () => {
       client(definition, {
         transport: {
           start: () => ({
-            settledResult: Promise.resolve({ status: 'fulfilled', value: {} }),
+            settledResult: Promise.resolve({ status: 'fulfilled', value: undefined }),
             stdout: null as never,
             cancel: vi.fn(),
           }),
@@ -564,7 +565,7 @@ describe('tool runtime client', () => {
       client(definition, {
         transport: {
           start: () => ({
-            settledResult: Promise.resolve({ status: 'fulfilled', value: {} }),
+            settledResult: Promise.resolve({ status: 'fulfilled', value: undefined }),
             stdout: 'invalid' as never,
             cancel: vi.fn(),
           }),
@@ -871,66 +872,20 @@ describe('tool runtime client', () => {
     expect((card as PermissionCard).isMoved()).toBe(true);
   });
 
-  it.each([false, true])(
-    'validates a named foreign result by its value semantics (polymorphic=%s)',
-    async (polymorphic) => {
-      const localSchema = z.object({
-        card: s.permissionCard({ polymorphic: false }),
-        issuer: z.string(),
-      });
-      const remoteCodec = compileSchema(
-        z.object({
-          card: polymorphic
-            ? s.permissionCard({ polymorphic: true })
-            : s.permissionCard({ polymorphic: false }),
-          issuer: z.string(),
-        }),
-      );
-      const dispose = vi.fn();
-      const raw = fakeRawCard({ [Symbol.dispose]: dispose }) as never;
-      const definition = toolDefinition('named-issuer').body((body) => body.returns(localSchema));
-      const result = client(definition, {
-        transport: new FakeTransport(() => ({
-          result: typedSchemaValueToWit({
-            graph: {
-              root: t.ref('rust::PermissionIssue'),
-              defs: new Map([
-                [
-                  'rust::PermissionIssue',
-                  {
-                    name: 'PermissionIssue',
-                    body: {
-                      ...remoteCodec.graph.root,
-                      metadata: {
-                        ...remoteCodec.graph.root.metadata,
-                        aliases: ['rust-issuer-output'],
-                      },
-                    },
-                  },
-                ],
-              ]),
-            },
-            // The value tree does not carry the polymorphic flag; only the graph differs.
-            value: compileSchema(localSchema).toValue({
-              card: permissionCardFromRaw(raw),
-              issuer: 'rust',
-            }),
-          }),
-        })),
-      })['named-issuer']({});
-      if (polymorphic) {
-        await expect(result).rejects.toMatchObject({
-          cause: { tag: 'rpc', error: { tag: 'protocol-error' } },
-        });
-        expect(dispose).toHaveBeenCalledOnce();
-      } else {
-        const output = await result;
-        expect(output.issuer).toBe('rust');
-        expect(rawOfPermissionCard(output.card)).toBe(raw);
-        expect(dispose).not.toHaveBeenCalled();
-      }
-    },
-  );
+  it('hands the permission card of a result to the caller', async () => {
+    const schema = z.object({ card: s.permissionCard({ polymorphic: false }), issuer: z.string() });
+    const dispose = vi.fn();
+    const raw = fakeRawCard({ [Symbol.dispose]: dispose }) as never;
+    const definition = toolDefinition('card-issuer').body((body) => body.returns(schema));
+    const output = await client(definition, {
+      transport: new FakeTransport(() => ({
+        result: wireValue(schema, { card: permissionCardFromRaw(raw), issuer: 'rust' }),
+      })),
+    })['card-issuer']({});
+    expect(output.issuer).toBe('rust');
+    expect(rawOfPermissionCard(output.card)).toBe(raw);
+    expect(dispose).not.toHaveBeenCalled();
+  });
 
   it('accepts allowed MIME metadata when projecting a binary result to Uint8Array', async () => {
     const schema = Bytes({ mimeTypes: ['application/octet-stream'] });
@@ -1080,12 +1035,7 @@ describe('tool runtime client', () => {
   it('lazily creates and reuses the default ToolRpc for streamless calls', async () => {
     const resultCodec = compileSchema(z.string());
     const invokeAndAwait = vi.fn((_path: string[]) =>
-      Promise.resolve({
-        result: typedSchemaValueToWit({
-          graph: resultCodec.graph,
-          value: resultCodec.toValue('ok'),
-        }),
-      }),
+      Promise.resolve(schemaValueToWit(resultCodec.toValue('ok'))),
     );
     vi.mocked(ToolRpc)
       .mockClear()
@@ -1106,7 +1056,7 @@ describe('tool runtime client', () => {
   });
 
   it('uses an explicit leaf lookup name for an adapted presented client', async () => {
-    const get = vi.fn(async () => ({ result: undefined }));
+    const get = vi.fn(async () => undefined);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return { invokeAndAwait: get } as unknown as ToolRpc;
     });
@@ -1204,7 +1154,7 @@ describe('tool runtime client', () => {
     const stdoutCapability = {};
     vi.mocked(createStdin).mockReturnValue([stdinWriter, stdinCapability, stdinClosed] as never);
     vi.mocked(createOutput).mockReturnValue([stdoutCapability, stdout] as never);
-    const invokeAndAwait = vi.fn(() => Promise.resolve({}));
+    const invokeAndAwait = vi.fn(() => Promise.resolve(undefined));
     vi.mocked(ToolRpc)
       .mockClear()
       .mockImplementation(function () {

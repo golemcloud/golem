@@ -123,26 +123,6 @@ object ToolProjectionRendering {
     }
   }
 
-  def decodeExpression(
-    policy: Policy,
-    codec: LeafReturn,
-    result: String
-  ): String = {
-    val okType = if (policy.useProjectedTypes) codec.projectedOkType else codec.okType
-    (okType, codec.hasStdout, codec.hasStderr) match {
-      case (Some(ok), true, false) =>
-        s"${policy.runtime}.decodeValueStdoutResult($result, _root_.scala.Predef.implicitly[_root_.golem.schema.FromSchema[$ok]], _root_.scala.Predef.implicitly[_root_.golem.schema.IntoSchema[$ok]].graph)"
-      case (None, true, false) =>
-        s"${policy.runtime}.decodeStdoutResult($result)"
-      case (_, _, true) =>
-        sys.error("stderr projection decoding is performed by ToolCallBackend.startOutputs")
-      case (Some(ok), false, false) =>
-        s"${policy.runtime}.decodeValueResult($result, _root_.scala.Predef.implicitly[_root_.golem.schema.FromSchema[$ok]], _root_.scala.Predef.implicitly[_root_.golem.schema.IntoSchema[$ok]].graph)"
-      case (None, false, false) =>
-        s"${policy.runtime}.decodeUnitResult($result)"
-    }
-  }
-
   def stringList(entries: List[String]): String =
     if (entries.isEmpty) "_root_.scala.Nil"
     else entries.map(entry => s""""$entry"""").mkString("_root_.scala.List(", ", ", ")")

@@ -306,7 +306,7 @@ defineAgent({
               ),
             ),
           )
-          return `${json.result}|${new TextDecoder().decode(json.stdout)}|${command.result!.unpackJson(native.result!)}|${new TextDecoder().decode(native.stdout)}|${command.result!.unpackJson(dynamic.result!.value)}|${new TextDecoder().decode(dynamic.stdout)}|${invalidRejected}`
+          return `${json.result}|${new TextDecoder().decode(json.stdout)}|${command.result!.unpackJson(native.result!)}|${new TextDecoder().decode(native.stdout)}|${command.result!.unpackJson(dynamic.result!)}|${new TextDecoder().decode(dynamic.stdout)}|${invalidRejected}`
         }),
       ).pipe(Effect.orDie),
     reflectedTsOptionalTool: () => {

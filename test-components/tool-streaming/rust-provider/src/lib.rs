@@ -1494,11 +1494,9 @@ async fn run_bash(script: &str) -> String {
     };
     let (result, stdout, stderr) = (run, read_stdout, read_stderr).join().await;
     let result = result.expect("bash result");
-    let value = golem_rust::decode_typed_schema_value_owned(
-        result.result.expect("bash returns its result"),
-    )
-    .expect("decode bash result");
-    let output = BashOutput::from_value(value.value()).expect("bash result record");
+    let value = golem_rust::decode_schema_value(result.expect("bash returns its result"))
+        .expect("decode bash result");
+    let output = BashOutput::from_value(&value).expect("bash result record");
     assert_eq!(output.exit_code, 0, "bash failed: {stderr}");
     stdout
 }

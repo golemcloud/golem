@@ -1371,6 +1371,16 @@ pub struct SerializableToolStructuredResult {
 
 /// A handle observes the structured terminal without owning the invocation's attachments.
 #[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub enum SerializableInvocationOutput {
+    Agent(SchemaValue),
+    Tool(SerializableToolInvocationResult),
+}
+
+/// A [`SerializableInvocationOutput`] as the oplog holds it. The `ToolResultContract` entry that
+/// the `End` names holds the schema of the tool value.
+#[derive(
     Debug,
     Clone,
     PartialEq,
@@ -1379,9 +1389,32 @@ pub struct SerializableToolStructuredResult {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub enum SerializableInvocationOutput {
+pub enum RecordedInvocationOutput {
     Agent(SchemaValue),
-    Tool(SerializableToolInvocationResult),
+    /// `None` when the command declares no result.
+    Tool(Option<SchemaValue>),
+}
+
+/// The part of a tool response that a secret hold admission inspects. The `ToolResultContract`
+/// entry that the `Start` names holds the schema of a success.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedSecretHoldValue {
+    Success(SchemaValue),
+    CustomError(Box<TypedSchemaValue>),
+}
+
+/// The public oplog shows an awaited tool value with its schema.
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicInvocationAwait {
+    pub result: Result<SerializableInvocationOutput, SerializableRpcError>,
 }
 
 #[derive(
@@ -1424,6 +1457,9 @@ pub struct PublicSecretDisguised {
     pub result: Result<String, SecretEgressError>,
 }
 
+/// A tool result as the oplog holds it. A success holds no schema: it is the declared one, which
+/// the entity `Start` holds and the `ToolResultContract` entry that the `End` names. A custom
+/// error keeps its schema.
 #[derive(
     Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
 )]
@@ -1450,11 +1486,16 @@ pub struct PublicSecretMacVerdict {
 )]
 #[desert(evolution())]
 pub enum RecordedToolResult {
-    Inline(Result<SerializableToolStructuredResult, SerializableToolRpcError>),
-    Remote {
+    /// `None` when the command declares no result.
+    Success(Option<SchemaValue>),
+    Failure(SerializableToolRpcError),
+    /// A success that holds a stream. The stream session holds its value.
+    RemoteSuccess(RemoteResultReference),
+    /// A custom error that holds a stream. The stream session holds its value.
+    RemoteCustomError {
         reference: RemoteResultReference,
-        graph: crate::schema::SchemaGraph,
-        custom_error: Option<String>,
+        name: String,
+        graph: Box<crate::schema::SchemaGraph>,
     },
 }
 

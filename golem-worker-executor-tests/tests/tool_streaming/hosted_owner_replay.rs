@@ -34,6 +34,7 @@ use golem_common::model::oplog::attachment::{
     ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentTerminal,
 };
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::public_egress::PublicSecretHoldAdmission;
 use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentTerminalOutcome;
 use golem_common::model::oplog::{
     AgentError, HostRequestToolAttachmentFail, HostRequestToolAttachmentWrite,
@@ -451,6 +452,19 @@ async fn echo_secret(
         .await
 }
 
+/// The public request of each secret hold admission in `oplog`.
+fn secret_hold_admissions(oplog: &[PublicOplogEntryWithIndex]) -> Vec<TypedSchemaValue> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name == SECRET_HOLD_ADMISSION_FN => {
+                start.request.clone()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 #[timeout("2m")]
 async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
@@ -461,18 +475,24 @@ async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut owner = start_secret_tool_owner(last_unique_id, deps, provider, caller, false).await?;
+    let mut admitted = Vec::new();
     for fail in [false, true] {
         let output = echo_secret(&owner, fail).await;
         match output?.result {
             AgentInvocationResult::ExternalTool { result: Ok(result) } if !fail => {
-                assert_eq!(result.result.unwrap().value(), &owner.secret);
+                let value = *result.result.unwrap();
+                assert_eq!(value.value(), &owner.secret);
+                admitted.push(PublicSecretHoldAdmission { value }.into_typed_schema_value()?);
             }
             AgentInvocationResult::ExternalTool {
                 result: Err(SerializableToolRpcError::RemoteToolError(error)),
-            } if fail => assert!(matches!(
-                error.as_ref(),
-                SerializableToolError::CustomError(_)
-            )),
+            } if fail => {
+                let SerializableToolError::CustomError(error) = *error else {
+                    panic!("the tool fails with its declared error")
+                };
+                let value = error.payload;
+                admitted.push(PublicSecretHoldAdmission { value }.into_typed_schema_value()?);
+            }
             other => anyhow::bail!(
                 "unexpected secret tool result: {:?}",
                 other.redacted_debug()
@@ -484,8 +504,9 @@ async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
         .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
-        oplog.count_of(|entry| is_start_of(entry, SECRET_HOLD_ADMISSION_FN)),
-        2
+        secret_hold_admissions(&oplog),
+        admitted,
+        "each admission shows the inspected value with its own schema"
     );
 
     // The first admission succeeds, but its End is lost. Repair must resolve the
@@ -561,10 +582,8 @@ async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
         .executor
         .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        replayed.count_of(|entry| is_start_of(entry, SECRET_HOLD_ADMISSION_FN)),
-        3
-    );
+    admitted.push(admitted[0].clone());
+    assert_eq!(secret_hold_admissions(&replayed), admitted);
     assert_eq!(owner.environment_state.agent_secret_revision_calls(), 0);
     Ok(())
 }

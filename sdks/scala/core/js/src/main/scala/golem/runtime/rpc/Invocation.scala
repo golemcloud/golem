@@ -12,10 +12,12 @@ package golem.runtime.rpc
 
 import golem.InvocationId
 import golem.concurrent.GolemExecutionContext
+import golem.host.SchemaWireInterop
 import golem.host.js.schema.JsSchemaValueTree
 import golem.runtime.autowire.SchemaPayload
 import golem.runtime.rpc.host.WasmRpcApi
-import golem.schema.{FromSchema, SchemaValue}
+import golem.schema.{AgentStreamOwnership, FromSchema, SchemaValue}
+import golem.schema.wire.SchemaWire
 
 import scala.concurrent.Future
 import scala.scalajs.js
@@ -169,14 +171,29 @@ object Invocation {
 
   /** The handle of a host `invocation` resource. */
   private[golem] def fromHost(raw: WasmRpcApi.RawInvocation): Invocation[Option[JsSchemaValueTree]] =
-    fromHostDecoded(raw) { output =>
-      if (output.tag == "agent")
-        Future.successful(output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]].toOption)
-      else
-        Future.failed(
-          AgentRpcException(AgentRpcError.Protocol(s"expected an agent invocation output, got ${output.tag}"))
-        )
+    fromHostDecoded(raw)(output => Future.successful(ownedOutput(output, "agent", "an agent").toOption))
+
+  /**
+   * The value of an output with the given tag. Releases the resources in the
+   * value of any other output before it throws the protocol error.
+   */
+  private[golem] def ownedOutput(
+    output: WasmRpcApi.RawInvocationOutput,
+    tag: String,
+    expected: String
+  ): js.UndefOr[JsSchemaValueTree] = {
+    val result = output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
+    if (output.tag != tag) {
+      result.foreach { value =>
+        AgentStreamOwnership.cleanup {
+          SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value)))
+          Future.successful(())
+        }
+      }
+      throw AgentRpcException(AgentRpcError.Protocol(s"expected $expected invocation output, got ${output.tag}"))
     }
+    result
+  }
 
   private[golem] def fromHostDecoded[Out](raw: WasmRpcApi.RawInvocation)(
     decode: WasmRpcApi.RawInvocationOutput => Future[Out],

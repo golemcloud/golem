@@ -37,7 +37,7 @@ impl HasComponentService for ResultServices {
 }
 
 async fn lazy_result(
-    payload: OplogPayload<AgentInvocationResult>,
+    payload: OplogPayload<RecordedInvocationResult>,
 ) -> (
     ResultServices,
     InvocationResult,
@@ -57,6 +57,7 @@ async fn lazy_result(
             consumed_fuel: 17,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -182,7 +183,10 @@ async fn lazy_invocation_result_hydrates_a_valid_payload_once() {
     };
     let (services, mut result, index, id, fingerprint) =
         lazy_result(OplogPayload::SerializedInline {
-            bytes: golem_common::serialization::serialize(&invocation).unwrap(),
+            bytes: golem_common::serialization::serialize(&RecordedInvocationResult::from(
+                invocation.clone(),
+            ))
+            .unwrap(),
             cached: None,
         })
         .await;
@@ -218,7 +222,10 @@ async fn a_result_index_at_an_entry_of_another_kind_is_unreadable_at_that_index(
         output: golem_common::schema::SchemaValue::U32(42),
     };
     let (services, _, finished, id, fingerprint) = lazy_result(OplogPayload::SerializedInline {
-        bytes: golem_common::serialization::serialize(&invocation).unwrap(),
+        bytes: golem_common::serialization::serialize(&RecordedInvocationResult::from(
+            invocation.clone(),
+        ))
+        .unwrap(),
         cached: None,
     })
     .await;
@@ -281,7 +288,10 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
         output: golem_common::schema::SchemaValue::U32(42),
     };
     let (services, _, finished, id, fingerprint) = lazy_result(OplogPayload::SerializedInline {
-        bytes: golem_common::serialization::serialize(&invocation).unwrap(),
+        bytes: golem_common::serialization::serialize(&RecordedInvocationResult::from(
+            invocation.clone(),
+        ))
+        .unwrap(),
         cached: None,
     })
     .await;
@@ -2328,8 +2338,10 @@ async fn evicted_withdrawal(
                 invocation_id: key,
                 result: golem_common::model::oplog::FinishedResult::Payload(
                     OplogPayload::SerializedInline {
-                        bytes: golem_common::serialization::serialize(&cached_output(42).result)
-                            .unwrap(),
+                        bytes: golem_common::serialization::serialize(
+                            &RecordedInvocationResult::from(cached_output(42).result),
+                        )
+                        .unwrap(),
                         cached: None,
                     },
                 ),
@@ -2337,6 +2349,7 @@ async fn evicted_withdrawal(
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement: false,
+                tool_contract: None,
             }
         } else {
             OplogEntry::CancelPendingInvocation {
@@ -2611,7 +2624,9 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
             result: golem_common::model::oplog::FinishedResult::Payload(
                 OplogPayload::SerializedInline {
                     bytes: golem_common::serialization::serialize(
-                        &AgentInvocationResult::AgentInitialization,
+                        &RecordedInvocationResult::Other(
+                            AgentInvocationResult::AgentInitialization,
+                        ),
                     )
                     .unwrap(),
                     cached: None,
@@ -2621,6 +2636,7 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -2663,7 +2679,9 @@ async fn an_initialization_wait_with_a_recorded_result_ends_at_once() {
             result: golem_common::model::oplog::FinishedResult::Payload(
                 OplogPayload::SerializedInline {
                     bytes: golem_common::serialization::serialize(
-                        &AgentInvocationResult::AgentInitialization,
+                        &RecordedInvocationResult::Other(
+                            AgentInvocationResult::AgentInitialization,
+                        ),
                     )
                     .unwrap(),
                     cached: None,
@@ -2673,6 +2691,7 @@ async fn an_initialization_wait_with_a_recorded_result_ends_at_once() {
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
             awaits_settlement: false,
+            tool_contract: None,
         })
         .await
         .unwrap();
@@ -3179,7 +3198,10 @@ async fn stopping_a_retrying_invocation_notifies_waiters_and_allows_a_later_succ
                 invocation_id: key,
                 result: golem_common::model::oplog::FinishedResult::Payload(
                     OplogPayload::SerializedInline {
-                        bytes: golem_common::serialization::serialize(&output.result).unwrap(),
+                        bytes: golem_common::serialization::serialize(
+                            &RecordedInvocationResult::from(output.result.clone()),
+                        )
+                        .unwrap(),
                         cached: None,
                     },
                 ),
@@ -3187,6 +3209,7 @@ async fn stopping_a_retrying_invocation_notifies_waiters_and_allows_a_later_succ
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
                 awaits_settlement: false,
+                tool_contract: None,
             })
             .await
             .unwrap();

@@ -27,9 +27,11 @@ use golem_common::model::AgentFingerprint;
 use golem_common::model::oplog::host_functions::{self, HostFunctionName};
 use golem_common::model::oplog::payload::public_egress::{
     PublicDurableStreamAppend, PublicDurableStreamRead, PublicP3HttpClientSend,
-    PublicWebsocketConnect,
+    PublicSecretHoldAdmission, PublicWebsocketConnect,
 };
-use golem_common::model::oplog::payload::types::{PublicRpcResponse, PublicSecretMacVerified};
+use golem_common::model::oplog::payload::types::{
+    PublicInvocationAwait, PublicRpcResponse, PublicSecretMacVerified,
+};
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
@@ -78,6 +80,8 @@ where
         .then(|| {
             if P::Resp::type_id() == PublicRpcResponse::type_id() {
                 try_into_schema_graph::<PublicRpcResponse>().ok()
+            } else if P::Resp::type_id() == PublicInvocationAwait::type_id() {
+                try_into_schema_graph::<PublicInvocationAwait>().ok()
             } else {
                 try_into_schema_graph::<P::Resp>().ok()
             }
@@ -679,9 +683,10 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemRpcWasmRpcPrepareInvocation => {
             pair::<host_functions::GolemRpcWasmRpcPrepareInvocation>(Bare::Neither)
         }
-        HostFunctionName::GolemToolResponseSecretHoldAdmission => {
-            pair::<host_functions::GolemToolResponseSecretHoldAdmission>(Bare::Neither)
-        }
+        HostFunctionName::GolemToolResponseSecretHoldAdmission => projected_request::<
+            host_functions::GolemToolResponseSecretHoldAdmission,
+            PublicSecretHoldAdmission,
+        >(),
         HostFunctionName::GolemToolAwaitInvokeResults => {
             pair::<host_functions::GolemToolAwaitInvokeResults>(Bare::Neither)
         }

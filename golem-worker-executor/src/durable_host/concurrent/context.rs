@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use crate::worker::tool_result_contracts::ToolContractUse;
 use golem_common::model::entity::{AgentEntity, OwnerRuntime};
+use golem_common::model::oplog::ToolResultContract;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 use golem_service_base::model::auth::AuthCtx;
 
@@ -35,6 +37,21 @@ pub(crate) struct EntitySettlementContext<Ctx: WorkerCtx> {
     replay_application: Option<
         tokio::sync::mpsc::UnboundedSender<oneshot::Sender<Result<(), WorkerExecutorError>>>,
     >,
+}
+
+impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
+    /// The contract that the `End` of a tool result with the schema `declared` names.
+    pub(super) fn tool_contract(
+        &self,
+        declared: Option<&golem_common::schema::SchemaGraph>,
+    ) -> ToolContractUse {
+        ToolContractUse::new(
+            self.public_state.worker().tool_result_contracts().clone(),
+            ToolResultContract {
+                result: declared.cloned(),
+            },
+        )
+    }
 }
 
 struct ApplyEntityReplay<T: 'static, Ctx: WorkerCtx> {

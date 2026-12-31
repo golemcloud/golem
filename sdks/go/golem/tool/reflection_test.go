@@ -166,8 +166,8 @@ func TestToolInputIsTheCanonicalRecord(t *testing.T) {
 func TestReflectedToolClientCalls(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
 	result := golem.EncodeTypedValue("/tmp/a")
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.Some(witOf(result)), nil
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.SchemaValueTree], *types.RpcError) {
+		return witTypes.Some(witOf(result).Value), nil
 	})
 	client := r.Bind()
 
@@ -185,11 +185,11 @@ func TestReflectedToolClientCalls(t *testing.T) {
 func TestReflectedToolClientKeepsDeclaredErrorsStructured(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
 	payload := golem.EncodeTypedValue("missing.txt")
-	tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+	tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.SchemaValueTree], *types.RpcError) {
 		e := types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{
 			Name: "not-found", Payload: witOf(payload),
 		}))
-		return witTypes.None[types.TypedSchemaValue](), &e
+		return witTypes.None[types.SchemaValueTree](), &e
 	})
 	client := r.Bind()
 	_, err := client.Call([]string{"index", "add"}, map[string]any{"path": "/x", "force": false, "retries": 1})
@@ -215,8 +215,8 @@ func TestReflectedToolClientRefusesANamespace(t *testing.T) {
 
 func TestReflectedToolClientValidatesBeforeSending(t *testing.T) {
 	r := reflection.ToolOf(tool.FilesMetadata(t))
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.None[types.TypedSchemaValue](), nil
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.SchemaValueTree], *types.RpcError) {
+		return witTypes.None[types.SchemaValueTree](), nil
 	})
 	client := r.Bind()
 	_, err := client.Call([]string{"index", "add"}, map[string]any{"path": "/tmp/a", "force": "yes", "retries": 1})
@@ -234,8 +234,8 @@ func TestDynamicToolClientCalls(t *testing.T) {
 	input := golem.EncodeTypedValue(addArgs{Path: "/tmp/a", Retries: 1})
 	_ = add
 	result := golem.EncodeTypedValue("/tmp/a")
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.Some(witOf(result)), nil
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.SchemaValueTree], *types.RpcError) {
+		return witTypes.Some(witOf(result).Value), nil
 	})
 	client := reflection.BindTool("files")
 	got, err := client.Call([]string{"index", "add"}, input)
@@ -245,9 +245,8 @@ func TestDynamicToolClientCalls(t *testing.T) {
 	if len(*calls) != 1 {
 		t.Errorf("calls %v", *calls)
 	}
-	value, err := got.Unwrap().JSON()
-	if err != nil || value != "/tmp/a" {
-		t.Errorf("result %v (%v)", value, err)
+	if got.Unwrap() != core.SchemaValue(core.StringValue{Value: "/tmp/a"}) {
+		t.Errorf("result %v", got)
 	}
 }
 
@@ -530,8 +529,8 @@ func TestDynamicToolClientSendsAValueOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := golem.EncodeTypedValue(struct{ Card golem.PermissionCard }{card})
-	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
-		return witTypes.None[types.TypedSchemaValue](), nil
+	calls := tool.RecordToolCalls(t, func([]string) (witTypes.Option[types.SchemaValueTree], *types.RpcError) {
+		return witTypes.None[types.SchemaValueTree](), nil
 	})
 	client := reflection.BindTool("keys")
 	if _, err := client.Call([]string{"get"}, input); err != nil {

@@ -786,6 +786,7 @@ async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
         forced_commit,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     };
     let delivery =
         if async_completion {
@@ -1190,6 +1191,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                     span_started: None,
                     denial: None,
                     creation_record: None,
+                    tool_contract: None,
                 })
                 .await
                 .map_err(WorkerExecutorError::from)

@@ -7,7 +7,6 @@ import golem.tool.wire.WitTool
 import scala.concurrent.Future
 
 final class ToolInputStream
-final class ToolOutputStream
 final class ToolMiddlewareInputHandle
 final class ToolMiddlewareOutputHandle
 final class ToolBuildError
@@ -15,10 +14,6 @@ final class ExtendedToolType
 final class CanonicalInputModel
 final class CanonicalInputValue
 final class ToolRpcTransport
-final case class ToolInvokeResult(
-  result: Option[TypedSchemaValue],
-  stdout: Option[ToolOutputStream]
-)
 final case class ToolMiddlewareResult(
   result: Option[TypedSchemaValue],
   stdout: Option[ToolMiddlewareOutputHandle]
@@ -94,18 +89,17 @@ object ToolClientRuntime {
     commandPath: List[String],
     input: Either[ToolError[Nothing], TypedSchemaValue],
     stdin: Option[ToolInputStream]
-  ): Future[Either[ToolError[Nothing], ToolInvokeResult]] = ???
+  ): Future[Either[ToolError[Nothing], Option[SchemaValue]]] = ???
 
   def complete[E, A](
-    call: Future[Either[ToolError[E], ToolInvokeResult]]
-  )(decode: ToolInvokeResult => Either[ToolError[Nothing], A]): Future[Either[ToolError[E], A]] = ???
+    call: Future[Either[ToolError[E], Option[SchemaValue]]]
+  )(decode: Option[SchemaValue] => Either[ToolError[Nothing], A]): Future[Either[ToolError[E], A]] = ???
 
-  def decodeUnitResult(result: ToolInvokeResult): Either[ToolError[Nothing], Unit] = ???
+  def decodeUnitResult(result: Option[SchemaValue]): Either[ToolError[Nothing], Unit] = ???
 
   def decodeValueResult[A](
-    result: ToolInvokeResult,
-    from: FromSchema[A],
-    graph: Any
+    result: Option[SchemaValue],
+    from: FromSchema[A]
   ): Either[ToolError[Nothing], A] = ???
 }
 

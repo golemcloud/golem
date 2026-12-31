@@ -75,7 +75,7 @@ describe('GOL-40 TypeScript SDK reflection acceptance', () => {
       return {
         settledResult: Promise.resolve({
           status: 'fulfilled',
-          value: { result: wire(Evidence, expectedEvidence) },
+          value: wire(Evidence, expectedEvidence).value,
         }),
         cancel() {},
       };

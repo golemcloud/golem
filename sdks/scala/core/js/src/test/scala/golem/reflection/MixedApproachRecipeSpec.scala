@@ -39,14 +39,14 @@ object MixedApproachRecipeSpec extends ZIOSpecDefault {
         new DynamicToolClient(tool.lookupName).invoke(command.path, input).map {
           case Left(error) => Left(error.toString)
           case Right(raw)  =>
-            (command.result, raw.result) match {
+            (command.result, raw) match {
               case (None, None)                 => Right(None)
               case (Some(schema), Some(output)) =>
                 schema
-                  .validateValue(output.value)
+                  .validateValue(output)
                   .left
                   .map(_.map(_.message).mkString("; "))
-                  .flatMap(_ => schema.unpackJson(output.value).left.map(_.message))
+                  .flatMap(_ => schema.unpackJson(output).left.map(_.message))
                   .map(Some(_))
               case _ => Left("missing or unexpected tool result")
             }

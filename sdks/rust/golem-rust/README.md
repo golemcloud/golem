@@ -375,8 +375,9 @@ error exist. Without the attribute, the command has no resource read projection.
 
 The attribute only adds metadata. It does not imply read-only behavior, enable
 resource export, change caching, or change ordinary command calls. Resource
-serving is not available yet. GOL-1660 will add explicit deployment opt-in through
-`mcp.resources`; the current manifest does not accept that option.
+serving is not available yet. The current manifest does not accept `mcp.resources`.
+A future deployment option will control resource export; GOL-1660 will add
+serving for declared payload selections.
 
 ## Tool output and result ownership
 

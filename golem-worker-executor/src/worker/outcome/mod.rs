@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::agent::RpcWaiter;
-use golem_common::model::{BackgroundFailure, InvocationId};
+use golem_common::model::{BackgroundFailure, InvocationId, RecordedInvocationResult};
 
 use crate::model::TrapType;
 use crate::services::golem_config::GolemConfig;
@@ -276,7 +276,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 error,
                             )
                         })?;
-                    if matches!(output, AgentInvocationResult::AgentInitialization) {
+                    if matches!(
+                        output,
+                        RecordedInvocationResult::Other(AgentInvocationResult::AgentInitialization)
+                    ) {
                         Ok(true)
                     } else {
                         Err(WorkerExecutorError::oplog_failed(
@@ -1610,27 +1613,40 @@ impl InvocationResult {
                     result,
                     consumed_fuel,
                     component_revision,
+                    tool_contract,
                     ..
                 } => {
                     let oplog = services.oplog();
                     let invocation_result: AgentInvocationResult = match result {
-                        golem_common::model::oplog::FinishedResult::Payload(payload) => oplog
-                            .download_payload_classified(payload)
-                            .await
-                            .map_err(|error| {
-                                UnreadableOplog::of_payload(
-                                    &owned_agent_id.agent_id,
-                                    "invocation result payload",
-                                    oplog_idx,
-                                    error,
-                                )
-                            })?,
+                        golem_common::model::oplog::FinishedResult::Payload(payload) => {
+                            let recorded = oplog
+                                .download_payload_classified(payload)
+                                .await
+                                .map_err(|error| {
+                                    UnreadableOplog::of_payload(
+                                        &owned_agent_id.agent_id,
+                                        "invocation result payload",
+                                        oplog_idx,
+                                        error,
+                                    )
+                                })?;
+                            crate::services::oplog::restore_finished_payload(
+                                &oplog,
+                                &owned_agent_id.agent_id,
+                                oplog_idx,
+                                recorded,
+                                tool_contract,
+                            )
+                            .await?
+                        }
                         golem_common::model::oplog::FinishedResult::Returned(reference) => {
                             crate::services::oplog::resolve_finished_result(
                                 &oplog,
+                                &owned_agent_id.agent_id,
                                 oplog_idx,
                                 invocation_id,
                                 golem_common::model::oplog::FinishedResult::Returned(reference),
+                                None,
                             )
                             .await
                             .map_err(|error| {

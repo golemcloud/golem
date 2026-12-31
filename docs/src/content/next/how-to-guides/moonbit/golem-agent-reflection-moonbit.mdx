@@ -151,26 +151,26 @@ async fn invoke_discovered_tool_dynamically() -> String {
     }
   }
 
-  match (command.result(), raw.result) {
+  match (command.result(), raw) {
     (None, None) => "ok"
     (Some(schema), Some(output)) => {
-      schema.validate_value(output.value) catch {
+      schema.validate_value(output) catch {
         error => {
-          @model.drop_owned_capabilities(output.value)
+          @model.drop_owned_capabilities(output)
           return "output:\{Repr(error)}"
         }
       }
-      let json = schema.unpack_json(output.value) catch {
+      let json = schema.unpack_json(output) catch {
         error => {
-          @model.drop_owned_capabilities(output.value)
+          @model.drop_owned_capabilities(output)
           return "decode:\{Repr(error)}"
         }
       }
-      @model.drop_owned_capabilities(output.value)
+      @model.drop_owned_capabilities(output)
       json.stringify()
     }
     (_, Some(output)) => {
-      @model.drop_owned_capabilities(output.value)
+      @model.drop_owned_capabilities(output)
       "output:unexpected"
     }
     _ => "output:missing"
@@ -179,10 +179,11 @@ async fn invoke_discovered_tool_dynamically() -> String {
 ```
 
 Moving the discovered name, path, and graphs into `DynamicToolClient` does not
-transfer automatic validation policy. The recipe explicitly releases custom
-error payloads and returned values after decoding. For dynamic streaming calls,
-drain or close transferred streams and cancel a started invocation when it is
-abandoned.
+transfer automatic validation policy. A result is the bare schema value, without
+its schema; the discovered `command.result()` interprets it. The recipe
+explicitly releases custom error payloads and returned values after decoding.
+For dynamic streaming calls, drain or close transferred streams and cancel a
+started invocation when it is abandoned.
 
 Both reflected and direct clients support awaited, trigger, and scheduled
 calls through `invoke_value`, `trigger_value`, and `schedule_value`. Awaited

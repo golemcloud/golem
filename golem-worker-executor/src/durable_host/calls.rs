@@ -38,6 +38,7 @@ async fn transaction_terminal_end(
         forced_commit: true,
         span_finished: None,
         span_attributes: None,
+        tool_contract: None,
     })
 }
 
@@ -238,6 +239,7 @@ pub async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
             span_started: None,
             denial: None,
             creation_record: None,
+            tool_contract: None,
         });
         let begin_index = worker
             .oplog()

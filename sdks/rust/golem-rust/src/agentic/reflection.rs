@@ -1411,9 +1411,8 @@ impl From<host::InvocationStatus> for InvocationStatus {
     }
 }
 
-type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
-pub(crate) type ToolWireResult =
-    Result<Option<crate::schema::wit::wire::TypedSchemaValue>, crate::schema::wit::wire::RpcError>;
+pub(crate) type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
+pub(crate) type ToolWireResult = Result<WireOutput, crate::schema::wit::wire::RpcError>;
 type DecodeOutput<T> =
     Rc<dyn Fn(Result<host::InvocationOutput, host::RpcError>) -> Result<T, GolemReflectError>>;
 

@@ -174,7 +174,7 @@ pub(super) enum HeadOwner {
 /// What [`CursorTx::decide_missing_start`] does with the entry at the cursor head.
 enum SiblingRecord {
     /// A `Start` that a concurrent guest call recorded: the cursor retains it for its owner.
-    Retain(OplogIndex, OplogEntry),
+    Retain(OplogIndex, Box<OplogEntry>),
     /// A record of the body of a retained entity invocation, which that body consumes once its
     /// invocation is claimed.
     BodyOfRetainedInvocation,

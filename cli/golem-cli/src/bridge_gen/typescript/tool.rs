@@ -621,20 +621,20 @@ impl TypeScriptToolBridgeGenerator {
         let decoded = if let Some(result) = &body.result {
             out.push_str("      if (invocationResult.result === undefined) throw new Error('tool result did not contain a value');\n");
             if wire_result {
-                out.push_str("      return base.decodeTypedSchemaValue(invocationResult.result, typedResult => {\n");
+                out.push_str("      return base.decodeWire(invocationResult.result, liftedResult => {\n      const resultValue = liftedResult!;\n");
             }
             let graph = self.schema_graph(&result.type_);
-            let typed_result = if wire_result {
-                "typedResult"
+            let result_value = if wire_result {
+                "resultValue"
             } else {
                 "invocationResult.result"
             };
             out.push_str(&format!(
-                "      const expectedResultGraph = {graph};\n      if (!base.typedSchemaValueConforms(expectedResultGraph, {typed_result})) throw new Error('tool result schema or value does not conform to the declared result');\n"
+                "      const expectedResultGraph = {graph};\n      if (!base.schemaValueConforms(expectedResultGraph, {result_value})) throw new Error('tool result value does not conform to the declared result');\n"
             ));
             Some(
                 self.inner
-                    .decode_schema_value(&format!("{typed_result}.value"), &result.type_)?,
+                    .decode_schema_value(result_value, &result.type_)?,
             )
         } else {
             None
@@ -848,7 +848,9 @@ fn collect_names(plan: &ToolPlan) -> CollectedNames {
 mod tests {
     use super::*;
     use crate::bridge_gen::effect::effect_tool::EffectToolBridgeGenerator;
-    use golem_common::schema::tool::{CommandIndex, CommandTree, Doc, Globals, Positionals};
+    use golem_common::schema::tool::{
+        CommandIndex, CommandTree, Doc, Globals, Positionals, ResultSpec,
+    };
     use test_r::test;
 
     fn presented_tool() -> Tool {
@@ -962,6 +964,41 @@ mod tests {
         assert!(!ephemeral.contains("actorId2("), "{ephemeral}");
         assert!(ephemeral.contains("readonly actorId:"), "{ephemeral}");
         assert!(ephemeral.contains("readonly actorId1:"), "{ephemeral}");
+    }
+
+    #[test]
+    fn declared_results_are_decoded_from_bare_values() {
+        let mut tool = presented_tool();
+        tool.commands.nodes[1].body.as_mut().unwrap().result = Some(ResultSpec {
+            doc: Doc::default(),
+            type_: SchemaType::string(),
+            formatters: vec![],
+            default_formatter: String::new(),
+        });
+        let mut generator =
+            TypeScriptToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();
+        let promise = generator.source().unwrap();
+        let effect = generator.source_effect().unwrap();
+        assert!(
+            promise
+                .contains("base.schemaValueConforms(expectedResultGraph, invocationResult.result)"),
+            "{promise}"
+        );
+        assert!(
+            effect.contains("base.decodeWire(invocationResult.result, liftedResult =>"),
+            "{effect}"
+        );
+        assert!(
+            effect.contains("base.schemaValueConforms(expectedResultGraph, resultValue)"),
+            "{effect}"
+        );
+        for source in [promise, effect] {
+            assert!(
+                source.contains("throw new Error('tool result did not contain a value')"),
+                "{source}"
+            );
+            assert!(!source.contains("typedSchemaValueConforms"), "{source}");
+        }
     }
 
     fn assert_presented_tool_package(target: &Utf8Path, effect: bool) {

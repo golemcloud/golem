@@ -29,7 +29,6 @@ use crate::durable_host::durable_session::strip_typed_streams;
 use crate::durable_host::replay_state::ReplayState;
 use crate::services::HasWorker;
 use crate::services::oplog::{OplogOps, OplogReadError, OplogReadSource, UnreadableOplog};
-use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, EntityInvocationResources,
 };
@@ -54,8 +53,7 @@ use golem_common::model::oplog::{
     HostRequestGolemToolInvocationRejected, HostResponseEntityInvocation, OplogEntry, OplogIndex,
     SpanFinished, SpanKind, SpanOutcome, SpanStarted,
 };
-use golem_common::schema::{IntoTypedSchemaValue, TypedSchemaValue};
-use golem_schema::FromSchema;
+use golem_common::schema::TypedSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -234,43 +232,26 @@ fn entity_span_started(
     }
 }
 
-fn tool_terminal_outcome(
-    response: &HostResponseEntityInvocation,
-) -> Result<SpanOutcome, WorkerExecutorError> {
-    let value = response.result.as_ref().map_err(|error| {
-        WorkerExecutorError::runtime(format!("entity invocation terminal failed: {error}"))
-    })?;
-    let terminal =
-        SerializableToolOperationTerminal::from_value(value.value()).map_err(|error| {
-            WorkerExecutorError::runtime(format!("invalid durable tool terminal: {error}"))
-        })?;
+fn tool_terminal_outcome(terminal: &SerializableToolOperationTerminal) -> SpanOutcome {
     use golem_common::model::oplog::payload::types::RecordedToolResult;
-    Ok(match terminal.result {
-        RecordedToolResult::Inline(Ok(_))
-        | RecordedToolResult::Remote {
-            custom_error: None, ..
-        } => SpanOutcome::Completed,
-        RecordedToolResult::Inline(Err(SerializableToolRpcError::Denied(_))) => SpanOutcome::Denied,
-        RecordedToolResult::Inline(Err(SerializableToolRpcError::Cancelled)) => {
-            SpanOutcome::Cancelled
+    match &terminal.result {
+        RecordedToolResult::Success(_) | RecordedToolResult::RemoteSuccess(_) => {
+            SpanOutcome::Completed
         }
-        RecordedToolResult::Inline(Err(_))
-        | RecordedToolResult::Remote {
-            custom_error: Some(_),
-            ..
-        } => SpanOutcome::Failed,
-    })
+        RecordedToolResult::Failure(SerializableToolRpcError::Denied(_)) => SpanOutcome::Denied,
+        RecordedToolResult::Failure(SerializableToolRpcError::Cancelled) => SpanOutcome::Cancelled,
+        RecordedToolResult::Failure(_) | RecordedToolResult::RemoteCustomError { .. } => {
+            SpanOutcome::Failed
+        }
+    }
 }
 
-fn entity_span_finished(
-    span_id: &SpanId,
-    response: &HostResponseEntityInvocation,
-) -> Result<SpanFinished, WorkerExecutorError> {
-    Ok(SpanFinished {
+fn entity_span_finished(span_id: &SpanId, response: &HostResponseEntityInvocation) -> SpanFinished {
+    SpanFinished {
         span_id: span_id.clone(),
         finished_at: golem_common::model::Timestamp::now_utc(),
-        outcome: tool_terminal_outcome(response)?,
-    })
+        outcome: tool_terminal_outcome(&response.terminal),
+    }
 }
 
 #[derive(Clone)]
@@ -528,7 +509,7 @@ impl EntityInvocationDurability {
                     .take_historical_reconstruction()
                     .expect("replayed tool rejection claim must own a reconstruction claim");
                 historical_reconstruction.body_settled();
-                let expected = skipped_tool_terminal(request.error).await?;
+                let expected = skipped_tool_terminal(request.error);
                 let response = match handle
                     .replay_reconstruction_context(store, get_ctx, guest)
                     .await?
@@ -544,7 +525,7 @@ impl EntityInvocationDurability {
                         ));
                     }
                     ReconstructionReplayOutcome::Incomplete(live) => {
-                        let finished = entity_span_finished(&span_started.span_id, &expected)?;
+                        let finished = entity_span_finished(&span_started.span_id, &expected);
                         complete_entity_call(store, get_ctx, guest, live, expected, finished)
                             .await
                             .map_err(|error| error.source)?
@@ -913,6 +894,7 @@ impl EntityInvocationDurability {
             .span_id
             .clone();
         let Self {
+            operation,
             handle,
             mut historical_reconstruction,
             scope_interest: _scope_interest,
@@ -922,9 +904,14 @@ impl EntityInvocationDurability {
             reconstruction.body_settled();
         }
         let response = if handle.is_live() {
-            let span_finished = entity_span_finished(&span_id, &response)?;
+            let span_finished = entity_span_finished(&span_id, &response);
             handle
-                .complete_entity_owned(context, response, span_finished)
+                .complete_entity_owned(
+                    context,
+                    operation.declared_result(),
+                    response,
+                    span_finished,
+                )
                 .await?
         } else {
             match handle.replay_entity_owned(context, completed).await? {
@@ -943,9 +930,14 @@ impl EntityInvocationDurability {
                     ));
                 }
                 ReconstructionReplayOutcome::Incomplete(live) => {
-                    let span_finished = entity_span_finished(&span_id, &response)?;
-                    live.complete_entity_owned(context, response, span_finished)
-                        .await?
+                    let span_finished = entity_span_finished(&span_id, &response);
+                    live.complete_entity_owned(
+                        context,
+                        operation.declared_result(),
+                        response,
+                        span_finished,
+                    )
+                    .await?
                 }
                 ReconstructionReplayOutcome::LiveAdmissionCancelled(mut live) => {
                     live.abandon_for_trap();
@@ -978,7 +970,7 @@ impl EntityInvocationDurability {
         if let Some(reconstruction) = historical_reconstruction.as_mut() {
             reconstruction.body_settled();
         }
-        let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Skipped).await?;
+        let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Skipped);
         let response = if handle.is_live() {
             handle
                 .cancel_entity_owned(context, response.clone())
@@ -1035,6 +1027,7 @@ impl EntityInvocationDurability {
             .span_id
             .clone();
         let Self {
+            operation,
             mut handle,
             scope,
             parent,
@@ -1081,9 +1074,7 @@ impl EntityInvocationDurability {
             let Some(response) = response else {
                 on_cancelled.take().unwrap()();
                 context.coordinate(&invocation, body).await.map_err(fail)?;
-                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Executed)
-                    .await
-                    .map_err(fail)?;
+                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Executed);
                 handle
                     .cancel_entity_owned(context, response.clone())
                     .await
@@ -1102,9 +1093,7 @@ impl EntityInvocationDurability {
                 EntityBodyOutcome::Cancelled => {
                     on_cancelled.take().unwrap()();
                     let response =
-                        cancelled_tool_terminal(SerializableEntityBodyExecution::Executed)
-                            .await
-                            .map_err(fail)?;
+                        cancelled_tool_terminal(SerializableEntityBodyExecution::Executed);
                     handle
                         .cancel_entity_owned(context, response.clone())
                         .await
@@ -1115,9 +1104,9 @@ impl EntityInvocationDurability {
                     ));
                 }
             };
-            let span = entity_span_finished(&span_id, &response).map_err(fail)?;
+            let span = entity_span_finished(&span_id, &response);
             let response = handle
-                .complete_entity_owned(context, response, span)
+                .complete_entity_owned(context, operation.declared_result(), response, span)
                 .await
                 .map_err(fail)?;
             return Ok(EntityInvocationDurabilityOutcome::Completed(
@@ -1230,9 +1219,9 @@ impl EntityInvocationDurability {
                 ))
             }
             EntityReconstructionOutcome::Incomplete { response, handle } => {
-                let span = entity_span_finished(&span_id, &response).map_err(fail)?;
+                let span = entity_span_finished(&span_id, &response);
                 let response = handle
-                    .complete_entity_owned(context, response, span)
+                    .complete_entity_owned(context, operation.declared_result(), response, span)
                     .await
                     .map_err(fail)?;
                 Ok(EntityInvocationDurabilityOutcome::Completed(
@@ -1241,9 +1230,7 @@ impl EntityInvocationDurability {
                 ))
             }
             EntityReconstructionOutcome::IncompleteCancelled { handle } => {
-                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Executed)
-                    .await
-                    .map_err(fail)?;
+                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Executed);
                 handle
                     .cancel_entity_owned(context, response.clone())
                     .await
@@ -1254,9 +1241,7 @@ impl EntityInvocationDurability {
                 ))
             }
             EntityReconstructionOutcome::IncompleteLiveAdmissionCancelled { handle } => {
-                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Skipped)
-                    .await
-                    .map_err(fail)?;
+                let response = cancelled_tool_terminal(SerializableEntityBodyExecution::Skipped);
                 handle
                     .cancel_entity_owned(context, response.clone())
                     .await
@@ -1290,7 +1275,7 @@ where
     Ctx: WorkerCtx,
 {
     request.input = request.input.as_ref().map(strip_typed_streams);
-    let response = skipped_tool_terminal(request.error.clone()).await?;
+    let response = skipped_tool_terminal(request.error.clone());
     let (trace_id, trace_states, parent_span_id) = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         (
@@ -1334,7 +1319,7 @@ where
         ])),
         kind: SpanKind::Internal,
     };
-    let span_finished = entity_span_finished(&span_started.span_id, &response)?;
+    let span_finished = entity_span_finished(&span_started.span_id, &response);
     let handle = start_entity_call::<GolemToolInvocationRejected, _, _, _>(
         store,
         get_ctx,
@@ -1423,45 +1408,24 @@ async fn complete_entity_call<
     }
 }
 
-pub(crate) async fn encode_tool_terminal(
-    terminal: SerializableToolOperationTerminal,
-    context: &'static str,
-) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    let result = join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
-        terminal.into_typed_schema_value()
-    }))
-    .await
-    .map_err(|error| WorkerExecutorError::runtime(format!("{context} task failed: {error}")))?
-    .map_err(|error| WorkerExecutorError::runtime(format!("{context}: {error}")))?;
-    Ok(HostResponseEntityInvocation { result: Ok(result) })
+fn skipped_tool_terminal(error: SerializableToolRpcError) -> HostResponseEntityInvocation {
+    HostResponseEntityInvocation {
+        terminal: SerializableToolOperationTerminal::failed(
+            SerializableEntityBodyExecution::Skipped,
+            error,
+        ),
+    }
 }
 
-async fn skipped_tool_terminal(
-    error: SerializableToolRpcError,
-) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        SerializableToolOperationTerminal {
-            body_execution: SerializableEntityBodyExecution::Skipped,
-            result: Err(error).into(),
-            admission_refusal: None,
-        },
-        "failed to encode skipped tool terminal",
-    )
-    .await
-}
-
-pub(crate) async fn cancelled_tool_terminal(
+pub(crate) fn cancelled_tool_terminal(
     body_execution: SerializableEntityBodyExecution,
-) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
-    encode_tool_terminal(
-        SerializableToolOperationTerminal {
+) -> HostResponseEntityInvocation {
+    HostResponseEntityInvocation {
+        terminal: SerializableToolOperationTerminal::failed(
             body_execution,
-            result: Err(SerializableToolRpcError::Cancelled).into(),
-            admission_refusal: None,
-        },
-        "failed to encode entity cancellation terminal",
-    )
-    .await
+            SerializableToolRpcError::Cancelled,
+        ),
+    }
 }
 
 fn validate_recorded_rejection_terminal(
@@ -2030,50 +1994,34 @@ pub(crate) mod tests {
 
     #[test]
     fn typed_tool_terminal_classifies_span_outcomes() {
-        fn response(
-            result: Result<
-                golem_common::model::oplog::payload::types::SerializableToolStructuredResult,
-                SerializableToolRpcError,
-            >,
-        ) -> HostResponseEntityInvocation {
-            HostResponseEntityInvocation {
-                result: Ok(SerializableToolOperationTerminal {
-                    body_execution: SerializableEntityBodyExecution::Executed,
-                    result: result.into(),
-                    admission_refusal: None,
-                }
-                .into_typed_schema_value()
-                .unwrap()),
-            }
-        }
+        use golem_common::model::oplog::payload::types::RecordedToolResult;
 
-        assert_eq!(
-            tool_terminal_outcome(&response(Ok(
-                golem_common::model::oplog::payload::types::SerializableToolStructuredResult {
-                    result: None,
-                }
-            )))
-            .unwrap(),
-            SpanOutcome::Completed
-        );
-        assert_eq!(
-            tool_terminal_outcome(&response(Err(SerializableToolRpcError::Denied(
-                "no".to_string()
-            ))))
-            .unwrap(),
-            SpanOutcome::Denied
-        );
-        assert_eq!(
-            tool_terminal_outcome(&response(Err(SerializableToolRpcError::ProtocolError(
-                "bad".to_string()
-            ))))
-            .unwrap(),
-            SpanOutcome::Failed
-        );
-        assert_eq!(
-            tool_terminal_outcome(&response(Err(SerializableToolRpcError::Cancelled))).unwrap(),
-            SpanOutcome::Cancelled
-        );
+        for (result, outcome) in [
+            (RecordedToolResult::Success(None), SpanOutcome::Completed),
+            (
+                RecordedToolResult::Failure(SerializableToolRpcError::Denied("no".to_string())),
+                SpanOutcome::Denied,
+            ),
+            (
+                RecordedToolResult::Failure(SerializableToolRpcError::ProtocolError(
+                    "bad".to_string(),
+                )),
+                SpanOutcome::Failed,
+            ),
+            (
+                RecordedToolResult::Failure(SerializableToolRpcError::Cancelled),
+                SpanOutcome::Cancelled,
+            ),
+        ] {
+            assert_eq!(
+                tool_terminal_outcome(&SerializableToolOperationTerminal {
+                    body_execution: SerializableEntityBodyExecution::Executed,
+                    result,
+                    admission_refusal: None,
+                }),
+                outcome
+            );
+        }
     }
 
     fn tool_definition() -> Tool {
@@ -2359,14 +2307,10 @@ pub(crate) mod tests {
 
     #[test]
     async fn recorded_tool_terminals_must_match_their_authoritative_payload() {
-        let cancellation = skipped_tool_terminal(SerializableToolRpcError::Cancelled)
-            .await
-            .unwrap();
+        let cancellation = skipped_tool_terminal(SerializableToolRpcError::Cancelled);
         let rejection = skipped_tool_terminal(SerializableToolRpcError::Denied(
             "recorded decision".to_string(),
-        ))
-        .await
-        .unwrap();
+        ));
 
         assert_eq!(
             validate_recorded_cancellation_terminal(

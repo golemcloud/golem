@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/reflection"
 	"github.com/golemcloud/golem/sdks/go/golem/tool"
@@ -43,18 +44,23 @@ type nativeEchoInput struct {
 }
 type nativeStringInput struct{ Value string }
 
+// nativeText is the text of a dynamic result, which has no schema.
+func nativeText(result golem.Option[schema.SchemaValue]) string {
+	return result.Unwrap().(schema.StringValue).Value
+}
+
 func nativeControl() string {
 	result := golem.Must(reflection.BindTool("streaming").Call([]string{"no-stream"}, golem.EncodeTypedValue(nativeStringInput{Value: "control"})))
-	if text := golem.Must(golem.DecodeTypedValue[string](result.Unwrap())); text != "no-stream:control" {
+	if text := nativeText(result); text != "no-stream:control" {
 		panic(fmt.Sprintf("control result %q", text))
 	}
 	return "control"
 }
 
-func nativeAcceptedText(handle *golem.Invocation[golem.Option[golem.TypedValue]], want string) string {
+func nativeAcceptedText(handle *golem.Invocation[golem.Option[schema.SchemaValue]], want string) string {
 	for range 2 {
 		value := golem.Must(handle.AwaitResult())
-		if text := golem.Must(golem.DecodeTypedValue[string](value.Unwrap())); text != want {
+		if text := nativeText(value); text != want {
 			panic(fmt.Sprintf("accepted result %q, want %q", text, want))
 		}
 	}

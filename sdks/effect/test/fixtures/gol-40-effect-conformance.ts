@@ -201,7 +201,7 @@ export const loopbackTransport = (principal: unknown): ToolTransport => ({
               ),
             ),
           catch: (error) => error,
-        }),
+        }).pipe(Effect.map(({ result }) => result?.value)),
         stdout: stdout?.output,
         stderr: stderr?.output,
         cancel: Effect.void,
@@ -262,7 +262,7 @@ export class GeneratedArtifactClient {
         Effect.flatMap(
           (value): Effect.Effect<unknown, unknown> =>
             value.result
-              ? reportCodec.decode(value.result.value)
+              ? reportCodec.decode(value.result)
               : Effect.fail({
                   tag: "rpc",
                   error: { tag: "protocol-error", val: "missing result" },
@@ -309,7 +309,7 @@ export class GeneratedArtifactClient {
       )
       const result = yield* started.result
       if (!result.result) return yield* Effect.die("missing status result")
-      return yield* statusResultCodec.decode(result.result.value)
+      return yield* statusResultCodec.decode(result.result)
     })
   }
 }

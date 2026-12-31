@@ -96,11 +96,10 @@ impl CacheProbe for CacheProbeImpl {
             )
             .await
             .expect("the nested read succeeds");
-        let value = golem_rust::decode_typed_schema_value_owned(
-            result.result.expect("the nested read returns a value"),
-        )
-        .expect("decode the nested result");
-        let SchemaValue::String(nested) = value.into_parts().1 else {
+        let value =
+            golem_rust::decode_schema_value(result.expect("the nested read returns a value"))
+                .expect("decode the nested result");
+        let SchemaValue::String(nested) = value else {
             panic!("the nested read returns a string");
         };
         format!("{}[{nested}]", run_number())

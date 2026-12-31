@@ -66,9 +66,7 @@ describe("permission-card ownership across tool boundaries", () => {
           const outputCodec = yield* compile(Payload)
           const output = yield* outputCodec.encode(decoded.payload)
           return {
-            result: Effect.succeed({
-              result: { graph: outputCodec.schemaGraph, value: output },
-            }),
+            result: Effect.succeed(output),
             cancel: Effect.void,
             detach: Effect.void,
           }

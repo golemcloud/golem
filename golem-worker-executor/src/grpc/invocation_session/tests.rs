@@ -796,6 +796,7 @@ async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
         entity_parent_start_index: None,
         record: OplogPayload::Inline(Box::new(record)),
         summary: None,
+        tool_contract: None,
     };
     oplog.add_after_next_horizon(vec![
         OplogEntry::agent_invocation_finished(
@@ -803,12 +804,14 @@ async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
             FinishedResult::Payload(OplogPayload::Inline(Box::new(
                 golem_common::model::AgentInvocationResult::AgentMethod {
                     output: golem_common::schema::SchemaValue::U64(7),
-                },
+                }
+                .into(),
             ))),
             None,
             0,
             golem_common::model::component::ComponentRevision::INITIAL,
             true,
+            None,
         ),
         record(StreamSessionRecord::Finished(StreamSessionFinishedRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,

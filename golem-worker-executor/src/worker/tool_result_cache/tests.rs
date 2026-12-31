@@ -72,7 +72,7 @@ async fn store(
         .insert(
             key.clone(),
             ToolResultCacheEntry {
-                result: SerializableToolStructuredResult { result: None },
+                result: None,
                 expires_at: Some(Instant::now() + ttl),
             },
             move || std::future::ready(*current.lock().unwrap()),

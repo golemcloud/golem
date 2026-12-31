@@ -77,7 +77,8 @@ use golem_common::model::oplog::public_oplog_entry::{
     RpcWaitersWokenParams, SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
     StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
-    SuspendParams, WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
+    SuspendParams, ToolResultContractParams, WebhookClosedParams, WebhookCreatedParams,
+    WebhookGateParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,
@@ -88,9 +89,9 @@ use golem_common::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
     AgentMethodInvocationParameters, ExternalToolInvocationParameters,
     ExternalToolResultParameters, FallibleResultParameters, HostRequest, HostResponse,
-    HostResponseEntityInvocation, JsonSnapshotData, LoadSnapshotParameters, ManualUpdateParameters,
-    MultipartPartData, MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry,
-    OplogIndex, PluginInstallationDescription, ProcessOplogEntriesParameters,
+    JsonSnapshotData, LoadSnapshotParameters, ManualUpdateParameters, MultipartPartData,
+    MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogIndex,
+    PluginInstallationDescription, ProcessOplogEntriesParameters,
     ProcessOplogEntriesResultParameters, PublicAgentEntity, PublicAgentEntityKind,
     PublicAgentInvocation, PublicAgentInvocationResult, PublicAttribute, PublicEntityCallMode,
     PublicEntityInvocation, PublicEntityInvocationContext, PublicEntityInvocationOperation,

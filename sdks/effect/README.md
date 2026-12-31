@@ -716,8 +716,9 @@ Other errors remain ordinary command failures. Reflection exposes `command.resou
 the original `{ tag: "result" }` or `{ tag: "stream", val: "stdout" }` (or `"stderr"`) payload.
 Without a declaration the property is absent. This metadata does not imply read-only, export a
 command, change invocation, or serve MCP resources. The host validates the metadata;
-resource serving is not available yet. GOL-1660 will add MCP eligibility checks at deployment
-and explicit opt-in through `mcp.resources`; the current manifest does not accept that option.
+resource serving is not available yet. The current manifest does not accept `mcp.resources`.
+A future deployment option will control resource export; GOL-1660 will add serving for
+declared payload selections.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -772,6 +773,7 @@ clients, reflected `invoke*`, or generated `.collect` still cancels the invocati
 Use started calls when either output is required and drain both outputs concurrently.
 `Reflection.DynamicToolClient` accepts a
 caller-packed value when the deployed schema is unavailable and does not infer validation rules.
+It returns the bare schema value of the result; discover the tool type to interpret it.
 Reflected failures are typed Effect errors, including `ToolReflectionError` for malformed output.
 
 `WitTypes.PermissionCard` (`permission-card { polymorphic: false }`) represents a concrete

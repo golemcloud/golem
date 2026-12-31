@@ -295,20 +295,25 @@ export class ToolCommand {
     return { graph: this.wireInputGraph!, value };
   }
 
-  private decodeResult(value: { readonly result?: TypedSchemaValue }): SchemaValue | undefined {
+  private checkOutput(value: SchemaValue | undefined): SchemaValue | undefined {
+    const command = [this.toolName, ...this.path].join(' ');
     if (!this.result) {
-      if (value.result !== undefined)
-        throw new ToolRemoteOutputError('Remote tool returned an unexpected result');
+      if (value !== undefined)
+        throw new ToolRemoteOutputError(
+          `Remote tool ${command} returned a value for a command that declares no result`,
+        );
       return undefined;
     }
-    if (
-      value.result === undefined ||
-      !schemaShapesMatch(this.result.graph, value.result.graph) ||
-      !this.result.validateValue(value.result.value).success
-    ) {
-      throw new ToolRemoteOutputError('Remote tool returned a missing or malformed result');
-    }
-    return value.result.value;
+    if (value === undefined)
+      throw new ToolRemoteOutputError(
+        `Remote tool ${command} returned no value for a command that declares a result`,
+      );
+    const validation = this.result.validateValue(value);
+    if (!validation.success)
+      throw new ToolRemoteOutputError(
+        `Remote tool ${command} returned an invalid output: ${validation.issues.map((issue) => issue.message).join('; ')}`,
+      );
+    return value;
   }
 
   private unpackResult(value: SchemaValue): JsonValue {
@@ -337,7 +342,7 @@ export class ToolCommand {
     );
     const settled = mapSettledToolResult(
       started.settledResult,
-      (value) => this.decodeResult(value),
+      ({ result }) => this.checkOutput(result),
       (error) => this.mapFailure(error),
     );
     return startedToolInvocation(started.stdout, started.stderr, settled, started.cancel);
@@ -435,9 +440,9 @@ export class ToolCommand {
   private wrapInvocation(raw: HostInvocation): Invocation<SchemaValue | undefined> {
     return Invocation.fromTool(raw, (terminal) => {
       if (terminal.tag === 'err') throw this.mapFailure(terminal.val);
-      return this.decodeResult({
-        result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
-      });
+      return this.checkOutput(
+        terminal.val === undefined ? undefined : schemaValueFromWit(terminal.val),
+      );
     });
   }
 
@@ -599,7 +604,11 @@ export async function getToolType(name: string): Promise<ToolType | undefined> {
   return tool === undefined ? undefined : new ToolType(tool);
 }
 
-/** A fully dynamic client that sends caller-owned packed values. */
+/**
+ * A fully dynamic client that sends caller-owned packed values. It has no schema of the tool, so
+ * a result is the bare schema value. Discover the tool type with {@link getToolType} to interpret
+ * it.
+ */
 export class DynamicToolClient {
   private readonly runtime: ToolClientRuntime;
   constructor(
@@ -615,7 +624,7 @@ export class DynamicToolClient {
     stdin?: ToolInputStream,
     stdout = false,
     stderr = false,
-  ): StartedToolInvocation<TypedSchemaValue | undefined> {
+  ): StartedToolInvocation<SchemaValue | undefined> {
     const started = this.runtime.start(path, input, stdin, stdout, stderr);
     const settled = mapSettledToolResult(started.settledResult, (result) => result.result);
     return startedToolInvocation(started.stdout, started.stderr, settled, started.cancel);
@@ -625,7 +634,7 @@ export class DynamicToolClient {
     path: readonly string[],
     input: TypedSchemaValue,
     stdin?: ToolInputStream,
-  ): Promise<TypedSchemaValue | undefined> {
+  ): Promise<SchemaValue | undefined> {
     const started = this.start(path, input, stdin);
     return started.result;
   }
@@ -634,7 +643,7 @@ export class DynamicToolClient {
     path: readonly string[],
     input: TypedSchemaValue,
     stdin?: ToolInputStream,
-  ): Promise<Invocation<TypedSchemaValue | undefined>> {
+  ): Promise<Invocation<SchemaValue | undefined>> {
     return this.runtime.accept!(
       path,
       input,
@@ -651,7 +660,7 @@ export class DynamicToolClient {
     at: import('golem:tool/host@0.1.0').Datetime,
     path: readonly string[],
     input: TypedSchemaValue,
-  ): Promise<Invocation<TypedSchemaValue | undefined>> {
+  ): Promise<Invocation<SchemaValue | undefined>> {
     return this.runtime.accept!(
       path,
       input,
@@ -664,7 +673,7 @@ export class DynamicToolClient {
     );
   }
 
-  getInvocation(id: InvocationId): Invocation<TypedSchemaValue | undefined> {
+  getInvocation(id: InvocationId): Invocation<SchemaValue | undefined> {
     return this.runtime.getInvocation!(
       id,
       (result) => result.result,

@@ -14,6 +14,9 @@
 
 use super::*;
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+use crate::worker::tool_result_contracts::ToolContractUse;
+use golem_common::model::tool::RecordedToolInvocationOutput;
+use golem_common::schema::IntoTypedSchemaValue;
 use golem_schema::schema::validation::{ValueError, validate_value};
 
 /// The terminal of an output item that does not satisfy its element schema. It names the
@@ -67,17 +70,43 @@ impl StreamSession {
             .runtime_source
             .as_ref()
             .map(RuntimeSource::external_activity);
-        self.materialize_result_accounted(value, graph, root, component_revision, preparation)
+        self.materialize_result_accounted(value, graph, root, component_revision, preparation, None)
             .await
     }
 
-    pub(crate) async fn materialize_result_accounted(
+    /// Records the output of an external tool. `tool_contract` holds the schema of a success.
+    pub(crate) async fn materialize_tool_output(
+        &self,
+        output: RecordedToolInvocationOutput,
+        tool_contract: Option<ToolContractUse>,
+        component_revision: golem_common::model::component::ComponentRevision,
+    ) -> Result<SchemaValue, SessionError> {
+        let value = output
+            .into_typed_schema_value()
+            .map_err(|error| error.to_string())?;
+        let preparation = self
+            .runtime_source
+            .as_ref()
+            .map(RuntimeSource::external_activity);
+        self.materialize_result_accounted(
+            value.value().clone(),
+            value.graph(),
+            value.root_type(),
+            component_revision,
+            preparation,
+            tool_contract,
+        )
+        .await
+    }
+
+    async fn materialize_result_accounted(
         &self,
         value: SchemaValue,
         graph: &SchemaGraph,
         root: &SchemaType,
         component_revision: golem_common::model::component::ComponentRevision,
         preparation: Option<ExternalActivity>,
+        tool_contract: Option<ToolContractUse>,
     ) -> Result<SchemaValue, SessionError> {
         let retained_bytes = result_materialization_retained_bytes(&value, graph, root)?;
         let session = self.clone();
@@ -102,6 +131,7 @@ impl StreamSession {
                             graph,
                             root,
                             component_revision,
+                            tool_contract,
                         )
                         .await?;
                     let coordinator_source = session.runtime_source.clone();
@@ -169,6 +199,7 @@ impl StreamSession {
                                 graph,
                                 root,
                                 component_revision,
+                                None,
                             )
                             .await
                     },
@@ -199,6 +230,7 @@ impl StreamSession {
         graph: SchemaGraph,
         root: SchemaType,
         component_revision: golem_common::model::component::ComponentRevision,
+        tool_contract: Option<ToolContractUse>,
     ) -> Result<MaterializedResult, SessionError> {
         let session_guard = self.session_lock.lock().await;
         let metadata = self.current_control_metadata().await?;
@@ -223,6 +255,9 @@ impl StreamSession {
             (None, self.entity_parent_start_index.is_none())
         };
         drop(metadata);
+        if invocation_return && tool_contract.is_some() {
+            return Err("an agent method return cannot hold a tool result".into());
+        }
         let cancellation_epoch = if first_result && (cancel_session || !deleted_outputs.is_empty())
         {
             Some(self.authoritative_attachment_state().await?.epoch)
@@ -505,6 +540,7 @@ impl StreamSession {
                             result_bytes,
                             outputs,
                             attribution,
+                            tool_contract,
                         )
                         .await?
                 } else {

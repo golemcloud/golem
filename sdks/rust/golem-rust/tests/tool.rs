@@ -3860,9 +3860,8 @@ mod golem_rust {
         pub use golem_rust_actual::agentic::*;
 
         pub mod ambient_tool_rpc {
-            use golem_rust_actual::bindings::golem::tool::host::InvocationResult;
             use golem_rust_actual::golem_agentic::golem::tool::host;
-            use golem_rust_actual::schema::wit::wire::{RpcError, TypedSchemaValue};
+            use golem_rust_actual::schema::wit::wire::{RpcError, SchemaValueTree, TypedSchemaValue};
 
             pub struct AmbientToolRpc;
 
@@ -3884,7 +3883,7 @@ mod golem_rust {
                     _stdin: Option<host::ToolStdin>,
                     _stdout: Option<host::ToolOutput>,
                     _stderr: Option<host::ToolOutput>,
-                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InvocationResult, RpcError>>>> {
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<SchemaValueTree>, RpcError>>>> {
                     panic!("this fixture must use its direct awaited RPC mock")
                 }
             }
@@ -4011,9 +4010,8 @@ mod golem_rust {
         pub use golem_rust_actual::agentic::*;
 
         pub mod ambient_tool_rpc {
-            use golem_rust_actual::bindings::golem::tool::host::InvocationResult;
             use golem_rust_actual::golem_agentic::golem::tool::host;
-            use golem_rust_actual::schema::wit::wire::{RpcError, TypedSchemaValue};
+            use golem_rust_actual::schema::wit::wire::{RpcError, SchemaValueTree, TypedSchemaValue};
 
             pub struct AmbientToolRpc;
 
@@ -4035,7 +4033,7 @@ mod golem_rust {
                     _stdin: Option<host::ToolStdin>,
                     _stdout: Option<host::ToolOutput>,
                     _stderr: Option<host::ToolOutput>,
-                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InvocationResult, RpcError>>>> {
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<SchemaValueTree>, RpcError>>>> {
                     panic!("this fixture must use its direct awaited RPC mock")
                 }
             }

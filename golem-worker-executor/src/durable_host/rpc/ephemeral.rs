@@ -68,6 +68,7 @@ pub async fn claim_completed_preparation<U: Send + 'static, Ctx: WorkerCtx>(
         owner,
         true,
         request,
+        None,
         DurableFunctionType::WriteRemote,
         async || {
             Err::<HostResponseGolemRpcPrepareInvocation, _>(anyhow::anyhow!(
@@ -110,6 +111,7 @@ pub async fn prepare_ephemeral_identity<
         owner,
         false,
         request,
+        None,
         DurableFunctionType::WriteRemote,
         async || {
             let invocation = crate::worker::invocation::native_invocation_start(

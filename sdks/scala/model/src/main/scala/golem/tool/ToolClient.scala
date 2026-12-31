@@ -103,10 +103,15 @@ trait ToolRpcTransport {
   ): Either[ToolRpcFailure, ToolRpcStarted]
 }
 
+/**
+ * A started call. Its result is a value of the result type that the command
+ * declares, without the schema of that type, and `None` for a command that
+ * declares no result.
+ */
 final case class ToolRpcStarted(
   stdout: Option[ToolInputStream],
   stderr: Option[ToolInputStream],
-  result: Future[Either[ToolRpcFailure, ToolInvokeResult]],
+  result: Future[Either[ToolRpcFailure, Option[SchemaValue]]],
   cancel: () => Unit,
   detach: () => Unit = () => ()
 )
@@ -134,11 +139,11 @@ object ToolClientRuntime {
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream],
     decodeError: NamedToolError => Either[String, E]
-  ): Future[Either[ToolError[E], ToolInvokeResult]] =
+  ): Future[Either[ToolError[E], Option[SchemaValue]]] =
     rpc
       .start(commandPath, input, stdin, stdout = false, stderr = false)
       .fold(
-        failure => Future.successful(Left(failure): Either[ToolRpcFailure, ToolInvokeResult]),
+        failure => Future.successful(Left(failure): Either[ToolRpcFailure, Option[SchemaValue]]),
         _.result
       )
       .map {
@@ -155,7 +160,7 @@ object ToolClientRuntime {
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream]
-  )(implicit from: FromSchema[E]): Future[Either[ToolError[E], ToolInvokeResult]] =
+  )(implicit from: FromSchema[E]): Future[Either[ToolError[E], Option[SchemaValue]]] =
     invokeAndAwait[E](rpc, commandPath, input, stdin, error => decodeCustomToolError[E](error.payload))
 
   /**
@@ -167,11 +172,11 @@ object ToolClientRuntime {
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream]
-  ): Future[Either[ToolError[Nothing], ToolInvokeResult]] =
+  ): Future[Either[ToolError[Nothing], Option[SchemaValue]]] =
     rpc
       .start(commandPath, input, stdin, stdout = false, stderr = false)
       .fold(
-        failure => Future.successful(Left(failure): Either[ToolRpcFailure, ToolInvokeResult]),
+        failure => Future.successful(Left(failure): Either[ToolRpcFailure, Option[SchemaValue]]),
         _.result
       )
       .map {
@@ -442,7 +447,7 @@ object ToolClientRuntime {
     input: Either[ToolError[Nothing], TypedSchemaValue],
     stdin: Option[ToolInputStream],
     decodeError: NamedToolError => Either[String, E]
-  ): Future[Either[ToolError[E], ToolInvokeResult]] =
+  ): Future[Either[ToolError[E], Option[SchemaValue]]] =
     input match {
       case Left(error)   => Future.successful(Left(error))
       case Right(record) => invokeAndAwait(rpc, commandPath, record, stdin, decodeError)
@@ -456,7 +461,7 @@ object ToolClientRuntime {
     stdout: Boolean,
     stderr: Boolean,
     decodeError: NamedToolError => Either[String, E]
-  )(decode: ToolInvokeResult => Either[ToolError[E], T]): Either[ToolError[E], ToolInvocation[E, T]] =
+  )(decode: Option[SchemaValue] => Either[ToolError[E], T]): Either[ToolError[E], ToolInvocation[E, T]] =
     input.left.map(identity[ToolError[E]]).flatMap { record =>
       rpc
         .start(commandPath, record, stdin, stdout, stderr)
@@ -487,8 +492,8 @@ object ToolClientRuntime {
    * (keeping the generated code free of explicit execution-context plumbing).
    */
   def complete[E, T](
-    call: Future[Either[ToolError[E], ToolInvokeResult]]
-  )(decode: ToolInvokeResult => Either[ToolError[E], T]): Future[Either[ToolError[E], T]] =
+    call: Future[Either[ToolError[E], Option[SchemaValue]]]
+  )(decode: Option[SchemaValue] => Either[ToolError[E], T]): Future[Either[ToolError[E], T]] =
     call.map(_.flatMap(decode))
 
   /** Runs one generated zero-error typed client call. */
@@ -497,7 +502,7 @@ object ToolClientRuntime {
     commandPath: List[String],
     input: Either[ToolError[Nothing], TypedSchemaValue],
     stdin: Option[ToolInputStream]
-  ): Future[Either[ToolError[Nothing], ToolInvokeResult]] =
+  ): Future[Either[ToolError[Nothing], Option[SchemaValue]]] =
     input match {
       case Left(error)   => Future.successful(Left(error))
       case Right(record) => invokeAndAwaitInfallible(rpc, commandPath, record, stdin)
@@ -507,54 +512,12 @@ object ToolClientRuntime {
   // Generated-client helpers: result decoding
   // -------------------------------------------------------------------------
 
-  def decodeUnitResult(result: ToolInvokeResult): Either[ToolError[Nothing], Unit] =
-    for {
-      _ <- requireNoValue(result)
-    } yield ()
-
-  def decodeValueResult[T](
-    result: ToolInvokeResult,
-    from: FromSchema[T],
-    expected: golem.schema.SchemaGraph
-  ): Either[ToolError[Nothing], T] =
-    for {
-      decoded <- requireValue(result, from, expected)
-    } yield decoded
-
-  def decodeStdoutResult(result: ToolInvokeResult): Either[ToolError[Nothing], ToolOutputStream] =
-    for {
-      stdout <- requireStdout(result)
-      _      <- requireNoValue(result)
-    } yield stdout
-
-  def decodeValueStdoutResult[T](
-    result: ToolInvokeResult,
-    from: FromSchema[T],
-    expected: golem.schema.SchemaGraph
-  ): Either[ToolError[Nothing], (T, ToolOutputStream)] =
-    for {
-      stdout  <- requireStdout(result)
-      decoded <- requireValue(result, from, expected)
-    } yield (decoded, stdout)
-
-  private def requireStdout(result: ToolInvokeResult): Either[ToolError[Nothing], ToolOutputStream] =
-    result.stdout.toRight(protocolError("tool result did not contain declared stdout stream"))
-
-  private def requireValue[T](
-    result: ToolInvokeResult,
-    from: FromSchema[T],
-    expected: golem.schema.SchemaGraph
-  ): Either[ToolError[Nothing], T] =
-    result.result match {
-      case None        => Left(protocolError("tool result did not contain a value"))
-      case Some(value) =>
-        if (!ToolGraphs.schemaShapesMatch(value.graph, expected))
-          Left(protocolError("tool result schema does not match the generated client's expected result schema"))
-        else from.fromValue(value.value).left.map(e => protocolError(e.message))
-    }
-
-  private def requireNoValue(result: ToolInvokeResult): Either[ToolError[Nothing], Unit] =
-    if (result.result.isDefined)
-      Left(protocolError("tool result unexpectedly contained a value"))
+  def decodeUnitResult(result: Option[SchemaValue]): Either[ToolError[Nothing], Unit] =
+    if (result.isDefined) Left(protocolError("tool result unexpectedly contained a value"))
     else Right(())
+
+  def decodeValueResult[T](result: Option[SchemaValue], from: FromSchema[T]): Either[ToolError[Nothing], T] =
+    result
+      .toRight(protocolError("tool result did not contain a value"))
+      .flatMap(value => from.fromValue(value).left.map(e => protocolError(e.message)))
 }

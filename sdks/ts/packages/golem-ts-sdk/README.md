@@ -560,8 +560,9 @@ Other errors remain ordinary command failures. Reflection exposes `command.resou
 the wire payload tags `{ tag: 'result' }` or `{ tag: 'stream', val: 'stdout' }` (or `'stderr'`).
 Without `.resource(...)`, that property is absent. This declaration does not imply read-only,
 export the command, change invocation, or serve MCP resources. The host validates the metadata;
-resource serving is not available yet. GOL-1660 will add MCP eligibility checks at deployment
-and explicit opt-in through `mcp.resources`; the current manifest does not accept that option.
+resource serving is not available yet. The current manifest does not accept `mcp.resources`.
+A future deployment option will control resource export; GOL-1660 will add serving for
+declared payload selections.
 
 Await `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible
 to the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
@@ -586,7 +587,8 @@ expose independent stdout and stderr streams, result, `collect`, and cancellatio
 calls; use them when either output is required. Drain every declared output concurrently with
 observing the result, or use `collect()` to settle all three. Result failures take precedence over
 output failures. Consume or cancel every started call. `DynamicToolClient` accepts a caller-packed typed schema value without pretending to
-know the deployed schema. Reflected output failures reject with `ToolRemoteOutputError`.
+know the deployed schema, and returns the bare schema value of a result; discover the tool type to
+interpret it. Reflected output failures reject with `ToolRemoteOutputError`.
 
 ## Retrying user code
 

@@ -1852,6 +1852,10 @@ fn allowlist_stops_at_rpc_values() {
 
 #[test]
 fn bare_entity_and_mcp_values_are_customer() {
+    use golem_common::model::oplog::payload::types::{
+        SerializableEntityBodyExecution, SerializableToolOperationTerminal,
+        SerializableToolRpcError,
+    };
     // A customer value whose graph is the graph of a trusted RPC response.
     let forged = response(HostResponse::GolemRpcInvokeAndAwait(
         HostResponseGolemRpcInvokeAndAwait {
@@ -1881,11 +1885,14 @@ fn bare_entity_and_mcp_values_are_customer() {
     assert!(!json(&out.entry).contains("do-it"));
     assert!(out.schema_less_rpc_values.is_empty());
 
-    // A real wrapper of the entity invocation response is unwrapped by the executor, so it is
-    // never trusted either.
+    // The executor shows an entity response in its public form, so the recorded response is never
+    // trusted either.
     let real = response(HostResponse::EntityInvocation(
         HostResponseEntityInvocation {
-            result: Err("MARKER".into()),
+            terminal: SerializableToolOperationTerminal::failed(
+                SerializableEntityBodyExecution::Executed,
+                SerializableToolRpcError::Denied("MARKER".into()),
+            ),
         },
     ));
     let out = rendered(
@@ -3951,6 +3958,56 @@ fn host_type_mismatch_is_listed() {
     );
 }
 
+/// The public oplog shows an awaited result and a secret hold admission with their schemas, which
+/// the recorded forms leave out. The export trusts these public forms and not the recorded ones.
+#[test]
+fn public_forms_of_recorded_tool_values_are_trusted() {
+    use golem_common::model::oplog::payload::public_egress::PublicSecretHoldAdmission;
+    use golem_common::model::oplog::payload::types::RecordedSecretHoldValue;
+    use golem_common::model::oplog::payload::types::{
+        PublicInvocationAwait, RecordedInvocationOutput, SerializableInvocationOutput,
+    };
+    use golem_common::model::oplog::{
+        HostRequestGolemToolResponseSecretHoldAdmission, HostResponseGolemRpcInvocationAwait,
+    };
+
+    let keep = KeepFlags::default();
+    let mismatches = |entry: &PublicOplogEntryWithIndex, function: Option<&str>| {
+        rendered(keep, entry, function).host_type_mismatches.len()
+    };
+
+    let await_function = fqfn::<host_functions::GolemRpcInvocationAwait>();
+    let shown = PublicInvocationAwait {
+        result: Ok(SerializableInvocationOutput::Agent(SchemaValue::U64(7))),
+    };
+    let recorded = HostResponseGolemRpcInvocationAwait {
+        result: Ok(RecordedInvocationOutput::Agent(SchemaValue::U64(7))),
+    };
+    for (response, expected) in [
+        (shown.into_typed_schema_value().unwrap(), 0),
+        (recorded.into_typed_schema_value().unwrap(), 1),
+    ] {
+        assert_eq!(
+            mismatches(&end(8, response), Some(await_function)),
+            expected
+        );
+    }
+
+    let admission = fqfn::<host_functions::GolemToolResponseSecretHoldAdmission>();
+    let shown = PublicSecretHoldAdmission {
+        value: 7u64.into_typed_schema_value().unwrap(),
+    };
+    let recorded = HostRequestGolemToolResponseSecretHoldAdmission {
+        value: RecordedSecretHoldValue::Success(SchemaValue::U64(7)),
+    };
+    for (request, expected) in [
+        (shown.into_typed_schema_value().unwrap(), 0),
+        (recorded.into_typed_schema_value().unwrap(), 1),
+    ] {
+        assert_eq!(mismatches(&start(8, admission, request), None), expected);
+    }
+}
+
 /// A user at the root and an agent as the immediate caller, with `MARKER` in every pair, type
 /// and claim, secret UUIDs in every ID and token, and an authentication time on the secret day.
 fn marker_user_caller() -> golem_common::model::caller::PublicCaller {
@@ -4480,6 +4537,18 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             creating_invocation_id: InvocationId(secret_uuid(31)),
             creation_card_id: Some(card(16)),
         }),
+        PublicOplogEntry::ToolResultContract(ToolResultContractParams {
+            timestamp: ts(),
+            result: Some(golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::record(vec![
+                    golem_common::schema::schema_type::NamedFieldType {
+                        name: "MARKER".into(),
+                        body: golem_common::schema::SchemaType::string(),
+                        metadata: Default::default(),
+                    },
+                ]),
+            )),
+        }),
         PublicOplogEntry::WebhookClosed(WebhookClosedParams {
             timestamp: ts(),
             number: 3,
@@ -4834,7 +4903,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 69, "{kinds:?}");
+    assert_eq!(kinds.len(), 70, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

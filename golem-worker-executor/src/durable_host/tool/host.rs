@@ -17,6 +17,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
+use golem_schema::schema::wit::wire::SchemaValueTree;
 use wasmtime::component::Access;
 
 use super::{
@@ -28,17 +29,17 @@ use super::{
     HostToolStdinClosedWithStore, HostToolStdinWriter, HostToolStdinWriterWithStore,
     HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
-    HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
-    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
+    HostWithStore, NotCancellable, Resource, StreamReader, StreamWriteError, ToolCallDispatch,
+    ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
     ToolOutputWriterEntry, ToolRpcEntry, ToolStdinClosedEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
     UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool, WitRpcError, WorkerCtx,
     attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
     create_underlying_stdin, dispatch_tool_attempt, durability, get_all_tools_access,
     get_tool_access, input, invoke_tool_terminal, mpsc, observe_tool_invoke_plans,
-    project_tool_response, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
-    resolve_tool_command, spawn_tool_execution, tool_admission_activity,
-    tool_rpc_for_current_owner, tool_rpc_resource,
+    project_tool_response, project_underlying_response, read_tool_attempt, reject_output,
+    reserve_invocation_id_before_await, resolve_tool_command, spawn_tool_execution,
+    tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -658,10 +659,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
                     owner,
                 )
                 .await?;
-                Ok(project_tool_response(&accessor, response, start, 0))
+                Ok(project_underlying_response(&accessor, response, start))
             })
             .await?;
-        Ok(response.map(|result| result.result))
+        Ok(response)
     }
 }
 
@@ -696,7 +697,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         stdin: Option<Resource<ToolStdinEntry>>,
         stdout: Option<Resource<ToolOutputEntry>>,
         stderr: Option<Resource<ToolOutputEntry>>,
-    ) -> anyhow::Result<Result<InvocationResult, WitRpcError>> {
+    ) -> anyhow::Result<Result<Option<SchemaValueTree>, WitRpcError>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         accessor.with(|mut access| {
             access
@@ -706,7 +707,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         let rpc = tool_rpc_resource(accessor, &self_)?;
         let (response, start) =
             invoke_tool_terminal(accessor, rpc, command_path, input, stdin, stdout, stderr).await?;
-        Ok(project_tool_response(accessor, response, start, 0))
+        Ok(project_tool_response(accessor, response, start))
     }
 }
 

@@ -5,11 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AgentStream, client, s, toolDefinition, type ToolClientTransport } from '../src';
 import { compileSchema } from '../src/schema/adapter';
-import {
-  schemaGraphToWit,
-  schemaValueToWitAsync,
-  typedSchemaValueFromWit,
-} from '../src/internal/schema-model';
+import { schemaValueToWitAsync, typedSchemaValueFromWit } from '../src/internal/schema-model';
 import { createToolClientRuntime } from '../src/bridge/tool';
 
 const streamSchema = s.stream(s.u32());
@@ -29,7 +25,7 @@ describe('GOL-40 TypeScript CLIENT-STREAM acceptance', () => {
           const values: number[] = [];
           for await (const value of source) values.push(value);
           expect(values).toEqual([2, 5, 9]);
-          return { status: 'fulfilled' as const, value: {} };
+          return { status: 'fulfilled' as const, value: undefined };
         })(),
         cancel,
       };
@@ -66,12 +62,7 @@ describe('GOL-40 TypeScript CLIENT-STREAM acceptance', () => {
         const transformed = AgentStream.from(received.map((value) => value * 3 + 1));
         return {
           status: 'fulfilled' as const,
-          value: {
-            result: {
-              graph: schemaGraphToWit(streamCodec.graph),
-              value: await schemaValueToWitAsync(streamCodec.toValue(transformed)),
-            },
-          },
+          value: await schemaValueToWitAsync(streamCodec.toValue(transformed)),
         };
       })(),
       cancel() {},

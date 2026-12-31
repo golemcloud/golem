@@ -99,6 +99,7 @@ message OplogEntry {
     InvocationCancelRequestedParameters InvocationCancelRequested = 87;
     InvocationCancelDeliveredParameters InvocationCancelDelivered = 88;
     AwaitedRpcParameters AwaitedRpc = 89;
+    ToolResultContractParameters ToolResultContract = 90;
   }
 }
 
@@ -170,6 +171,12 @@ message AwaitedRpcParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.common.UUID invocation_id = 2;
   string record_kind = 3;
+}
+
+message ToolResultContractParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Absent when the tool declares no result.
+  optional golem.schema.SchemaGraph result = 2;
 }
 
 message SecretStandInCreatedParameters {

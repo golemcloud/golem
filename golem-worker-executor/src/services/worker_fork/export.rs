@@ -693,6 +693,7 @@ async fn append_target_initialization(
             entity_parent_start_index: None,
             record,
             summary,
+            tool_contract: None,
         })
         .await?;
     Ok(())

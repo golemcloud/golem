@@ -765,7 +765,7 @@ impl PendingWithdrawal {
                 }
                 if cancel_invocation {
                     worker.spawn_rpc_cleanup(async move {
-                        if let Err(error) = rpc.invocation_handle(&invocation_id, &caller, &Default::default(), InvocationHandleOperation::Cancel, &auth_ctx).await {
+                        if let Err(error) = rpc.invocation_handle(&invocation_id, &caller, &Default::default(), InvocationHandleOperation::Cancel, &auth_ctx, &[]).await {
                             tracing::info!(%error, "Best-effort cancellation of a dropped RPC call failed");
                         }
                     });

@@ -134,6 +134,7 @@ impl DurableStreamStore {
                 entity_parent_start_index,
                 OplogPayload::Inline(Box::new(record)),
                 summary,
+                None,
             ))
             .await?;
         self.commit(context).await?;
@@ -242,6 +243,7 @@ impl DurableStreamStore {
                     entity_parent_start_index,
                     OplogPayload::Inline(Box::new(record)),
                     summary,
+                    None,
                 ))
                 .await?;
             self.commit(context).await?;
@@ -755,6 +757,7 @@ impl DurableStreamStore {
                 entity_parent_start_index,
                 OplogPayload::Inline(Box::new(record.clone())),
                 summary,
+                None,
             ))
             .await?;
         self.commit(context).await?;

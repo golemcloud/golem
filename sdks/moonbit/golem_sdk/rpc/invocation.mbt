@@ -52,9 +52,9 @@ pub fn[T] Invocation::from_output(
 }
 
 ///|
-fn release_tool_output(value : @types.TypedSchemaValue?) -> Unit {
+fn release_tool_output(value : @types.SchemaValueTree?) -> Unit {
   match value {
-    Some(value) => @schema.WireReader::new(value.value).abort()
+    Some(value) => @schema.WireReader::new(value).abort()
     None => ()
   }
 }

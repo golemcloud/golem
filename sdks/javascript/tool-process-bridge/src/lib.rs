@@ -15,7 +15,7 @@ use golem_rust::{
         },
         wit::decode_tool,
     },
-    schema::wit::wire::RpcError,
+    schema::wit::wire::{RpcError, SchemaValueTree},
 };
 use rquickjs::{
     Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, TypedArray, Value,
@@ -43,6 +43,8 @@ struct Command {
     stdout: bool,
     stderr: bool,
     status: bool,
+    /// The declared result of the command.
+    result: Option<Box<golem_rust::SchemaGraph>>,
     /// The call runs a shell command through `bash run`, whose result carries its exit code.
     shell: bool,
     errors: BTreeMap<String, u8>,
@@ -85,7 +87,7 @@ pub struct Output {
 }
 
 struct Call {
-    future: RefCell<Option<LocalBoxFuture<'static, Result<host::InvocationResult, RpcError>>>>,
+    future: RefCell<Option<LocalBoxFuture<'static, Result<Option<SchemaValueTree>, RpcError>>>>,
     cancel: AbortHandle,
     command: Rc<Command>,
     input: Option<Rc<InputState>>,
@@ -153,6 +155,7 @@ fn prepare_command<'js>(
             stdout,
             stderr,
             result_is_status,
+            result,
             errors,
         }) => {
             object.set("tag", "invoke")?;
@@ -172,6 +175,7 @@ fn prepare_command<'js>(
                         stdout,
                         stderr,
                         status: result_is_status,
+                        result,
                         shell,
                         errors,
                     }),
@@ -578,7 +582,7 @@ fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &
 }
 
 struct Collection {
-    terminal: Result<host::InvocationResult, RpcError>,
+    terminal: Result<Option<SchemaValueTree>, RpcError>,
     pumped: Result<(), &'static str>,
     stdout: Collected,
     stderr: Collected,
@@ -679,21 +683,20 @@ fn render_collection<'js>(
     let result = Object::new(ctx.clone())?;
     let (rendered, tag, failure) = match terminal {
         Ok(value) => {
-            if value.stdout.is_some() || value.stderr.is_some() {
-                return Err(error(&ctx, "unexpected terminal output attachment"));
-            }
-            let decoded = value
-                .result
-                .as_ref()
-                .map(golem_rust::decode_typed_schema_value)
-                .transpose();
-            let rendered = decoded
+            let rendered = value
+                .map(golem_rust::decode_schema_value)
+                .transpose()
                 .map_err(|_| "invalid tool result".to_string())
                 .and_then(|value| {
                     // Bash streams the script's output, so the shell's result is rendered
                     // although `run` declares stdout: it carries the exit code.
                     let output_on_stdout = call.command.stdout && !call.command.shell;
-                    render_result(output_on_stdout, call.command.status, value.as_ref())
+                    render_result(
+                        output_on_stdout,
+                        call.command.status,
+                        call.command.result.as_deref(),
+                        value.as_ref(),
+                    )
                 });
             match rendered {
                 Ok(rendered) => (

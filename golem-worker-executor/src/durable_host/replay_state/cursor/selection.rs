@@ -83,6 +83,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::RpcWaitersWoken { .. }
         | OplogEntry::WebhookCreated { .. }
         | OplogEntry::PromiseCreated { .. }
+        | OplogEntry::ToolResultContract { .. }
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
         | OplogEntry::WebhookGate { .. }
@@ -173,6 +174,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::RpcWaitersWoken { .. }
         | OplogEntry::WebhookCreated { .. }
         | OplogEntry::PromiseCreated { .. }
+        | OplogEntry::ToolResultContract { .. }
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
         | OplogEntry::WebhookGate { .. }
@@ -535,7 +537,7 @@ impl CursorTx<'_> {
                 }
             };
         if retain {
-            SiblingRecord::Retain(*index, entry.clone())
+            SiblingRecord::Retain(*index, Box::new(entry.clone()))
         } else {
             SiblingRecord::None
         }

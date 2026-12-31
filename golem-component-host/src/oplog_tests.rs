@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::model::Timestamp;
 use golem_common::model::oplog::{
     OplogEnrichmentEntry, OplogEntry, OplogPayload, PublicOplogEntry,
 };
+use golem_common::model::{OplogIndex, Timestamp};
 use golem_common::schema::schema_value::VariantValuePayload;
 use golem_common::schema::{IntoTypedSchemaValue, SchemaValue};
 use test_r::test;
@@ -99,6 +99,7 @@ fn session_failure_binary_schema_and_raw_public_protobuf_roundtrip() {
             entity_parent_start_index: None,
             record: OplogPayload::Inline(Box::new(record.clone())),
             summary: DurableStreamEventSummary::session(&record),
+            tool_contract: None,
         };
         assert_eq!(raw, expected);
         let raw = OplogEntry::StreamSession {
@@ -109,6 +110,7 @@ fn session_failure_binary_schema_and_raw_public_protobuf_roundtrip() {
                 cached: None,
             },
             summary: DurableStreamEventSummary::session(&record),
+            tool_contract: Some(OplogIndex::from_u64(7)),
         };
         let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
             raw.clone().try_into().unwrap();

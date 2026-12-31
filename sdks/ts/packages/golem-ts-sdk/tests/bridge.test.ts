@@ -164,13 +164,10 @@ describe('public bridge runtime', () => {
   it('provides lazy definition-independent tool transport and model conversion', async () => {
     const runtime = bridge.createToolClientRuntime('git');
     expect(ToolRpc).not.toHaveBeenCalled();
-    const wire = bridge.typedSchemaValueToWit({
-      graph: { defs: new Map(), root: bridge.t.string() },
-      value: bridge.v.string('ok'),
-    });
+    const wire = bridge.schemaValueToWit(bridge.v.string('ok'));
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        invokeAndAwait: vi.fn(() => Promise.resolve({ result: wire })),
+        invokeAndAwait: vi.fn(() => Promise.resolve(wire)),
       } as never;
     });
     const invocation = runtime.start(
@@ -184,7 +181,7 @@ describe('public bridge runtime', () => {
       false,
     );
     const result = await bridge.resultFromSettledToolResult(invocation.settledResult);
-    expect(result.result?.value).toEqual(bridge.v.string('ok'));
+    expect(result.result).toEqual(bridge.v.string('ok'));
     expect(ToolRpc).toHaveBeenCalledWith('git');
   });
 
@@ -396,12 +393,7 @@ describe('public bridge runtime', () => {
       start: () => ({
         settledResult: Promise.resolve({
           status: 'fulfilled',
-          value: {
-            result: {
-              graph: { typeNodes: [], defs: [], root: 0 },
-              value: { valueNodes: [], root: 0 },
-            },
-          },
+          value: { valueNodes: [], root: 0 },
         }),
         stdout,
         cancel: vi.fn(),
@@ -432,15 +424,12 @@ describe('public bridge runtime', () => {
         return: close,
       }),
     };
-    const typed = {
-      graph: { defs: new Map(), root: bridge.t.string() },
-      value: bridge.v.string('ok'),
-    };
+    const value = bridge.v.string('ok');
     const runtime = bridge.createToolClientRuntime('valid-result', {
       start: () => ({
         settledResult: Promise.resolve({
           status: 'fulfilled',
-          value: { result: bridge.typedSchemaValueToWit(typed) },
+          value: bridge.schemaValueToWit(value),
         }),
         stdout,
         cancel: vi.fn(),
@@ -457,7 +446,7 @@ describe('public bridge runtime', () => {
       true,
     );
     await expect(bridge.resultFromSettledToolResult(invocation.settledResult)).resolves.toEqual({
-      result: typed,
+      result: value,
     });
     expect(invocation.stdout).toBe(stdout);
     expect(close).not.toHaveBeenCalled();

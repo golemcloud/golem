@@ -75,7 +75,11 @@ describe("Effect AI language model integration", () => {
       body.option("mode", Schema.String, { default: "destructive" }),
     )
     const start = vi.fn<ToolTransportService["start"]>(() =>
-      Effect.succeed({ result: Effect.succeed({}), cancel: Effect.void, detach: Effect.void }),
+      Effect.succeed({
+        result: Effect.succeed(undefined),
+        cancel: Effect.void,
+        detach: Effect.void,
+      }),
     )
     const approval = vi.fn(
       (parameters: Readonly<Record<string, unknown>>) => parameters.mode === "destructive",
@@ -112,7 +116,11 @@ describe("Effect AI language model integration", () => {
       implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
     })
     const start = vi.fn<ToolTransportService["start"]>(() =>
-      Effect.succeed({ result: Effect.succeed({}), cancel: Effect.void, detach: Effect.void }),
+      Effect.succeed({
+        result: Effect.succeed(undefined),
+        cancel: Effect.void,
+        detach: Effect.void,
+      }),
     )
     const approval = vi.fn(
       (parameters: Readonly<Record<string, unknown>>) => parameters.mode === "destructive",
@@ -156,12 +164,7 @@ describe("Effect AI language model integration", () => {
       Effect.gen(function* () {
         const { left, right } = yield* input.decode(encoded.value)
         return {
-          result: Effect.succeed({
-            result: {
-              graph: output.schemaGraph,
-              value: yield* output.encode(left + right),
-            },
-          }),
+          result: Effect.succeed(yield* output.encode(left + right)),
           cancel: Effect.void,
           detach: Effect.void,
         }
@@ -200,17 +203,14 @@ describe("Effect AI language model integration", () => {
     const output = Effect.runSync(compile(Schema.Number))
     const start = vi.fn<ToolTransportService["start"]>((_tool, _path, encoded) =>
       Effect.succeed({
-        result: Effect.succeed({
-          result: {
-            graph: output.schemaGraph,
-            value: Effect.runSync(
-              output.encode(
-                (commandDefinition.inputSchema!.unpackJson(encoded.value) as { value: number })
-                  .value * 2,
-              ),
+        result: Effect.succeed(
+          Effect.runSync(
+            output.encode(
+              (commandDefinition.inputSchema!.unpackJson(encoded.value) as { value: number })
+                .value * 2,
             ),
-          },
-        }),
+          ),
+        ),
         cancel: Effect.void,
         detach: Effect.void,
       }),

@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 import type * as Common from "golem:tool/common@0.1.0"
-import { SchemaValueStream } from "golem:core/types@2.0.0"
+import { SchemaValueStream, type SchemaValueTree } from "golem:core/types@2.0.0"
 import { Cause, Deferred, Effect, Exit, Fiber, Option, Scheduler, Schema, Stream } from "effect"
 import * as ToolSchema from "../src/Schema.js"
 import { compile } from "../src/WitCodec.js"
 import {
   createToolClientRuntime,
-  decodeTypedSchemaValue,
+  decodeWire,
   startedToolInvocation,
   splitToolRpcError,
   type ToolClientRuntime,
@@ -23,7 +23,7 @@ import {
 import { ToolType } from "../src/ToolReflection.js"
 import type { TypedSchemaValue } from "../src/Bridge.js"
 import { emptyMetadata, schemaType, t, v } from "../src/Bridge.js"
-import { typedSchemaValueToWit } from "../src/internal/schema-model/wit.js"
+import { schemaValueToWit, typedSchemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { currentImportSignal } from "./mocks/wasm-rquickjs-import-abort.js"
 import { discardSchemaValueTree } from "../src/internal/tool/discardRejectedPayload.js"
 
@@ -40,13 +40,13 @@ const hostFor = (
     const signal = currentImportSignal()
     const abort = () => future.cancel()
     signal?.addEventListener("abort", abort, { once: true })
-    const discard = async (result: Common.InvocationResult | undefined, cause?: any) => {
-      const payload =
-        result?.result ??
+    const discard = async (result: SchemaValueTree | undefined, cause?: any) => {
+      const value =
+        result ??
         (cause?.tag === "remote-tool-error" && cause.val?.tag === "custom-error"
-          ? cause.val.val.payload
+          ? cause.val.val.payload.value
           : undefined)
-      if (signal?.aborted && payload) await discardSchemaValueTree(payload.value)
+      if (signal?.aborted && value) await discardSchemaValueTree(value)
     }
     return future
       .get()
@@ -143,7 +143,7 @@ describe("BridgeTool", () => {
                     val: { name: "failure", payload },
                   },
                 }
-              return { result: payload }
+              return payload.value
             },
             cancel: () => Effect.runSync(Deferred.succeed(output, undefined)),
             [Symbol.dispose]: vi.fn(),
@@ -164,7 +164,7 @@ describe("BridgeTool", () => {
                   Effect.flatMap((terminal) =>
                     Effect.try({
                       try: () =>
-                        decodeTypedSchemaValue(terminal.result!, (value) => {
+                        decodeWire(terminal.result, (value) => {
                           if (mode === "rejected") throw new Error("decoder rejected")
                           return value
                         }),
@@ -285,7 +285,7 @@ describe("BridgeTool", () => {
                       tag: "remote-tool-error",
                       val: { tag: "custom-error", val: { name: "failure", payload } },
                     })
-                  : Effect.succeed({ result: payload }),
+                  : Effect.succeed(payload.value),
               stdout: {
                 [Symbol.asyncIterator]: () => ({
                   next: async () => {
@@ -323,9 +323,9 @@ describe("BridgeTool", () => {
                           Effect.try({
                             try: () => {
                               if (mode === "decoded" || mode === "decoded-success")
-                                return decodeTypedSchemaValue(terminal.result!, (value) => value)
+                                return decodeWire(terminal.result, (value) => value)
                               if (mode === "rejected")
-                                return decodeTypedSchemaValue(terminal.result!, () => {
+                                return decodeWire(terminal.result, () => {
                                   throw new Error("rejected")
                                 })
                               return terminal
@@ -347,7 +347,7 @@ describe("BridgeTool", () => {
         const fiber = yield* Effect.forkChild(
           call.pipe(
             Effect.provideService(ToolTransport, transport),
-            Effect.provideService(ToolClient, hostFor({ get: async () => ({}), cancel() {} })),
+            Effect.provideService(ToolClient, hostFor({ get: async () => undefined, cancel() {} })),
           ),
         )
         if (mode !== "value" && mode !== "json") yield* Deferred.await(delivered)
@@ -382,12 +382,7 @@ describe("BridgeTool", () => {
           result: Effect.suspend(() =>
             detached
               ? Effect.fail({ tag: "protocol-error" as const, val: "detached" })
-              : Effect.succeed({
-                  result: typedSchemaValueToWit({
-                    graph: { defs: new Map(), root: t.string() },
-                    value: v.string(`${id}`),
-                  }),
-                }),
+              : Effect.succeed(schemaValueToWit(v.string(`${id}`))),
           ),
           cancel: Effect.void,
           detach: Effect.sync(() => {
@@ -410,7 +405,7 @@ describe("BridgeTool", () => {
           )
           yield* generated.detach
           expect(Exit.isFailure(yield* Effect.exit(generated.result))).toBe(true)
-          expect((yield* second.result).result?.value).toEqual({
+          expect((yield* second.result).result).toEqual({
             root: 0,
             valueNodes: [{ tag: "string-value", val: "1" }],
           })
@@ -504,7 +499,7 @@ describe("BridgeTool", () => {
         Effect.promise(async () => {
           await Promise.resolve()
           observed = [tool, path, wireInput, stdin, stdout]
-          return { result: Effect.succeed({}), cancel: Effect.void, detach: Effect.void }
+          return { result: Effect.succeed(undefined), cancel: Effect.void, detach: Effect.void }
         }),
     }
     const program = Effect.scoped(
@@ -537,7 +532,7 @@ describe("BridgeTool", () => {
           stdout: (async function* () {
             yield { tag: "ok" as const, val: Uint8Array.of(1, 2) }
           })(),
-          result: Effect.succeed({}),
+          result: Effect.succeed(undefined),
           cancel: Effect.sync(() => {
             cancellations += 1
           }),
@@ -656,7 +651,7 @@ describe("BridgeTool", () => {
   })
 
   it("exposes detach through the generated mapped-result seam without closing either output", async () => {
-    const future = { get: vi.fn(async () => ({})), cancel: vi.fn(), [Symbol.dispose]: vi.fn() }
+    const future = { get: vi.fn(async () => undefined), cancel: vi.fn(), [Symbol.dispose]: vi.fn() }
     const closes = [vi.fn(), vi.fn()]
     const outputs = closes.map((close, index) => ({
       async *[Symbol.asyncIterator]() {
@@ -709,7 +704,7 @@ describe("BridgeTool", () => {
   it.each(["result", "declared-error", "interrupted"])(
     "detaches during get and disposes late %s capabilities",
     async (kind) => {
-      let resolve!: (result: Common.InvocationResult) => void
+      let resolve!: (result: SchemaValueTree | undefined) => void
       let reject!: (cause: unknown) => void
       let observed!: () => void
       let disposed!: () => void
@@ -719,7 +714,7 @@ describe("BridgeTool", () => {
       const disposal = new Promise<void>((r) => {
         disposed = r
       })
-      const pending = new Promise<Common.InvocationResult>((r, j) => {
+      const pending = new Promise<SchemaValueTree | undefined>((r, j) => {
         resolve = r
         reject = j
       })
@@ -763,7 +758,7 @@ describe("BridgeTool", () => {
             expect(future.cancel).not.toHaveBeenCalled()
             yield* started.cancel
             expect(future.cancel).toHaveBeenCalledOnce()
-            if (kind !== "declared-error") resolve({ result: payload })
+            if (kind !== "declared-error") resolve(payload.value)
             else
               reject({
                 tag: "remote-tool-error",
@@ -782,7 +777,7 @@ describe("BridgeTool", () => {
   )
 
   it("observes a result once and does not cancel an immutable terminal", async () => {
-    const future = { get: vi.fn(async () => ({})), cancel: vi.fn(), [Symbol.dispose]: vi.fn() }
+    const future = { get: vi.fn(async () => undefined), cancel: vi.fn(), [Symbol.dispose]: vi.fn() }
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -810,7 +805,7 @@ describe("BridgeTool", () => {
     "releases every unclaimed %s payload when detach races settlement",
     async (kind) => {
       for (let ticks = 0; ticks < 6; ticks++) {
-        let resolve!: (value: Common.InvocationResult) => void
+        let resolve!: (value: SchemaValueTree | undefined) => void
         let reject!: (cause: unknown) => void
         let observing!: () => void
         let disposal!: () => void
@@ -820,7 +815,7 @@ describe("BridgeTool", () => {
         const disposed = new Promise<void>((r) => {
           disposal = r
         })
-        const pending = new Promise<Common.InvocationResult>((r, j) => {
+        const pending = new Promise<SchemaValueTree | undefined>((r, j) => {
           resolve = r
           reject = j
         })
@@ -874,7 +869,7 @@ describe("BridgeTool", () => {
               )
               const waiter = yield* Effect.forkChild(Effect.exit(started.result))
               yield* Effect.promise(() => observed)
-              if (kind === "success") resolve({ result: payload })
+              if (kind === "success") resolve(payload.value)
               else
                 reject({
                   tag: "remote-tool-error",
@@ -912,7 +907,7 @@ describe("BridgeTool", () => {
       const events: string[] = []
       let getStarted!: () => void
       let readStarted!: () => void
-      let resolveResult!: (value: Common.InvocationResult) => void
+      let resolveResult!: (value: SchemaValueTree | undefined) => void
       let resolveRead!: (value: IteratorResult<unknown>) => void
       const getting = new Promise<void>((r) => {
         getStarted = r
@@ -920,7 +915,7 @@ describe("BridgeTool", () => {
       const reading = new Promise<void>((r) => {
         readStarted = r
       })
-      const result = new Promise<Common.InvocationResult>((r) => {
+      const result = new Promise<SchemaValueTree | undefined>((r) => {
         resolveResult = r
       })
       const next = new Promise<IteratorResult<unknown>>((r) => {
@@ -942,7 +937,7 @@ describe("BridgeTool", () => {
         cancel: () => {
           events.push("cancel")
           cancellation()
-          resolveResult({})
+          resolveResult(undefined)
           resolveRead({ done: true, value: undefined })
         },
         [Symbol.dispose]: () => {

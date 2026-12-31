@@ -9358,6 +9358,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
       discriminator:
         propertyName: type
         mapping:
@@ -9435,6 +9436,7 @@ components:
           WebhookClosed: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
           PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
           WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
+          ToolResultContract: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -10367,6 +10369,18 @@ components:
             - ToolAttachmentRead
             example: ToolAttachmentRead
       - $ref: '#/components/schemas/r#ToolAttachmentReadParams'
+    PublicOplogEntry_r#ToolResultContractParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - ToolResultContract
+            example: ToolResultContract
+      - $ref: '#/components/schemas/r#ToolResultContractParams'
     PublicOplogEntry_r#WebhookClosedParams:
       allOf:
       - type: object
@@ -15184,6 +15198,20 @@ components:
           items:
             type: integer
             format: uint8
+    r#ToolResultContractParams:
+      type: object
+      title: r#ToolResultContractParams
+      required:
+      - timestamp
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        result:
+          description: '`None` when the tool declares no result.'
+          allOf:
+          - $ref: '#/components/schemas/SchemaGraph'
+          - description: '`None` when the tool declares no result.'
     r#WebhookClosedParams:
       type: object
       title: r#WebhookClosedParams

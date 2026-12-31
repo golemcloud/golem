@@ -731,6 +731,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         owner: HostInternalCallOwner,
         completed_parent: bool,
         request: Pair::Req,
+        tool_contract: Option<ToolContractUse>,
         function_type: DurableFunctionType,
         live_action: A,
     ) -> Result<Pair::Resp, E>
@@ -776,6 +777,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             observational_owner: owner.execution_scope.observational_owner,
             host_internal_owner: Some(owner),
             require_recorded_start: completed_parent,
+            tool_contract,
             incomplete_repair_authorized_by_scope: !completed_parent,
             ..Default::default()
         };

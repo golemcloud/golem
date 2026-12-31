@@ -368,6 +368,7 @@ async fn queued_origin_acceptance_race() {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

@@ -228,7 +228,6 @@ impl DroppedCall {
                 crate::durable_host::entity::cancelled_tool_terminal(
                     golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
                 )
-                .await?
                 .into(),
             )))
         } else {
@@ -1075,7 +1074,10 @@ pub(super) mod tests {
                 request: Some(OplogPayload::Inline(Box::new(golem_common::model::oplog::HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
-                denial: None, creation_record: None, }).await.unwrap();
+                denial: None,
+                creation_record: None,
+                tool_contract: None,
+            }).await.unwrap();
             let close = finished();
             let terminal = if terminal_kind == "cancelled" {
                 OplogEntry::Cancelled {
@@ -1096,6 +1098,7 @@ pub(super) mod tests {
                     forced_commit: false,
                     span_finished: (terminal_kind == "closing-end").then(|| close.clone()),
                     span_attributes: None,
+                    tool_contract: None,
                 }
             };
             oplog.add(terminal).await.unwrap();
@@ -1155,6 +1158,7 @@ pub(super) mod tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             });
             reached_rx.recv().await.unwrap();
             recorder.parent = Some(OplogIndex::from_u64(8));
@@ -1216,6 +1220,7 @@ pub(super) mod tests {
                 span_started: None,
                 denial: None,
                 creation_record: None,
+                tool_contract: None,
             })
             .await
             .unwrap();
@@ -1234,6 +1239,7 @@ pub(super) mod tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             })
             .await
             .unwrap();

@@ -218,6 +218,7 @@ fn process_command_preparation_preserves_canonical_input_and_selected_io() {
             stdin,
             stdout,
             stderr,
+            result,
             result_is_status,
             errors,
         } = parse_command(&tool, &args, &variables).unwrap()
@@ -229,6 +230,8 @@ fn process_command_preparation_preserves_canonical_input_and_selected_io() {
         assert_eq!(input.graph(), expected_input.graph());
         assert_eq!(input.value(), expected_input.value());
         assert!(stdin && stdout && stderr && result_is_status);
+        let result = result.expect("the declared result");
+        assert!(crate::schema::tool::process::process_status_type(&result, &result.root).unwrap());
         assert_eq!(
             errors,
             std::collections::BTreeMap::from([("failure".into(), 9)])

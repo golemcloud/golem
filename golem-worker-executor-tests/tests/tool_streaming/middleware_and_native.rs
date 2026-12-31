@@ -23,8 +23,9 @@ use super::support::{
     describe_public_entry, empty_middleware_parameters, extracted_metadata,
     install_middleware_chain, is_start_of, merge_deployment, native_deployment_state,
     native_streaming_definition, nearest_entity_body, parameterized_middleware_parameters,
-    rust_provider_deployment, start_held_websocket_peer, start_with_agent_sockets,
-    wait_for_active_tool_operations, wait_for_promise_checkpoint_to_await,
+    result_contracts, rust_provider_deployment, start_held_websocket_peer,
+    start_with_agent_sockets, wait_for_active_tool_operations,
+    wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use axum::routing::MethodRouter;
@@ -33,9 +34,7 @@ use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::attachment::{ToolAttachmentControl, ToolAttachmentTerminal};
 use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentWriteOutcome;
-use golem_common::model::oplog::payload::types::{
-    RecordedToolResult, SerializableToolOperationTerminal,
-};
+use golem_common::model::oplog::payload::types::RecordedToolResult;
 use golem_common::model::oplog::{HostResponse, HostResponseToolAttachmentWrite};
 use golem_mcp_import::transport::PROTOCOL_VERSION;
 use golem_service_base::clients::registry::McpRuntimeCredential;
@@ -2221,11 +2220,38 @@ async fn typed_tool_output_stream_through_nonidentity_middleware_survives_restar
         .calls(Calls::named(ENTITY_INVOKE_FN))
         .total(Terminals::exactly(3).ends_only())
         .check();
+    // The provider ends first, then the projection, then the pass-through layer.
+    let contracts = result_contracts(&fixture.executor, &decorated_worker.agent_id).await?;
+    let item_fields = contracts
+        .named_by_ends
+        .iter()
+        .map(|contract| record_fields(contracts.schemas[contract].as_ref().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        item_fields,
+        [
+            vec!["ordinal", "label", "asymmetric_extra"],
+            vec!["label", "ordinal"],
+            vec!["label", "ordinal"],
+        ],
+        "each layer names the contract of the result that it presents"
+    );
     assert!(provider_checkpoints.try_next().is_none());
     assert!(caller_checkpoints.try_next().is_none());
     drop(provider_checkpoints);
     drop(caller_checkpoints);
     Ok(())
+}
+
+/// The field names of the only record that `graph` defines.
+fn record_fields(graph: &SchemaGraph) -> Vec<&str> {
+    let [definition] = graph.defs.as_slice() else {
+        panic!("expected one definition: {graph:?}")
+    };
+    let SchemaType::Record { fields, .. } = &definition.body else {
+        panic!("expected a record: {graph:?}")
+    };
+    fields.iter().map(|field| field.name.as_str()).collect()
 }
 
 #[test]
@@ -2367,10 +2393,7 @@ async fn component_tool_result_journal_survives_a_crash_before_its_entity_termin
                 else {
                     panic!("expected entity terminal")
                 };
-                terminals.push(
-                    SerializableToolOperationTerminal::from_value(response.result.unwrap().value())
-                        .unwrap(),
-                );
+                terminals.push(response.terminal);
             }
             _ => {}
         }
@@ -2379,7 +2402,7 @@ async fn component_tool_result_journal_survives_a_crash_before_its_entity_termin
     let [terminal] = terminals.as_slice() else {
         panic!("expected one entity terminal")
     };
-    let RecordedToolResult::Remote { reference, .. } = &terminal.result else {
+    let RecordedToolResult::RemoteSuccess(reference) = &terminal.result else {
         panic!("terminal duplicates the result")
     };
     assert_eq!(reference.index, *index);

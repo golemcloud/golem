@@ -319,12 +319,11 @@ async fn attachment_admission_rejection_preselects_ordinary_terminal() {
         admission_refusal: None,
         body_execution:
             golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
-        result: Err(
+        result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(
             golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                 "limit".to_string(),
             ),
-        )
-        .into(),
+        ),
     });
     operation
         .resolve_ordinary(terminal, TerminalResolution::Committed)
@@ -771,11 +770,11 @@ async fn empty_incomplete_activation_does_not_skip_later_capable_attachments() {
         Arc::new(SerializableToolOperationTerminal {
             admission_refusal: None,
             body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
-            result: Err(
+            result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(
                 golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                     "limit".to_string(),
                 ),
-            ).into(),
+            ),
         }),
         TerminalResolution::Committed,
     ).await.unwrap();
@@ -1781,12 +1780,11 @@ async fn later_trap_preserves_committed_sibling_terminals() {
         admission_refusal: None,
         body_execution:
             golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
-        result: Err(
+        result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(
             golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                 "limit".to_string(),
             ),
-        )
-        .into(),
+        ),
     });
 
     assert!(ordinary.begin_ordinary());
@@ -2008,7 +2006,7 @@ async fn cancellation_does_not_mask_trap_election_waiting_on_a_sibling() {
     sibling.resolve_ordinary(Arc::new(SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-        result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
+        result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
     }), TerminalResolution::Committed).await.unwrap();
     assert!(election.await.unwrap());
     assert!(matches!(
@@ -2173,7 +2171,7 @@ async fn wrong_terminal_kind_and_duplicate_resolution_preserve_the_winner() {
         let terminal = Arc::new(SerializableToolOperationTerminal {
             admission_refusal: None,
             body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-            result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
+            result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
         });
         if cancelled {
             assert!(operation.begin_cancel());
@@ -2285,7 +2283,7 @@ async fn nonterminal_settlement_preserves_registration_and_allows_later_resoluti
             operation.resolve_ordinary(Arc::new(SerializableToolOperationTerminal {
                 admission_refusal: None,
                 body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-                result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
+                result: golem_common::model::oplog::payload::types::RecordedToolResult::Failure(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
             }), TerminalResolution::RolledBack).await.unwrap();
         }
     }

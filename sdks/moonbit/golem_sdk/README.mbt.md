@@ -450,8 +450,8 @@ Dynamic authoring uses `@tool.CommandBodyDef.resource_read` with
 `ToolCommand.body.resource_read` and in the tool definition. This metadata does not mark a
 command read-only, export it as a resource, cache its output, add an output or error channel,
 or change generated clients or invocation behavior. Resource serving is not available yet.
-GOL-1660 will add explicit deployment opt-in through `mcp.resources`; the current manifest
-does not accept that option.
+The current manifest does not accept `mcp.resources`. A future deployment option will control
+resource export; GOL-1660 will add serving for declared payload selections.
 
 #### Call a tool discovered at runtime
 
@@ -482,8 +482,10 @@ require caller-readable stdout or stderr.
 
 `@reflection.DynamicToolClient::new(name)` accepts a caller-packed `TypedSchemaValue` and a
 command path when no descriptor is available. It cannot validate the input or output against a
-deployed schema. Reflected and dynamic calls return `Result` errors, including malformed remote
-output; generated `WeatherClient` methods keep their ordinary typed call behavior.
+deployed schema. Its result is the bare `SchemaValue`, or `None` for a command that declares no
+result; discover the tool type to interpret it with `ToolCommand::result`. Reflected and dynamic
+calls return `Result` errors, including malformed remote output; generated `WeatherClient` methods
+keep their ordinary typed call behavior.
 
 ### 5. Define a tool middleware component
 

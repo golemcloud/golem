@@ -44,7 +44,12 @@ object WireToolRpcFailure {
   final case class Shared(error: RpcError)                     extends WireToolRpcFailure
 }
 
-final case class WireToolInvokeResult(result: Option[WitTypedSchemaValue])
+/**
+ * The result of a call: a value of the result type that the command declares,
+ * without the schema of that type, and `None` for a command that declares no
+ * result.
+ */
+final case class WireToolInvokeResult(result: Option[WitSchemaValueTree])
 
 final case class WireToolInputField(name: String, codec: ConcreteCodec[Any], value: Any)
 
@@ -182,7 +187,7 @@ object WireToolClientRuntime {
     result.result match {
       case None        => Left(protocol("tool result did not contain a value"))
       case Some(value) =>
-        try Right(codec.decode(value.value))
+        try Right(codec.decode(value))
         catch { case NonFatal(error) => Left(protocol(s"failed to decode tool result: ${message(error)}")) }
     }
 

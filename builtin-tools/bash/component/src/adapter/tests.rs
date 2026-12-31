@@ -2,34 +2,45 @@ use super::*;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
 use golem_schema::tool::*;
 use golem_schema::{
-    IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, try_into_schema_graph,
+    IntoSchema, IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, try_into_schema_graph,
 };
+
+fn wire_value(value: SchemaValue) -> golem_rust::schema::wit::wire::SchemaValueTree {
+    golem_rust::encode_schema_value(&value).unwrap()
+}
 
 #[test]
 fn successful_results_preserve_output_and_validate_exit_status() {
+    let status_type = try_into_schema_graph::<ProcessExitStatus>().unwrap();
     for status in [0, 7, 255] {
-        let typed = ProcessExitStatus { exit_code: status }
-            .into_typed_schema_value()
-            .unwrap();
-        let wire = || golem_rust::encode_typed_schema_value(&typed).unwrap();
+        let wire = || {
+            Some(wire_value(
+                ProcessExitStatus { exit_code: status }.to_value(),
+            ))
+        };
         let mut output = CommandOutput {
             stdout: b"payload".to_vec(),
             ..Default::default()
         };
-        apply_result(&mut output, true, true, Some(wire()));
+        apply_result(&mut output, true, true, Some(&status_type), wire());
         assert_eq!(output.stdout, b"payload");
         assert_eq!(output.exit_code, status);
         assert!(output.stderr.is_empty());
         let mut output = CommandOutput::default();
-        apply_result(&mut output, false, true, Some(wire()));
+        apply_result(&mut output, false, true, Some(&status_type), wire());
         assert_eq!(output.exit_code, status);
         assert!(output.stdout.is_empty());
         output.exit_code = 130;
         output.stderr = b"cancelled\n".to_vec();
-        apply_result(&mut output, false, true, Some(wire()));
+        apply_result(&mut output, false, true, Some(&status_type), wire());
         assert_eq!(output.exit_code, 130);
         assert_eq!(output.stderr, b"cancelled\n");
     }
+    let field = |name: &str, body| golem_schema::NamedFieldType {
+        name: name.into(),
+        body,
+        metadata: Default::default(),
+    };
     for (type_, value, expected) in [
         (SchemaType::s32(), SchemaValue::S32(7), "7\n"),
         (
@@ -38,58 +49,58 @@ fn successful_results_preserve_output_and_validate_exit_status() {
             "text",
         ),
         (SchemaType::bool(), SchemaValue::Bool(true), "true\n"),
+        (
+            SchemaType::record(vec![
+                field("source", SchemaType::string()),
+                field("hops", SchemaType::u32()),
+            ]),
+            SchemaValue::Record {
+                fields: vec![SchemaValue::String("Oslo".into()), SchemaValue::U32(2)],
+            },
+            "{\"hops\":2,\"source\":\"Oslo\"}\n",
+        ),
     ] {
-        let wire = golem_rust::encode_typed_schema_value(&TypedSchemaValue::new(
-            SchemaGraph::anonymous(type_),
-            value,
-        ))
-        .unwrap();
         let mut output = CommandOutput::default();
-        apply_result(&mut output, false, false, Some(wire));
+        apply_result(
+            &mut output,
+            false,
+            false,
+            Some(&SchemaGraph::anonymous(type_)),
+            Some(wire_value(value)),
+        );
         assert_eq!(output.stdout, expected.as_bytes());
         assert_eq!(output.exit_code, 0);
         assert!(output.stderr.is_empty());
     }
-    let wire = golem_rust::encode_typed_schema_value(&TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::string()),
-        SchemaValue::String("text".into()),
-    ))
-    .unwrap();
+    let text_type = SchemaGraph::anonymous(SchemaType::string());
+    let text = || Some(wire_value(SchemaValue::String("text".into())));
     let mut output = CommandOutput {
         stdout: b"stream".to_vec(),
         ..Default::default()
     };
-    apply_result(&mut output, true, false, Some(wire));
+    apply_result(&mut output, true, false, Some(&text_type), text());
     assert_eq!(output.stdout, b"stream");
     assert_eq!(output.exit_code, 0);
-    let wire = golem_rust::encode_typed_schema_value(&TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::string()),
-        SchemaValue::String("text".into()),
-    ))
-    .unwrap();
-    apply_result(&mut output, true, true, Some(wire));
+    apply_result(&mut output, true, true, Some(&status_type), text());
     assert_eq!(output.exit_code, 1);
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("expected named ProcessExitStatus")
+            .contains("expected ProcessExitStatus")
     );
-    let mut output = CommandOutput::default();
-    apply_result(&mut output, true, true, None);
-    assert_eq!(output.exit_code, 1);
-    let mut wire = golem_rust::encode_typed_schema_value(
-        &ProcessExitStatus { exit_code: 0 }
-            .into_typed_schema_value()
-            .unwrap(),
-    )
-    .unwrap();
-    wire.value.root = i32::MAX;
+    for (declared, value) in [(Some(&status_type), None), (None, text())] {
+        let mut output = CommandOutput::default();
+        apply_result(&mut output, true, true, declared, value);
+        assert_eq!(output.exit_code, 1);
+    }
+    let mut wire = wire_value(ProcessExitStatus { exit_code: 0 }.to_value());
+    wire.root = i32::MAX;
     let mut output = CommandOutput {
         stdout: b"partial".to_vec(),
         stderr: b"provider\n".to_vec(),
         ..Default::default()
     };
-    apply_result(&mut output, true, true, Some(wire));
+    apply_result(&mut output, true, true, Some(&status_type), Some(wire));
     assert_eq!(output.exit_code, 1);
     assert_eq!(output.stdout, b"partial");
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -175,14 +186,12 @@ fn named_process_status_drives_shell_status_and_conditionals() {
                 let SchemaValue::String(status) = &fields[0] else {
                     panic!()
                 };
-                let wire = golem_rust::encode_typed_schema_value(
-                    &ProcessExitStatus {
+                let wire = wire_value(
+                    ProcessExitStatus {
                         exit_code: status.parse().unwrap(),
                     }
-                    .into_typed_schema_value()
-                    .unwrap(),
-                )
-                .unwrap();
+                    .to_value(),
+                );
                 let mut output = CommandOutput {
                     stdout: b"out\n".to_vec(),
                     ..Default::default()
@@ -191,6 +200,7 @@ fn named_process_status_drives_shell_status_and_conditionals() {
                     &mut output,
                     self.0.stdout,
                     self.0.result_is_status,
+                    self.0.result.as_deref(),
                     Some(wire),
                 );
                 Ok(output)

@@ -149,6 +149,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         tool_creation_records: Default::default(),
         resolved_names: Default::default(),
         secret_stand_ins: status.secret_stand_ins.clone(),
+        tool_result_contracts: status.tool_result_contracts.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
         awaited_rpc: AwaitedRpcState {
             reservations: Default::default(),

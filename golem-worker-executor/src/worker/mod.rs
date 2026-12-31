@@ -62,6 +62,7 @@ pub mod cut_point;
 mod durable_stream_producer;
 mod external_reads;
 mod resident_queue;
+pub mod tool_result_contracts;
 pub use durable_stream_producer::EphemeralResponseLease;
 pub use durable_stream_producer::SessionProjectionLease;
 pub use streaming::QueuedResume;
@@ -729,6 +730,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// The committed cancel requests of the worker's invocations, shared by every Store of every
     /// resident generation.
     cancel_requests: Arc<cancel_requests::CancelRequests>,
+    tool_result_contracts: Arc<tool_result_contracts::ToolResultContracts>,
     interrupt_establishment_tail: StdMutex<Arc<InterruptEstablishment>>,
     release_scope: StdMutex<crate::metrics::resource_release::ReleaseScope>,
     monthly_window: StdMutex<Option<Arc<monthly_limits::MonthlyWindowTarget>>>,
@@ -1108,6 +1110,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// The committed cancel requests of the worker's invocations.
     pub fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
         &self.cancel_requests
+    }
+
+    /// The tool result contracts in the worker's oplog.
+    pub fn tool_result_contracts(&self) -> &Arc<tool_result_contracts::ToolResultContracts> {
+        &self.tool_result_contracts
     }
 
     /// Whether a stream-permitted invocation needs a stream session. An ephemeral agent executes the

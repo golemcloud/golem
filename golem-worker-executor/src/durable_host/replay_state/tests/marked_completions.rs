@@ -165,6 +165,7 @@ async fn marked_external_completion_resolves_across_registration_chunk_boundary(
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
+                tool_contract: None,
             },
             delivered_for(2),
         ]);
