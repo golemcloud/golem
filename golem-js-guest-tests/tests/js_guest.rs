@@ -478,17 +478,17 @@ async fn template_name_table_decodes_stripped_application() -> anyhow::Result<()
             names["functions"]
                 .as_object()?
                 .iter()
-                .find(|(_, name)| *name == "JS_NewRuntime")
+                .find(|(_, name)| *name == "JS_NewRuntime2")
                 .map(|(function, _)| format!("{module}:{function}"))
         })
-        .context("the named application has no JS_NewRuntime")?;
+        .context("the named application has no JS_NewRuntime2")?;
     let decoded = wasm_rquickjs::names::decode(
         &stripped,
         &table.table,
         &table.digest.to_hex(),
         std::slice::from_ref(&frame),
     )?;
-    assert_eq!(decoded, [format!("{frame} JS_NewRuntime")]);
+    assert_eq!(decoded, [format!("{frame} JS_NewRuntime2")]);
     Ok(())
 }
 

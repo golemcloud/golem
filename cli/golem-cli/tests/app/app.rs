@@ -3248,8 +3248,8 @@ async fn selected_dependency_guest_bridge_reextracts_rebuilt_provider_metadata(_
             .trim_end(),
         )
         .replace(
-            "    fn increment(&mut self) -> u32 {",
-            "    fn increment(&mut self) -> u32 {\n        let _ = std::mem::size_of::<RenamedAgent>();",
+            "    fn increment(&self) -> u32 {",
+            "    fn increment(&self) -> u32 {\n        let _ = std::mem::size_of::<RenamedAgent>();",
         );
     assert!(consumer_source.contains("renamed_agent_guest_client::RenamedAgent"));
     assert!(consumer_source.contains("std::mem::size_of::<RenamedAgent>()"));
