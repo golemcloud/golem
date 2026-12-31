@@ -4054,16 +4054,29 @@ state copy (the store's GC heap capacity, the table entries, the handle table sl
 allowance for the lists that the component bounds, `state::copy_bound`) before it copies the state, then a bound of the encoded pages and of the pages
 a full image adds to the bases before it encodes, and shrinks to what the image holds
 (`RuntimeImage::held_bytes`); the encoder writes into a buffer of `compress_bound` plus
-`ENCODE_SLACK`, which refuses writes past its capacity (`CappedBuffer`). After the host resources are recorded the host handles are
-dropped, the copy of the retry policy overlay is reserved before it is cloned
+`ENCODE_SLACK`, which refuses writes past its capacity (`CappedBuffer`). It reserves a bound of each host resource record before the
+recipes record them (`recipes::record_bounds`, `Recipe::record_bound`, `recipes::Copies`):
+`RECORD_ALLOWANCE`, the text and byte data that the record copies, counted exactly and twice, and
+for nested values, measured by their encoded size (`Copies::tree`) or their `Debug` text where
+they have no encoding (`Copies::debug`, the RDBMS values), `TREE_NODE_BYTES` for each byte. Nested
+values of more than `RECORD_CAP` (64 KiB) in one record decline the capture. A record that copies a span chain
+of the invocation context counts each span, its attributes and its trace states (`golem::recipe::span_copies`). A bound reads the
+resource in place and allocates nothing that grows with it: a directory entry stream keeps what it still holds
+(`DirectoryEntryStreamSize`), and a lazy Postgres tree walks its borrowed child lists, stops at a child that a handle
+holds, declines at a missing child, and declines as soon as it passes the cap. Before it bounds the records the
+capture reserves `recipes::bound_scratch`: `HANDLE_SCRATCH_BYTES` for each handle, which covers the list of bounds
+and the capture scope, and the largest walk workspace of their recipes (`Recipe::bound_scratch`, the
+`TREE_WALK_SCRATCH` of a lazy Postgres tree). Each record keeps its
+bound (`HostResourceRecord::reserved`), and a restore reserves it while the recipes recreate the
+resources. After the host
+resources are recorded the host handles are dropped, the copy of the retry policy overlay is reserved before it is cloned
 (`recovery::host_state_bytes`), and `PendingImage::reserve_write` reserves the exact serialized size twice: the bytes and the payload,
 then the payload and the payload store's copy, because `entry` drops the bytes before the upload.
 The image bytes start with the bytes that the decoded image holds, as a little-endian `u64`
 (`RuntimeImage::decoded_bound`). A restore reserves the payloads before it downloads them and those
 decoded bounds before it decodes them, keeps a grant of the decoded chain until it drops the chain,
-reserves the host resource records while the recipes recreate them, and reserves the decoded pages, the copy of the GC heap that it hands to
-Wasmtime and two copies of the image's handle tables (`restore_bytes`), and the handle information of
-the fresh instance's own tables. Grants shrink to what stays kept (`AgentImages::settle_retained`). Without memory, the start keeps no bases and takes no
+reserves the bounds of the host resource records while the recipes recreate them, and reserves the decoded pages and the copy of the GC heap that it hands to
+Wasmtime (`restore_bytes`). Grants shrink to what stays kept (`AgentImages::settle_retained`). Without memory, the start keeps no bases and takes no
 images, a capture declines, and a restore makes the image unavailable for this start. A full image becomes the base of the next links
 only after its record commits; the base then copies the image's changed pages. A start that selects an
 image record reads the entry chain back to its full image (the reader accepts at most 256 entries),
@@ -4388,6 +4401,22 @@ reconstruction of its type and adds no behaviour of its own:
 - A scope-card handle is recorded once the cleanup after its invocation's drain has retired it
   (the export's return only cuts off the lent authority). A live custom durable invocation, a
   custom invocation context and a scope-card handle that is not retired yet decline.
+- Key-value and blob storage values come back without a live authorization permit, as replay
+  rebuilds them; a key-value cache future is recorded only after the guest took its result. An
+  RDBMS connection comes back from its pool key without a pool, a closed transaction from its
+  pool key, ID, begin index and selected terminal, so a second commit or rollback fails as on a
+  live agent (an open one declines), and a result stream as the lost stream
+  that replay makes, whose reads report `resource-lost`.
+- A Postgres lazy value shares its children's table entries with the handles that its `get`
+  gave the guest. `Recipe::record_among` gets a `CaptureScope` with the representations that
+  the image's handles hold: a held child is a dependency of its parent, and an unheld child is
+  inside the parent's record. Each record claims its unheld children in the scope once per
+  capture, so a second claim (an unheld child of two parents) declines without a scan of the
+  other trees, because a restore cannot give both parents one entry. A tree that names a dropped
+  child declines too. Before recreation, a restore calls `Recipe::check_displaced` for every
+  handle that the core initializer holds; the Postgres recipes check that the initializer's tree
+  names no dropped child, because the discard of that tree would delete an entry whose slot a
+  recreated resource took. A failed check is a miss.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and

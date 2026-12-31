@@ -53,6 +53,8 @@ impl RdbmsDurabilityPairs for PostgresType {
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
+pub(super) mod recipe;
+
 pub type PostgresDbConnection = RdbmsConnection<PostgresType>;
 
 impl<Ctx: WorkerCtx> HostDbConnection for DurableWorkerCtx<Ctx> {

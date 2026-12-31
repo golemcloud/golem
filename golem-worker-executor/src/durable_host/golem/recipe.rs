@@ -40,14 +40,14 @@ use crate::durable_host::golem::v1x::{
     SearchOplogReader,
 };
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Copies, Plain, Recipe, fixed};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::{
-    InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
+    AttributeValue, InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
 };
 use golem_common::model::oplog::SpanData;
 use golem_common::model::{
@@ -199,6 +199,68 @@ fn record_chain<Ctx: WorkerCtx>(
     }
 }
 
+/// What [`record_span`] copies of the span `span_id`: nothing when neither the agent's
+/// invocation context holds the span nor the agent keeps it for a guest resource.
+pub(crate) fn span_copies<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>, span_id: &SpanId) -> Copies {
+    match held_span(ctx, span_id) {
+        Some(span) => chain_copies(ctx, &span),
+        None => Copies::default(),
+    }
+}
+
+/// What [`record_chain`] copies of the chain of `span`: the data of each span of the chain and of
+/// its linked contexts, with the names and values of its attributes, and the trace states that
+/// the context holds for it. The walk follows the parents in place and borrows the trace states,
+/// so it copies nothing of the chain.
+fn chain_copies<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    span: &Arc<InvocationContextSpan>,
+) -> Copies {
+    let context = &ctx.state.loop_invocation_state().invocation_context;
+    let mut copies = Copies::default();
+    // The first span of each chain that the walk has still to count.
+    let mut chains = vec![span.clone()];
+    while let Some(first) = chains.pop() {
+        let mut current = Some(first);
+        while let Some(span) = current.take() {
+            copies = copies
+                + Copies::slots::<SpanData>(1)
+                + Copies::slots::<HeldSpan>(1)
+                + Copies::slots::<Option<ResourceOrigin>>(1);
+            let kept = ctx
+                .state
+                .invocations
+                .resource_span(span.span_id())
+                .map(|(_, _, trace_states)| trace_states);
+            for trace_states in [context.span_trace_states(span.span_id()), kept]
+                .into_iter()
+                .flatten()
+            {
+                copies = copies
+                    + Copies::bytes(trace_states.iter().map(String::len).sum())
+                    + Copies::slots::<String>(trace_states.len());
+            }
+            if let InvocationContextSpan::Local { state, .. } = &*span {
+                let state = state.read().unwrap();
+                copies = copies
+                    + Copies::slots::<(String, AttributeValue)>(state.attributes.len())
+                    + Copies::bytes(
+                        state
+                            .attributes
+                            .iter()
+                            .map(|(name, AttributeValue::String(value))| name.len() + value.len())
+                            .sum(),
+                    );
+                if let Some(linked) = &state.linked_context {
+                    chains.push(linked.clone());
+                }
+                current = state.parent.clone();
+            }
+        }
+    }
+    copies
+}
+
 /// Rebuilds the chain from its root, puts the spans that the context held back into the agent's
 /// invocation context and the spans that the agent kept back into its kept spans, and gives the
 /// span of the chain. A span that the context or the kept spans hold already is reused.
@@ -309,6 +371,10 @@ fn page_size(value: u64) -> Result<usize, String> {
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, GetOplogReader, OplogReadRecord> {
         name: "golem:api/get-oplog",
+        copies: |_, reader| match reader.0.try_lock() {
+            Ok(entry) => Copies::tree(&entry.owned_agent_id),
+            Err(_) => Ok(Copies::default()),
+        },
         record: |_, reader| {
             let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
             Ok(OplogReadRecord {
@@ -336,6 +402,12 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(
         Plain::<Ctx, SearchOplogReader, OplogSearchRecord> {
             name: "golem:api/search-oplog",
+            copies: |_, reader| match reader.0.try_lock() {
+                Ok(entry) => {
+                    Ok(Copies::tree(&entry.owned_agent_id)? + Copies::bytes(entry.query.len()))
+                }
+                Err(_) => Ok(Copies::default()),
+            },
             record: |_, reader| {
                 let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
                 Ok(OplogSearchRecord {
@@ -369,6 +441,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     ));
     recipes.push(Box::new(Plain::<Ctx, GetAgentsEntry, AgentListingRecord> {
         name: "golem:api/get-agents",
+        copies: |_, entry| {
+            let cursor = match entry.next_cursor.try_lock() {
+                Ok(cursor) => Copies::tree(&*cursor)?,
+                Err(_) => Copies::default(),
+            };
+            Ok(Copies::tree(&entry.agent_type_name)? + Copies::tree(&entry.filter)? + cursor)
+        },
         record: |_, entry| {
             Ok(AgentListingRecord {
                 agent_type_name: entry.agent_type_name.clone(),
@@ -400,6 +479,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         PromiseResultRecord,
     > {
         name: "golem:api/get-promise-result",
+        copies: |_, entry| Copies::tree(&entry.promise_id),
         record: |_, entry| {
             Ok(PromiseResultRecord {
                 environment_id: entry.environment_id,
@@ -422,6 +502,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, RetryPolicyScopeEntry, u64> {
         name: "golem:api/retry-policy-scope",
+        copies: fixed,
         record: |_, entry| Ok(entry.scope_id),
         // Replay opens the scopes again in their order, so the next scope gets a later ID.
         recreate: |ctx, scope_id| {
@@ -435,6 +516,13 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     }));
     recipes.push(Box::new(Plain::<Ctx, SpanEntry, SpanRecord> {
         name: "golem:api/span",
+        copies: |ctx, entry| {
+            Ok(if entry.finished {
+                Copies::default()
+            } else {
+                span_copies(ctx, &entry.span_id)
+            })
+        },
         record: |ctx, entry| {
             Ok(SpanRecord {
                 span_id: entry.span_id.clone(),
@@ -464,6 +552,11 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         InvocationContextRecord,
     > {
         name: "golem:api/invocation-context",
+        copies: |ctx, entry| {
+            Ok(chain_copies(ctx, &entry.span)
+                + Copies::bytes(entry.trace_states.iter().map(String::len).sum())
+                + Copies::slots::<String>(entry.trace_states.len()))
+        },
         record: |ctx, entry| {
             Ok(InvocationContextRecord {
                 trace_id: entry.trace_id.clone(),

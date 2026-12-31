@@ -622,6 +622,7 @@ impl PrivateDurableWorkerState {
             custom_invocation_scopes: HashMap::new(),
             next_custom_invocation_scope_id: 1,
             open_p3_http_responses: HashMap::new(),
+            directory_entry_streams: HashMap::new(),
             p3_http_transmissions: Default::default(),
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),

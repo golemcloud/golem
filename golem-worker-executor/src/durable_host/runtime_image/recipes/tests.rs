@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{RecordTypes, check_identities, dependency_order};
+use super::{
+    Copies, RECORD_ALLOWANCE, RECORD_CAP, RecordTypes, TREE_NODE_BYTES, check_identities,
+    dependency_order,
+};
 use crate::durable_host::runtime_image::codec::{HostResourceRecord, ImageMiss};
 use test_r::test;
 use wasmtime::component::ResourceType;
@@ -30,6 +33,7 @@ fn record(handle: u32, rep: u32, depends: &[u32]) -> HostResourceRecord {
         recipe: "recipe".to_string(),
         payload: Vec::new(),
         depends: depends.to_vec(),
+        reserved: 0,
     }
 }
 
@@ -188,4 +192,52 @@ fn a_record_with_more_dependencies_than_its_recipe_expects_is_a_miss() {
     records[2].depends = vec![20, 10];
 
     assert!(is_miss(check_identities(&records, &types, &handles)));
+}
+
+#[test]
+fn a_long_name_reserves_its_copy_and_its_payload() {
+    // A bucket name of 1 MiB: the record holds one copy, and its payload a second.
+    let name = 1 << 20;
+    let bound = Copies::bytes(name).bound().unwrap();
+    assert!(bound >= RECORD_ALLOWANCE + 2 * name as u64, "{bound}");
+}
+
+#[test]
+fn byte_data_is_not_capped() {
+    // A value body is counted exactly, so a body larger than the cap still has a bound.
+    assert!(Copies::bytes(4 * RECORD_CAP).bound().is_ok());
+}
+
+#[test]
+fn nested_values_over_the_cap_decline_and_reserve_a_node_for_each_byte_below_it() {
+    let at_cap = vec![0u8; RECORD_CAP - 8];
+    let bound = Copies::tree(&at_cap).unwrap().bound().unwrap();
+    assert!(
+        bound >= ((RECORD_CAP - 8) * TREE_NODE_BYTES) as u64,
+        "{bound}"
+    );
+    let over = vec![0u8; RECORD_CAP + 1];
+    assert!(Copies::tree(&over).unwrap().bound().is_err());
+}
+
+#[test]
+fn a_debug_measure_counts_every_string_of_a_value() {
+    let value = vec!["x".repeat(1000), "y".repeat(1000)];
+    let copies = Copies::debug(&value);
+    assert!(copies.bound().unwrap() >= (2000 * TREE_NODE_BYTES) as u64);
+    assert!(
+        Copies::debug(&vec!["z".repeat(RECORD_CAP)])
+            .bound()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_node_of_a_measured_tree_fits_the_bytes_reserved_for_it() {
+    use crate::services::rdbms::postgres::types::{DbColumnType, DbValue};
+    // Each node takes at least one encoded byte or one character of its Debug text, and an
+    // allocation of it adds at most 16 bytes of allocator overhead.
+    for node in [size_of::<DbValue>(), size_of::<DbColumnType>()] {
+        assert!(node + 16 <= TREE_NODE_BYTES, "a node of {node} bytes");
+    }
 }

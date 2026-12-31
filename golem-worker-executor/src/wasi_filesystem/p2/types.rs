@@ -56,7 +56,9 @@ use golem_common::model::oplog::{
 };
 
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::wasi_filesystem::recipe::{DescriptorRecord, record_descriptor, recreate_descriptor};
+use crate::wasi_filesystem::recipe::{
+    DescriptorRecord, DirectoryEntryStreamSize, record_descriptor, recreate_descriptor,
+};
 use crate::wasi_filesystem::{
     AgentDescriptor, AgentOpenRequest, AgentOpenRouteError, FilesystemInterruptSignal,
     advance_write_placement, agent_descriptor_guest_path, agent_filesystem_trap, agent_path_target,
@@ -1476,9 +1478,12 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             .collect::<Result<Vec<_>, FsError>>()?;
         entries.sort_by_key(|entry| entry.name.clone());
 
-        Ok(self
+        let size = DirectoryEntryStreamSize::of(&entries);
+        let stream = self
             .table()
-            .push(ReaddirIterator::new(entries.into_iter().map(Ok)))?)
+            .push(ReaddirIterator::new(entries.into_iter().map(Ok)))?;
+        self.directory_entry_streams().insert(stream.rep(), size);
+        Ok(stream)
     }
 
     async fn sync(&mut self, self_: Resource<Descriptor>) -> Result<(), FsError> {
@@ -2004,12 +2009,19 @@ impl<Ctx: WorkerCtx> HostDirectoryEntryStream for DurableWorkerCtx<Ctx> {
             "filesystem::types::directory_entry_stream",
             "read_directory_entry",
         );
+        let rep = self_.rep();
         let mut view = self.as_wasi_view();
-        HostDirectoryEntryStream::read_directory_entry(&mut view.filesystem(), self_).await
+        let entry =
+            HostDirectoryEntryStream::read_directory_entry(&mut view.filesystem(), self_).await?;
+        if let (Some(entry), Some(size)) = (&entry, self.directory_entry_streams().get_mut(&rep)) {
+            size.take(entry);
+        }
+        Ok(entry)
     }
 
     fn drop(&mut self, rep: Resource<DirectoryEntryStream>) -> wasmtime::Result<()> {
         self.observe_function_call("filesystem::types::directory_entry_stream", "drop");
+        self.directory_entry_streams().remove(&rep.rep());
         HostDirectoryEntryStream::drop(&mut self.as_wasi_view().filesystem(), rep)
     }
 }

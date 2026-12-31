@@ -26,9 +26,9 @@
 use super::WasmRpcTargetActivation;
 use super::{EphemeralRpcTarget, InvocationEntry, WasmRpcEntry, WasmRpcEntryPayload};
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span};
+use crate::durable_host::golem::recipe::{SpanChainRecord, record_span, restore_span, span_copies};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
+use crate::durable_host::runtime_image::recipes::{Copies, Plain, Recipe};
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
@@ -74,6 +74,32 @@ struct ClientRecord {
     remote_owner: AgentOwnerPattern,
     /// The connection span as the agent's invocation context holds it.
     connection_span: Option<SpanChainRecord>,
+}
+
+/// What [`client_record`] copies of `entry`, with the chain of its connection span.
+fn client_copies<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    entry: &WasmRpcEntry,
+) -> Result<Copies, Decline> {
+    let payload = &entry.payload;
+    let activation = match &payload.target_activation {
+        WasmRpcTargetActivation::DeferredEphemeral { env, config } => {
+            Copies::tree(env)? + Copies::tree(config)?
+        }
+        _ => Copies::default(),
+    };
+    let ephemeral = match &payload.ephemeral {
+        Some(ephemeral) => Copies::tree(&ephemeral.constructor)?,
+        None => Copies::default(),
+    };
+    Ok(Copies::tree(&payload.remote_agent_id)?
+        + ephemeral
+        + Copies::tree(&payload.span_id)?
+        + activation
+        + Copies::tree(&*payload.remote_agent_type)?
+        + Copies::tree(&*payload.remote_method_streams)?
+        + Copies::tree(&payload.remote_owner)?
+        + span_copies(ctx, &payload.span_id))
 }
 
 fn client_record<Ctx: WorkerCtx>(
@@ -152,11 +178,13 @@ fn recreated_client<Ctx: WorkerCtx>(
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(Plain::<Ctx, WasmRpcEntry, ClientRecord> {
         name: "golem:agent/wasm-rpc",
+        copies: client_copies,
         record: client_record,
         recreate: recreated_client,
     }));
     recipes.push(Box::new(Plain::<Ctx, InvocationEntry, OwnedInvocationId> {
         name: "golem:agent/invocation",
+        copies: |_, entry| Copies::tree(&entry.id),
         record: |_, entry| Ok(entry.id.clone()),
         recreate: |_, id| Ok(InvocationEntry { id }),
     }));

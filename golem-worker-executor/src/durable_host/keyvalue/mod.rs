@@ -16,6 +16,7 @@ pub mod caching;
 pub mod error;
 pub mod eventual;
 pub mod eventual_batch;
+pub(crate) mod recipe;
 pub mod types;
 
 use crate::durable_host::DurableWorkerCtx;

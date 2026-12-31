@@ -452,6 +452,9 @@ pub struct HostResourceRecord {
     /// The capture-time representations of the resources this one refers to. They are
     /// recreated before it.
     pub depends: Vec<u32>,
+    /// The executor memory that the capture reserved to record the resource, which bounds what
+    /// its recreation decodes.
+    pub reserved: u64,
 }
 
 /// Whether an image stands alone or applies on top of an earlier image.
