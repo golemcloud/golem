@@ -90,10 +90,10 @@ Key concepts:
 
 - Every agent is identified by its **agent ID**. A keyed agent also has a **key**, the agent type and its constructor parameter values (`Type(params)`): there is at most one keyed agent per key, and `upsert` returns it. An agent created without a key is reachable only by its ID
 - Agents are **durable by default** — their state persists across invocations, failures, and restarts
-- Invocations are processed **sequentially in a single thread** — no concurrency within a single agent, no need for locks
+- Invocations overlap by default and interleave at Future boundaries, without CPU-thread parallelism. Use `@agentDefinition(serial = true)` for whole-agent exclusion, or `golem.concurrent.Mutex.withLock` to protect state across waits
 - Agents can **spawn other agents** and communicate with them via **RPC** (see Agent-to-Agent Communication)
 - A keyed agent is created implicitly by `upsert` or by the first invocation by key — no separate creation step needed
-- **Futures cannot outlive invocations** — every `Future` (or other async effect, including the underlying JS `Promise`) started during an invocation must be awaited / completed before the invocation returns; do not store unresolved futures in agent state to await them from a later invocation
+- Background work can continue after the result with its invocation's caller and cancellation signal. Use `golem.concurrent.Implicits.global` for Future continuations. Schedule a later invocation for long-lived work that must survive snapshots
 
 ## Durability & Automatic Retries
 

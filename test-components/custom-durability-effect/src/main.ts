@@ -1,5 +1,7 @@
 import { Deferred, Effect, Schema, SchemaGetter, Stream } from "effect";
 import { defineAgent, Durability, method, WitTypes, Schema as GolemSchema } from "@golemcloud/effect-golem";
+import { invocationId } from "golem:agent/invocation-context@2.0.0";
+import { currentContext } from "golem:api/context@1.5.0";
 
 const Port = { port: Schema.Number };
 const Results = Schema.Array(Schema.String);
@@ -115,9 +117,21 @@ Spec.implement({
 
     nestedNoInput: ({ port }) =>
       Effect.gen(function* () {
-        const outer = yield* parent(generator(port, "nested"));
-        const rootSibling = yield* generator(port, "root-sibling");
-        return [outer, rootSibling];
+        if (currentContext().getAttribute("sdk-concurrency-owner", true) !== undefined)
+          throw new Error("a sibling's span became this invocation's parent");
+        const owner = invocationId()!.id;
+        return yield* Effect.gen(function* () {
+          yield* Effect.annotateCurrentSpan("sdk-concurrency-owner", `${owner.highBits}:${owner.lowBits}`);
+          const ownSpan = currentContext().spanId();
+          const outer = yield* parent(generator(port, "nested"));
+          const rootSibling = yield* generator(port, "root-sibling");
+          const after = invocationId()!.id;
+          if (after.highBits !== owner.highBits || after.lowBits !== owner.lowBits)
+            throw new Error("the continuation changed invocation identity");
+          if (currentContext().spanId() !== ownSpan)
+            throw new Error("the continuation changed tracing span");
+          return [outer, rootSibling];
+        }).pipe(Effect.withSpan("sdk-concurrency"));
       }),
 
     // Identical names and requests; the server answers "slow" only after "fast" has ended.

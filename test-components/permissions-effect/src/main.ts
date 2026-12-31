@@ -7,6 +7,7 @@ import {
   WitTypes,
 } from "@golemcloud/effect-golem";
 import "./static-config.js";
+import "./idle.js";
 
 const Probe = Schema.Struct({
   walletKinds: Schema.Array(Schema.String),

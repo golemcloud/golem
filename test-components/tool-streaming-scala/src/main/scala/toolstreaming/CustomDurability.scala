@@ -2,7 +2,7 @@ package toolstreaming
 
 import golem.{BaseAgent, FutureInterop, InvocationContext}
 import golem.concurrent.Implicits.global
-import golem.host.DurabilityApi
+import golem.host.{ContextApi, DurabilityApi}
 import golem.host.DurabilityApi.DurableFunctionType
 import golem.runtime.annotations.*
 import golem.schema.{AgentStream, StreamError}
@@ -10,6 +10,13 @@ import golem.schema.{AgentStream, StreamError}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.scalajs.js
 import scala.scalajs.js.Thenable.Implicits.*
+import scala.scalajs.js.annotation.JSImport
+
+@js.native
+@JSImport("golem:agent/invocation-context@2.0.0", "invocationId")
+private object ProbeInvocationId extends js.Function0[js.Dynamic] {
+  def apply(): js.Dynamic = js.native
+}
 
 /** Custom durable operations whose bodies run concurrently within one invocation. */
 @agentDefinition()
@@ -107,11 +114,22 @@ final class ScalaCustomDurabilityImpl(name: String) extends ScalaCustomDurabilit
 
   override def completedCount(): Int = completed
 
-  override def nestedNoInput(): Future[List[String]] =
+  override def nestedNoInput(): Future[List[String]] = {
+    val owner = ProbeInvocationId().id
+    val identity = s"${owner.highBits.asInstanceOf[js.BigInt]}:${owner.lowBits.asInstanceOf[js.BigInt]}"
+    val ownSpan = ContextApi.currentContext().spanId()
     for {
       outer       <- operation("test-generator-parent")(generator("nested"))
       rootSibling <- generator("root-sibling")
-    } yield List(outer, rootSibling)
+    } yield {
+      val after = ProbeInvocationId().id
+      require(s"${after.highBits.asInstanceOf[js.BigInt]}:${after.lowBits.asInstanceOf[js.BigInt]}" == identity,
+        "the continuation changed invocation identity")
+      require(ContextApi.currentContext().spanId() == ownSpan,
+        "the continuation changed tracing span")
+      List(outer, rootSibling)
+    }
+  }
 
   override def concurrentNoInput(): Future[List[String]] = {
     val slow = generator("slow")

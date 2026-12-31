@@ -229,8 +229,9 @@ struct NamedCustomStart {
     ordinal: u64,
 }
 
-/// The `GENERATOR` and `GENERATOR_PARENT` Starts of `entries`, root and nested, ordered by their
-/// invocation ordinal. Each must belong to the invocation at `anchor`.
+/// The `GENERATOR` and `GENERATOR_PARENT` Starts of `entries`, root and nested, in oplog order.
+/// Ordinals are local to each anchor, so a nested ordinal cannot order it against its parent.
+/// Each operation must belong to the invocation at `anchor`.
 fn invocation_custom_starts(
     entries: &[PublicOplogEntryWithIndex],
     anchor: OplogIndex,
@@ -262,7 +263,7 @@ fn invocation_custom_starts(
             _ => None,
         })
         .collect();
-    starts.sort_by_key(|start| (start.ordinal, start.index));
+    starts.sort_by_key(|start| start.index);
     starts
 }
 
@@ -368,7 +369,8 @@ async fn ts_custom_durability_scopes_stay_apart_under_concurrency(
     assert_eq!(sends_owned_by(entries, starts[2].index).len(), 1);
 
     let (anchor, entries) = invocation_entries(&oplog, "concurrentSiblings");
-    let starts = invocation_custom_starts(entries, anchor);
+    let mut starts = invocation_custom_starts(entries, anchor);
+    starts.sort_by_key(|start| start.ordinal);
     assert_eq!(starts.len(), 2);
     assert_eq!(entries.starts_of(HTTP_SEND).len(), 2);
     for (ordinal, start) in starts.iter().enumerate() {
@@ -551,7 +553,7 @@ async fn ts_custom_durability_recovers_one_completed_and_one_incomplete_sibling(
         .position(|entry| entry.oplog_index == anchor)
         .expect("the anchor is in the oplog");
     let entries = &recovery.before[start..];
-    let siblings: Vec<_> = invocation_custom_starts(entries, anchor)
+    let mut siblings: Vec<_> = invocation_custom_starts(entries, anchor)
         .into_iter()
         .map(|start| {
             assert_eq!(start.function_name, GENERATOR);
@@ -559,6 +561,9 @@ async fn ts_custom_durability_recovers_one_completed_and_one_incomplete_sibling(
             (start.index, start.ordinal)
         })
         .collect();
+    // These siblings share an anchor; their ordinals identify guest initiation order even when
+    // their Starts reach the oplog in the opposite order.
+    siblings.sort_by_key(|(_, ordinal)| *ordinal);
     assert_eq!(siblings.len(), 2);
     assert_eq!((siblings[0].1, siblings[1].1), (0, 1));
     let (first, second) = (siblings[0].0, siblings[1].0);
@@ -590,10 +595,11 @@ async fn ts_custom_durability_recovers_one_completed_and_one_incomplete_sibling(
     assert_eq!(server.count("second"), 2);
 
     let entries = &recovery.recovered[start..];
-    let recovered_siblings: Vec<_> = invocation_custom_starts(entries, anchor)
+    let mut recovered_siblings: Vec<_> = invocation_custom_starts(entries, anchor)
         .into_iter()
         .map(|start| (start.index, start.ordinal))
         .collect();
+    recovered_siblings.sort_by_key(|(_, ordinal)| *ordinal);
     assert_eq!(
         recovered_siblings, siblings,
         "recovery keeps both logical identities"

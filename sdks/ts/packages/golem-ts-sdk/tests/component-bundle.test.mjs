@@ -164,6 +164,7 @@ function instantiate(code, overrides = {}, format = 'cjs') {
       ['GOLEM_AGENT_TYPE', 'Counter'],
     ],
     caller: () => ({ original: { tag: 'anonymous' }, immediate: { tag: 'anonymous' }, tokens: [] }),
+    invocationId: () => undefined,
     cancelRequested: () => {
       const future = new Promise(() => undefined);
       return Object.assign(future, { weak: () => future });
