@@ -19,7 +19,7 @@ use super::{
     WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
     durable_stream_mapping_to_proto, end_unless_current_attachment, ends_only_the_attachment,
     invocation_response, is_attachment_termination, persisted_result_and_finished,
-    resume_preparation_failure, resume_rejection, resumed_input_schema, route_durable_request,
+    resume_preparation_failure, resumed_input_schema, route_durable_request,
     send_attachment_revocation, send_protocol_failure, send_resumed_finished,
     until_response_closed, with_input_server_terminals,
 };
@@ -167,15 +167,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     error = %error,
                     "Durable invocation session resume was rejected"
                 );
-                let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(resume_rejection(
-                        error,
-                        rejection_identity,
-                    ))),
-                };
-                if protocol_state.validate_response(&rejection).is_ok() {
-                    let _ = outward.send(rejection).await;
-                }
+                answer_preparation_failure(
+                    &outward,
+                    &mut protocol_state,
+                    was_queued,
+                    error,
+                    rejection_identity,
+                )
+                .await;
                 return;
             }
         };

@@ -414,16 +414,16 @@ pub(super) async fn send_protocol_failure(
     }
 }
 
-/// The answer to a failure while preparing an attachment, before it is ready. A request that the
-/// executor has not decided yet gets `rejection`. An attachment that a queued `Accepted` already
-/// announced is aborted with the cause: the invocation stays accepted, and a resume reads its
-/// outcome, so the failure is neither a rejection nor a completion.
+/// The answer to a failure while preparing an attachment, before it is ready: `rejection`, or an
+/// abort with the cause. An attachment that a queued `Accepted` already announced aborts: the
+/// invocation stays accepted, and a resume reads its outcome, so the failure is neither a rejection
+/// nor a completion.
 fn preparation_failure(
-    queued_accepted: bool,
+    aborts: bool,
     error: WorkerExecutorError,
     rejection: InvocationRejected,
 ) -> Result<InvocationResponse, tonic::Status> {
-    if queued_accepted {
+    if aborts {
         Err(worker_failure_status(error))
     } else {
         Ok(InvocationResponse {
@@ -458,7 +458,7 @@ pub type ResumeIdentity = (
 );
 
 /// The keyed rejection of a resume that failed before the executor decided.
-pub fn resume_rejection(
+fn resume_rejection(
     error: WorkerExecutorError,
     (idempotency_key, agent_id): ResumeIdentity,
 ) -> InvocationRejected {
@@ -472,14 +472,17 @@ pub fn resume_rejection(
     }
 }
 
-/// The answer to a failure while a resume prepares its attachment.
+/// The answer to a failure of a resume before its attachment is ready. The invocation of a resume
+/// is already accepted, so a runtime that needs recovery aborts the attachment instead of refusing
+/// the resume: the caller repeats the same attempt, which the recovered runtime decides.
 pub fn resume_preparation_failure(
     queued_accepted: bool,
     error: WorkerExecutorError,
     identity: ResumeIdentity,
 ) -> Result<InvocationResponse, tonic::Status> {
+    let aborts = queued_accepted || matches!(error, WorkerExecutorError::RecoveryRequired { .. });
     let rejection = resume_rejection(error.clone(), identity);
-    preparation_failure(queued_accepted, error, rejection)
+    preparation_failure(aborts, error, rejection)
 }
 
 /// Ends the attachment unless its durable authority still holds it, and returns whether it ended.

@@ -267,6 +267,41 @@ async fn a_queued_session_resumes_and_becomes_ready() {
 
 #[test]
 #[test_timeout("10s")]
+async fn a_resume_aborted_before_its_decision_repeats_the_same_attempt() {
+    let mut h = harness(3);
+    let mut session = connect(&h, start());
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    event(&mut session).await;
+    drop(h.response_txs.remove(0));
+
+    let Call::Resume(aborted, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    h.response_txs
+        .remove(0)
+        .send(Err(tonic::Status::internal("recovery required")))
+        .await
+        .unwrap();
+
+    let Call::Resume(repeated, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    assert_eq!(repeated, aborted);
+    send(&h.response_txs[0], resumed_accepted(&repeated, None)).await;
+    session
+        .input
+        .send_item(INPUT_STREAM_ID, item(9))
+        .await
+        .unwrap();
+    assert_eq!(sent_item(&mut tail).await, (INPUT_STREAM_ID, 0, item(9)));
+    assert!(session.events.failure().is_none());
+}
+
+#[test]
+#[test_timeout("10s")]
 async fn a_queued_session_that_fails_before_readiness_reports_its_completion() {
     let mut h = harness(1);
     let mut session = connect(&h, start());

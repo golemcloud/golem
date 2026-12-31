@@ -943,7 +943,7 @@ fn an_undecodable_prepared_input_names_its_entry_without_the_decoder_text() {
 }
 
 #[test]
-async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queued_attachment() {
+async fn a_preparation_failure_is_rejected_unless_the_invocation_is_accepted_and_can_continue() {
     use futures::StreamExt;
     use golem_api_grpc::proto::golem::worker::ResumeAttach;
 
@@ -979,7 +979,9 @@ async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queu
     for failure in [
         SessionError::Failed("corrupt input history".into()),
         SessionError::Unreadable(unreadable()),
+        SessionError::RecoveryRequired,
     ] {
+        let recovers = matches!(failure, SessionError::RecoveryRequired);
         let error = failure
             .clone()
             .into_worker_executor_error(WorkerExecutorError::runtime);
@@ -1001,9 +1003,15 @@ async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queu
         };
 
         // Before the decision, each request gets a rejection that ends its session. An ordinary
-        // start has no final invocation ID yet; a resume echoes the ID it requested.
+        // start has no final invocation ID yet; a resume echoes the ID it requested. The caller
+        // repeats a resume that meets a recovering runtime, so that resume is not rejected.
+        let mut aborted_answers = Vec::from(answers(true));
         for (request, answer) in answers(false) {
             let resumed = matches!(request, invocation_request::Request::ResumeAttach(_));
+            if resumed && recovers {
+                aborted_answers.push((request, answer));
+                continue;
+            }
             let rejection = answer.unwrap();
             let mut state = InvocationSessionState::default();
             state
@@ -1026,8 +1034,8 @@ async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queu
             }
         }
 
-        // After a queued acceptance, the attachment ends with the cause instead of a frame.
-        for (_, answer) in answers(true) {
+        // An aborted attachment ends with the cause instead of a frame.
+        for (_, answer) in aborted_answers {
             let (responses, received) = InvocationSessionSender::channel(1);
             send_or_abort(&responses, answer).await;
             let mut stream = retained_response_stream(received, ResponseLease::default());

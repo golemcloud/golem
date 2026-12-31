@@ -153,7 +153,9 @@ It does not reactivate foreign bindings when its original attempt no longer owns
 Remote RPC uses a revoked acceptance for an explicit `Resume`; if still attached, it tries
 `Takeover`, allowing one switch back to `Resume` if the old transport detached in between.
 Ambiguous transport loss repeats the exact pending attempt; other definitive rejections are
-returned. These operations retain the invocation key and enforce existing attachment authority.
+returned. A resume that meets `RecoveryRequired` before its attachment is ready is not rejected:
+the executor aborts the attachment with a status, so the caller repeats that attempt. The worker
+service repeats it on the shard's current owner until its own caller gives up. These operations retain the invocation key and enforce existing attachment authority.
 
 An agent-owned output on the original callee remains attachment-gated after revert. On a fork,
 the prepared callee fingerprint differs from the new owner: output materialization drains into the
