@@ -32,13 +32,13 @@ use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
-use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
+use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::{TestDsl, within};
-use golem_test_framework::oplog::OplogShape;
+use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::filesystem_snapshot_testing::{
     TestFilesystemSnapshotStore, with_snapshot_store,
 };
@@ -1447,6 +1447,26 @@ impl HeldResourcesFixture {
         store: &TestFilesystemSnapshotStore,
         name: &str,
     ) -> anyhow::Result<Self> {
+        Self::start_agent_of(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            store,
+            "HeldResources",
+            name,
+        )
+        .await
+    }
+
+    /// As [`Self::start`], for the agent `name` of the host API agent type `agent_type`.
+    async fn start_agent_of(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        store: &TestFilesystemSnapshotStore,
+        agent_type: &str,
+        name: &str,
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let executor = start_with_overrides(
             deps,
@@ -1468,7 +1488,7 @@ impl HeldResourcesFixture {
             .component_dep(&context.default_environment_id, host_api_tests)
             .store()
             .await?;
-        let agent_id = agent_key!("HeldResources", name);
+        let agent_id = agent_key!(agent_type, name);
         let worker_id = executor
             .start_agent(&component.id, agent_id.clone())
             .await?;
@@ -1822,6 +1842,118 @@ async fn restores_the_golem_api_resources(
             "after restart {restart}, the peer counts the call of hold_golem and one call per use"
         );
     }
+
+    let peer_id = fixture
+        .executor
+        .start_agent(&fixture.component.id, peer)
+        .await?;
+    assert_settled(&fixture.executor, &fixture.worker_id).await?;
+    assert_settled(&fixture.executor, &peer_id).await
+}
+
+/// An agent that is not serial keeps an RPC client, an open span and the invocation context of
+/// that span, which one invocation created while another ran, and the other invocation settles
+/// last. The agent-level context then holds the spans of the invocation that settled last, which
+/// started before them, so only the spans that the agent keeps for its guest resources have the
+/// client's connection span and the open span. The image records them from there. After a restart
+/// from it the client calls the peer again, so the peer counts the call of `hold` and the call
+/// after the restart, and the context reads an attribute set through the span, so both handles
+/// share the span as they did before the image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_keeps_the_resource_spans_that_an_overlapping_invocation_created(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_resource_spans_of_an_overlapping_invocation(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            &store,
+        )
+        .await
+    })
+    .await
+}
+
+async fn restores_the_resource_spans_of_an_overlapping_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let mut fixture = HeldResourcesFixture::start_agent_of(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        store,
+        "OverlappingResources",
+        "overlap-restart",
+    )
+    .await?;
+    let peer = agent_key!("HeldResources", "overlap-restart-peer");
+    let release: PromiseId = fixture.call("create_release", data_value!()).await?;
+    let waiting = fixture.executor.spawn_invoke_and_await(
+        &fixture.component,
+        &fixture.agent_id,
+        "wait_for_release",
+        data_value!(release.clone()),
+    );
+    poll_until(
+        GATE_TIMEOUT,
+        Duration::from_millis(50),
+        "wait_for_release to start",
+        || async {
+            let entries = fixture
+                .executor
+                .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
+                .await?;
+            Ok(if entries.method_starts("wait_for_release").is_empty() {
+                Err("no AgentInvocationStarted of wait_for_release".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
+
+    let held: Result<(), String> = fixture
+        .call("hold", data_value!("overlap-restart-peer".to_string()))
+        .await?;
+    assert_eq!(held, Ok(()));
+    // `wait_for_release` must settle last, so its promise completes only after `hold` settled.
+    crate::non_serial::await_settled(&fixture.executor, &fixture.worker_id, "hold").await?;
+    assert!(
+        !waiting.is_finished(),
+        "wait_for_release still waits when hold settles"
+    );
+    fixture
+        .executor
+        .complete_promise(&fixture.component.environment_id, &release, vec![1])
+        .await?;
+    waiting.await??;
+
+    let image = fixture.image_after_last_invocation().await?;
+    fixture = fixture.restart_from(image).await?;
+    let used: Result<Option<String>, String> = fixture.call("use_held", data_value!()).await?;
+    assert_eq!(
+        used,
+        Ok(Some("yes".to_string())),
+        "after the restart, the kept client finds the trace origin of its connection span, and \
+         the kept context reads the attribute set through the kept span"
+    );
+    let bumps = fixture
+        .executor
+        .invoke_and_await_typed::<u32>(&fixture.component, &peer, "bumps", data_value!())
+        .await?;
+    assert_eq!(
+        bumps, 2,
+        "the peer counts the call of hold and the call after the restart"
+    );
 
     let peer_id = fixture
         .executor

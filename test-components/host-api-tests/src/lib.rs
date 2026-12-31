@@ -16,6 +16,7 @@ pub mod key_value;
 pub mod line_client;
 pub mod logging;
 pub mod networking;
+pub mod overlapping_resources;
 pub mod quota_api;
 pub mod raw_http;
 pub mod raw_wasi_http;
