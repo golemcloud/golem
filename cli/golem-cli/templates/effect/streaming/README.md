@@ -46,6 +46,12 @@ await new Promise(() => {})
 EOF
 ```
 
+The host sends the bearer token only to an allowed destination of the `externalAuth` secret, and a deployed secret has no destinations. Allow the reference server:
+
+```sh
+golem secret update externalAuth --destination http://127.0.0.1:7878
+```
+
 Then create a JSON stream and exercise idempotent append, close, and read. The second append reuses the immutable producer sequence-zero tuple, so it is acknowledged without adding data:
 
 ```sh
