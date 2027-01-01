@@ -556,6 +556,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::WebhookClosed(_)
         | PublicOplogEntry::PromiseCompleted(_)
         | PublicOplogEntry::WebhookGate(_)
+        | PublicOplogEntry::UpdateDrainStarted(_)
         | PublicOplogEntry::SetRetryPolicy(_)
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)

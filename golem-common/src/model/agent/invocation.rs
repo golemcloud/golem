@@ -1478,6 +1478,9 @@ pub struct PendingInvocationRef {
     pub caller_waits: bool,
     /// The creation record of the entry, when it has one.
     pub creation_record: Option<crate::base_model::InvocationCreationRecord>,
+    /// The deadline of the drain of a manual update, when an `UpdateDrainStarted` entry started
+    /// it. `None` for a drain that started with its admission: the request holds its deadline.
+    pub drain_deadline: Option<Timestamp>,
 }
 
 impl PendingInvocationRef {
@@ -1645,6 +1648,17 @@ impl PendingInvocations {
         });
     }
 
+    /// Stores the deadline of the drain of the manual update admitted at `admission_index`.
+    pub fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        if let Some(update) = self
+            .list
+            .iter_mut()
+            .find(|pending| pending.oplog_index == admission_index)
+        {
+            update.drain_deadline = Some(deadline);
+        }
+    }
+
     pub fn remove(&mut self, index: usize) -> PendingInvocationRef {
         let removed = self.list.remove(index);
         self.summary.remove(&removed);
@@ -1725,6 +1739,10 @@ impl PendingBatch<'_> {
 
     pub fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
         self.pending.retain(keep)
+    }
+
+    pub fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        self.pending.start_update_drain(admission_index, deadline)
     }
 }
 
@@ -2353,6 +2371,7 @@ mod pending_invocations_tests {
             },
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }
     }
 

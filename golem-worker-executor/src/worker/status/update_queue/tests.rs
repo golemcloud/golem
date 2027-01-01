@@ -358,6 +358,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 operation: None,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             },
             PendingInvocationRef {
                 ancestors_here: Default::default(),
@@ -369,6 +370,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 operation: None,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             },
         ]
         .into(),

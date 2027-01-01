@@ -542,6 +542,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp_to_instant(timestamp),
         result: result.map(|schema| encode_graph(&schema)).transpose().map_err(|error| error.to_string())?,
     } }
+    UpdateDrainStarted { record UpdateDrainStartedParams => UpdateDrainStartedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        update_attempt_index: update_attempt_index.into(),
+        deadline: timestamp_to_instant(deadline),
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,

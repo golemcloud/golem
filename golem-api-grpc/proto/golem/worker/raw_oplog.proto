@@ -100,6 +100,7 @@ message RawOplogEntry {
     RawInvocationCancelDeliveredParameters invocation_cancel_delivered = 87;
     RawAwaitedRpcParameters awaited_rpc = 88;
     RawToolResultContractParameters tool_result_contract = 89;
+    RawUpdateDrainStartedParameters update_drain_started = 90;
   }
 }
 
@@ -148,6 +149,12 @@ message RawPromiseCompletedParameters {
 message RawWebhookGateParameters {
   uint64 number = 1;
   bool open = 2;
+}
+
+message RawUpdateDrainStartedParameters {
+  uint64 update_attempt_index = 1;
+  // Required.
+  google.protobuf.Timestamp deadline = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.

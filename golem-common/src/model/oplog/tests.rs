@@ -49,8 +49,8 @@ use crate::model::oplog::public_oplog_entry::{
     RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
     SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
-    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams, WebhookClosedParams,
-    WebhookCreatedParams, WebhookGateParams,
+    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams, UpdateDrainStartedParams,
+    WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -2629,6 +2629,11 @@ fn webhook_and_promise_entries_raw_and_public_roundtrips() {
                 cached: None,
             },
         },
+        OplogEntry::UpdateDrainStarted {
+            timestamp,
+            update_attempt_index: OplogIndex::from_u64(7),
+            deadline: Timestamp::from(timestamp.to_millis() + 1500),
+        },
         OplogEntry::WebhookGate {
             timestamp,
             number: 1,
@@ -2688,6 +2693,11 @@ fn webhook_and_promise_entries_raw_and_public_roundtrips() {
             timestamp,
             number: 2,
             value,
+        }),
+        PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+            timestamp,
+            update_attempt_index: OplogIndex::from_u64(7),
+            deadline: Timestamp::from(timestamp.to_millis() + 1500),
         }),
         PublicOplogEntry::WebhookGate(WebhookGateParams {
             timestamp,

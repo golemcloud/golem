@@ -77,8 +77,8 @@ use golem_common::model::oplog::public_oplog_entry::{
     RpcWaitersWokenParams, SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
     StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
-    SuspendParams, ToolResultContractParams, WebhookClosedParams, WebhookCreatedParams,
-    WebhookGateParams,
+    SuspendParams, ToolResultContractParams, UpdateDrainStartedParams, WebhookClosedParams,
+    WebhookCreatedParams, WebhookGateParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,

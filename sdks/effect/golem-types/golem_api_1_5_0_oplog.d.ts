@@ -1804,6 +1804,17 @@ declare module 'golem:api/oplog@1.5.0' {
     number: bigint;
     open: boolean;
   };
+  /**
+   * The drain of a manual update that was requested without waking the agent: it started when the
+   * agent woke
+   */
+  export type UpdateDrainStartedParameters = {
+    timestamp: Datetime;
+    /** The request of the update */
+    updateAttemptIndex: OplogIndex;
+    /** The update fails when the agent is not idle by then */
+    deadline: Datetime;
+  };
   export type OplogEntry =
   /** The initial agent oplog entry */
   {
@@ -2162,6 +2173,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'tool-result-contract'
     val: RawToolResultContractParameters
+  } |
+  /** The drain of a manual update that was requested without waking the agent started */
+  {
+    tag: 'update-drain-started'
+    val: UpdateDrainStartedParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2521,6 +2537,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'tool-result-contract'
     val: ToolResultContractParameters
+  } |
+  /** The drain of a manual update that was requested without waking the agent started */
+  {
+    tag: 'update-drain-started'
+    val: UpdateDrainStartedParameters
   };
   /**
    * The kind of an entity that runs inside an agent

@@ -2228,6 +2228,8 @@ order and skips hints. Key kinds:
   are `hint: true`, not call terminals. The raw begin entry requires `original_begin_index`:
   the owning transaction scope's `Start`. The scope's durable `End` response is
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
+- `UpdateDrainStarted { update_attempt_index, deadline }` (hint): the drain of a manual update that was
+  accepted with `disable_wakeup` started, at the first instance start after its admission.
 - `ToolResultContract { digest, contract }` (hint): the declared result schema of a tool, or that the
   tool declares no result. `Start`, `End`, `AgentInvocationFinished` and `StreamSession` can name it by
   index in `tool_contract`, outside their payloads. The writer appends the contract before the entry
@@ -3651,12 +3653,18 @@ the scheduled action `ExpireUpdateDrain`, stored before the update is accepted, 
 also in the update's request payload (`ManualUpdateDrain`). The deadline decides, not the delivery:
 `Worker::expire_update_drain`, or `end_update_drain` when the delivery is late, fails the update
 (`UpdateFailureClass::DrainTimeout`) when the agent was busy after the deadline (`busy_after`). A
-resident agent that runs nothing is not busy. An expiry starts the agent only when it timed out
-its own update. An update that is accepted with `disable_wakeup` while the agent does not run has
-no deadline: the next instance start schedules the expiry and sends the cancel requests
-(`begin_deferred_update_drains`). Cancel requests are best effort, and an instance start sends the
-missing ones again. An automatic
-snapshot that is due while the agent is busy also stops admission, until idle or for the idle
+resident agent that runs nothing is not busy. An expiry starts an unloaded agent when its own
+update is still pending, because the status does not show work that outlived its invocation, or when
+it timed out that update; it never starts the agent for another update. An update that is accepted with `disable_wakeup` while the agent does not run has
+no deadline: the next instance start schedules the expiry, stores the deadline in the hint
+`UpdateDrainStarted { update_attempt_index, deadline }` and sends the cancel requests
+(`follow_update_drain`, which retries a failed read while the update is pending). A later start
+keeps the stored deadline, which the status holds in `PendingInvocationRef::drain_deadline`, also
+when the entry is in a reverted region. Cancel requests are best effort, and an instance start sends
+the missing ones again. When replay hands over work that still runs, the agent is busy
+(`recovered_work_runs`), and an update whose deadline passed during the replay fails then. An
+automatic snapshot that is due at the idle that the update waits for runs after the update
+(`SelectedWork::next`). One that is due while the agent is busy also stops admission, until idle or for the idle
 admission pause of the agent type (`SnapshotPause`); then the agent goes on without a snapshot
 until the next due point. `OplogEntry::Snapshot::parked_invocations` counts the invocations whose task
 waited only on in-guest state at the snapshot; a divergence of the replay after such a snapshot

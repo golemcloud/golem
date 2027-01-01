@@ -3342,6 +3342,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -5028,6 +5029,7 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..AgentStatusRecord::default()

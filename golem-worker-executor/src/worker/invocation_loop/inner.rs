@@ -27,7 +27,14 @@ impl SelectedWork {
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
-        if let Some(invocation) = queue.pop_work() {
+        // The timeout of a manual update ends once the agent is idle, so an automatic snapshot
+        // that is due at the same time runs after the update.
+        let resident = if status.pending_invocations.first_manual_update().is_some() {
+            queue.pop_work_beside_invocations()
+        } else {
+            queue.pop_work()
+        };
+        if let Some(invocation) = resident {
             return Self::Resident(invocation);
         }
         if !status.pending_updates.is_empty() {
@@ -72,7 +79,9 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // from the same account can start without evicting this one. Invocations that replay
         // handed over keep the agent busy, so the loop drives them first instead.
         let recovered_in_flight = !self.busy.is_empty();
-        if !recovered_in_flight {
+        if recovered_in_flight {
+            self.parent.recovered_work_runs().await;
+        } else {
             self.check_no_active_tail_work_on_idle().await;
             self.parent.mark_idle();
         }

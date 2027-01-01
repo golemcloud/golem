@@ -87,6 +87,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
         | OplogEntry::WebhookGate { .. }
+        | OplogEntry::UpdateDrainStarted { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -178,6 +179,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
         | OplogEntry::WebhookGate { .. }
+        | OplogEntry::UpdateDrainStarted { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }

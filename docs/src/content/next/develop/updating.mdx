@@ -85,7 +85,7 @@ Add `--cancel-in-flight` to request the [cancellation](/next/develop/rpc#cancell
 golem actor update <AGENT_ID> manual --cancel-in-flight
 ```
 
-Add `--disable-wakeup` to leave a suspended actor asleep. The update then waits for the next time that the actor runs. The drain timeout starts only then, and so do the cancellation requests of `--cancel-in-flight`. An actor that runs already drains at once.
+Add `--disable-wakeup` to leave a suspended actor asleep. The update then waits for the next time that the actor runs. The drain timeout starts only then, and so do the cancellation requests of `--cancel-in-flight`. A later suspension or restart does not extend the timeout. An actor that runs already drains at once.
 
 ```shell copy
 golem actor update <AGENT_ID> manual --disable-wakeup

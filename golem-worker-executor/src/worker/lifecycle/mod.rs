@@ -1053,6 +1053,7 @@ mod tests {
                 ancestors_here: Default::default(),
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             };
         let mut status = AgentStatusRecord {
             status: AgentStatus::Idle,
@@ -1238,17 +1239,13 @@ pub struct UpdateDrain {
     pub cancel_in_flight: bool,
 }
 
-/// What the resident agent knows about the drains of its manual updates. `drained` and
-/// `deferred_deadlines` change under the instance lock.
+/// What the resident agent knows about the drains of its manual updates. `drained` changes under
+/// the instance lock.
 #[derive(Debug, Default)]
 pub(in crate::worker) struct UpdateDrains {
     /// The admission index of the manual update that found the agent idle last. Its drain is over,
     /// so its timeout no longer applies.
     drained: Option<OplogIndex>,
-    /// The deadlines of the drains that started after their admission, by admission index. They
-    /// are not in the oplog: a new process starts such a drain again, and the expiry that the
-    /// earlier one scheduled still applies.
-    deferred_deadlines: BTreeMap<OplogIndex, Timestamp>,
     /// The update whose timeout must still start the agent for the invocations it held.
     wake_owed: Option<InvocationId>,
     activity: AgentActivity,
@@ -1414,8 +1411,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// update fails ([`Self::expire_update_drain`]).
     ///
     /// With `disable_wakeup`, the drain of an agent that does not run starts when the agent runs
-    /// next ([`Self::begin_deferred_update_drains`]): neither its timeout nor its cancel requests
-    /// wake the agent.
+    /// next ([`Self::follow_update_drain`]): neither its timeout nor its cancel requests wake the
+    /// agent.
     ///
     /// The instance lock is held from before the expiry of the drain is scheduled until the
     /// admission is committed. The expiry takes the same lock, so one that is delivered at once
@@ -1553,8 +1550,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     /// Called by the invocation loop before each start of the agent's instance. A pending manual
     /// update that was accepted without waking the agent starts its drain now, and the cancel
-    /// requests of a drain that an earlier stop lost are sent. This runs beside the loop: it takes
-    /// the instance lock, and a stop holds that lock until the loop ended.
+    /// requests of a drain that an earlier stop lost are sent.
     pub(in crate::worker) async fn instance_starts(self: &Arc<Self>) {
         let status = self.get_last_known_status().await;
         self.update_drains
@@ -1562,73 +1558,128 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .unwrap()
             .activity
             .instance_starts(!status.running.is_empty());
-        if status.pending_invocations.first_manual_update().is_some() {
-            let worker = self.clone();
-            self.tasks.spawn(async move {
-                if let Err(error) = worker.begin_deferred_update_drains(&status).await {
-                    warn!(
-                        agent_id = %worker.owned_agent_id.agent_id,
-                        %error,
-                        "Failed to start the drain of a manual update"
-                    );
-                }
-            });
-        }
+        self.follow_update_drains(status);
     }
 
-    async fn begin_deferred_update_drains(
-        self: &Arc<Self>,
-        status: &AgentStatusRecord,
-    ) -> Result<(), WorkerExecutorError> {
-        for pending in status
+    /// Called by the invocation loop before it reports a start as successful, when replay handed
+    /// over work that still runs. The agent's status does not show work that outlived its
+    /// invocation, so an expiry that came during the replay found the agent idle and did nothing:
+    /// an update whose deadline passed fails now.
+    pub(in crate::worker) async fn recovered_work_runs(self: &Arc<Self>) {
+        self.mark_busy();
+        self.follow_update_drains(self.get_last_known_status().await);
+    }
+
+    /// Runs [`Self::follow_update_drain`] for each manual update that is pending in `status`, and
+    /// again for the ones that failed, for example because a payload could not be read. This runs
+    /// beside the loop: it takes the instance lock, and a stop holds that lock until the loop
+    /// ended.
+    fn follow_update_drains(self: &Arc<Self>, status: Arc<AgentStatusRecord>) {
+        let mut updates: Vec<_> = status
             .pending_invocations
             .iter()
             .filter(|pending| pending.is_manual_update())
+            .map(|pending| pending.oplog_index)
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let worker = self.clone();
+        self.tasks.spawn(async move {
+            for attempt in 0.. {
+                let mut failed = Vec::new();
+                for admission_index in updates {
+                    if let Err(error) = worker.follow_update_drain(admission_index).await {
+                        warn!(
+                            agent_id = %worker.owned_agent_id.agent_id,
+                            %admission_index,
+                            %error,
+                            "Failed to follow the drain of a manual update"
+                        );
+                        failed.push(admission_index);
+                    }
+                }
+                if failed.is_empty() {
+                    return;
+                }
+                updates = failed;
+                tokio::select! {
+                    () = worker.owner_retirement_requested.cancelled() => return,
+                    () = tokio::time::sleep(worker.infrastructure_recovery_delay(attempt)) => {}
+                }
+            }
+        });
+    }
+
+    /// Brings the drain of the manual update admitted at `admission_index` up to date, while the
+    /// agent runs: starts a drain that did not start with the admission, fails an update whose
+    /// deadline passed while the agent was busy, and sends the cancel requests. It does nothing
+    /// for an update that is no longer pending, or when the agent stopped: its next start follows
+    /// the drain again.
+    async fn follow_update_drain(
+        self: &Arc<Self>,
+        admission_index: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker().await;
+        if !matches!(instance_guard.state(), super::WorkerInstance::Running(_))
+            || self.owner_retirement_requested.is_cancelled()
         {
-            let AgentInvocation::ManualUpdate {
-                idempotency_key,
-                drain,
-                ..
-            } = self
-                .hydrate_pending_invocation(pending, status)
-                .await?
-                .invocation
-            else {
-                continue;
-            };
-            let admission_index = pending.oplog_index;
-            if drain.deadline.is_none() {
-                let instance_guard = self.lock_non_stopping_worker().await;
-                instance_guard.ensure_not_deleting()?;
-                if self.owner_retirement_requested.is_cancelled() {
-                    return Err(self.retirement_error());
-                }
-                let still_pending = self
-                    .try_get_repaired_status()
-                    .await?
-                    .pending_invocations
-                    .iter()
-                    .any(|pending| pending.oplog_index == admission_index);
-                let started = {
-                    let drains = self.update_drains.lock().unwrap();
-                    drains.drained == Some(admission_index)
-                        || drains.deferred_deadlines.contains_key(&admission_index)
-                };
-                if still_pending && !started {
-                    let deadline = drain_deadline(drain.timeout_nanos);
-                    self.schedule_drain_expiry(idempotency_key, deadline, drain.timeout_nanos)
-                        .await;
-                    self.update_drains
-                        .lock()
-                        .unwrap()
-                        .deferred_deadlines
-                        .insert(admission_index, deadline);
-                }
-            }
-            if drain.cancel_in_flight {
-                self.cancel_invocations_started_before(admission_index)
+            return Ok(());
+        }
+        let status = self.try_get_repaired_status().await?;
+        let Some(pending) = status
+            .pending_invocations
+            .iter()
+            .find(|pending| pending.oplog_index == admission_index)
+        else {
+            return Ok(());
+        };
+        if self.update_drains.lock().unwrap().drained == Some(admission_index) {
+            return Ok(());
+        }
+        let AgentInvocation::ManualUpdate {
+            idempotency_key,
+            target_revision,
+            drain,
+            ..
+        } = self
+            .hydrate_pending_invocation(pending, &status)
+            .await?
+            .invocation
+        else {
+            return Ok(());
+        };
+        let deadline = match drain.deadline.or(pending.drain_deadline) {
+            Some(deadline) => deadline,
+            None => {
+                let deadline = drain_deadline(drain.timeout_nanos);
+                // Like an admission, the entry is committed after its expiry is scheduled, so a
+                // stored deadline always has an expiry.
+                self.schedule_drain_expiry(idempotency_key, deadline, drain.timeout_nanos)
                     .await;
+                self.add_and_commit_oplog_internal(
+                    &instance_guard,
+                    OplogEntry::update_drain_started(admission_index, deadline),
+                    None,
+                )
+                .await?;
+                deadline
             }
+        };
+        if self.drain_timed_out(deadline, &status, &instance_guard) {
+            return self
+                .fail_drained_out_update(
+                    &instance_guard,
+                    admission_index,
+                    target_revision,
+                    drain.timeout_nanos,
+                )
+                .await;
+        }
+        drop(instance_guard);
+        if drain.cancel_in_flight {
+            self.cancel_invocations_started_before(admission_index)
+                .await;
         }
         Ok(())
     }
@@ -1646,24 +1697,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // stopping instance to join this loop.
         let instance_guard = self.instance.lock().await;
         let status = self.try_get_repaired_status().await?;
-        let pending = status
+        let Some(pending) = status
             .pending_invocations
             .iter()
-            .any(|pending| pending.oplog_index == admission_index);
-        if !pending {
+            .find(|pending| pending.oplog_index == admission_index)
+        else {
             return Ok(false);
-        }
-        let deadline = drain.deadline.or_else(|| {
-            self.update_drains
-                .lock()
-                .unwrap()
-                .deferred_deadlines
-                .get(&admission_index)
-                .copied()
-        });
-        if let Some(deadline) = deadline
-            && deadline < Timestamp::now_utc()
-            && self.busy_after(deadline, &status, &instance_guard)
+        };
+        if let Some(deadline) = drain.deadline.or(pending.drain_deadline)
+            && self.drain_timed_out(deadline, &status, &instance_guard)
         {
             self.fail_drained_out_update(
                 &instance_guard,
@@ -1674,17 +1716,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await?;
             return Ok(false);
         }
-        let mut drains = self.update_drains.lock().unwrap();
-        drains.drained = Some(admission_index);
-        drains.deferred_deadlines.remove(&admission_index);
+        self.update_drains.lock().unwrap().drained = Some(admission_index);
         Ok(true)
     }
 
     /// Fails the manual update that the request `update` asked for with `update-drain-timeout`
     /// when the agent was still busy at `deadline`. The agent keeps its revision, and its pending
     /// invocations start again. An update that found the agent idle goes on, and so does the
-    /// update of an idle agent that did not start it yet: the loop, or the agent's next start,
-    /// applies it.
+    /// update of an idle agent whose loop did not start it yet.
+    ///
+    /// An unloaded agent does not show whether it is idle, because its status does not hold work
+    /// that outlived its invocation. Its start does: replay hands such work to the loop, which
+    /// fails the update ([`Self::recovered_work_runs`]), or the loop finds the agent idle and
+    /// applies the update. The expiry therefore starts the agent.
+    ///
+    /// An expiry with another deadline than the stored one belongs to a start of the drain that
+    /// was not stored, and does nothing.
     pub(crate) async fn expire_update_drain(
         self: &Arc<Self>,
         update: InvocationId,
@@ -1702,32 +1749,50 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let pending = status.pending_invocations.iter().find_map(|pending| {
             let target_revision = pending.manual_update_target_revision?;
             let request = status.history.requests.get(&pending.oplog_index)?;
-            (request.invocation_id == update).then_some((pending.oplog_index, target_revision))
+            (request.invocation_id == update).then_some((pending, target_revision))
         });
-        if let Some((admission_index, target_revision)) = pending {
-            let drained = self.update_drains.lock().unwrap().drained == Some(admission_index);
-            if drained || !self.busy_after(deadline, &status, &instance_guard) {
+        if let Some((pending, target_revision)) = pending {
+            let admission_index = pending.oplog_index;
+            if pending
+                .drain_deadline
+                .is_some_and(|stored| stored != deadline)
+            {
                 return Ok(());
             }
-            self.update_drains.lock().unwrap().wake_owed = Some(update);
-            self.fail_drained_out_update(
-                &instance_guard,
-                admission_index,
-                target_revision,
-                drain_timeout.as_nanos() as u64,
-            )
-            .await?;
+            if self.update_drains.lock().unwrap().drained == Some(admission_index) {
+                return Ok(());
+            }
+            if self.busy_after(deadline, &status, &instance_guard) {
+                self.update_drains.lock().unwrap().wake_owed = Some(update);
+                self.fail_drained_out_update(
+                    &instance_guard,
+                    admission_index,
+                    target_revision,
+                    drain_timeout.as_nanos() as u64,
+                )
+                .await?;
+            }
         } else if self.update_drains.lock().unwrap().wake_owed != Some(update) {
             // The update ended another way, or was never stored: nothing waits for this expiry.
             return Ok(());
         }
         drop(instance_guard);
-        // The invocations that the drain held can belong to an agent that suspended meanwhile. A
-        // failed start is redelivered; after a crash, the recovery of the shard starts the agent
-        // for its pending work.
+        // The agent can have suspended meanwhile, with the update or the invocations that the drain
+        // held still pending. A failed start is redelivered; after a crash, the recovery of the
+        // shard starts the agent for its pending work.
         Worker::start_for_pending_work(self.clone()).await?;
         self.update_drains.lock().unwrap().wake_owed = None;
         Ok(())
+    }
+
+    /// Whether `deadline` passed while the agent was busy.
+    fn drain_timed_out(
+        &self,
+        deadline: Timestamp,
+        status: &AgentStatusRecord,
+        lifecycle: &super::WorkerLifecycle,
+    ) -> bool {
+        deadline < Timestamp::now_utc() && self.busy_after(deadline, status, lifecycle)
     }
 
     /// Whether the agent was busy after `deadline`, which passed: it still is, or it became idle
@@ -1776,11 +1841,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
-        self.update_drains
-            .lock()
-            .unwrap()
-            .deferred_deadlines
-            .remove(&admission_index);
         Ok(())
     }
 

@@ -2145,6 +2145,7 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..AgentStatusRecord::default()
@@ -2175,6 +2176,7 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..status_with_current_key(AgentStatus::Running, &current)
@@ -2739,6 +2741,7 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     }
 }
 

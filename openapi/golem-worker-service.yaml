@@ -9354,6 +9354,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
       discriminator:
         propertyName: type
         mapping:
@@ -9432,6 +9433,7 @@ components:
           PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
           WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
           ToolResultContract: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+          UpdateDrainStarted: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -10376,6 +10378,18 @@ components:
             - ToolResultContract
             example: ToolResultContract
       - $ref: '#/components/schemas/r#ToolResultContractParams'
+    PublicOplogEntry_r#UpdateDrainStartedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - UpdateDrainStarted
+            example: UpdateDrainStarted
+      - $ref: '#/components/schemas/r#UpdateDrainStartedParams'
     PublicOplogEntry_r#WebhookClosedParams:
       allOf:
       - type: object
@@ -15202,6 +15216,23 @@ components:
           allOf:
           - $ref: '#/components/schemas/SchemaGraph'
           - description: '`None` when the tool declares no result.'
+    r#UpdateDrainStartedParams:
+      type: object
+      title: r#UpdateDrainStartedParams
+      required:
+      - timestamp
+      - updateAttemptIndex
+      - deadline
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        updateAttemptIndex:
+          type: integer
+          format: uint64
+        deadline:
+          type: string
+          format: date-time
     r#WebhookClosedParams:
       type: object
       title: r#WebhookClosedParams

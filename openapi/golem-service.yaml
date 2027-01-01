@@ -24505,6 +24505,7 @@ components:
           PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
           WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
           ToolResultContract: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+          UpdateDrainStarted: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -24582,6 +24583,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -25526,6 +25528,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#ToolResultContractParams'
+    PublicOplogEntry_r#UpdateDrainStartedParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: UpdateDrainStarted
+            type: string
+            enum:
+            - UpdateDrainStarted
+        required:
+        - type
+      - $ref: '#/components/schemas/r#UpdateDrainStartedParams'
     PublicOplogEntry_r#WebhookClosedParams:
       allOf:
       - type: object
@@ -30352,6 +30366,23 @@ components:
           - description: '`None` when the tool declares no result.'
       required:
       - timestamp
+    r#UpdateDrainStartedParams:
+      title: r#UpdateDrainStartedParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        updateAttemptIndex:
+          type: integer
+          format: uint64
+        deadline:
+          type: string
+          format: date-time
+      required:
+      - timestamp
+      - updateAttemptIndex
+      - deadline
     r#WebhookClosedParams:
       title: r#WebhookClosedParams
       type: object

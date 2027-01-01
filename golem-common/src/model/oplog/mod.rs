@@ -213,6 +213,7 @@ impl OplogEntry {
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. }
             | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
@@ -354,6 +355,7 @@ impl OplogEntry {
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -435,7 +437,8 @@ impl OplogScopeProjection {
             | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
-            | OplogEntry::WebhookGate { .. } => None,
+            | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. } => None,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::CreateResource { .. }

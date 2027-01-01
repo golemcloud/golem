@@ -50,6 +50,7 @@ export type ToolResultContractParameters = OplogTypes.ToolResultContractParamete
 export type WebhookClosedParameters = OplogTypes.WebhookClosedParameters;
 export type PromiseCompletedParameters = OplogTypes.PromiseCompletedParameters;
 export type WebhookGateParameters = OplogTypes.WebhookGateParameters;
+export type UpdateDrainStartedParameters = OplogTypes.UpdateDrainStartedParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -286,6 +287,7 @@ export type PublicOplogEntry =
   | { tag: 'webhook-closed'; val: WebhookClosedParameters }
   | { tag: 'promise-completed'; val: PromiseCompletedParameters }
   | { tag: 'webhook-gate'; val: WebhookGateParameters }
+  | { tag: 'update-drain-started'; val: UpdateDrainStartedParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
   | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
   | { tag: 'resume-requested'; val: ResumeRequestedParameters }

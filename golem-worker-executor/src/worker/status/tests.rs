@@ -8753,6 +8753,7 @@ impl TestCaseBuilder {
                 operation,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             });
             status
         })
@@ -13327,6 +13328,45 @@ mod invocation_payloads {
         assert_eq!(full.pending_invocations.len(), 2);
         assert_eq!(full.pending_invocations[0].not_before, Some(deadline));
         assert_eq!(full.pending_invocations[1].not_before, None);
+    }
+
+    #[test]
+    fn a_stored_drain_deadline_belongs_to_its_update_at_every_fold_split() {
+        let deadline = Timestamp::from(123_456);
+        let entries = BTreeMap::from([
+            (idx(2), serialized(manual_invocation(2))),
+            (idx(3), serialized(manual_invocation(3))),
+            (idx(4), OplogEntry::update_drain_started(idx(3), deadline)),
+        ]);
+        let fold = |initial, entries| {
+            super::super::update_status_with_new_entries(
+                AgentMode::Durable,
+                initial,
+                entries,
+                &RetryConfig::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        for split in 2..=5 {
+            let mut prefix = entries.clone();
+            let suffix = prefix.split_off(&idx(split));
+            let checkpoint = fold(AgentStatusRecord::default(), prefix);
+            let bytes = golem_common::serialization::serialize(&checkpoint).unwrap();
+            let restored = golem_common::serialization::deserialize(&bytes).unwrap();
+            let status = fold(restored, suffix);
+
+            assert_eq!(
+                status
+                    .pending_invocations
+                    .iter()
+                    .map(|update| (update.oplog_index, update.drain_deadline))
+                    .collect::<Vec<_>>(),
+                vec![(idx(2), None), (idx(3), Some(deadline))],
+                "split at {split}"
+            );
+        }
     }
 
     #[test]

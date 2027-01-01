@@ -8852,6 +8852,7 @@
         { "$ref": "#/definitions/PublicOplogEntryWebhookClosed" },
         { "$ref": "#/definitions/PublicOplogEntryPromiseCompleted" },
         { "$ref": "#/definitions/PublicOplogEntryWebhookGate" },
+        { "$ref": "#/definitions/PublicOplogEntryUpdateDrainStarted" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryRemoveRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryCardEventQueued" },
@@ -9377,6 +9378,12 @@
       "type": "object",
       "required": ["type", "timestamp", "number", "value"],
       "properties": { "type": { "const": "PromiseCompleted" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "value": { "$ref": "#/definitions/TypedSchemaValue" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryUpdateDrainStarted": {
+      "type": "object",
+      "required": ["type", "timestamp", "updateAttemptIndex", "deadline"],
+      "properties": { "type": { "const": "UpdateDrainStarted" }, "timestamp": { "type": "string" }, "updateAttemptIndex": { "type": "integer", "minimum": 0 }, "deadline": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryWebhookGate": {

@@ -160,7 +160,8 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::ToolResultContract { .. }
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
-        | OplogEntry::WebhookGate { .. } => Ok(false),
+        | OplogEntry::WebhookGate { .. }
+        | OplogEntry::UpdateDrainStarted { .. } => Ok(false),
     }
 }
 

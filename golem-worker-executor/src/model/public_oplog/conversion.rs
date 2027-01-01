@@ -1186,6 +1186,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 requester: PublicCaller::new(&requester, claims),
             })),
+            OplogEntry::UpdateDrainStarted {
+                timestamp,
+                update_attempt_index,
+                deadline,
+            } => Ok(PublicOplogEntry::UpdateDrainStarted(
+                UpdateDrainStartedParams {
+                    timestamp,
+                    update_attempt_index,
+                    deadline,
+                },
+            )),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,

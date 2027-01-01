@@ -629,6 +629,16 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}number:            {}", params.number);
         }
+        PublicOplogEntry::UpdateDrainStarted(params) => {
+            let _ = writeln!(result, "UPDATE DRAIN STARTED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(
+                result,
+                "{pad}update attempt:    {}",
+                params.update_attempt_index
+            );
+            let _ = writeln!(result, "{pad}deadline:          {}", params.deadline);
+        }
         PublicOplogEntry::WebhookGate(params) => {
             let _ = writeln!(result, "WEBHOOK GATE");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

@@ -983,9 +983,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(crate) fn next_infrastructure_recovery_delay(&self) -> Duration {
-        let attempt = self
-            .infrastructure_recovery_attempt
-            .fetch_add(1, Ordering::AcqRel);
+        self.infrastructure_recovery_delay(
+            self.infrastructure_recovery_attempt
+                .fetch_add(1, Ordering::AcqRel),
+        )
+    }
+
+    /// The delay before the retry of an operation that failed `attempt` times before.
+    fn infrastructure_recovery_delay(&self, attempt: u32) -> Duration {
         let capped_attempt = attempt.min(
             self.infrastructure_recovery_retry_config
                 .max_attempts

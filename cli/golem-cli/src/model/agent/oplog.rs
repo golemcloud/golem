@@ -1381,6 +1381,21 @@ impl TextOutput for PublicOplogEntry {
                     typed_schema_value_to_string(&params.value)
                 ));
             }
+            PublicOplogEntry::UpdateDrainStarted(params) => {
+                logln(format_message_highlight("UPDATE DRAIN STARTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}update attempt:    {}",
+                    format_id(&params.update_attempt_index)
+                ));
+                logln(format!(
+                    "{pad}deadline:          {}",
+                    format_id(&params.deadline)
+                ));
+            }
             PublicOplogEntry::WebhookGate(params) => {
                 logln(format_message_highlight(if params.open {
                     "WEBHOOK GATE OPENED"

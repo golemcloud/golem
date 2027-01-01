@@ -1963,6 +1963,14 @@ impl Walker<'_, '_> {
                 .add("number", number(*promise_number))
                 .add("value", self.customer(value))
                 .build(),
+            PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+                timestamp: _,
+                update_attempt_index,
+                deadline,
+            }) => Fields::new()
+                .add("updateAttemptIndex", idx(update_attempt_index))
+                .add("deadline", self.datetime(deadline))
+                .build(),
             PublicOplogEntry::WebhookGate(WebhookGateParams {
                 timestamp: _,
                 number: webhook_number,

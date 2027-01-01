@@ -4605,6 +4605,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 golem_common::schema::SchemaValue::String("done".to_string()),
             ),
         }),
+        PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+            timestamp: timestamp(),
+            update_attempt_index: OplogIndex::from_u64(7),
+            deadline: timestamp(),
+        }),
         PublicOplogEntry::WebhookGate(WebhookGateParams {
             timestamp: timestamp(),
             number: 3,

@@ -1451,5 +1451,24 @@ oplog_entry! {
             /// `None` when the tool declares no result.
             result: Option<SchemaGraph>,
         }
+    },
+    /// Starts the drain of the manual update that `update_attempt_index` admitted without waking
+    /// the agent. It is committed when the agent wakes for the first time after the admission, and
+    /// every later start of the agent keeps its deadline. The request of an update that wakes the
+    /// agent holds the deadline itself.
+    UpdateDrainStarted {
+        hint: true
+        wit_raw_type: "update-drain-started-parameters"
+        wit_public_type: "update-drain-started-parameters"
+        raw {
+            /// The `PendingAgentInvocation` of the update.
+            update_attempt_index: OplogIndex,
+            /// The update fails when the agent is not idle by then.
+            deadline: Timestamp,
+        }
+        public {
+            update_attempt_index: OplogIndex,
+            deadline: Timestamp,
+        }
     }
 }

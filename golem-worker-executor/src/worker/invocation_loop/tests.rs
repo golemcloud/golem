@@ -369,6 +369,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -433,6 +434,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();
@@ -506,6 +508,61 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
             Timestamp::from(2000)
         ),
         SelectedWork::ApplyPendingUpdate
+    ));
+}
+
+/// The timeout of a manual update ends once the agent is idle, so a snapshot that is due at the
+/// same idle does not delay the update. A request that only reads the Store goes first.
+#[test]
+fn a_manual_update_goes_before_a_queued_snapshot() {
+    use super::{
+        AgentStatusRecord, PendingInvocationRef, QueuedWorkerInvocation, ResidentQueue,
+        SelectedWork,
+    };
+
+    let update = PendingInvocationRef {
+        ancestors_here: Default::default(),
+        timestamp: Timestamp::from(1000),
+        not_before: None,
+        oplog_index: OplogIndex::from_u64(3),
+        idempotency_key: None,
+        manual_update_target_revision: Some(
+            golem_common::model::component::ComponentRevision::new(2).unwrap(),
+        ),
+        operation: None,
+        caller_waits: true,
+        creation_record: None,
+        drain_deadline: None,
+    };
+    let mut queue = ResidentQueue::default();
+    queue.push_snapshot_front();
+    let (sender, _receiver) = futures::channel::oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+    let mut next = |pending: Vec<PendingInvocationRef>| {
+        SelectedWork::next(
+            &mut queue,
+            Arc::new(AgentStatusRecord {
+                pending_invocations: pending.into(),
+                ..Default::default()
+            }),
+            &serial_policy(),
+            Occupancy::Idle,
+            false,
+            Timestamp::from(2000),
+        )
+    };
+
+    assert!(matches!(
+        next(vec![update.clone()]),
+        SelectedWork::Resident(QueuedWorkerInvocation::GetWalletCards { .. })
+    ));
+    assert!(matches!(
+        next(vec![update.clone()]),
+        SelectedWork::Durable(pending, _) if pending == update
+    ));
+    assert!(matches!(
+        next(vec![]),
+        SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
     ));
 }
 

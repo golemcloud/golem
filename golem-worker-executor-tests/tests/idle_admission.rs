@@ -24,7 +24,7 @@ use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{
     AgentEvent, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, ScheduleId,
-    ScheduledAction, ShardAssignment, ShardId,
+    ScheduledAction, ShardAssignment, ShardId, Timestamp,
 };
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::serialization::deserialize;
@@ -32,7 +32,9 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::model::UpdateDrainOptions;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, within};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, poll_until, within,
+};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
@@ -47,6 +49,7 @@ use golem_worker_executor_test_utils::{
 };
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -80,6 +83,11 @@ fn snapshot_every_second_invocation(config: &mut GolemConfig, pause: Duration) {
 /// The configuration of an executor that suspends a waiting agent soon.
 fn suspend_soon(config: &mut GolemConfig) {
     config.suspend.suspend_after = Duration::from_secs(1);
+}
+
+/// The configuration of an executor that keeps a waiting agent loaded.
+fn never_suspend(config: &mut GolemConfig) {
+    config.suspend.suspend_after = UNREACHED;
 }
 
 /// Drains for at most `timeout`.
@@ -330,6 +338,63 @@ impl Tally {
             .expect("the update succeeded"))
     }
 
+    /// The deadline that the start of the agent stored for the drain of its one update.
+    async fn stored_drain_deadline(&self) -> anyhow::Result<Timestamp> {
+        let deadlines = |oplog: &[PublicOplogEntryWithIndex]| {
+            oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::UpdateDrainStarted(params) => Some(params.deadline),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.agent_id,
+                SETTLE_TIMEOUT,
+                "the start of the drain",
+                |oplog| !deadlines(oplog).is_empty(),
+            )
+            .await?;
+        let [deadline] = deadlines(&oplog)[..] else {
+            panic!("the drain starts once: {}", oplog.describe());
+        };
+        Ok(deadline)
+    }
+
+    /// Leaves work that waits for the returned promise and then adds `amount`, and whose
+    /// invocation settled: the agent is busy, and its status shows no running invocation.
+    async fn leave_settled_work(&self, amount: u64) -> anyhow::Result<PromiseId> {
+        let release: PromiseId = self.call("create_release", data_value!()).await?;
+        let owner = self
+            .accept("add_after_wake", data_value!(release.clone(), amount))
+            .await?;
+        self.settled(&owner).await?;
+        let waker = self.accept("wake_waiters", data_value!()).await?;
+        self.settled(&waker).await?;
+        Ok(release)
+    }
+
+    /// Waits until the agent added `amounts`.
+    async fn added(&self, amounts: Vec<u64>) -> anyhow::Result<()> {
+        poll_until(
+            SETTLE_TIMEOUT,
+            Duration::from_millis(25),
+            "the additions",
+            || async {
+                let additions = self.additions().await?;
+                Ok(if additions == amounts {
+                    Ok(())
+                } else {
+                    Err(format!("{additions:?} instead of {amounts:?}"))
+                })
+            },
+        )
+        .await
+    }
+
     /// Waits until the agent's one update failed because its drain timed out, and checks that the
     /// agent keeps its revision.
     async fn drain_timed_out(&self) -> anyhow::Result<()> {
@@ -547,6 +612,69 @@ impl BlobStorageDecorator for PayloadLoadGate {
             .get_raw_at(target_label, op_label, namespace, path)
             .await
     }
+}
+
+/// Fails the first read of one invocation payload: the next one that is stored after
+/// [`Self::capture_next_store`].
+#[derive(Debug, Default)]
+struct FailingPayloadLoad {
+    capturing: AtomicBool,
+    path: OnceLock<PathBuf>,
+    failed: AtomicBool,
+}
+
+impl FailingPayloadLoad {
+    fn capture_next_store(&self) {
+        self.capturing.store(true, Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl BlobStorageDecorator for FailingPayloadLoad {
+    async fn put_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        if matches!(namespace, BlobStorageNamespace::OplogPayload { .. })
+            && self.capturing.swap(false, Ordering::AcqRel)
+        {
+            self.path.set(path.to_path_buf()).unwrap();
+        }
+        inner
+            .put_raw_at(target_label, op_label, namespace, path, data)
+            .await
+    }
+
+    async fn get_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if self.path.get().is_some_and(|failing| **failing == **path)
+            && !self.failed.swap(true, Ordering::AcqRel)
+        {
+            anyhow::bail!("injected failure of a payload read");
+        }
+        inner
+            .get_raw_at(target_label, op_label, namespace, path)
+            .await
+    }
+}
+
+/// Waits until `deadline` of the executor passed.
+async fn sleep_until_after(deadline: Timestamp) {
+    let left = deadline
+        .to_millis()
+        .saturating_sub(Timestamp::now_utc().to_millis());
+    tokio::time::sleep(Duration::from_millis(left) + CLOCK_MARGIN).await;
 }
 
 /// Checks that `accepted` was refused because the agent has too many pending invocations.
@@ -1066,6 +1194,238 @@ async fn an_update_without_wakeup_requests_its_cancels_when_the_agent_wakes(
     // The call wakes the agent and runs after the update.
     assert_eq!(tally.additions().await?, Vec::<u64>::new());
     tally.updated_to(revision).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_restart_does_not_extend_the_drain_of_an_update_without_wakeup(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let timeout = SHORT * 3;
+    // The expiry is never delivered, so only the stored deadline ends the drain.
+    let expiry = Arc::new(HeldExpiry::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(expiry.clone().wrap_scheduler_storage()),
+            ..TestExecutorOverrides::configured(suspend_soon)
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    tally.suspended().await?;
+
+    tally
+        .request_manual_update_without_wakeup(revision, drain(timeout, false))
+        .await?;
+    // The call wakes the agent, and the drain holds it.
+    let later = tally
+        .accept("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    let deadline = tally.stored_drain_deadline().await?;
+    // A drain that started again at the restart would end this much later.
+    tokio::time::sleep(SHORT * 2).await;
+    let tally = tally.restart().await?;
+    sleep_until_after(deadline).await;
+    tally.release(&held.release).await?;
+
+    tally.drain_timed_out().await?;
+    assert_eq!(tally.stored_drain_deadline().await?, deadline);
+    tally.settled(&held.invocation).await?;
+    tally.settled(&later).await?;
+    assert_eq!(tally.additions().await?.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_due_snapshot_runs_after_a_manual_update_that_waits_for_the_same_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, |config| {
+        snapshot_every_second_invocation(config, UNREACHED)
+    })
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    let first_snapshot = tally.snapshot(1).await?;
+    // Two invocations overlap the held one, and the second makes a snapshot due.
+    for amount in [2u64, 3] {
+        let _: u64 = tally
+            .call("add_when_released", data_value!(None::<PromiseId>, amount))
+            .await?;
+    }
+
+    tally
+        .request_manual_update(revision, drain(UNREACHED, false))
+        .await?;
+    tally.release(&held.release).await?;
+    tally.updated_to(revision).await?;
+
+    let oplog = tally.oplog().await?;
+    let saved_at = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the update saved a snapshot");
+    let before_the_update: Vec<_> = oplog
+        .snapshot_indexes()
+        .into_iter()
+        .filter(|snapshot| *snapshot < saved_at)
+        .collect();
+    assert_eq!(
+        before_the_update,
+        vec![first_snapshot],
+        "{}",
+        oplog.describe()
+    );
+    assert_eq!(tally.additions().await?, vec![2, 3, 1]);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_times_out_while_recovered_background_work_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, never_suspend).await?;
+    let revision = tally.new_revision().await?;
+    let release = tally.leave_settled_work(1).await?;
+    let tally = tally.restart().await?;
+
+    tally
+        .request_manual_update(revision, drain(SHORT, false))
+        .await?;
+    tally.drain_timed_out().await?;
+
+    let sum: u64 = tally
+        .call("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+    assert_eq!(sum, 2);
+    tally.release(&release).await?;
+    tally.added(vec![2, 1]).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_manual_update_times_out_after_an_agent_with_background_work_suspended(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let tally = Tally::start(deps, last_unique_id, agent_sdk_rust, suspend_soon).await?;
+    let revision = tally.new_revision().await?;
+    let release = tally.leave_settled_work(1).await?;
+
+    tally
+        .request_manual_update(revision, drain(SHORT * 2, false))
+        .await?;
+    // Nothing else wakes the agent, so only the timeout can end the update.
+    tally.suspended().await?;
+    tally.drain_timed_out().await?;
+
+    tally.release(&release).await?;
+    tally.added(vec![1]).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_drain_that_expired_before_the_recovery_times_out_while_recovered_work_runs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The expiry is never delivered, as if it came during the replay and found no work.
+    let expiry = Arc::new(HeldExpiry::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(expiry.clone().wrap_scheduler_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let release = tally.leave_settled_work(1).await?;
+    tally
+        .request_manual_update(revision, drain(SHORT, false))
+        .await?;
+    tokio::time::sleep(SHORT + CLOCK_MARGIN).await;
+    let tally = tally.restart().await?;
+
+    tally.drain_timed_out().await?;
+    tally.release(&release).await?;
+    tally.added(vec![1]).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_failed_payload_read_does_not_lose_the_timeout_of_an_update_without_wakeup(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let failure = Arc::new(FailingPayloadLoad::default());
+    let tally = Tally::start_with_overrides(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(failure.clone().wrap_blob_storage()),
+            ..TestExecutorOverrides::configured(|config| {
+                suspend_soon(config);
+                // Every payload is a blob, so the start of the drain loads one.
+                config.oplog.max_payload_size = 0;
+            })
+        },
+    )
+    .await?;
+    let revision = tally.new_revision().await?;
+    let held = tally.hold(1).await?;
+    tally.suspended().await?;
+
+    failure.capture_next_store();
+    tally
+        .request_manual_update_without_wakeup(revision, drain(SHORT, false))
+        .await?;
+    let later = tally
+        .accept("add_when_released", data_value!(None::<PromiseId>, 2u64))
+        .await?;
+
+    tally.drain_timed_out().await?;
+    assert!(
+        failure.failed.load(Ordering::Acquire),
+        "no read of the update's payload failed"
+    );
+    tally.settled(&later).await?;
+    tally.release(&held.release).await?;
+    tally.settled(&held.invocation).await?;
+    assert_eq!(tally.additions().await?, vec![2, 1]);
     Ok(())
 }
 

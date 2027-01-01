@@ -802,6 +802,15 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     value: value.value.ok_or("Missing value field")?.try_into()?,
                 },
             )),
+            oplog_entry::Entry::UpdateDrainStarted(value) => {
+                Ok(PublicOplogEntry::UpdateDrainStarted(
+                    crate::model::oplog::public_oplog_entry::UpdateDrainStartedParams {
+                        timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                        update_attempt_index: OplogIndex::from_u64(value.update_attempt_index),
+                        deadline: value.deadline.ok_or("Missing deadline field")?.into(),
+                    },
+                ))
+            }
             oplog_entry::Entry::WebhookGate(value) => Ok(PublicOplogEntry::WebhookGate(
                 crate::model::oplog::public_oplog_entry::WebhookGateParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1758,6 +1767,17 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             timestamp: Some(params.timestamp.into()),
                             number: params.number,
                             value: Some(params.value.try_into()?),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::UpdateDrainStarted(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::UpdateDrainStarted(
+                        golem_api_grpc::proto::golem::worker::UpdateDrainStartedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            update_attempt_index: params.update_attempt_index.into(),
+                            deadline: Some(params.deadline.into()),
                         },
                     )),
                 }
@@ -2842,6 +2862,11 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 timestamp: p.timestamp,
                 number: p.number,
                 value: OplogPayload::Inline(Box::new(p.value)),
+            }),
+            PublicOplogEntry::UpdateDrainStarted(p) => Ok(OplogEntry::UpdateDrainStarted {
+                timestamp: p.timestamp,
+                update_attempt_index: p.update_attempt_index,
+                deadline: p.deadline,
             }),
             PublicOplogEntry::WebhookGate(p) => Ok(OplogEntry::WebhookGate {
                 timestamp: p.timestamp,

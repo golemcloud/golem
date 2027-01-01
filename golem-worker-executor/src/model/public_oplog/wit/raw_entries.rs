@@ -669,6 +669,11 @@ before (value) {}
         digest: params.digest.try_into().map_err(|_| "Invalid tool result contract digest".to_string())?,
         contract: oplog_payload_from_wit(params.contract),
     } }
+    UpdateDrainStarted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        update_attempt_index: golem_common::base_model::OplogIndex::from_u64(params.update_attempt_index),
+        deadline: timestamp_from_datetime(params.deadline),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1232,5 +1237,10 @@ before (value) {}
         timestamp: timestamp_to_instant(timestamp),
         digest: digest.to_vec(),
         contract: oplog_payload_to_wit(contract)?,
+    } }
+    UpdateDrainStarted { record () => UpdateDrainStartedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        update_attempt_index: update_attempt_index.into(),
+        deadline: timestamp_to_instant(deadline),
     } }
 });

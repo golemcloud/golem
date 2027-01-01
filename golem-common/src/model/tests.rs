@@ -2141,6 +2141,7 @@ fn agent_status_record_has_pending_work_for_pending_invocations() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -2160,6 +2161,7 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..Default::default()
@@ -2202,6 +2204,7 @@ fn needs_start_covers_every_status_and_kind_of_work() {
         operation: None,
         caller_waits: false,
         creation_record: None,
+        drain_deadline: None,
     };
     let status = |agent_status, never_live, due, not_due, pending_update| {
         let mut status = AgentStatusRecord {

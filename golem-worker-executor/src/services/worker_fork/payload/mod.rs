@@ -154,7 +154,8 @@ where
         | OplogEntry::RpcWaitersWoken { .. }
         | OplogEntry::WebhookCreated { .. }
         | OplogEntry::WebhookClosed { .. }
-        | OplogEntry::WebhookGate { .. } => {}
+        | OplogEntry::WebhookGate { .. }
+        | OplogEntry::UpdateDrainStarted { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

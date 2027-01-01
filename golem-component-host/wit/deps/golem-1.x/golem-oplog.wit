@@ -1668,6 +1668,16 @@ interface oplog {
         open: bool,
     }
 
+    /// The drain of a manual update that was requested without waking the agent: it started when the
+    /// agent woke
+    record update-drain-started-parameters {
+        timestamp: datetime,
+        /// The request of the update
+        update-attempt-index: oplog-index,
+        /// The update fails when the agent is not idle by then
+        deadline: datetime,
+    }
+
     variant oplog-entry {
         /// The initial agent oplog entry
         create(raw-create-parameters),
@@ -1807,6 +1817,8 @@ interface oplog {
         awaited-rpc(raw-awaited-rpc-parameters),
         /// The declared result schema of a tool, which later entries name instead of repeating it
         tool-result-contract(raw-tool-result-contract-parameters),
+        /// The drain of a manual update that was requested without waking the agent started
+        update-drain-started(update-drain-started-parameters),
     }
 
     variant public-oplog-entry {
@@ -1948,6 +1960,8 @@ interface oplog {
         awaited-rpc(awaited-rpc-parameters),
         /// The declared result schema of a tool
         tool-result-contract(tool-result-contract-parameters),
+        /// The drain of a manual update that was requested without waking the agent started
+        update-drain-started(update-drain-started-parameters),
     }
 
     /// The kind of an entity that runs inside an agent

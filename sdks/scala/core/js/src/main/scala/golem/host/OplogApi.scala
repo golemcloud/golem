@@ -549,6 +549,16 @@ object OplogApi {
 
   final case class WebhookGateParameters(timestamp: ContextApi.DateTime, number: BigInt, open: Boolean)
 
+  /**
+   * The drain of a manual update that was requested without waking the agent
+   * started when the agent woke.
+   */
+  final case class UpdateDrainStartedParameters(
+    timestamp: ContextApi.DateTime,
+    updateAttemptIndex: OplogIndex,
+    deadline: ContextApi.DateTime
+  )
+
   final case class BeginRemoteTransactionParameters(
     timestamp: ContextApi.DateTime,
     transactionId: String
@@ -724,6 +734,9 @@ object OplogApi {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class WebhookGate(params: WebhookGateParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class UpdateDrainStarted(params: UpdateDrainStartedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class SpanClosed(
@@ -960,6 +973,15 @@ object OplogApi {
         case "webhook-gate" =>
           val p = v.asInstanceOf[JsWebhookGateParameters]
           WebhookGate(WebhookGateParameters(parseDateTime(p.timestamp), BigInt(p.number.toString), p.open))
+        case "update-drain-started" =>
+          val p = v.asInstanceOf[JsUpdateDrainStartedParameters]
+          UpdateDrainStarted(
+            UpdateDrainStartedParameters(
+              parseDateTime(p.timestamp),
+              BigInt(p.updateAttemptIndex.toString),
+              parseDateTime(p.deadline)
+            )
+          )
         case "span-closed" =>
           val sc = v.asInstanceOf[JsSpanClosedParameters]
           SpanClosed(

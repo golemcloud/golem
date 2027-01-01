@@ -1189,6 +1189,16 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     value: Some(oplog_payload_to_proto(value)?),
                 },
             ),
+            OplogEntry::UpdateDrainStarted {
+                update_attempt_index,
+                deadline,
+                ..
+            } => Entry::UpdateDrainStarted(
+                golem_api_grpc::proto::golem::worker::RawUpdateDrainStartedParameters {
+                    update_attempt_index: update_attempt_index.into(),
+                    deadline: Some(deadline.into()),
+                },
+            ),
             OplogEntry::WebhookGate { number, open, .. } => Entry::WebhookGate(
                 golem_api_grpc::proto::golem::worker::RawWebhookGateParameters { number, open },
             ),
@@ -2084,6 +2094,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 number: p.number,
                 value: oplog_payload_from_proto(p.value.ok_or("Missing value")?)?,
+            }),
+            Entry::UpdateDrainStarted(p) => Ok(OplogEntry::UpdateDrainStarted {
+                timestamp,
+                update_attempt_index: OplogIndex::from_u64(p.update_attempt_index),
+                deadline: p.deadline.ok_or("Missing deadline")?.into(),
             }),
             Entry::WebhookGate(p) => Ok(OplogEntry::WebhookGate {
                 timestamp,

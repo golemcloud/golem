@@ -77,6 +77,7 @@ fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvoca
         operation: method("m"),
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     }
 }
 
