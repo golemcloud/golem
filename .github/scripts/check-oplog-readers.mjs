@@ -15,7 +15,7 @@ const owners = new Map(Object.entries({
   'model/public_oplog/attribution.rs': 1,
   'model/public_oplog/conversion.rs': 3,
   'model/public_oplog/reading.rs': 3,
-  'services/oplog/invocation_result.rs': 1,
+  'services/oplog/invocation_result.rs': 2,
   'services/oplog/mod.rs': 1,
   'services/oplog/multilayer/service.rs': 1,
   'services/oplog/multilayer/transfer.rs': 1,
