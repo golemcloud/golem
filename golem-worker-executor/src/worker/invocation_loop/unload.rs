@@ -233,6 +233,40 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         }
     }
 
+    /// Called after the loop stopped an agent that its own execution ended, such as a failed
+    /// agent. `Worker::activate_admitted_update` starts the agent after it commits a
+    /// `PendingUpdate`; this is how a failed agent recovers. When the update arrives while this
+    /// generation unloads, that start sees a running generation, wakes the loop that already
+    /// exited, and starts nothing. This repeats the start once the worker is stopped.
+    /// `Worker::start_for_pending_work` decides under the instance lock with `needs_start`, so it
+    /// does not start an interrupted agent or double a start that the update made after the stop.
+    pub(super) async fn start_for_pending_update(&self) {
+        let Ok(status) = self.parent.state_actor.try_status().await else {
+            return;
+        };
+        if status.pending_updates.is_empty() {
+            return;
+        }
+        let worker = self.parent.clone();
+        // Executor shutdown cancels and joins the start before it stops the state actors that
+        // the start reads.
+        let start = async move {
+            if let Err(error) = Worker::start_for_pending_work(worker).await {
+                debug!(%error, "Starting the stopped agent for its pending update failed");
+            }
+        };
+        if !self
+            .parent
+            .active_agents()
+            .invocation_loops()
+            .spawn_background(start)
+        {
+            debug!(
+                "The executor is shutting down; the agent starts for its pending update on the next executor"
+            );
+        }
+    }
+
     pub(super) async fn stop_closed(
         &self,
         cleanup_error: Option<WorkerExecutorError>,

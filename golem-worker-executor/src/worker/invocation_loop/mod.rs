@@ -975,6 +975,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     .await;
             }
 
+            // A stop that nobody requested: the loop's own retry decision ended the agent.
+            let stopped_by_own_decision =
+                self.unload_request.lock().unwrap().is_none() && final_unload_request.is_none();
             let unload_request = self
                 .unload_request
                 .lock()
@@ -1193,6 +1196,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         %agent_id,
                         "Invocation queue loop notifying parent about being stopped"
                     );
+                    let ended_by_execution = stopped_by_own_decision
+                        && recovery_failure.is_none()
+                        && !cleanup_ephemeral_worker;
                     self.stop_closed(
                         None,
                         recovery_failure.or_else(|| {
@@ -1204,6 +1210,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     .await;
                     if cleanup_ephemeral_worker {
                         self.archive_ephemeral_oplog();
+                    }
+                    if ended_by_execution {
+                        self.start_for_pending_update().await;
                     }
                     break;
                 }
