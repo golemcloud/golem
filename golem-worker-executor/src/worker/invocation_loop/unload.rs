@@ -233,18 +233,17 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         }
     }
 
-    /// Called after the loop stopped an agent that its own execution ended, such as a failed
-    /// agent. `Worker::activate_admitted_update` starts the agent after it commits a
-    /// `PendingUpdate`; this is how a failed agent recovers. When the update arrives while this
-    /// generation unloads, that start sees a running generation, wakes the loop that already
-    /// exited, and starts nothing. This repeats the start once the worker is stopped.
-    /// `Worker::start_for_pending_work` decides under the instance lock with `needs_start`, so it
-    /// does not start an interrupted agent or double a start that the update made after the stop.
-    pub(super) async fn start_for_pending_update(&self) {
-        let Ok(status) = self.parent.state_actor.try_status().await else {
-            return;
-        };
-        if status.pending_updates.is_empty() {
+    /// Called after the loop stopped an agent for a failure that it decided at `decided_at`. A
+    /// start requested after that time saw the failure and could find this generation still
+    /// running: it woke the loop that already exited and started nothing. An automatic update of
+    /// a failed agent starts it this way (`Worker::activate_admitted_update`), so without this
+    /// the update stays pending and the agent does not recover. Such a start is repeated once the
+    /// worker is stopped. An update with `disable_wakeup` requests no start, so it stays queued
+    /// and the agent stays failed. `Worker::start_for_pending_work` decides under the instance
+    /// lock with `needs_start`, so it does not start an interrupted agent or double a start that
+    /// came after the stop.
+    pub(super) async fn restart_if_started_since_failure(&self, decided_at: Timestamp) {
+        if !self.parent.resumed_since(decided_at).await {
             return;
         }
         let worker = self.parent.clone();
@@ -252,7 +251,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         // the start reads.
         let start = async move {
             if let Err(error) = Worker::start_for_pending_work(worker).await {
-                debug!(%error, "Starting the stopped agent for its pending update failed");
+                debug!(%error, "Starting the failed agent again after its stop failed");
             }
         };
         if !self
@@ -262,7 +261,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             .spawn_background(start)
         {
             debug!(
-                "The executor is shutting down; the agent starts for its pending update on the next executor"
+                "The executor is shutting down; the next executor starts the failed agent for its pending work"
             );
         }
     }

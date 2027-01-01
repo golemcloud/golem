@@ -270,15 +270,26 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
         } else {
             retry_policy_state
         };
-        self.settle(
-            full_function_name,
-            trap_type,
-            terminal_decision,
-            retry_policy_state,
-            streaming_session,
-            on_give_up,
-        )
-        .await
+        // Taken before `settle` makes the failure visible, so every start that saw the failure,
+        // and may have found this generation still running, took its resume time after it.
+        let decided_at = Timestamp::now_utc();
+        let outcome = self
+            .settle(
+                full_function_name,
+                trap_type,
+                terminal_decision,
+                retry_policy_state,
+                streaming_session,
+                on_give_up,
+            )
+            .await;
+        if matches!(
+            outcome,
+            InvocationFailureDecision::Retry(RetryDecision::None)
+        ) {
+            self.worker.record_failure_stop_decision(decided_at);
+        }
+        outcome
     }
 
     async fn refused_terminal_entry(

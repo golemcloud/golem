@@ -20,14 +20,17 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, AgentInvocationResult, IdempotencyKey, InvocationId};
 use golem_common::schema::SchemaValue;
 use golem_test_framework::assert_worker_error;
-use golem_test_framework::dsl::{GATE_TIMEOUT, assert_pending, within};
-use golem_worker_executor::worker::ResultOrSubscription;
+use golem_test_framework::dsl::{GATE_TIMEOUT, assert_pending, assert_pending_for, within};
+use golem_worker_executor::worker::{
+    ResultOrSubscription, WorkerDeletionHook, WorkerDeletionStage,
+};
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::{assert_eq, assert_ne};
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -75,6 +78,9 @@ const BLOCKING_STABLE_HOLD: u64 = 2117;
 const DEADLOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the interrupt gets to reach the worker lifecycle lock that the held enqueue keeps.
 const STOP_REACHES_LOCK_WINDOW: Duration = Duration::from_millis(200);
+/// How long a failed agent whose update disabled its wakeup must stay without a new generation
+/// after its old generation is released. It covers the rest of the unload, the stop and a start.
+const NO_RESTART_WINDOW: Duration = Duration::from_secs(2);
 
 /// The refusal of a manual update of a failed agent.
 const FAILED_REFUSAL: &str =
@@ -482,6 +488,171 @@ async fn an_automatic_update_of_a_failed_agent_recovers_it(
     );
     test.executor
         .wait_for_status(&test.worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    Ok(())
+}
+
+/// Holds the first unload of `owner` before its filesystem cleanup. The held generation has
+/// stopped running and its failure is published, but it has not stopped yet: its lifecycle is
+/// still `Running`, so a start then only wakes the loop that is exiting.
+struct UnloadGate {
+    owner: OwnedAgentId,
+    entered: Semaphore,
+    release: Semaphore,
+    gated: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl WorkerDeletionHook for UnloadGate {
+    async fn before_filesystem_cleanup(&self, owner: &OwnedAgentId) {
+        if owner == &self.owner && !self.gated.swap(true, Ordering::AcqRel) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
+    }
+
+    async fn before_stage(
+        &self,
+        _owner: &OwnedAgentId,
+        _stage: WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+}
+
+/// A [`TerminalUpdateTest`] agent that failed, with its failed generation held in its unload by
+/// `gate`, and `started`, which resolves when a later generation of the agent is constructed.
+struct HeldFailedAgent {
+    test: TerminalUpdateTest,
+    gate: Arc<UnloadGate>,
+    started: oneshot::Receiver<Result<(), WorkerExecutorError>>,
+}
+
+impl HeldFailedAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+        v1: &UpdateV1,
+    ) -> anyhow::Result<Self> {
+        let test = TerminalUpdateTest::start(deps, last_unique_id, component, v1).await?;
+        let gate = Arc::new(UnloadGate {
+            owner: test.worker_id.clone(),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+            gated: AtomicBool::new(false),
+        });
+        test.executor.set_worker_deletion_hook(gate.clone());
+        test.end_agent(&AgentEnd {
+            method: "suffix_trap",
+            status: AgentStatus::Failed,
+        })
+        .await?;
+        within(
+            GATE_TIMEOUT,
+            "the failed generation to reach its unload gate",
+            gate.entered.acquire(),
+        )
+        .await??
+        .forget();
+        let started = test
+            .executor
+            .probe_next_primary_context(&test.worker_id.agent_id, |_| Box::pin(async { Ok(()) }));
+        Ok(Self {
+            test,
+            gate,
+            started,
+        })
+    }
+}
+
+/// The start of an automatic update that arrives while the failed generation unloads finds that
+/// generation still running; the agent starts again once the generation has stopped.
+#[test]
+#[timeout("120s")]
+async fn an_automatic_update_during_the_unload_of_a_failed_agent_recovers_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let HeldFailedAgent {
+        test,
+        gate,
+        started,
+    } = HeldFailedAgent::start(deps, last_unique_id, agent_update_v2, v1).await?;
+
+    test.executor
+        .auto_update_worker(&test.worker_id, test.target.revision, false)
+        .await?;
+    gate.release.add_permits(1);
+
+    within(SETTLE_TIMEOUT, "a new generation for the update", started).await???;
+    let recovered = test
+        .executor
+        .wait_for_update_counts(&test.worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
+        .await?;
+    assert_eq!(recovered.component_revision, test.target.revision);
+    assert_eq!(
+        test.executor
+            .invoke_and_await_typed::<u32>(
+                &test.target,
+                &test.agent_id,
+                "stable_value",
+                data_value!()
+            )
+            .await?,
+        7
+    );
+    Ok(())
+}
+
+/// An automatic update with `disable_wakeup` that arrives while the failed generation unloads
+/// asks for no start, so the stop of that generation starts nothing: the update stays pending
+/// and the agent stays failed until a start is requested.
+#[test]
+#[timeout("120s")]
+async fn an_automatic_update_without_wakeup_during_the_unload_of_a_failed_agent_stays_pending(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let held = HeldFailedAgent::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    let mut started = held.started;
+    let test = &held.test;
+
+    test.executor
+        .auto_update_worker(&test.worker_id, test.target.revision, true)
+        .await?;
+    held.gate.release.add_permits(1);
+
+    // A timing check: the released generation stops and nothing starts the agent meanwhile.
+    assert_pending_for(
+        &mut started,
+        NO_RESTART_WINDOW,
+        "a new generation of the failed agent for an update that disabled its wakeup",
+    )
+    .await;
+    let pending = test.executor.get_worker_metadata(&test.worker_id).await?;
+    assert_eq!(
+        UpdateCounts::of(&pending),
+        UpdateCounts::new(1, 0, 0),
+        "the update stays pending"
+    );
+    assert_eq!(pending.component_revision, test.component.revision);
+    assert!(
+        !test.executor.worker_is_loaded(&test.worker_id).await,
+        "the failed agent stays stopped"
+    );
+
+    // A requested start runs the queued update, so the probe above was armed for that start.
+    test.executor.resume(&test.worker_id, false).await?;
+    within(SETTLE_TIMEOUT, "a new generation for the resume", started).await???;
+    test.executor
+        .wait_for_update_counts(&test.worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
         .await?;
     Ok(())
 }

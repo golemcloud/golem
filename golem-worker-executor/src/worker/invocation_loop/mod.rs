@@ -385,6 +385,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
         let mut retry_was_live = false;
         'outer: loop {
+            // A failure decision of an earlier generation does not decide this one's stop.
+            self.parent.take_failure_stop_decision();
             self.parent.queue.write().await.prune_abandoned();
             self.release_terminal_interrupt().await;
             // ADMISSION: gates the start of a generation, so
@@ -1196,9 +1198,12 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         %agent_id,
                         "Invocation queue loop notifying parent about being stopped"
                     );
-                    let ended_by_execution = stopped_by_own_decision
-                        && recovery_failure.is_none()
-                        && !cleanup_ephemeral_worker;
+                    let failure_stop_decided_at =
+                        self.parent.take_failure_stop_decision().filter(|_| {
+                            stopped_by_own_decision
+                                && recovery_failure.is_none()
+                                && !cleanup_ephemeral_worker
+                        });
                     self.stop_closed(
                         None,
                         recovery_failure.or_else(|| {
@@ -1211,8 +1216,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     if cleanup_ephemeral_worker {
                         self.archive_ephemeral_oplog();
                     }
-                    if ended_by_execution {
-                        self.start_for_pending_update().await;
+                    if let Some(decided_at) = failure_stop_decided_at {
+                        self.restart_if_started_since_failure(decided_at).await;
                     }
                     break;
                 }

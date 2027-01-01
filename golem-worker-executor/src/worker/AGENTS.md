@@ -189,6 +189,14 @@ in-memory work. `RetryDecision` decides *when* to reconstruct, not *whether* sta
 scheduling-triggered unload must not become a guest-visible timeout, cancellation, failed
 invocation, retry-budget charge or new idempotency key.
 
+A failed agent recovers through `revert` or an automatic update; an update with
+`disable_wakeup` only queues and starts nothing. A start that arrives after a failure is
+published but before the failed generation stops finds the generation `Running` and only wakes
+the exiting loop. The loop repeats such a start after the stop only when a start published its
+resume after the failure decision (`record_failure_stop_decision`,
+`restart_if_started_since_failure`), as `stop_suspended` does for a suspension. Do not start a
+stopped agent because work is pending: only a requested start is repeated.
+
 ## Ephemeral agents
 
 Ephemeral agents are fail-stop. Before an ephemeral instance runs guest code,

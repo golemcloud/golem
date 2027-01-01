@@ -747,6 +747,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     snapshot_policy: SnapshotPolicy,
 
     last_resume_request: Mutex<Timestamp>,
+    /// When the current generation decided to stop the agent for a failure
+    /// (`record_failure_stop_decision`).
+    failure_stop_decided_at: StdMutex<Option<Timestamp>>,
     /// The automatic snapshot entries that the starts of the agent exclude.
     snapshot_exclusions: StdMutex<SnapshotExclusions>,
     startup_linear_memory_bytes: AtomicU64,

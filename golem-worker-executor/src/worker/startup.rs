@@ -241,6 +241,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn resumed_since(&self, requested_at: Timestamp) -> bool {
         requested_at < *self.last_resume_request.lock().await
     }
+    /// Records that the running generation decided at `decided_at` to stop the agent for a
+    /// failure. `decided_at` precedes the failure's entry, so a start that took its resume time
+    /// after it saw the failure, or came after it. The earliest decision of a generation counts.
+    pub(crate) fn record_failure_stop_decision(&self, decided_at: Timestamp) {
+        self.failure_stop_decided_at
+            .lock()
+            .unwrap()
+            .get_or_insert(decided_at);
+    }
+    /// Takes the time that `record_failure_stop_decision` recorded for the current generation.
+    pub(in crate::worker) fn take_failure_stop_decision(&self) -> Option<Timestamp> {
+        self.failure_stop_decided_at.lock().unwrap().take()
+    }
     /// Publishes a start that took its resume time at `resumed_at` to `resumed_since`. A start
     /// that took a later time and published first keeps that time.
     pub(in crate::worker) async fn publish_resume(&self, resumed_at: Timestamp) {
