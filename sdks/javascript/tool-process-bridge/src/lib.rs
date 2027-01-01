@@ -30,6 +30,8 @@ use std::{
 };
 
 type Reader = wit_bindgen::StreamReader<host::ByteStreamItem>;
+/// The structured terminal of a tool call: its result value, or `None` when it declares none.
+type Terminal = Result<Option<SchemaValueTree>, RpcError>;
 
 fn error(ctx: &Ctx<'_>, message: impl std::fmt::Display) -> rquickjs::Error {
     Exception::throw_message(ctx, &message.to_string())
@@ -87,7 +89,7 @@ pub struct Output {
 }
 
 struct Call {
-    future: RefCell<Option<LocalBoxFuture<'static, Result<Option<SchemaValueTree>, RpcError>>>>,
+    future: RefCell<Option<LocalBoxFuture<'static, Terminal>>>,
     cancel: AbortHandle,
     command: Rc<Command>,
     input: Option<Rc<InputState>>,
@@ -582,7 +584,7 @@ fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &
 }
 
 struct Collection {
-    terminal: Result<Option<SchemaValueTree>, RpcError>,
+    terminal: Terminal,
     pumped: Result<(), &'static str>,
     stdout: Collected,
     stderr: Collected,

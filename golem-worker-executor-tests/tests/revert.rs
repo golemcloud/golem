@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
     resolve_revert_last_invocations_response, revert_worker_response,
@@ -29,13 +29,14 @@ use golem_common::model::oplog::AgentError;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::plugin_registration::PluginRegistrationId;
-use golem_common::model::{AgentStatus, OplogIndex};
+use golem_common::model::{AgentStatus, InvocationId, OplogIndex};
 use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
 use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT};
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
@@ -50,7 +51,7 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
 };
 use golem_worker_executor_test_utils::{
     ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit, start_with_overrides,
 };
 use golem_worker_executor_test_utils::{sqlite_storage_config, start_with_oplog_config};
 use log::info;
@@ -503,6 +504,143 @@ async fn revert_runs_the_invocations_it_leaves_pending(
     Ok(())
 }
 
+/// An executor shutdown while the start of a reverted agent waits for the account's concurrency
+/// permit cancels and joins that start before it stops the agent's state actor, so the start
+/// does not read a stopped actor and panic. The old executor runs nothing after the revert, and
+/// the next executor runs the reverted invocation without a call.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_shutdown_right_after_a_revert_joins_the_start_of_the_reverted_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let name = "shutdown-after-revert";
+    crate::panic_watch::watch_panics_naming(name);
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_concurrent_agent_limit(deps, &context, 1).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("Counter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let started = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .expect("the increment started");
+    let PublicOplogEntry::AgentInvocationStarted(increment) = &started.entry else {
+        unreachable!()
+    };
+    let increment = increment.invocation_id;
+
+    // The test takes the account's only permit, so the start of the reverted agent waits for it
+    // and runs nothing on this executor.
+    let held = executor
+        .acquire_account_concurrent_agent_permit(worker_id.agent_id)
+        .await;
+    let mut start_waits = crate::scheduler_waits::queued(&context.account_id, &worker_id.agent_id);
+    // The cut keeps the start of the increment and drops its end, so the increment is running at
+    // the cut and the revert starts the agent in the background.
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: started.oplog_index,
+            }),
+        )
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "the start of the reverted agent to wait for the permit",
+        start_waits.entered(),
+    )
+    .await??;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+
+    // Dropping a permit hands it to the first waiter that is still queued, so the contender gets
+    // it only when the shutdown cancelled the waiting start.
+    drop(held);
+    let contender = executor
+        .acquire_account_concurrent_agent_permit(worker_id.agent_id)
+        .now_or_never();
+    assert!(
+        contender.is_some(),
+        "the shutdown left the start of the reverted agent waiting for the permit"
+    );
+    assert_eq!(
+        finishes_after_the_revert(
+            &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
+            increment
+        ),
+        0,
+        "the old executor runs nothing after the revert"
+    );
+    drop(contender);
+    drop(executor);
+
+    // The oplog read does not start the agent, so the next executor runs the reverted increment
+    // without a call.
+    let executor = start(deps, &context).await?;
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT,
+            "the reverted increment to finish on the next executor",
+            |oplog| finishes_after_the_revert(oplog, increment) > 0,
+        )
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2,
+        "the reverted increment counts once, then the new one"
+    );
+    assert_eq!(
+        finishes_after_the_revert(
+            &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
+            increment
+        ),
+        1,
+        "the reverted increment finishes once"
+    );
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
+    Ok(())
+}
+
+/// The number of `Finished` entries of `invocation` after the revert in `oplog`.
+fn finishes_after_the_revert(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation: InvocationId,
+) -> usize {
+    let Some(revert) = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    else {
+        return 0;
+    };
+    oplog
+        .iter()
+        .filter(|entry| entry.oplog_index > revert.oplog_index)
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                if finished.invocation_id == invocation)
+        })
+        .count()
+}
+
 /// The start after a revert fails when the successor's component metadata is unavailable. The
 /// scheduled resume that the revert committed retries the start, so the queued invocation runs
 /// once the component service is back, without a resume.
@@ -780,10 +918,7 @@ async fn block_on_the_promise_and_queue_inc_by(
     agent_id: &golem_common::model::agent::ParsedAgentKey,
     worker_id: &golem_common::model::OwnedAgentId,
     promise: golem_common::schema::SchemaValue,
-) -> anyhow::Result<(
-    golem_common::model::InvocationId,
-    golem_common::model::InvocationId,
-)> {
+) -> anyhow::Result<(InvocationId, InvocationId)> {
     let blocked_key = IdempotencyKey::fresh();
     executor
         .invoke_agent_with_key(

@@ -293,6 +293,24 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
         .build()
         .unwrap();
     let origin = format!("http://{hostname}:{}", ctx.custom_request_port());
+    let server = ReferenceServer::start().await;
+    // A deployed secret has no destinations, and the host sends the bearer token
+    // only to a destination of the secret. Allow both stream origins, as the
+    // README tells the user to do for the reference server.
+    assert!(
+        ctx.cli([
+            flag::YES,
+            cmd::SECRET,
+            "update",
+            "externalAuth",
+            "--destination",
+            &origin,
+            "--destination",
+            &server.url,
+        ])
+        .await
+        .success_or_dump()
+    );
     let base = format!(
         "{origin}/durable-stream-agents/protocol/echo/invocations/{}",
         uuid::Uuid::new_v4()
@@ -389,7 +407,6 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
         [json!("echo:local-first"), json!("echo:local-tail")]
     );
 
-    let server = ReferenceServer::start().await;
     let external = server.create("/template", "application/json").await;
     let append_args = |producer: &str, item: &str, close: bool| {
         vec![

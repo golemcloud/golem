@@ -233,6 +233,39 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         }
     }
 
+    /// Called after the loop stopped an agent for a failure that it decided at `decided_at`. A
+    /// start requested after that time saw the failure and could find this generation still
+    /// running: it woke the loop that already exited and started nothing. An automatic update of
+    /// a failed agent starts it this way (`Worker::activate_admitted_update`), so without this
+    /// the update stays pending and the agent does not recover. Such a start is repeated once the
+    /// worker is stopped. An update with `disable_wakeup` requests no start, so it stays queued
+    /// and the agent stays failed. `Worker::start_for_pending_work` decides under the instance
+    /// lock with `needs_start`, so it does not start an interrupted agent or double a start that
+    /// came after the stop.
+    pub(super) async fn restart_if_started_since_failure(&self, decided_at: Timestamp) {
+        if !self.parent.resumed_since(decided_at).await {
+            return;
+        }
+        let worker = self.parent.clone();
+        // Executor shutdown cancels and joins the start before it stops the state actors that
+        // the start reads.
+        let start = async move {
+            if let Err(error) = Worker::start_for_pending_work(worker).await {
+                debug!(%error, "Starting the failed agent again after its stop failed");
+            }
+        };
+        if !self
+            .parent
+            .active_agents()
+            .invocation_loops()
+            .spawn_background(start)
+        {
+            debug!(
+                "The executor is shutting down; the next executor starts the failed agent for its pending work"
+            );
+        }
+    }
+
     pub(super) async fn stop_closed(
         &self,
         cleanup_error: Option<WorkerExecutorError>,

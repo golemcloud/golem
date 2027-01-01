@@ -1175,7 +1175,7 @@ impl ResidentWorker {
             panic!("a resident worker starts unloaded");
         };
         unloaded.wait_for_permit(WaitingWorker {
-            handle: tokio::spawn(async {}),
+            handle: tokio::spawn(async { None }),
             start_attempt,
         });
         let LifecycleTransition::WaitingForPermit(waiting) = lifecycle.transition() else {
