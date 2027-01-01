@@ -397,6 +397,13 @@ waits at an entry of other work, such as the resumed work of a closed invocation
 consumes it. When the agent is idle and the entry is still at the head, the walk reports a
 divergence.
 
+Replay compares every result with its recorded terminal before it hands invocations over to the
+live loop, because only replay can still reject the snapshot that it started from. A result that is
+recorded at the return is compared there. For an invocation that records its terminal after its own
+work, replay compares the stashed terminal at the handover (`diverged_result`), and the live loop
+then settles against the same stash. The last recorded terminal makes the cursor live, so a typed
+mismatch with a recorded entry rejects the snapshot also when the cursor is live.
+
 The return also ends the invocation's lent authority. The export call's return signal marks the
 invocation's `ExportReturned` inside `task.return`, and the Store's `CallingHost` hook applies the
 final outcome before the next host call. From then on the authority view (`authority()`) hides

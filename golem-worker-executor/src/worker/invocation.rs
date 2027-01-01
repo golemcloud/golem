@@ -1449,6 +1449,14 @@ impl InFlightInvocation {
         }
     }
 
+    /// The result of an invocation that ended, and waits for the agent's idle.
+    pub fn result_at_idle(&self) -> Option<&InvokeResult> {
+        match &self.0.phase {
+            InFlightPhase::AwaitingIdle { result } => Some(result),
+            _ => None,
+        }
+    }
+
     /// Runs every phase of the invocation of a serial agent, each wait alone: records the result
     /// through `recorder` at the export's return, drains the invocation's background work,
     /// settles it, waits at the serial gate and ends its call.

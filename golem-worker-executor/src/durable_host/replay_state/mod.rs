@@ -218,7 +218,7 @@ use abandoned::AbandonedStarts;
 pub(crate) use claims::{
     CustomStartClaimOutcome, HostInternalCalls, ReplayStartClaimOutcome, StartClaim,
 };
-pub use cursor::{CallPin, FrameRef, FrameStore, ReplayRead};
+pub use cursor::{CallPin, FrameRef, FrameStore, ReplayRead, ReplayedInvocationResult};
 pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;

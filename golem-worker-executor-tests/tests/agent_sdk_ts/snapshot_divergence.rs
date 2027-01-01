@@ -167,6 +167,66 @@ async fn ts_divergence_of_an_unsettled_last_invocation_rejects_the_snapshot(
     Ok(())
 }
 
+/// The terminal of a method whose declared result holds a stream is recorded after the method's own
+/// work, and it is the last entry of the oplog. The newest snapshot loads a different sum, so the
+/// replay from it ends with another error. Recovery then rejects the snapshot and replays the full
+/// oplog, which gives the sum of the live agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn ts_divergence_of_a_last_terminal_after_the_own_work_rejects_the_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_ts)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotMismatchAgent", "stream-tail");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let len = add_until_snapshots(&executor, &component, &agent_id, &worker_id, 0, 1).await?;
+    let sum = (1..=len).sum::<usize>() as f64;
+
+    let refused = executor
+        .invoke_agent_session(
+            executor
+                .invocation(&component, "refuseStream")
+                .on_agent(&worker_id)
+                .with_component_id()
+                .allow_streams()
+                .fresh_attempt()
+                .input(data_value!())?
+                .with_request_key()
+                .build()?,
+        )
+        .await
+        .expect_err("the method throws");
+    assert!(
+        format!("{refused:?}").contains(&format!("the sum is {sum}")),
+        "{refused:?}"
+    );
+    let executor = executor.restart(Teardown::Drop).await?;
+
+    assert_eq!(
+        add(&executor, &component, &agent_id, 1).await?,
+        sum + 1.0,
+        "the recovered agent continues from the recorded sum"
+    );
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let failures = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
+        .count();
+    assert_eq!(failures, 1, "the recorded error stays the only terminal");
+    Ok(())
+}
+
 /// The agent after its recovery failed.
 struct FailedRecovery {
     metadata: AgentMetadataDto,

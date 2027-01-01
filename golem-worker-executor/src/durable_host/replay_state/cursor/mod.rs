@@ -9,6 +9,7 @@ mod retained;
 mod selection;
 mod settling;
 pub use metadata::ReplayRead;
+pub use reads::ReplayedInvocationResult;
 
 pub(super) use commit::is_auto_skippable_hint;
 pub use facts::{ClaimDelta, ClaimFacts};

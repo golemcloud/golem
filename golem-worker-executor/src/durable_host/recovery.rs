@@ -317,6 +317,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .durable_ctx_mut()
                         .process_pending_replay_events()
                         .await?;
+                    // The live loop must not find that a replayed result differs from its
+                    // record: then the snapshot that replay started from can no longer be
+                    // rejected.
+                    if let Some(error) = Self::diverged_result(store, &busy).await? {
+                        break Err(error);
+                    }
                     break Ok(PreparedInstance::Ready(
                         busy.drain(..).map(ReplayInFlight::into_recovered).collect(),
                     ));
@@ -635,7 +641,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             store.with_data(|ctx| ctx.set_suspended());
         }
         // Result validation can consume the final recorded entry before detecting a mismatch.
-        // Its typed replay error, rather than the resulting live cursor, identifies divergence.
+        // Its typed replay error identifies divergence, also when the cursor is live by then.
         if let Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) = &result
             && Self::primary_rejects_diverged_record(store, error)
         {
@@ -877,6 +883,33 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         ))
     }
 
+    /// The divergence of an invocation in `busy` whose result differs from the recorded terminal
+    /// that replay consumed for it.
+    async fn diverged_result(
+        store: &mut PrimaryRuntime<Ctx>,
+        busy: &[ReplayInFlight<Ctx>],
+    ) -> Result<Option<WorkerExecutorError>, WorkerExecutorError> {
+        for ReplayInFlight {
+            in_flight, replay, ..
+        } in busy
+        {
+            let Some(result) = in_flight.result_at_idle() else {
+                continue;
+            };
+            let context = store.as_context_mut();
+            let mut ctx = context.exclusive()?;
+            let durable_ctx = ctx.durable_ctx_mut();
+            durable_ctx.focus_invocation(InvocationKey::Invocation(replay.idempotency_key));
+            if let Err(error) = durable_ctx
+                .check_replayed_invocation_terminal(&replay.full_function_name, result)
+                .await
+            {
+                return Ok(Some(error));
+            }
+        }
+        Ok(None)
+    }
+
     /// Handles the end of the replayed invocation `replay` with `invoke_result`: settles a
     /// result that was not recorded at the export's return, and decides what a failure means
     /// for the replay.
@@ -1100,6 +1133,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Err(WorkerExecutorError::UnexpectedOplogEntry { .. }) => true,
             Err(_) => false,
         };
+        // The trap of an invocation that went on live is a new failure.
+        let still_replays = !store
+            .as_context_mut()
+            .exclusive_ref()?
+            .durable_ctx()
+            .is_live();
         // A divergence at a recorded entry keeps its structure, so that the start records its
         // index and steps on the failed update.
         let divergence_error = match &invoke_result {
@@ -1113,6 +1152,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // divergence that ends the replay names the snapshot that the replay started
                 // from.
                 let error = if snapshot_divergence
+                    && still_replays
                     && Self::primary_rejects_diverged_record(store, &error)
                 {
                     error
@@ -1135,6 +1175,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // usable periodic record or from its authoritative baseline.
             Some(TrapType::Error { error, .. })
                 if snapshot_divergence
+                    && still_replays
                     && Self::primary_rejects_diverged_record(
                         store,
                         &WorkerExecutorError::runtime(error.message()),

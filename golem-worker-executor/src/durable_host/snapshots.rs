@@ -647,15 +647,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether the replay after the application snapshot of this start, which diverged from the
-    /// oplog with `error`, rejects its record now, as [`start_outcome::decide`] decides: only a
-    /// periodic record, and only while the start still replays it.
+    /// oplog with `error`, rejects its record, as [`start_outcome::decide`] decides: only a
+    /// periodic record, and only before the start hands the agent over to the invocation loop.
     pub(in crate::durable_host) fn rejects_diverged_record(
         store: &mut (impl AsContextMut<Data = Ctx> + Send),
         error: &WorkerExecutorError,
     ) -> bool {
         let ctx = store.as_context().data().durable_ctx();
         ctx.state.snapshot_replay_purpose == SnapshotReplayPurpose::PeriodicRecovery
-            && !ctx.is_live()
             && matches!(
                 ctx.start_action(
                     None,
