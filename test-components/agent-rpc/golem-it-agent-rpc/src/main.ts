@@ -1015,6 +1015,7 @@ interface GcSnapshotState {
   completed: number;
   checksum: number;
   restored: boolean;
+  held: unknown[];
 }
 
 const gcSnapshotValue = (state: GcSnapshotState) => ({
@@ -1031,9 +1032,10 @@ const collectGarbage = async () => {
 };
 
 // Each RPC client is owned by a reference cycle, so only a garbage collection releases it, at a
-// point that depends on the heap. The snapshot does not contain the heap: a restored agent has
-// none of the clients created before the snapshot, so its collections release different clients
-// than the original run's did.
+// point that depends on the heap. The runtime also collects when an invocation ends, so `held`
+// keeps the cycles reachable until the invocation that collects drops them. The snapshot does
+// not contain the heap: a restored agent holds none of the clients created before the snapshot,
+// so its collections release different clients than the original run's did.
 export const TsGcSnapshotDriver = defineAgent({
   name: "TsGcSnapshotDriver",
   id: { name: z.string() },
@@ -1060,17 +1062,20 @@ export const TsGcSnapshotDriverImpl = TsGcSnapshotDriver.implement({
     completed: 0,
     checksum: 0,
     restored: false,
+    held: [],
   }),
   methods: {
     async run({ count, collectAt }) {
       const targetId = { name: this.name + "-target" };
       for (let i = 0; i < count; i++) {
         if (i === collectAt) {
+          this.held = [];
           await collectGarbage();
         }
         const client = await TsCounter.client.upsert(targetId);
         const cycle: { client: typeof client; self?: unknown } = { client };
         cycle.self = cycle;
+        this.held.push(cycle);
         await client.incBy({ value: 1 });
         const observed = await client.getValue();
         this.completed++;
@@ -1094,7 +1099,11 @@ export const TsGcSnapshotDriverImpl = TsGcSnapshotDriver.implement({
       return new TextEncoder().encode(JSON.stringify(gcSnapshotValue(this)));
     },
     load(bytes: Uint8Array): GcSnapshotState {
-      return { ...JSON.parse(new TextDecoder().decode(bytes)), restored: true };
+      return {
+        ...JSON.parse(new TextDecoder().decode(bytes)),
+        restored: true,
+        held: [],
+      };
     },
   },
 });
