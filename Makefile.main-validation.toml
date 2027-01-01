@@ -601,7 +601,10 @@ assert_eq ${failed} 0 "Schema and release tooling validation failed"
 private = true
 script_runner = "@duckscript"
 script = '''
-failed = exec --get-exit-code cargo test --manifest-path builtin-tools/bash/Cargo.toml --workspace --lib --all-features --locked
+# Natively, the embedded uutils write through the process's fd 1 and 2, which the shell points at
+# its capture while a utility runs. One test at a time keeps the test harness from reporting another
+# test's result into that capture.
+failed = exec --get-exit-code cargo test --manifest-path builtin-tools/bash/Cargo.toml --workspace --lib --all-features --locked -- --test-threads=1
 if not eq ${CI} true
     assert_eq ${failed} 0 "Bash validation failed"
 end

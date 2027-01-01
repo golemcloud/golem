@@ -233,11 +233,6 @@ pub(crate) fn run_uu<SE: ShellExtensions>(
     let _fd_guard = FD_SWAP_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Other threads of the process, such as the test harness reporting a finished test, write to
-    // fd 1/2 through these locks. Holding them keeps those writes out of this command's capture;
-    // they are reentrant, so the utility's own writes on this thread still go through.
-    let _stdout_guard = std::io::stdout().lock();
-    let _stderr_guard = std::io::stderr().lock();
 
     // Relative operands (`cat f`, `ls`, `touch f`) resolve against the shell's `cd`, not the process's
     // directory. See `ShellCwd`.

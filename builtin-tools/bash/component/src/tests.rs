@@ -263,3 +263,26 @@ fn a_cancel_drops_the_stdin_that_waits_for_room_and_keeps_what_follows() {
     let count = input.clone().read(&mut read).unwrap();
     assert_eq!(&read[..count], b"after\n");
 }
+
+#[test]
+fn native_utilities_that_print_from_their_own_threads_finish() {
+    // `du` prints its sizes and `dd` its statistics from threads of their own, while the shell
+    // points fd 1 and 2 at its capture. Nothing the calling thread holds may block those writes.
+    let dir = std::env::temp_dir().join(format!("bash-tool-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a"), "abc").unwrap();
+    let script = format!("cd '{}'; du -s .; dd if=a of=b; cat b", dir.display());
+    let got = block_on(collect("", &script, DEFAULT_TIMEOUT)).unwrap();
+    assert_eq!(got.exit_code, 0, "{}", got.stderr);
+    let (size, rest) = got
+        .stdout
+        .split_once('\t')
+        .expect("du prints a size and a path");
+    assert!(size.parse::<u64>().is_ok(), "{}", got.stdout);
+    assert_eq!(rest, ".\nabc");
+    assert!(
+        got.stderr.starts_with("0+1 records in\n0+1 records out\n"),
+        "{}",
+        got.stderr
+    );
+}
