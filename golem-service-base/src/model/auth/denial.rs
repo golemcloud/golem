@@ -171,7 +171,7 @@ mod tests {
     use crate::model::auth::AuthorizationError;
     use golem_common::SafeDisplay;
     use golem_common::model::account::AccountEmail;
-    use golem_common::model::authority::CatalogOperation;
+    use golem_common::model::authority::{CatalogOperation, PartLink};
     use golem_common::model::card::owner::{
         AgentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern, ToolOwnerPattern,
     };
@@ -330,13 +330,25 @@ mod tests {
         assert_eq!(Trace.render(&Denial::SelfTarget, &[]), "self-target");
     }
 
-    /// `LooksUnknown { kind }` names exactly one part of the request only while no operation has
-    /// two parts that can target the same designated kind.
+    /// `LooksUnknown { kind }` names exactly one target of the request only while no operation has
+    /// two parts that can target different entities of the same designated kind. Parts that a
+    /// `SameTarget` link joins name one entity, so they count once.
     #[test]
     fn no_operation_has_two_parts_of_one_designated_kind() {
         for operation in CatalogOperation::ALL {
             let mut seen = BTreeSet::new();
-            for part in operation.parts() {
+            for (index, part) in operation.parts().iter().enumerate() {
+                let names_an_earlier_target = operation.links().iter().any(|link| {
+                    matches!(
+                        link,
+                        PartLink::SameTarget(first, second)
+                            if (*first < index && *second == index)
+                                || (*second < index && *first == index)
+                    )
+                });
+                if names_an_earlier_target {
+                    continue;
+                }
                 let kinds = part
                     .targets
                     .iter()
