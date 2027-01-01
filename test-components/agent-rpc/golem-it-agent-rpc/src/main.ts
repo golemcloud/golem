@@ -308,6 +308,7 @@ export const SimpleChildAgentImpl = SimpleChildAgent.implement({
 export const SelfRpcAgent = defineAgent({
   name: "SelfRpcAgent",
   id: { name: z.string() },
+  serial: true,
   methods: {
     doWork: method({ input: {}, returns: z.void() }),
     selfRpc: method({ input: {}, returns: z.void() }),
