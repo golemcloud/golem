@@ -5,14 +5,24 @@ import { loadFixture } from "./check.mjs";
 const [providerPath, clientPath] = process.argv.slice(2);
 const { linked: provider } = await loadFixture(providerPath);
 let invocations = 0;
-globalThis.__capabilityToolInvoke = (name, path, input, stdin, stdout, stderr) => {
+// The host answers `tool-rpc.invoke-and-await` with the value of the guest's
+// result, without its schema.
+globalThis.__capabilityToolInvoke = async (name, path, input, stdin, stdout, stderr) => {
   invocations++;
   assert.equal(name, "echo");
   assert.deepEqual(path, []);
   assert.equal(stdin, undefined);
   assert.equal(stdout, undefined);
   assert.equal(stderr, undefined);
-  return provider.golemTool010Guest.invoke(name, path, input, stdin, stdout, stderr);
+  const { result } = await provider.golemTool010Guest.invoke(
+    name,
+    path,
+    input,
+    stdin,
+    stdout,
+    stderr,
+  );
+  return result?.value;
 };
 register("./host-module-hooks.mjs", import.meta.url, {
   data: {

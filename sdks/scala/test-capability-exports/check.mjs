@@ -25,7 +25,7 @@ hostModules.push([
   "golem:agent/invocation-context@2.0.0",
   `
         const anonymous = { tag: "anonymous" };
-        export const caller = () => ({ original: anonymous, immediate: anonymous });
+        export const caller = () => ({ original: anonymous, immediate: anonymous, tokens: [] });
         export const cancelRequested = () => ({ weak: () => new Promise(() => {}) });
         export const invocationId = () => {
           throw new Error("Unexpected host call: golem:agent/invocation-context@2.0.0");
@@ -46,6 +46,21 @@ hostModules.push([
         export const swap = () => root;
         export const run = (_token, fn) => fn();
         export const enterLive = unavailable;
+        export const close = unavailable;
+      `,
+]);
+// GolemExecutionContext also resumes each Future callback on the task that
+// captured it. Fixtures run on one task, so a callback never needs a handoff.
+hostModules.push([
+  "wasm-rquickjs:task-context",
+  `
+        const task = Object.freeze({});
+        const unavailable = () => {
+          throw new Error("Unexpected host call: wasm-rquickjs:task-context");
+        };
+        export const capture = () => task;
+        export const isCurrent = (token) => token === task;
+        export const enqueue = unavailable;
         export const close = unavailable;
       `,
 ]);
