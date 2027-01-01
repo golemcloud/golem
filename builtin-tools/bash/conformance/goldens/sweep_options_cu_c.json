@@ -4981,23 +4981,23 @@
    }
   },
   "opt touch: stamp 02030405": {
-   "script": "b25640f50be522f7",
+   "script": "d1ed45b92b5067e9",
    "status": 0,
    "stderr": {
     "text": ""
    },
    "stdout": {
-    "text": "2026-02-03 04:05:00.000000000 +0000\n"
+    "text": "this-year-02-03 04:05:00.000000000 +0000\n"
    }
   },
   "opt touch: stamp 02030405.59": {
-   "script": "f81deaffba0fcefc",
+   "script": "c119eeb8fe1c069c",
    "status": 0,
    "stderr": {
     "text": ""
    },
    "stdout": {
-    "text": "2026-02-03 04:05:59.000000000 +0000\n"
+    "text": "this-year-02-03 04:05:59.000000000 +0000\n"
    }
   },
   "opt touch: stamp 197001010000.00": {

@@ -2840,7 +2840,7 @@
     },
     {
       "name": "opt touch: stamp 02030405",
-      "script": "TZ=UTC touch -t 02030405 /tmp/f; TZ=UTC stat -c '%y' /tmp/f",
+      "script": "TZ=UTC touch -t 02030405 /tmp/f; y=$(TZ=UTC date +%Y); TZ=UTC stat -c '%y' /tmp/f | sed \"s/^$y-/this-year-/\"",
       "tags": [
         "cmd.touch"
       ],
@@ -2856,7 +2856,7 @@
     },
     {
       "name": "opt touch: stamp 02030405.59",
-      "script": "TZ=UTC touch -t 02030405.59 /tmp/f; TZ=UTC stat -c '%y' /tmp/f",
+      "script": "TZ=UTC touch -t 02030405.59 /tmp/f; y=$(TZ=UTC date +%Y); TZ=UTC stat -c '%y' /tmp/f | sed \"s/^$y-/this-year-/\"",
       "tags": [
         "cmd.touch"
       ],
