@@ -21,7 +21,8 @@ import golem.BaseAgent
 
 import scala.concurrent.Future
 
-@agentDefinition()
+// Serial, so TriggerCaller.inspectHandles can tell when an earlier invocation settled.
+@agentDefinition(serial = true)
 @description("Target agent whose methods are called via trigger (fire-and-forget).")
 trait TriggerTarget extends BaseAgent {
   class Id(val value: String)

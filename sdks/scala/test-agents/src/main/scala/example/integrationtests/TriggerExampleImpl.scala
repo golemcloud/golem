@@ -65,9 +65,11 @@ final class TriggerCallerImpl(private val name: String) extends TriggerCaller {
       triggered       <- handles.process.trigger(5, "handles")
       processed       <- triggered.awaitResult()
       triggeredStatus <- triggered.status()
-      cancelCompleted <- triggered.cancel()
+      // A finished invocation accepts a cancel request until it settles. The serial target
+      // starts ping only after process settled, so process has settled once ping returns.
       pinged          <- handles.ping.trigger()
       rebuiltPing     <- Invocation.get[String](pinged.id).awaitResult()
+      cancelCompleted <- triggered.cancel()
       scheduled       <- handles.process.scheduleAt(100, "later", Datetime.afterSeconds(3600))
       scheduledStatus <- scheduled.status()
       cancelScheduled <- scheduled.cancel()
