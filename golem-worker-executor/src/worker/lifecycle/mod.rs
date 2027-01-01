@@ -766,7 +766,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .await;
         let retired = self.clone();
-        tokio::spawn(async move {
+        let start = async move {
             let mut successor = None;
             let started = async {
                 let worker = retired.clone().unretired_generation().await?;
@@ -799,7 +799,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 warn!(%error, "Failed to start a reverted worker; the scheduled start retries it");
             }
-        });
+        };
+        // Executor shutdown cancels and joins the start before it stops the state actors that
+        // the start reads. A start that the shutdown cancels or refuses leaves the scheduled
+        // start to the executor that holds the shard next.
+        if !self
+            .active_agents()
+            .invocation_loops()
+            .spawn_background(start)
+        {
+            debug!("The executor is shutting down; the scheduled start starts the reverted worker");
+        }
     }
 
     pub async fn resolve_revert_last_invocations<T>(

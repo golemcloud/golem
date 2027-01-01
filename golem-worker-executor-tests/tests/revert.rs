@@ -49,8 +49,8 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
 };
 use golem_worker_executor_test_utils::{
-    ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    ComponentServiceOutage, LastUniqueId, PrecompiledComponent, Teardown, TestContext,
+    TestExecutorOverrides, WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use golem_worker_executor_test_utils::{sqlite_storage_config, start_with_oplog_config};
 use log::info;
@@ -500,6 +500,90 @@ async fn revert_runs_the_invocations_it_leaves_pending(
         "the retained inc_by(1) and the queued inc_by(10)"
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// An executor shutdown right after a revert that leaves work for the agent joins the start of
+/// the reverted agent before it stops the agent's state actor, so the start does not read a
+/// stopped actor and panic. The next executor runs the reverted invocation without a call.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_shutdown_right_after_a_revert_joins_the_start_of_the_reverted_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let name = "shutdown-after-revert";
+    crate::panic_watch::watch_panics_naming(name);
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("Counter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let started = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .expect("the increment started");
+    let PublicOplogEntry::AgentInvocationStarted(increment) = &started.entry else {
+        unreachable!()
+    };
+    let increment = increment.invocation_id;
+
+    // The cut keeps the start of the increment and drops its end, so the increment is running at
+    // the cut and the revert starts the agent in the background.
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: started.oplog_index,
+            }),
+        )
+        .await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
+
+    // The oplog read does not start the agent, so only the start that the revert scheduled runs
+    // the increment again.
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT,
+            "the reverted increment to finish on the next executor",
+            |oplog| {
+                let revert = oplog
+                    .iter()
+                    .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)));
+                revert.is_some_and(|revert| {
+                    oplog.iter().any(|entry| {
+                        entry.oplog_index > revert.oplog_index
+                            && matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                                if finished.invocation_id == increment)
+                    })
+                })
+            },
+        )
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2,
+        "the reverted increment counts once, then the new one"
+    );
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
     Ok(())
 }
 

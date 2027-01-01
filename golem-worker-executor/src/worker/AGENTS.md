@@ -262,8 +262,11 @@ because nothing starts it. An external cancel moves to the generation that repla
 
 The revert does not wait for the start. It first schedules a `ScheduledAction::StartPendingWork`
 of the incarnation, then starts the successor in a background task and cancels the scheduled
-start once the start request is decided. When that request fails, for example because the
-successor's component metadata cannot be loaded or a later revert retired the successor first,
+start once the start request is decided. The task runs under the executor's shutdown boundary
+(`InvocationLoops::spawn_background`), as the permit wait of a start (`WaitingWorker`) does:
+executor shutdown cancels and joins it before it stops the state actors that it reads, and the
+scheduled start retries a start that the shutdown cancelled. When that request fails, for example
+because the successor's component metadata cannot be loaded or a later revert retired the successor first,
 the scheduled start retries it. A deletion or a lost shard decides the start instead, and the
 task logs that at debug level. Both starts use `Worker::start_for_pending_work`, which checks
 `needs_start` under the startup instance lock with the status that the start reads. So neither

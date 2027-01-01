@@ -617,7 +617,10 @@ impl WaitingWorker {
         let worker_trace = parent.trace(TraceOrigin::capture_current());
 
         let release_scope = parent.release_scope();
-        let handle = tokio::task::spawn(async move {
+        // Executor shutdown cancels the start, as dropping the `WaitingWorker` does, and joins it
+        // before it stops the state actors that the start reads.
+        let invocation_loops = parent.active_agents().invocation_loops();
+        let handle = invocation_loops.spawn_entity(async move {
             let agent_id = parent.owned_agent_id.agent_id();
             let registered_concurrent_account = parent.registered_concurrent_account.clone();
 

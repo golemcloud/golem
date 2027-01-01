@@ -576,10 +576,14 @@ a suspended agent, or a retained running or retrying invocation, but not a webho
 for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
 update). A rejected cut starts it only when the revert stopped active execution, or when a cancel
 request was recorded after its `Suspend` (`has_undelivered_cancel_request`). The start runs in
-the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
-starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
-so they never resume an agent that was interrupted after the revert. A revert refused before it
-stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+the background behind a scheduled `StartPendingWork` that retries a failed start request, and
+under the executor's shutdown boundary (`InvocationLoops::spawn_background`): shutdown cancels and
+joins it before it stops the state actors, and the scheduled start retries it on the next
+executor. Both starts check `needs_start` again under the startup instance lock
+(`Worker::start_for_pending_work`), so they never resume an agent that was interrupted after the
+revert. A revert refused before it stops the agent starts nothing. Tests:
+`revert_runs_the_invocations_it_leaves_pending`,
+`a_shutdown_right_after_a_revert_joins_the_start_of_the_reverted_agent`.
 Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:

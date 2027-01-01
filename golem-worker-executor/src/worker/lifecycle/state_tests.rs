@@ -23,7 +23,7 @@ async fn waiting_stop_retains_admission_until_waiter_resolution_finishes() {
     let handle = tokio::spawn(async move {
         let _exited = exited;
         let _ = started.send(());
-        std::future::pending::<()>().await;
+        std::future::pending::<Option<()>>().await
     });
     ready.await.unwrap();
     let mut lifecycle = WorkerLifecycle {
@@ -368,7 +368,7 @@ async fn deletion_retains_waiting_admission_until_its_stop_completes() {
     let (exited, mut exit) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         let _exited = exited;
-        std::future::pending::<()>().await;
+        std::future::pending::<Option<()>>().await
     });
     let mut lifecycle = WorkerLifecycle {
         phase: WorkerInstance::WaitingForPermit(WaitingWorker {

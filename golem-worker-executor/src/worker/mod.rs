@@ -1234,7 +1234,7 @@ pub struct WorkerTrace {
 
 #[derive(Debug)]
 struct WaitingWorker {
-    handle: JoinHandle<()>,
+    handle: JoinHandle<Option<()>>,
     start_attempt: Uuid,
 }
 
