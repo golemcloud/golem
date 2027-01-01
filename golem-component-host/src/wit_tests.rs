@@ -927,7 +927,7 @@ fn tool_wit_uses_directional_started_stream_contract() {
     }
 
     for required in [
-        "use golem:core/types@2.0.0.{typed-schema-value, component-id, rpc-error};",
+        "use golem:core/types@2.0.0.{schema-value-tree, typed-schema-value, component-id, rpc-error};",
         "use streams.{byte-stream-failure, byte-stream-item, byte-stream-close-cause, stream-write-error};",
         "create-stdin: async func() -> tuple<\n    own<tool-stdin-writer>,\n    own<tool-stdin>,\n    own<tool-stdin-closed>\n  >;",
         "create-output: async func() -> tuple<own<tool-output>, stream<byte-stream-item>>;",
@@ -936,6 +936,7 @@ fn tool_wit_uses_directional_started_stream_contract() {
         "stdin:        option<own<tool-stdin>>",
         "stdout:       option<own<tool-output>>",
         "stderr:       option<own<tool-output>>",
+        ") -> result<option<schema-value-tree>, rpc-error>;",
         "trigger: async func(",
         "schedule: async func(",
         "use golem:agent/host@2.0.0.{invocation};",
