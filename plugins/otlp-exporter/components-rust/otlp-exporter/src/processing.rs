@@ -7,7 +7,7 @@ use crate::otlp_json::{
     KeyValue, OtlpGauge, OtlpLogRecord, OtlpMetric, OtlpNumberDataPoint, OtlpSpan, OtlpSum,
     OtlpValue,
 };
-use crate::state::{PendingSpan, PendingSpanLink, WorkerState};
+use crate::state::{InvocationState, PendingSpan, PendingSpanLink, WorkerState};
 use golem_rust::bindings::golem::api::oplog::{
     AgentMode, DurableStreamEventSummary, DurableStreamOutcome, DurableStreamTerminalOutcome,
     FailedUpdateParameters, GrowMemoryParameters, LogLevel, OplogEntry, OwnerKind,
@@ -18,6 +18,7 @@ use golem_rust::bindings::golem::api::oplog::{
     RawSuccessfulUpdateParameters, RemoteTransactionParameters, SpanAttributes, SpanData,
     SpanFinished, SpanKind, SpanOutcome, SpanStarted, StreamTerminalOrigin,
 };
+use golem_rust::schema::wit::wire::Uuid;
 use std::collections::HashMap;
 
 pub(crate) struct ProcessingOutput {
@@ -74,21 +75,57 @@ pub(crate) fn process_entries_from(
             }
             OplogEntry::AgentInvocationFailed(params) => {
                 let time_ns = datetime_to_nanos(&params.timestamp);
+                let invocation = state.invocations.get_mut(&(
+                    params.invocation_id.high_bits,
+                    params.invocation_id.low_bits,
+                ));
+                let trace_id = if let Some(invocation) = invocation {
+                    invocation.terminal_error =
+                        Some((worker_error_to_string(&params.error), time_ns));
+                    invocation.trace_id.as_str()
+                } else {
+                    ""
+                };
                 handle_error(
-                    state,
+                    trace_id,
                     &params.error,
                     time_ns,
                     "invocation-local",
                     &mut log_records,
                     &mut metrics,
                 );
-                finish_invocation(state, time_ns, true, &mut completed_spans, &mut metrics);
+                finish_invocation(
+                    state,
+                    params.invocation_id,
+                    time_ns,
+                    true,
+                    &mut completed_spans,
+                    &mut metrics,
+                );
             }
             OplogEntry::Error(params) => {
+                let time_ns = datetime_to_nanos(&params.timestamp);
+                let error = Some((worker_error_to_string(&params.error), time_ns));
+                let trace_id = if let Some(id) = params.invocation_id {
+                    if let Some(invocation) =
+                        state.invocations.get_mut(&(id.high_bits, id.low_bits))
+                    {
+                        invocation.terminal_error = error;
+                        invocation.trace_id.as_str()
+                    } else {
+                        ""
+                    }
+                } else {
+                    state.terminal_error = error.clone();
+                    for invocation in state.invocations.values_mut() {
+                        invocation.terminal_error = error.clone();
+                    }
+                    &state.trace_id
+                };
                 handle_error(
-                    state,
+                    trace_id,
                     &params.error,
-                    datetime_to_nanos(&params.timestamp),
+                    time_ns,
                     oplog_error_kind_name(&params.kind),
                     &mut log_records,
                     &mut metrics,
@@ -97,6 +134,9 @@ pub(crate) fn process_entries_from(
             OplogEntry::Interrupted(ts) => {
                 let time_ns = timestamp_to_nanos(&ts);
                 state.terminal_error = Some(("interrupted".to_string(), time_ns));
+                for invocation in state.invocations.values_mut() {
+                    invocation.terminal_error = state.terminal_error.clone();
+                }
                 metrics.push(counter_metric(
                     "golem.interruption.count",
                     "1",
@@ -121,7 +161,10 @@ pub(crate) fn process_entries_from(
             OplogEntry::Exited(ts) => {
                 let time_ns = timestamp_to_nanos(&ts);
                 state.terminal_error = Some(("exited".to_string(), time_ns));
-                flush_implicit_spans(state, time_ns, true, &mut completed_spans);
+                for invocation in state.invocations.values_mut() {
+                    invocation.terminal_error = state.terminal_error.clone();
+                    flush_implicit_spans(invocation, time_ns, true, &mut completed_spans);
+                }
 
                 metrics.push(counter_metric(
                     "golem.exit.count",
@@ -214,6 +257,9 @@ pub(crate) fn process_entries_from(
             OplogEntry::RecoverySucceeded(ts) => {
                 let time_ns = timestamp_to_nanos(&ts).to_string();
                 state.terminal_error = None;
+                for invocation in state.invocations.values_mut() {
+                    invocation.terminal_error = None;
+                }
                 metrics.push(counter_metric(
                     "golem.recovery.success_count",
                     "1",
@@ -351,12 +397,12 @@ fn discard_openings_in_region(
         .pending_spans
         .retain(|_, span| !span.opening_index.is_some_and(is_inside));
     state
-        .implicit_spans
-        .retain(|span| !span.opening_index.is_some_and(is_inside));
+        .invocations
+        .retain(|_, invocation| !is_inside(invocation.opening_index));
 }
 
 fn handle_error(
-    state: &mut WorkerState,
+    trace_id: &str,
     error: &golem_rust::bindings::golem::api::oplog::WorkerError,
     time_ns: u128,
     error_kind: &str,
@@ -364,7 +410,6 @@ fn handle_error(
     metrics: &mut Vec<OtlpMetric>,
 ) {
     let error_msg = worker_error_to_string(error);
-    state.terminal_error = Some((error_msg.clone(), time_ns));
     let attributes = vec![
         KeyValue {
             key: "error.type".to_string(),
@@ -395,7 +440,7 @@ fn handle_error(
             string_value: error_msg,
         }),
         attributes,
-        trace_id: non_empty_trace_id(&state.trace_id),
+        trace_id: non_empty_trace_id(trace_id),
         span_id: None,
     });
 }
@@ -591,9 +636,8 @@ fn handle_create(
     state.trace_id.clear();
     state.trace_states.clear();
     state.pending_spans.clear();
-    state.implicit_spans.clear();
+    state.invocations.clear();
     state.terminal_error = None;
-    state.invocation_start_ns = None;
     state.active_resources = 0;
     state.total_memory_bytes = params.initial_total_linear_memory_size;
     state.resource_identity = Some(crate::state::ResourceIdentity {
@@ -746,7 +790,6 @@ fn handle_invocation_started(
     metrics: &mut Vec<OtlpMetric>,
 ) {
     let time_ns = datetime_to_nanos(&params.timestamp);
-    state.invocation_start_ns = Some(time_ns);
 
     metrics.push(counter_metric(
         "golem.invocation.count",
@@ -756,22 +799,32 @@ fn handle_invocation_started(
         Vec::new(),
     ));
 
-    if !state.implicit_spans.is_empty() {
-        // Retries replay their original invocation start. A new recorded start cannot
-        // resume these invocation-owned spans, even when a revert permits key reuse.
-        let (_, end_time_ns) = state.terminal_error.get_or_insert_with(|| {
+    let key = (
+        params.invocation_id.high_bits,
+        params.invocation_id.low_bits,
+    );
+    if let Some(mut previous) = state.invocations.remove(&key) {
+        // A recorded replacement can supersede only its own invocation's spans.
+        let (_, end_time_ns) = previous.terminal_error.get_or_insert_with(|| {
             (
                 "invocation superseded before completion".to_string(),
                 time_ns,
             )
         });
         let end_time_ns = *end_time_ns;
-        flush_implicit_spans(state, end_time_ns, true, completed);
+        flush_implicit_spans(&mut previous, end_time_ns, true, completed);
     }
     state.terminal_error = None;
 
     state.trace_id = params.trace_id;
     state.trace_states = params.trace_states;
+    let mut invocation = InvocationState {
+        trace_id: state.trace_id.clone(),
+        implicit_spans: Vec::new(),
+        terminal_error: None,
+        start_ns: time_ns,
+        opening_index: entry_index,
+    };
 
     for span_data in params.invocation_context {
         match span_data {
@@ -782,7 +835,7 @@ fn handle_invocation_started(
                     .map(|a| (a.key, attribute_value_to_string(&a.value)))
                     .collect();
 
-                state.implicit_spans.push(PendingSpan {
+                invocation.implicit_spans.push(PendingSpan {
                     span_id: local.span_id,
                     trace_id: state.trace_id.clone(),
                     trace_states: state.trace_states.clone(),
@@ -797,6 +850,7 @@ fn handle_invocation_started(
             _ => {}
         }
     }
+    state.invocations.insert(key, invocation);
 }
 
 fn handle_span_started(state: &mut WorkerState, params: SpanStarted, opening_index: Option<u64>) {
@@ -902,7 +956,14 @@ fn handle_invocation_finished(
     metrics: &mut Vec<OtlpMetric>,
 ) {
     let end_time_ns = datetime_to_nanos(&params.timestamp);
-    finish_invocation(state, end_time_ns, false, completed, metrics);
+    finish_invocation(
+        state,
+        params.invocation_id,
+        end_time_ns,
+        false,
+        completed,
+        metrics,
+    );
     push_fuel_consumed(metrics, end_time_ns.to_string(), params.consumed_fuel);
 }
 
@@ -932,13 +993,17 @@ fn push_fuel_consumed(metrics: &mut Vec<OtlpMetric>, time_ns: String, consumed_f
 
 fn finish_invocation(
     state: &mut WorkerState,
+    invocation_id: Uuid,
     end_time_ns: u128,
     is_error: bool,
     completed: &mut Vec<OtlpSpan>,
     metrics: &mut Vec<OtlpMetric>,
 ) {
-    flush_implicit_spans(state, end_time_ns, is_error, completed);
-    if let Some(start_ns) = state.invocation_start_ns.take() {
+    if let Some(mut invocation) = state
+        .invocations
+        .remove(&(invocation_id.high_bits, invocation_id.low_bits))
+    {
+        flush_implicit_spans(&mut invocation, end_time_ns, is_error, completed);
         let time_ns = end_time_ns.to_string();
         metrics.push(OtlpMetric {
             name: "golem.invocation.duration_ns".to_string(),
@@ -950,7 +1015,7 @@ fn finish_invocation(
                 data_points: vec![OtlpNumberDataPoint {
                     start_time_unix_nano: time_ns.clone(),
                     time_unix_nano: time_ns,
-                    as_int: Some(end_time_ns.saturating_sub(start_ns).to_string()),
+                    as_int: Some(end_time_ns.saturating_sub(invocation.start_ns).to_string()),
                     as_double: None,
                     attributes: Vec::new(),
                 }],
@@ -961,7 +1026,7 @@ fn finish_invocation(
 }
 
 fn flush_implicit_spans(
-    state: &mut WorkerState,
+    state: &mut InvocationState,
     end_time_ns: u128,
     is_error: bool,
     completed: &mut Vec<OtlpSpan>,
@@ -1162,9 +1227,8 @@ mod tests {
             trace_id: String::new(),
             trace_states: Vec::new(),
             pending_spans: HashMap::new(),
-            implicit_spans: Vec::new(),
+            invocations: HashMap::new(),
             terminal_error: None,
-            invocation_start_ns: None,
             total_memory_bytes: 0,
             active_resources: 0,
             resource_identity: None,
@@ -1500,6 +1564,7 @@ mod tests {
             invocation_id,
             operation: RawInvocationRequestOperation::AgentMethod("run".to_string()),
             payload: OplogPayload::Inline(Vec::new()),
+            ancestors: Vec::new(),
             trace_id: trace_id.to_string(),
             trace_states: Vec::new(),
             invocation_context: context,
@@ -1516,9 +1581,13 @@ mod tests {
     }
 
     fn invocation_finished() -> OplogEntry {
+        invocation_finished_with_id(INVOCATION)
+    }
+
+    fn invocation_finished_with_id(invocation_id: Uuid) -> OplogEntry {
         OplogEntry::AgentInvocationFinished(RawAgentInvocationFinishedParameters {
             timestamp: instant(20, 0),
-            invocation_id: INVOCATION,
+            invocation_id,
             result: golem_rust::bindings::golem::api::oplog::FinishedResult::Payload(
                 OplogPayload::Inline(Vec::new()),
             ),
@@ -1528,6 +1597,323 @@ mod tests {
             awaits_settlement: false,
             tool_contract: None,
         })
+    }
+
+    #[test]
+    fn overlapping_invocations_keep_their_own_spans_and_durations_across_batches() {
+        use golem_rust::bindings::golem::api::oplog::RawAgentInvocationFailedParameters;
+
+        let a = Uuid {
+            high_bits: 11,
+            low_bits: 37,
+        };
+        let b = Uuid {
+            high_bits: 29,
+            low_bits: 53,
+        };
+        for b_finishes_first in [false, true] {
+            for a_fails in [false, true] {
+                // Each bit chooses a batch boundary after one of the four entries.
+                for boundaries in 0..8 {
+                    let mut state = state();
+                    let mut entries = Vec::new();
+                    for (id, trace, span, seconds, trace_state) in [
+                        (
+                            a,
+                            "11111111111111111111111111111111",
+                            "1111111111111111",
+                            12,
+                            "a=one",
+                        ),
+                        (
+                            b,
+                            "22222222222222222222222222222222",
+                            "2222222222222222",
+                            15,
+                            "b=two",
+                        ),
+                    ] {
+                        let OplogEntry::AgentInvocationStarted(mut started) =
+                            invocation_started_with_id(
+                                id,
+                                trace,
+                                vec![local_span(span, Some("parent"), false)],
+                            )
+                        else {
+                            unreachable!()
+                        };
+                        started.timestamp = instant(seconds, 0);
+                        started.trace_states = vec![trace_state.to_string()];
+                        entries.push(OplogEntry::AgentInvocationStarted(started));
+                    }
+                    for id in if b_finishes_first { [b, a] } else { [a, b] } {
+                        let seconds = if id.high_bits == a.high_bits {
+                            23
+                        } else if b_finishes_first {
+                            19
+                        } else {
+                            31
+                        };
+                        if id.high_bits == a.high_bits && a_fails {
+                            entries.push(OplogEntry::AgentInvocationFailed(
+                                RawAgentInvocationFailedParameters {
+                                    timestamp: instant(seconds, 0),
+                                    invocation_id: id,
+                                    error: WorkerError::Unknown("A failed".to_string()),
+                                    start_index: 100,
+                                    awaits_settlement: false,
+                                },
+                            ));
+                        } else {
+                            let OplogEntry::AgentInvocationFinished(mut finished) =
+                                invocation_finished()
+                            else {
+                                unreachable!()
+                            };
+                            finished.invocation_id = id;
+                            finished.timestamp = instant(seconds, 0);
+                            entries.push(OplogEntry::AgentInvocationFinished(finished));
+                        }
+                    }
+
+                    let mut batch = Vec::new();
+                    let mut spans = Vec::new();
+                    let mut durations = Vec::new();
+                    let mut logs = Vec::new();
+                    let mut first_index = 100;
+                    for (index, entry) in entries.into_iter().enumerate() {
+                        batch.push(entry);
+                        if index == 3 || boundaries & (1 << index) != 0 {
+                            let batch_len = batch.len() as u64;
+                            let output = process_entries_from(
+                                &mut state,
+                                first_index,
+                                std::mem::take(&mut batch),
+                            );
+                            if index < 2 {
+                                assert!(
+                                    output.spans.is_empty(),
+                                    "a sibling start must not emit a span"
+                                );
+                            }
+                            spans.extend(output.spans);
+                            logs.extend(output.log_records);
+                            for metric in output.metrics {
+                                if metric.name == "golem.invocation.duration_ns" {
+                                    for point in metric.sum.unwrap().data_points {
+                                        durations
+                                            .push((point.time_unix_nano, point.as_int.unwrap()));
+                                    }
+                                }
+                            }
+                            first_index += batch_len;
+                        }
+                    }
+
+                    assert_eq!(spans.len(), 2, "each invocation must emit exactly one span");
+                    for (span_id, trace_id, trace_state, end, failed) in [
+                        (
+                            "1111111111111111",
+                            "11111111111111111111111111111111",
+                            "a=one",
+                            "23000000000",
+                            a_fails,
+                        ),
+                        (
+                            "2222222222222222",
+                            "22222222222222222222222222222222",
+                            "b=two",
+                            if b_finishes_first {
+                                "19000000000"
+                            } else {
+                                "31000000000"
+                            },
+                            false,
+                        ),
+                    ] {
+                        let span = spans.iter().find(|span| span.span_id == span_id).unwrap();
+                        assert_eq!(span.trace_id, trace_id);
+                        assert_eq!(span.trace_state.as_deref(), Some(trace_state));
+                        assert_eq!(span.parent_span_id.as_deref(), Some("parent"));
+                        assert_eq!(span.end_time_unix_nano, end);
+                        if failed {
+                            assert_eq!(span.status.as_ref().unwrap().code, 2);
+                            assert_eq!(
+                                span.status.as_ref().unwrap().message.as_deref(),
+                                Some("unknown: A failed")
+                            );
+                        } else {
+                            assert!(span.status.is_none());
+                        }
+                    }
+                    durations.sort();
+                    let mut expected = vec![
+                        ("23000000000".to_string(), "11000000000".to_string()),
+                        if b_finishes_first {
+                            ("19000000000".to_string(), "4000000000".to_string())
+                        } else {
+                            ("31000000000".to_string(), "16000000000".to_string())
+                        },
+                    ];
+                    expected.sort();
+                    assert_eq!(durations, expected);
+                    if a_fails {
+                        assert_eq!(logs.len(), 1);
+                        assert_eq!(
+                            logs[0].trace_id.as_deref(),
+                            Some("11111111111111111111111111111111")
+                        );
+                    }
+                    let later = process_entries(
+                        &mut state,
+                        vec![
+                            invocation_finished_with_id(a),
+                            invocation_finished_with_id(b),
+                        ],
+                    );
+                    assert!(later.spans.is_empty());
+                    assert!(
+                        !later
+                            .metrics
+                            .iter()
+                            .any(|metric| metric.name == "golem.invocation.duration_ns")
+                    );
+                    assert!(state.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_terminal_does_not_close_a_running_invocation() {
+        use golem_rust::bindings::golem::api::oplog::RawAgentInvocationFailedParameters;
+
+        let mut state = state();
+        process_entries(
+            &mut state,
+            vec![invocation_started(
+                "trace-a",
+                vec![local_span("span-a", None, false)],
+            )],
+        );
+        let OplogEntry::AgentInvocationFinished(mut unknown) = invocation_finished() else {
+            unreachable!()
+        };
+        unknown.invocation_id = NEXT_INVOCATION;
+        let output = process_entries(
+            &mut state,
+            vec![
+                OplogEntry::AgentInvocationFinished(unknown),
+                OplogEntry::AgentInvocationFailed(RawAgentInvocationFailedParameters {
+                    timestamp: instant(18, 0),
+                    invocation_id: FAILED_INVOCATION,
+                    error: WorkerError::Unknown("unknown invocation".to_string()),
+                    start_index: 0,
+                    awaits_settlement: false,
+                }),
+            ],
+        );
+        assert!(output.spans.is_empty());
+        assert!(
+            !output
+                .metrics
+                .iter()
+                .any(|metric| metric.name == "golem.invocation.duration_ns")
+        );
+        assert!(output.log_records[0].trace_id.is_none());
+        let completed = process_entries(&mut state, vec![invocation_finished()]);
+        assert_eq!(completed.spans.len(), 1);
+        assert!(completed.spans[0].status.is_none());
+        assert_eq!(completed.spans[0].end_time_unix_nano, "20000000000");
+    }
+
+    #[test]
+    fn reverted_spanless_invocation_does_not_leave_a_duration_or_prevent_eviction() {
+        let mut state = state();
+        process_entries_from(&mut state, 1, vec![invocation_started("trace-a", vec![])]);
+        assert!(!state.is_empty());
+        let output = process_entries_from(
+            &mut state,
+            2,
+            vec![revert_original_start(), invocation_finished()],
+        );
+        assert!(output.spans.is_empty());
+        assert!(output.metrics.is_empty());
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn recovery_keeps_overlapping_spans_open_and_exit_closes_each_once() {
+        for exits in [false, true] {
+            let mut state = state();
+            let started = process_entries_from(
+                &mut state,
+                10,
+                vec![
+                    invocation_started("trace-a", vec![local_span("span-a", None, false)]),
+                    invocation_started_with_id(
+                        NEXT_INVOCATION,
+                        "trace-b",
+                        vec![local_span("span-b", None, false)],
+                    ),
+                    OplogEntry::Error(RawErrorParameters {
+                        timestamp: instant(16, 0),
+                        kind: OplogErrorKind::Recovery,
+                        invocation_id: None,
+                        error: WorkerError::Unknown("recovery".to_string()),
+                        retry_from: 10,
+                        retry_policy_state: None,
+                        retry_at: None,
+                        retrying_start_index: None,
+                    }),
+                    OplogEntry::Interrupted(Timestamp {
+                        timestamp: instant(17, 0),
+                    }),
+                ],
+            );
+            assert!(started.spans.is_empty());
+            let recovered = process_entries_from(
+                &mut state,
+                14,
+                vec![OplogEntry::RecoverySucceeded(Timestamp {
+                    timestamp: instant(18, 0),
+                })],
+            );
+            assert!(recovered.spans.is_empty());
+
+            let mut entries = Vec::new();
+            if exits {
+                entries.push(OplogEntry::Exited(Timestamp {
+                    timestamp: instant(19, 0),
+                }));
+            }
+            entries.extend([
+                invocation_finished(),
+                invocation_finished_with_id(NEXT_INVOCATION),
+            ]);
+            let completed = process_entries_from(&mut state, 15, entries);
+            assert_eq!(completed.spans.len(), 2);
+            for (span_id, trace_id) in [("span-a", "trace-a"), ("span-b", "trace-b")] {
+                let span = completed
+                    .spans
+                    .iter()
+                    .find(|span| span.span_id == span_id)
+                    .unwrap();
+                assert_eq!(span.trace_id, trace_id);
+                assert_eq!(
+                    span.end_time_unix_nano,
+                    if exits { "19000000000" } else { "20000000000" }
+                );
+                if exits {
+                    assert_eq!(
+                        span.status.as_ref().unwrap().message.as_deref(),
+                        Some("exited")
+                    );
+                } else {
+                    assert!(span.status.is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1595,7 +1981,7 @@ mod tests {
         assert_eq!(point.attributes.len(), 1);
         assert_eq!(point.attributes[0].key, "event");
         assert_eq!(point.attributes[0].value.string_value, "session-result");
-        assert!(state.invocation_start_ns.is_some());
+        assert!(!state.invocations.is_empty());
         let OplogEntry::AgentInvocationFinished(mut finished) = invocation_finished() else {
             unreachable!()
         };
@@ -1605,7 +1991,7 @@ mod tests {
             &mut state,
             vec![OplogEntry::AgentInvocationFinished(finished)],
         );
-        assert!(state.invocation_start_ns.is_none());
+        assert!(state.invocations.is_empty());
         assert!(
             !output
                 .metrics
@@ -1732,25 +2118,21 @@ mod tests {
     fn retry_hints_do_not_close_embedded_or_implicit_spans() {
         let mut state = state();
         handle_span_started(&mut state, opening("embedded"), None);
-        state.implicit_spans.push(PendingSpan {
-            span_id: "implicit".to_string(),
-            trace_id: "trace-a".to_string(),
-            trace_states: Vec::new(),
-            parent_span_id: None,
-            links: Vec::new(),
-            start_time_ns: 1,
-            attributes: HashMap::new(),
-            kind: None,
-            opening_index: None,
-        });
-        state.terminal_error = Some(("interrupted".to_string(), 9));
+        let interrupted = process_entries(
+            &mut state,
+            vec![
+                invocation_started("trace-a", vec![local_span("implicit", None, false)]),
+                OplogEntry::Interrupted(Timestamp {
+                    timestamp: instant(18, 0),
+                }),
+            ],
+        );
 
+        assert!(interrupted.spans.is_empty());
         assert_eq!(state.pending_spans.len(), 1);
-        assert_eq!(state.implicit_spans.len(), 1);
-        let mut completed = Vec::new();
-        flush_implicit_spans(&mut state, 10, false, &mut completed);
-        assert_eq!(completed.len(), 1);
-        assert!(completed[0].status.is_none());
+        let completed = process_entries(&mut state, vec![invocation_finished()]);
+        assert_eq!(completed.spans.len(), 1);
+        assert!(completed.spans[0].status.is_none());
         assert_eq!(state.pending_spans.len(), 1);
     }
 
@@ -1926,22 +2308,19 @@ mod tests {
         process_entries(&mut state, vec![create(10, 64)]);
         handle_span_started(&mut state, opening("old"), Some(5));
         state.active_resources = 3;
-        state.implicit_spans.push(PendingSpan {
-            span_id: "old-implicit".to_string(),
-            trace_id: "old-trace".to_string(),
-            trace_states: Vec::new(),
-            parent_span_id: None,
-            links: Vec::new(),
-            start_time_ns: 1,
-            attributes: HashMap::new(),
-            kind: None,
-            opening_index: Some(6),
-        });
+        process_entries_from(
+            &mut state,
+            6,
+            vec![invocation_started(
+                "old-trace",
+                vec![local_span("old-implicit", None, false)],
+            )],
+        );
 
         process_entries(&mut state, vec![create(20, 32)]);
 
         assert!(state.pending_spans.is_empty());
-        assert!(state.implicit_spans.is_empty());
+        assert!(state.invocations.is_empty());
         assert_eq!(state.active_resources, 0);
         assert_eq!(state.total_memory_bytes, 32);
         assert_eq!(
@@ -2079,18 +2458,20 @@ mod tests {
     #[test]
     fn revert_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
         let mut state = state();
-        for (span_id, opening_index) in [("implicit-outside", 39), ("implicit-inside", 40)] {
-            state.implicit_spans.push(PendingSpan {
-                span_id: span_id.to_string(),
-                trace_id: "trace-a".to_string(),
-                trace_states: Vec::new(),
-                parent_span_id: None,
-                links: Vec::new(),
-                start_time_ns: 1,
-                attributes: HashMap::new(),
-                kind: None,
-                opening_index: Some(opening_index),
-            });
+        for (id, span_id, opening_index) in [
+            (INVOCATION, "implicit-outside", 39),
+            (FAILED_INVOCATION, "implicit-left", 40),
+            (NEXT_INVOCATION, "implicit-right", 41),
+        ] {
+            process_entries_from(
+                &mut state,
+                opening_index,
+                vec![invocation_started_with_id(
+                    id,
+                    "trace-a",
+                    vec![local_span(span_id, None, false)],
+                )],
+            );
         }
         let output = process_entries_from(
             &mut state,
@@ -2110,8 +2491,24 @@ mod tests {
         assert!(output.spans.is_empty());
         assert_eq!(state.pending_spans.len(), 1);
         assert!(state.pending_spans.contains_key("outside"));
-        assert_eq!(state.implicit_spans.len(), 1);
-        assert_eq!(state.implicit_spans[0].span_id, "implicit-outside");
+        let completed = process_entries(
+            &mut state,
+            vec![
+                invocation_finished(),
+                invocation_finished_with_id(FAILED_INVOCATION),
+                invocation_finished_with_id(NEXT_INVOCATION),
+            ],
+        );
+        assert_eq!(completed.spans.len(), 1);
+        assert_eq!(completed.spans[0].span_id, "implicit-outside");
+        assert_eq!(
+            completed
+                .metrics
+                .iter()
+                .filter(|metric| metric.name == "golem.invocation.duration_ns")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2234,7 +2631,7 @@ mod tests {
             1
         );
         assert!(state.pending_spans.is_empty());
-        assert!(state.implicit_spans.is_empty());
+        assert!(state.invocations.is_empty());
     }
 
     #[test]
@@ -2284,8 +2681,7 @@ mod tests {
         assert!(failed.log_records[0].attributes.iter().any(|attribute| {
             attribute.key == "error.kind" && attribute.value.string_value == "invocation-local"
         }));
-        assert!(state.invocation_start_ns.is_none());
-        assert!(state.implicit_spans.is_empty());
+        assert!(state.invocations.is_empty());
         assert_eq!(state.pending_spans.len(), 1);
 
         let later = process_entries(
@@ -2309,7 +2705,7 @@ mod tests {
     }
 
     #[test]
-    fn next_invocation_start_closes_failed_implicit_span_after_revert() {
+    fn replacement_and_sibling_starts_keep_errors_with_their_invocation() {
         for next_invocation in [FAILED_INVOCATION, NEXT_INVOCATION] {
             let mut state = state();
             handle_span_started(&mut state, opening("explicit"), None);
@@ -2338,19 +2734,24 @@ mod tests {
                 attribute.key == "error.kind" && attribute.value.string_value == "invocation"
             }));
             assert!(failed.spans.is_empty());
-            assert_eq!(state.implicit_spans.len(), 1);
+            assert_eq!(state.invocations.len(), 1);
             assert_eq!(state.pending_spans.len(), 1);
 
-            let output = process_entries(
+            let OplogEntry::AgentInvocationStarted(mut next) = invocation_started_with_id(
+                next_invocation,
+                "trace-retry",
+                vec![local_span("retry-invocation", None, false)],
+            ) else {
+                unreachable!()
+            };
+            next.timestamp = instant(19, 0);
+            let output = process_entries_from(
                 &mut state,
+                2,
                 vec![
                     revert_original_start(),
-                    invocation_started_with_id(
-                        next_invocation,
-                        "trace-retry",
-                        vec![local_span("retry-invocation", None, false)],
-                    ),
-                    invocation_finished(),
+                    OplogEntry::AgentInvocationStarted(next),
+                    invocation_finished_with_id(next_invocation),
                     OplogEntry::End(RawEndParameters {
                         timestamp: instant(30, 0),
                         start_index: 0,
@@ -2363,37 +2764,58 @@ mod tests {
                 ],
             );
 
-            let failed = output
-                .spans
+            let is_sibling = next_invocation.low_bits != FAILED_INVOCATION.low_bits;
+            let mut spans = output.spans;
+            if is_sibling {
+                assert!(!spans.iter().any(|span| span.span_id == "failed-invocation"));
+                let failure_output = process_entries_from(
+                    &mut state,
+                    6,
+                    vec![OplogEntry::AgentInvocationFailed(
+                    golem_rust::bindings::golem::api::oplog::RawAgentInvocationFailedParameters {
+                        timestamp: instant(31, 0), invocation_id: FAILED_INVOCATION,
+                        error: WorkerError::Unknown("boom".to_string()), start_index: 0,
+                        awaits_settlement: false,
+                    }
+                )],
+                );
+                spans.extend(failure_output.spans);
+            }
+            let failed = spans
                 .iter()
                 .find(|span| span.span_id == "failed-invocation")
                 .unwrap();
             assert_eq!(failed.trace_id, "trace-failed");
-            assert_eq!(failed.end_time_unix_nano, "18000000000");
+            assert_eq!(
+                failed.end_time_unix_nano,
+                if is_sibling {
+                    "31000000000"
+                } else {
+                    "18000000000"
+                }
+            );
             assert_eq!(failed.status.as_ref().unwrap().code, 2);
 
-            let retry = output
-                .spans
+            let retry = spans
                 .iter()
                 .find(|span| span.span_id == "retry-invocation")
                 .unwrap();
             assert_eq!(retry.trace_id, "trace-retry");
             assert!(retry.status.is_none());
 
-            let explicit = output
-                .spans
+            let explicit = spans
                 .iter()
                 .find(|span| span.span_id == "explicit")
                 .unwrap();
             assert_eq!(explicit.trace_id, "trace-a");
             assert!(explicit.status.is_none());
             assert!(state.pending_spans.is_empty());
-            assert!(state.implicit_spans.is_empty());
+            assert!(state.invocations.is_empty());
         }
     }
 
     #[test]
-    fn reverted_invocation_without_error_closes_at_next_start_time() {
+    fn same_id_replacement_without_error_closes_only_the_previous_spans() {
         let mut state = state();
         let output = process_entries(
             &mut state,
@@ -2418,6 +2840,8 @@ mod tests {
             output.spans[0].status.as_ref().unwrap().message.as_deref(),
             Some("invocation superseded before completion")
         );
-        assert_eq!(state.implicit_spans[0].span_id, "next-invocation");
+        let completed = process_entries(&mut state, vec![invocation_finished()]);
+        assert_eq!(completed.spans.len(), 1);
+        assert_eq!(completed.spans[0].span_id, "next-invocation");
     }
 }
