@@ -418,6 +418,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     exclusive: false,
                     idempotency_key: None,
                     ancestors: Default::default(),
+                    parent_invocation: None,
                 },
             )
             .in_current_span()
@@ -458,6 +459,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     exclusive: false,
                     idempotency_key: Some(key),
                     ancestors: Default::default(),
+                    parent_invocation: None,
                 },
             )
             .await?;

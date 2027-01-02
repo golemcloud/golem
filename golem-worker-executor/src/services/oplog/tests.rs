@@ -6808,6 +6808,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
                 .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
                 authority: None,
             },
@@ -7139,6 +7140,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             .unwrap(),
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         },
@@ -7248,6 +7250,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
                 .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
                 authority: None,
             },
@@ -7322,6 +7325,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             .try_into()
             .unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         };
         let (operation, payload) = old.upload_request(value.clone()).await.unwrap();
@@ -8883,6 +8887,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             allow_streams: false,
             input: input.try_into().unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         };
         let (operation, payload) = oplog.upload_request(payload_value.clone()).await.unwrap();
@@ -9093,6 +9098,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
                 .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
                 authority: None,
             },

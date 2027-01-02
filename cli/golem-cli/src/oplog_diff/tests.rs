@@ -81,6 +81,7 @@ fn started(index: u64, id: u128, input: &str) -> (OplogIndex, PublicOplogEntry) 
             trace_states: vec![],
             invocation_context: vec![],
             caller: caller(id),
+            parent_invocation: None,
         }),
         wallet_pin: PublicInvocationWalletPin {
             wallet_token: WalletVersionToken {

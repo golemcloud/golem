@@ -503,6 +503,7 @@ where
             } else {
                 crate::grpc::extract_ancestors(&request.ancestors)?
             },
+            crate::grpc::extract_parent_invocation(&request.parent_invocation)?,
         )
         .await?;
     let existing = worker.lookup_invocation_result(&key).await?;

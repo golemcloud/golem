@@ -91,6 +91,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
         _: InvocationFreshnessDisposition,
@@ -107,6 +108,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
@@ -128,6 +130,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: EnvironmentId,
         _: &AuthCtx,
         _: Option<ScopeCard>,
@@ -294,6 +297,7 @@ async fn remote_schedule(
             .unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: Caller {
                 original: crate::test_callers::user_principal(),
                 immediate: crate::test_callers::agent_principal(scheduler),

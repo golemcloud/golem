@@ -796,6 +796,7 @@ impl Walker<'_, '_> {
                     trace_states,
                     invocation_context,
                     caller,
+                    parent_invocation,
                 } = params;
                 Some(
                     Fields::new()
@@ -808,6 +809,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }
@@ -820,6 +825,7 @@ impl Walker<'_, '_> {
                     trace_states,
                     invocation_context,
                     caller,
+                    parent_invocation,
                 } = params;
                 Some(
                     Fields::new()
@@ -830,6 +836,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }
@@ -843,6 +853,7 @@ impl Walker<'_, '_> {
                     trace_states,
                     invocation_context,
                     caller,
+                    parent_invocation,
                 } = params;
                 Some(
                     Fields::new()
@@ -854,6 +865,10 @@ impl Walker<'_, '_> {
                         .add("traceStates", self.tok(trace_states))
                         .add("invocationContext", self.tok(invocation_context))
                         .add("caller", self.caller(caller))
+                        .opt(
+                            "parentInvocation",
+                            parent_invocation.as_ref().map(|parent| self.tok(parent)),
+                        )
                         .build(),
                 )
             }

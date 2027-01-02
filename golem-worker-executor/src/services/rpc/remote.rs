@@ -433,6 +433,7 @@ impl Rpc for RemoteInvocationRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -449,6 +450,7 @@ impl Rpc for RemoteInvocationRpc {
                 config,
                 caller.clone(),
                 ancestors,
+                parent_invocation,
                 auth_ctx,
                 Some(idempotency_key),
             )
@@ -476,6 +478,7 @@ impl Rpc for RemoteInvocationRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -498,6 +501,7 @@ impl Rpc for RemoteInvocationRpc {
                 config,
                 caller,
                 ancestors,
+                parent_invocation,
                 auth_ctx,
                 // The receiving executor checks a fresh ephemeral instance against the same owner
                 // key the caller derived it from.
@@ -527,6 +531,7 @@ impl Rpc for RemoteInvocationRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -560,6 +565,7 @@ impl Rpc for RemoteInvocationRpc {
                 expected_callee_fingerprint: Some(fingerprint.0.into()),
                 awaited_rpc_proof: Some(proof.into_dispatch_wire()),
                 ancestors: Some(ancestors.into()),
+                parent_invocation: Some(parent_invocation.into()),
                 context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
                     parent: Some((*self_agent_id).into()),
                     env: HashMap::from_iter(self_env.to_vec()),
@@ -609,6 +615,7 @@ impl Rpc for RemoteInvocationRpc {
                 config,
                 caller,
                 ancestors,
+                parent_invocation,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 scope_card,
@@ -626,6 +633,7 @@ impl Rpc for RemoteInvocationRpc {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_and_await_streaming(
         &self,
         target: ResolvedTarget,
@@ -643,6 +651,7 @@ impl Rpc for RemoteInvocationRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -690,6 +699,7 @@ impl Rpc for RemoteInvocationRpc {
                     .map_err(|details| RpcError::ProtocolError { details })?,
                 external_tool: None,
                 ancestors: Some(ancestors.into()),
+                parent_invocation: Some(parent_invocation.into()),
             })),
         };
         let Some(invocation_request::Request::Start(start)) = start.request else {
@@ -735,6 +745,7 @@ impl Rpc for RemoteInvocationRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -756,6 +767,7 @@ impl Rpc for RemoteInvocationRpc {
                 config,
                 caller,
                 ancestors,
+                parent_invocation,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 None,
@@ -855,6 +867,7 @@ pub(super) fn scheduled_invocation_start(
         input,
         invocation_context,
         caller,
+        parent_invocation,
         scope_card,
         ..
     } = invocation
@@ -923,6 +936,7 @@ pub(super) fn scheduled_invocation_start(
         external_tool: None,
         // A scheduled invocation runs on its own: it descends from no running call.
         ancestors: None,
+        parent_invocation: parent_invocation.as_ref().map(Into::into),
     };
     Ok((start, idempotency_key))
 }

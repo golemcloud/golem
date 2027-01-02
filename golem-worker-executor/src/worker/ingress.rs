@@ -484,6 +484,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 env_overlay,
                 authority,
                 InvocationAncestors::default(),
+                None,
             )
             .await?;
         self.invoke_and_await(invocation).await
@@ -504,6 +505,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         env_overlay: golem_common::model::entity::EnvOverlay,
         authority: Option<RequestAuthority>,
         ancestors: InvocationAncestors,
+        parent_invocation: Option<golem_common::base_model::ParentInvocation>,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
         let accepted_session = self.durable_stream_session_status(&idempotency_key).await?;
         let accepted_index = accepted_session
@@ -642,6 +644,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors,
             invocation_context,
             caller,
+            parent_invocation,
             scope_card,
             env_overlay,
             authority,

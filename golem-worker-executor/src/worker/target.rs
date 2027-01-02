@@ -90,6 +90,7 @@ impl ResolvedTarget {
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: Option<&golem_common::base_model::ParentInvocation>,
     ) -> CreateIntent {
         match &self.new_owner {
             Some(owner) => CreateIntent::Invocation {
@@ -97,6 +98,7 @@ impl ResolvedTarget {
                 idempotency_key,
                 invocation: invocation.map(Box::new),
                 ancestors: ancestors.clone(),
+                parent_invocation: parent_invocation.cloned(),
             },
             None => CreateIntent::Existing,
         }

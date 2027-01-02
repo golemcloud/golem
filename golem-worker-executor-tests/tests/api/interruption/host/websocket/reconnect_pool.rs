@@ -288,6 +288,7 @@ impl PendingReconnect {
                 AgentMode::Durable,
                 CreateIntent::Create {
                     ancestors: Default::default(),
+                    parent_invocation: None,
                     owner: NewOwner::keyed(component.id, name.clone()),
                     idempotency_key: None,
                     exclusive: false,

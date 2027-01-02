@@ -621,6 +621,7 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
         input: data_value!(value).into_parts().1.try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card,
         authority: None,
     };
@@ -1168,6 +1169,7 @@ async fn local_schedule_rejects_recreated_cached_target(
                 input: data_value!(91u64).into_parts().1.try_into().unwrap(),
                 invocation_context: InvocationContextStack::fresh(),
                 caller: callers::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
                 authority: None,
             },
@@ -1235,6 +1237,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                     allow_streams: false,
                     input: data_value!(value).into_parts().1.try_into().unwrap(),
                     invocation_context: InvocationContextStack::fresh(),
+                    parent_invocation: None,
                     caller: callers::agent(
                         owner.agent_id,
                         AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -1415,6 +1418,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         allow_streams: false,
         input: data_value!(value).into_parts().1.try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -1579,6 +1583,7 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
                 input: data_value!(37u64).into_parts().1.try_into().unwrap(),
                 allow_streams: false,
                 invocation_context: InvocationContextStack::fresh(),
+                parent_invocation: None,
                 caller: callers::agent(
                     owner.agent_id,
                     AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -1755,6 +1760,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
                     input: data_value!(91u64).into_parts().1.try_into().unwrap(),
                     invocation_context: InvocationContextStack::fresh(),
                     caller: callers::agent(caller_id.agent_id, caller.agent_type.clone()),
+                    parent_invocation: None,
                     scope_card: None,
                     authority: None,
                 },

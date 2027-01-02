@@ -5337,6 +5337,7 @@ pub(crate) fn validate_fresh_invocation(
         invocation_context: golem_common::model::invocation_context::InvocationContextStack::fresh(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
         authority: None,
     };
@@ -6299,6 +6300,7 @@ mod tests {
             allow_streams: true,
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         }
@@ -6971,6 +6973,7 @@ mod tests {
             activation: Box::new(accepted.activation.clone()),
             invocation_context: InvocationContextStack::fresh(),
             caller: accepted.caller.clone(),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: Default::default(),
             authority: None,

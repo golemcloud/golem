@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::workerctx::EntityCallIdentity;
-use golem_common::base_model::InvocationAncestors;
+use golem_common::base_model::{InvocationAncestors, ParentInvocation};
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -207,6 +207,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             && !invocations.may_run(*invocation)
                     })
             }
+        }
+    }
+
+    /// The parent that an outgoing call of the code of this Store gives the invocation it
+    /// requests: the invocation that [`Self::current_invocation_id`] gives, or the agent's own
+    /// work when no invocation ID applies, as in a snapshot save or load. That is the attributed
+    /// invocation, also a settled invocation whose task still runs, and for a tool body its owner
+    /// invocation.
+    pub(crate) fn outgoing_parent_invocation(&self) -> ParentInvocation {
+        match self.current_invocation_id() {
+            Some(invocation_id) => ParentInvocation::Invocation(invocation_id),
+            None => ParentInvocation::AgentWork(*self.agent_id()),
         }
     }
 

@@ -698,6 +698,7 @@ mod tests {
         large.payload = StoredAgentInvocationPayload::AgentInitialization {
             input: crate::schema::schema_value::SchemaValue::String("x".repeat(1024 * 1024)),
             caller: crate::base_model::caller::Caller::anonymous(),
+            parent_invocation: None,
         };
         let proof = AwaitedRpcProof {
             binding: large.clone(),

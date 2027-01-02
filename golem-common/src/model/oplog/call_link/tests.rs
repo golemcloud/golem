@@ -575,6 +575,7 @@ mod links {
                 trace_states: vec![],
                 invocation_context: vec![vec![]],
                 caller,
+                parent_invocation: None,
             })
         };
         let by_agent = invocation(principal(PublicPrincipal::Agent(PublicAgentPrincipal {

@@ -1040,6 +1040,7 @@ fn a_cancel_request_starts_recovery_tracking_exactly_when_the_status_after_it_is
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             caller: Caller::anonymous(),
             scope_card: None,
+            parent_invocation: None,
         };
         OplogEntry::AgentInvocationStarted {
             ancestors: Default::default(),
@@ -3040,6 +3041,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                             .unwrap(),
                         allow_streams: false,
                         caller: Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),
@@ -3904,6 +3906,7 @@ fn recovery_errors_are_not_invocation_results() {
                             .unwrap(),
                         allow_streams: false,
                         caller: Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),
@@ -3960,6 +3963,7 @@ fn started_invocation(key: &InvocationId) -> OplogEntry {
                 .unwrap(),
             allow_streams: false,
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })),
         trace_id: TraceId::generate(),
@@ -4033,6 +4037,7 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
                 .unwrap(),
             allow_streams: false,
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })),
         TraceId::generate(),
@@ -4356,6 +4361,7 @@ fn started_constructor(key: &InvocationId) -> OplogEntry {
             StoredAgentInvocationPayload::AgentInitialization {
                 input: SchemaValue::Record { fields: Vec::new() },
                 caller: Caller::anonymous(),
+                parent_invocation: None,
             },
         ));
     }
@@ -6091,6 +6097,7 @@ async fn multiple_reverts() {
             .unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         })
@@ -6141,6 +6148,7 @@ async fn cancel_pending_invocation() {
             .unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         })
@@ -6152,6 +6160,7 @@ async fn cancel_pending_invocation() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         })
@@ -6173,6 +6182,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         })
@@ -6226,6 +6236,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             authority: None,
         })
@@ -8406,6 +8417,7 @@ impl TestCaseBuilder {
             allow_streams: false,
             input: SchemaValue::Record { fields: request }.try_into().unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         };
         let operation = InvocationOperation::Method(function_name.to_string());
@@ -13243,6 +13255,7 @@ mod invocation_payloads {
                 .try_into()
                 .unwrap(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             trace_id: TraceId::generate(),

@@ -508,6 +508,7 @@ fn start_request<Ctx: WorkerCtx>(
         component_owner_account_id: Some(ctx.created_by().into()),
         caller: Some(ctx.outgoing_caller()?.into()),
         ancestors: Some(ancestors.into()),
+        parent_invocation: Some((&ctx.outgoing_parent_invocation()).into()),
         auth_ctx: Some(auth.clone().into()),
         context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
             parent: Some((*ctx.agent_id()).into()),
