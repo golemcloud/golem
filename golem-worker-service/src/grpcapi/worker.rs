@@ -670,6 +670,12 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     | WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent { .. }) => {
                         InvocationRejectionReason::Validation
                     }
+                    WorkerServiceError::GolemError(
+                        WorkerExecutorError::DeploymentRevisionMismatch { .. },
+                    ) => InvocationRejectionReason::DeploymentRevisionMismatch,
+                    WorkerServiceError::GolemError(WorkerExecutorError::ToolProvisionsFiles {
+                        ..
+                    }) => InvocationRejectionReason::ToolProvisionsFiles,
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };

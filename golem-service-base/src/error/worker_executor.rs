@@ -16,6 +16,7 @@ use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
@@ -215,6 +216,17 @@ pub enum WorkerExecutorError {
     /// request was not accepted; the caller may reserve and dispatch it again.
     AwaitedRpcReservationLost {
         agent_id: AgentId,
+    },
+    /// A tool invocation named the deployment revision that it expects, and admission selected
+    /// the tool from another deployment revision. Nothing was accepted.
+    DeploymentRevisionMismatch {
+        expected: DeploymentRevision,
+        actual: DeploymentRevision,
+    },
+    /// A tool invocation refused provisioned files, and the tool that admission selected, or a
+    /// middleware in its chain, provisions files. Nothing was accepted.
+    ToolProvisionsFiles {
+        tool_name: String,
     },
 }
 
@@ -681,6 +693,16 @@ impl Display for WorkerExecutorError {
                 f,
                 "Agent {agent_id} has no reservation for the dispatched awaited call"
             ),
+            Self::DeploymentRevisionMismatch { expected, actual } => write!(
+                f,
+                "The tool invocation expects deployment revision {expected}, but the tool is \
+                 selected from deployment revision {actual}"
+            ),
+            Self::ToolProvisionsFiles { tool_name } => write!(
+                f,
+                "The tool invocation refuses provisioned files, but tool '{tool_name}' or a \
+                 middleware in its chain provisions files"
+            ),
         }
     }
 }
@@ -739,6 +761,8 @@ impl Error for WorkerExecutorError {
             Self::PendingBoundFull { .. } => "Too many pending invocations",
             Self::ReentrantCall { .. } => "Reentrant call",
             Self::AwaitedRpcReservationLost { .. } => "Awaited call lost its reservation",
+            Self::DeploymentRevisionMismatch { .. } => "Deployment revision mismatch",
+            Self::ToolProvisionsFiles { .. } => "Tool provisions files",
         }
     }
 }
@@ -789,6 +813,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::PendingBoundFull { .. } => "PendingBoundFull",
             Self::ReentrantCall { .. } => "ReentrantCall",
             Self::AwaitedRpcReservationLost { .. } => "AwaitedRpcReservationLost",
+            Self::DeploymentRevisionMismatch { .. } => "DeploymentRevisionMismatch",
+            Self::ToolProvisionsFiles { .. } => "ToolProvisionsFiles",
         }
     }
 
@@ -811,6 +837,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::PendingBoundFull { .. }
             | Self::ReentrantCall { .. }
             | Self::AwaitedRpcReservationLost { .. }
+            | Self::DeploymentRevisionMismatch { .. }
+            | Self::ToolProvisionsFiles { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -904,6 +932,8 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            | WorkerExecutorError::DeploymentRevisionMismatch { .. }
+            | WorkerExecutorError::ToolProvisionsFiles { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = match error {
                     WorkerExecutorError::AgentAlreadyExists { .. } => tonic::Code::AlreadyExists,
@@ -1418,6 +1448,23 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                        golem::worker::v1::DeploymentRevisionMismatch {
+                            expected: expected.get(),
+                            actual: actual.get(),
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::ToolProvisionsFiles { tool_name } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(
+                        golem::worker::v1::ToolProvisionsFiles { tool_name },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1713,6 +1760,17 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     details: error.details,
                 })
             }
+            Some(golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                error,
+            )) => Ok(Self::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::try_from(error.expected)?,
+                actual: DeploymentRevision::try_from(error.actual)?,
+            }),
+            Some(golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(error)) => {
+                Ok(Self::ToolProvisionsFiles {
+                    tool_name: error.tool_name,
+                })
+            }
         }
     }
 }
@@ -1848,6 +1906,13 @@ mod read_only_violation_trap_tests {
                 boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
             },
             WorkerExecutorError::reentrant_call(&golem_common::model::AgentId::from_parts(7, 4)),
+            WorkerExecutorError::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::new(3).unwrap(),
+                actual: DeploymentRevision::new(4).unwrap(),
+            },
+            WorkerExecutorError::ToolProvisionsFiles {
+                tool_name: "reader".to_string(),
+            },
         ] {
             let status: Status = expected.clone().into();
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);

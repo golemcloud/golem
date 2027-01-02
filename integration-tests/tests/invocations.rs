@@ -588,12 +588,15 @@ async fn standalone_tool_invocations_answer_only_their_starter(
             command_path: vec!["no-stream".to_string()],
             target: PublicNativeToolTarget::Agent {
                 agent_id: call.owner(),
+                expected_fingerprint: None,
             },
             input: Box::new(input),
             stdin: false,
             stdout: false,
             stderr: false,
             env_overlay: BTreeMap::new(),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             version: INVOCATION_SESSION_VERSION,
         })
         .await?;

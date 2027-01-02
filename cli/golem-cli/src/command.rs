@@ -3051,6 +3051,63 @@ pub mod invocation {
             #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
+        /// Invoke the recorded request of a finished invocation again, as a new invocation
+        ///
+        /// Retries a completed, background-failed, failed or cancelled invocation of an agent
+        /// method. The retry is a new invocation with its own ID, under your own authority and
+        /// the idempotency key of `--idempotency-key`, or a fresh key; it never uses the key of
+        /// the original. The original keeps its state and result. An ephemeral agent runs one
+        /// invocation only, so the retry refuses every invocation of an ephemeral agent before it
+        /// describes or starts anything; GOL-1085 removes ephemeral agents. A standalone tool
+        /// invocation cannot be retried yet (GOL-1417).
+        ///
+        /// The retry needs `invocation : read` on the original and every check of the new
+        /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
+        /// request from the agent's oplog, which needs `oplog : read` on the agent. Input that
+        /// was streamed to the original after it started is not part of the request. The retry
+        /// sends nothing when the request started after the retry read the state of the
+        /// invocation, as when a revert lets its idempotency key start it again.
+        ///
+        /// Before it sends anything, the retry refuses a request that carried permission cards,
+        /// secrets, quota tokens or stream inputs, whose values the record does not keep, and an
+        /// idempotency key that names the original. The record keeps such a value as a placeholder string, so a request with a
+        /// string argument equal to a placeholder, such as `<redacted: secret>`, is refused too.
+        /// The check of the key reads the invocations of the agent under that key, which needs
+        /// `agent : view` on the agent.
+        ///
+        /// The retry receives no stream, so it also refuses a method whose result contains a
+        /// stream (GOL-2387). This check finds the component of the agent type in the current
+        /// deployment, which needs `environment : view`, `environment : view-deployment` and
+        /// `environment : view-agent-types`, and reads the agent type of the component revision
+        /// that the agent runs, which needs `agent : view` on the agent and `component : view`
+        /// on its component. The invoke is not bound to the revision that this check read, so an
+        /// update of the agent between the check and the invoke is not detected. The check also
+        /// takes the component from the current deployment and the revision number from the
+        /// agent. If the agent type moved to another component while the agent still runs the
+        /// old one, the check reads the new component at that revision number, and can use the
+        /// wrong schema (GOL-2392).
+        ///
+        /// The retry of a tool invocation hosted by an agent starts the same tool command again,
+        /// as a hosted exec, on the incarnation of the agent that ran the original. It needs
+        /// the checks of a hosted exec of the tool. Before the start, the retry describes the
+        /// tool for the agent, which needs `agent : view` on the agent, and `tool : view` on the
+        /// tool once the server answers on the 2.0 card model. The start runs only on the
+        /// deployment revision of that description: a deployment in between is refused with
+        /// `DEPLOYMENT_REVISION_MISMATCH`. The retry is refused when the described deployment
+        /// has the name of the recorded command as an alias of another command. The server
+        /// refuses a tool that provisions files, itself or through a middleware in its chain,
+        /// before it accepts anything: that start must be decided as `invoke-tool-with-files`,
+        /// which does not exist yet.
+        #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
+        Retry {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The idempotency key of the new invocation; a fresh key when absent
+            #[arg(long)]
+            idempotency_key: Option<String>,
+        },
     }
 
     #[derive(Debug, Args)]

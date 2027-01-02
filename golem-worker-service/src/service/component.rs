@@ -17,6 +17,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::tool::ToolDeploymentState;
@@ -92,6 +93,18 @@ pub trait ComponentService: Send + Sync {
         _environment_id: EnvironmentId,
         _component_id: ComponentId,
         _component_revision: ComponentRevision,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ComponentServiceError> {
+        Err(ComponentServiceError::InternalError(anyhow!(
+            "tool deployment metadata is not supported by this component service"
+        )))
+    }
+
+    /// The tool deployment state of the deployment with `deployment_revision`, whatever
+    /// deployment is current.
+    async fn get_tool_deployment_state_at_revision(
+        &self,
+        _environment_id: EnvironmentId,
+        _deployment_revision: DeploymentRevision,
     ) -> Result<Option<Arc<ToolDeploymentState>>, ComponentServiceError> {
         Err(ComponentServiceError::InternalError(anyhow!(
             "tool deployment metadata is not supported by this component service"
@@ -408,6 +421,18 @@ impl ComponentService for RemoteComponentService {
                 ))
             })?;
         Ok(current.value.clone())
+    }
+
+    async fn get_tool_deployment_state_at_revision(
+        &self,
+        environment_id: EnvironmentId,
+        deployment_revision: DeploymentRevision,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ComponentServiceError> {
+        Ok(self
+            .client
+            .get_tool_deployment_state_at_revision(environment_id, deployment_revision)
+            .await?
+            .map(Arc::new))
     }
 
     async fn resolve_mcp_import(

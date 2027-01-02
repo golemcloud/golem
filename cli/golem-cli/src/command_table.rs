@@ -115,6 +115,9 @@ pub enum Selector {
     /// that the server has not acknowledged: the CLI sends that start again
     /// (`InvocationStart`), not a resume of an accepted invocation.
     SavedStart(&'static str),
+    /// The record of the invocation with the argument's ID holds a command of a tool hosted
+    /// by an agent: a retry starts that command again (a hosted exec), not a method.
+    RecordsHostedTool(&'static str),
 }
 
 impl Selector {
@@ -124,7 +127,8 @@ impl Selector {
             Selector::Given(arg)
             | Selector::Value(arg, _)
             | Selector::ToolHelp(arg)
-            | Selector::SavedStart(arg) => arg,
+            | Selector::SavedStart(arg)
+            | Selector::RecordsHostedTool(arg) => arg,
         }
     }
 }
@@ -802,6 +806,48 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // A retry reads the original's record and invokes its method again, on the agent that owns
+    // it. The retry of an ephemeral agent is refused before it sends anything. The CLI reads the
+    // recorded request from the agent's oplog, a request of its own that needs `oplog : read`.
+    // The check that the idempotency key does not name the original reads the agent's
+    // invocations under the key, a request of its own that needs `agent : view`. The check that
+    // the method's result contains no stream finds the component of the agent type in the
+    // current deployment, a request of its own that needs `environment : view`,
+    // `environment : view-deployment` and `environment : view-agent-types`, and reads the
+    // agent's metadata (`agent : view`) and the component revision that the agent runs
+    // (`component : view`).
+    // When the record holds a command of a tool hosted by the agent, the retry starts that
+    // command again, a hosted exec; no catalog operation retries a hosted tool, so the read of
+    // the original is a request of its own there too. Before the start, the CLI describes the
+    // tool for the agent, a request of its own that needs `agent : view` and, on the 2.0 card
+    // model, `tool : view`, and pins the start to the deployment revision of the description. The server refuses a tool that provisions
+    // files, which needs the pending `invoke-tool-with-files`.
+    CommandRow {
+        path: &["invocation", "retry"],
+        modes: &[
+            mode(
+                "method",
+                &[],
+                InvocationGrant,
+                C::RetryAgentInvocation,
+                &[Invocation(InvocationSelector::Id), Agent],
+            ),
+            tool_start(mode(
+                "hosted-tool",
+                &[Selector::RecordsHostedTool("invocation_id")],
+                Exec,
+                C::HostedExec,
+                AGENT_AND_TOOL,
+            )),
+        ],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -890,6 +936,7 @@ mod test {
         &["invocation", "trace"],
         &["invocation", "timeline"],
         &["invocation", "diff"],
+        &["invocation", "retry"],
         &["ssh"],
         &["tool", "invoke"],
     ];

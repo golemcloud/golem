@@ -22,6 +22,7 @@ mod environment_probe;
 mod fork;
 mod gol40_chunk_g_environment_resolution_acceptance;
 mod invocation_context;
+mod invocation_retry;
 mod invocations;
 mod metrics_catalog;
 mod oplog_diff;
