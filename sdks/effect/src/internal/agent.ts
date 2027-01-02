@@ -8,9 +8,11 @@ import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import type { DatabaseSync } from "node:sqlite"
 import { existsSync } from "node:fs"
-import { EnvironmentClient } from "../host/EnvironmentClient.js"
 import { HostLive, type HostServices } from "../host/HostLive.js"
-import { provideInvocationContext } from "../host/InvocationContextClient.js"
+import {
+  InvocationContextClient,
+  provideInvocationContext,
+} from "../host/InvocationContextClient.js"
 import { SqliteHostExtClient } from "../host/SqliteHostExtClient.js"
 import {
   HttpRouteError,
@@ -38,7 +40,8 @@ import {
 } from "./method.js"
 import { InvocationContext } from "../InvocationContext.js"
 import { type RejectLiveValues } from "./liveValues.js"
-import { SelfAgentId } from "../SelfAgentId.js"
+import type { AgentId } from "../AgentId.js"
+import { agentIdFromWit } from "./agentId.js"
 import {
   compileSnapshot,
   createSnapshot,
@@ -1129,6 +1132,7 @@ const initAgentInstance = async (
   restoration?: {
     readonly saved: unknown
     readonly restoreDatabases: (bound: BoundSnapshot) => void
+    readonly agentId: AgentId
   },
 ): Promise<{
   scope: Scope.Closeable
@@ -1157,7 +1161,7 @@ const initAgentInstance = async (
               nonEnumerableAliases(
                 {
                   id: constructorInput,
-                  agentId: await runUserPromise(SelfAgentId),
+                  agentId: restoration.agentId,
                   get actorId() {
                     return this.agentId
                   },
@@ -1546,11 +1550,36 @@ const saveSnapshotState = async (agent: ActiveAgent, compiled: CompiledAgent): P
 }
 
 /**
+ * The agent whose snapshot a load restores. Golem runs a load as a call of the agent by itself, so
+ * the immediate caller of the load is the agent, with its ID and type name. Reading the caller
+ * needs no permission, unlike reading self metadata or the agent's environment.
+ */
+const loadingAgent = async (): Promise<{
+  readonly agentType: string
+  readonly agentId: AgentId
+}> => {
+  const caller = await runUserPromise(
+    Effect.gen(function* () {
+      const client = yield* InvocationContextClient
+      return client.caller()
+    }),
+  )
+  const immediate = caller.immediate
+  if (immediate.tag !== "agent") {
+    throw new Error(
+      `load-snapshot: the immediate caller of a snapshot load must be the agent itself, but it is ${immediate.tag}`,
+    )
+  }
+  return { agentType: immediate.val.agentType, agentId: agentIdFromWit(immediate.val.agentId) }
+}
+
+/**
  * Implementation of `golem:api/load-snapshot.load`. The host calls
  * this *instead of* `agent-guest.guest.initialize` when restoring an
  * agent from a snapshot. We:
  *
- * 1. Read the agent's type name from `GOLEM_AGENT_TYPE`.
+ * 1. Read the agent's type name and ID from the immediate caller of the
+ *    load, which is the agent itself.
  * 2. Decode the envelope to recover user-state bytes, and
  *    decode `constructor` against the constructor schema, as `initialize`
  *    decodes its input.
@@ -1570,21 +1599,9 @@ export const dispatchLoadSnapshot = async (
     throw new Error(`agent already initialized in this container: ${activeAgent.name}`)
   }
 
-  // 1. Reading the WASI process env through the `EnvironmentClient` host
-  //    service lets tests substitute fakes.
-  const env = await runUserPromise(
-    Effect.gen(function* () {
-      const ec = yield* EnvironmentClient
-      return yield* ec.getEnvironment
-    }),
-  )
-  const agentTypeEntry = env.find(([k]) => k === "GOLEM_AGENT_TYPE")
-  if (agentTypeEntry === undefined) {
-    throw new Error(
-      "load-snapshot: GOLEM_AGENT_TYPE is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE",
-    )
-  }
-  const agentTypeName = agentTypeEntry[1]
+  // 1. Read once, at the start: the restore effect of the user can outlive this call.
+  const self = await loadingAgent()
+  const agentTypeName = self.agentType
 
   const compiled = registry.get(agentTypeName)
   if (!compiled) {
@@ -1726,6 +1743,7 @@ export const dispatchLoadSnapshot = async (
   } = await initAgentInstance(agentTypeName, compiled, constructorInput, {
     saved,
     restoreDatabases,
+    agentId: self.agentId,
   })
   activeAgent = {
     name: agentTypeName,

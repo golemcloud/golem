@@ -77,9 +77,9 @@ QuickJS-backed WASI Preview 3 components.
   typed `AgentId` to typed, reflected, and dynamic binding. Narrow reflected `mode` before
   selecting a lifecycle factory; ephemeral clients expose their ID only in invocation metadata.
 - Snapshot envelopes are `{ version: 2, state }`; a 1.6 envelope (`version: 1`) is still read, and its
-  principal is checked and dropped. Restoration reads the agent type from
-  `GOLEM_AGENT_TYPE` and decodes the constructor input from the `constructor` parameter of
-  `load-snapshot`, as `initialize` decodes its input.
+  principal is checked and dropped. Restoration takes the agent's type name and ID
+  from the immediate caller of `load-snapshot`, which is the agent itself, and decodes the
+  constructor input from the `constructor` parameter, as `initialize` decodes its input.
 
 The CLI accepts middleware metadata and attachment. Runtime traversal and invocation gates remain
 separate concerns and must be tested independently.

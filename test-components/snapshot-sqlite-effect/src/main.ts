@@ -1,6 +1,11 @@
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem";
+import {
+  defineAgent,
+  method,
+  SelfAgentId,
+  Snapshot,
+} from "@golemcloud/effect-golem";
 import { SqliteClient } from "@golemcloud/effect-golem/sqlite";
-import { Effect, Schema } from "effect";
+import { Effect, Exit, Schema } from "effect";
 import { DatabaseSync } from "node:sqlite";
 
 const schema = Schema.Struct({ count: Schema.Number });
@@ -8,7 +13,30 @@ const databases = ["memory", "temp", "file", "wrappedFile"] as const;
 const methods = {
   append: method({ input: { value: Schema.Number }, success: Schema.Void }),
   inspect: method({ input: {}, success: Schema.String }),
+  selfId: method({ input: {}, success: Schema.String }),
+  restoreSaw: method({ input: {}, success: Schema.String }),
 };
+
+// Reads the agent's own ID through self metadata: "ok:<id>", or "denied" when the card does not
+// let the agent view itself.
+const readSelfId = Effect.exit(SelfAgentId.SelfAgentId).pipe(
+  Effect.map((exit) => (Exit.isSuccess(exit) ? `ok:${exit.value}` : "denied")),
+);
+
+// What the restore of a probe agent saw when it read its own ID. Only agents whose name starts
+// with "probe-" read it, so the restore of every other agent makes no extra host call.
+let restoreSaw = "not restored";
+const probeRestore = (name: string) =>
+  name.startsWith("probe-")
+    ? readSelfId.pipe(
+        Effect.tap((seen) =>
+          Effect.sync(() => {
+            restoreSaw = seen;
+          }),
+        ),
+        Effect.asVoid,
+      )
+    : Effect.void;
 
 const open = (name: string, count: number, restored: boolean) =>
   Effect.gen(function* () {
@@ -57,6 +85,8 @@ const handlers = (s: State) => ({
         ),
       }),
     ),
+  selfId: () => readSelfId,
+  restoreSaw: () => Effect.sync(() => restoreSaw),
 });
 
 defineAgent({
@@ -73,7 +103,10 @@ defineAgent({
   methods: handlers,
   snapshot: {
     save: (s) => Effect.succeed({ count: s.count }),
-    restore: (saved, { id }) => open(id.name, saved.count, true),
+    restore: (saved, { id }) =>
+      probeRestore(id.name).pipe(
+        Effect.andThen(open(id.name, saved.count, true)),
+      ),
     databases: bindings,
   },
 });
@@ -113,6 +146,7 @@ defineAgent({
         );
         if (bytes.join(",") !== "0,255,42")
           throw new Error("user part changed");
+        yield* probeRestore(id.name);
         return yield* open(id.name, saved.state.count, true);
       }),
     databases: bindings,

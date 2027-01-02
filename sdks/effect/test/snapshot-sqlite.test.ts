@@ -19,10 +19,7 @@ import {
   __setRestoreDatabaseSync as __setRestoreDatabaseSyncForTest,
   __setSerializeDatabaseSync as __setSerializeDatabaseSyncForTest,
 } from "./mocks/node-sqlite.js"
-import {
-  __resetEnvironment as __resetGetEnvironmentForTest,
-  __setEnvironment,
-} from "./mocks/wasi-cli-environment.js"
+import { __resetEnvironment as __resetGetEnvironmentForTest } from "./mocks/wasi-cli-environment.js"
 import { method } from "../src/Method.js"
 import { guest } from "../src/internal/guest.js"
 import * as Snapshot from "../src/Snapshot.js"
@@ -30,8 +27,8 @@ import { toWitCodec } from "../src/WitCodec.js"
 import { DatabaseSync } from "node:sqlite"
 import { schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
-import { withCaller } from "./mocks/golem-agent-invocation-context.js"
-import { userPrincipal } from "./callers.js"
+import { __setCaller, withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { selfPrincipal, userPrincipal } from "./callers.js"
 
 const oidcZoe = userPrincipal("zoe")
 
@@ -147,7 +144,7 @@ describe("snapshot + sqlite databases", () => {
     expect(captured).toHaveLength(1)
 
     await __resetAgents()
-    __setEnvironment([["GOLEM_AGENT_TYPE", "SqliteCounterTest"]])
+    __setCaller(selfPrincipal("SqliteCounterTest"))
 
     await dispatchLoadSnapshot(snapshot, wire(xWv))
     expect(restoreCalled).not.toBeNull()
@@ -190,7 +187,7 @@ describe("snapshot + sqlite databases", () => {
     ])
 
     await __resetAgents()
-    __setEnvironment([["GOLEM_AGENT_TYPE", "SqliteCounterTest"]])
+    __setCaller(selfPrincipal("SqliteCounterTest"))
     void snap
     await expect(dispatchLoadSnapshot(tampered, wire(xWv))).rejects.toThrow(
       /SnapshotDatabaseUnknownPartError/,
@@ -204,7 +201,7 @@ describe("snapshot + sqlite databases", () => {
     __setRestoreDatabaseSyncForTest(() => {})
     const { encodeMultipartJsonEnvelope } = await import("../src/internal/snapshotEnvelope.js")
     const tampered = encodeMultipartJsonEnvelope({ note: "zoe" }, [])
-    __setEnvironment([["GOLEM_AGENT_TYPE", "SqliteCounterTest"]])
+    __setCaller(selfPrincipal("SqliteCounterTest"))
     await expect(dispatchLoadSnapshot(tampered, wire(xWv))).rejects.toThrow(
       /SnapshotDatabaseMissingPartError/,
     )
@@ -265,7 +262,7 @@ describe.each(["auto", "multipart"] as const)("managed SQLite ownership (%s)", (
       })
     }
     const select = () => {
-      __setEnvironment([["GOLEM_AGENT_TYPE", name]])
+      __setCaller(selfPrincipal(name))
     }
     const envelope = (
       images: Array<{ name: string; bytes: Uint8Array }>,

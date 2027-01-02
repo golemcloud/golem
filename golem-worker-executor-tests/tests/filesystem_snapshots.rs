@@ -995,6 +995,7 @@ pub(crate) async fn newest_snapshot_confirmed(
 }
 
 mod assisted_updates;
+mod card_changes;
 mod file_reads;
 mod generated_histories;
 mod manual_updates;

@@ -31,8 +31,15 @@ import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
 import { InvocationContext, PrincipalRef, PrincipalRefSchema } from "../src/InvocationContext.js"
 import type { AgentId } from "../src/AgentId.js"
 import * as Ids from "../src/Ids.js"
-import { withCaller } from "./mocks/golem-agent-invocation-context.js"
-import { userPrincipal } from "./callers.js"
+import {
+  __resetCaller,
+  __setCaller,
+  callerReads,
+  withCaller,
+} from "./mocks/golem-agent-invocation-context.js"
+import { __setSelfMetadataError } from "./mocks/golem-api-host.js"
+import { selfPrincipal, userPrincipal } from "./callers.js"
+import { agentIdFor } from "./invocation-metadata.js"
 
 const anonymous = { tag: "anonymous" } as const
 const wire = (...fields: Array<SchemaValue>) => schemaValueToWit(v.record(fields))
@@ -110,10 +117,12 @@ const customStore: {
   saveCalls: number
   loadCalls: number
   restoredId: Readonly<{ name: string }> | undefined
+  restoredAgentId: AgentId | undefined
 } = {
   saveCalls: 0,
   loadCalls: 0,
   restoredId: undefined,
+  restoredAgentId: undefined,
 }
 
 const CustomSnapshotAgent = defineAgent({
@@ -140,10 +149,11 @@ const CustomSnapshotAgent = defineAgent({
         const s = yield* Ref.get(ref)
         return new TextEncoder().encode(JSON.stringify(s))
       }),
-    restore: (bytes, { id }) =>
+    restore: (bytes, { id, agentId }) =>
       Effect.gen(function* () {
         customStore.loadCalls++
         customStore.restoredId = id
+        customStore.restoredAgentId = agentId
         const decoded: { count: number; owner: string } = JSON.parse(
           new TextDecoder().decode(bytes),
         )
@@ -220,7 +230,8 @@ const ConfigCustomAgent = defineAgent({
       Effect.gen(function* () {
         configCustomStore.loadCalls++
         const context = yield* InvocationContext
-        expect(context.caller.immediate.toString()).toBe(`user ("https://example.test","bob")`)
+        // Golem runs a load as a call of the agent by itself.
+        expect(context.caller.immediate.toString()).toBe(`agent ("golem","agent:self")`)
         // Read the config service from inside the load handler too.
         const cfg = yield* ConfigCustomCfg
         const prefix = yield* cfg.prefix
@@ -245,6 +256,7 @@ describe("snapshotting", () => {
     customStore.saveCalls = 0
     customStore.loadCalls = 0
     customStore.restoredId = undefined
+    customStore.restoredAgentId = undefined
     configCustomStore.saveCalls = 0
     configCustomStore.loadCalls = 0
     configCustomStore.lastBytes = null
@@ -258,6 +270,8 @@ describe("snapshotting", () => {
   afterEach(() => {
     __resetGetEnvironmentForTest()
     __resetGetConfigValueForTest()
+    __resetCaller()
+    __setSelfMetadataError(undefined)
   })
 
   // -------------------------------------------------------------------------
@@ -397,7 +411,7 @@ describe("snapshotting", () => {
       },
     })
     await __resetAgents()
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "PrincipalSnapshot"]])
+    __setCaller(selfPrincipal("PrincipalSnapshot"))
     await dispatchLoadSnapshot(snapshot, wire())
     await withCaller(oidcBob, () => guest.invoke("check", wire()))
   })
@@ -463,7 +477,7 @@ describe("snapshotting", () => {
       })
       expect(persisted.state.transformed).toBe("7")
       await __resetAgents()
-      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "PromiseSnapshot"]])
+      __setCaller(selfPrincipal("PromiseSnapshot"))
       await dispatchLoadSnapshot(snapshot, wire())
       await withCaller(anonymous, () => guest.invoke("check", wire()))
     },
@@ -491,7 +505,7 @@ describe("snapshotting", () => {
     ["object", [[1, 2]]],
     ["object", [["x"]]],
   ])("auto: rejects malformed snapshot state tag %j", async (...tag) => {
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "DirectSnapshotAgent"]])
+    __setCaller(selfPrincipal("DirectSnapshotAgent"))
     await expect(
       dispatchLoadSnapshot(encodeJsonEnvelope({ $golemSnapshot: tag }), wire()),
     ).rejects.toThrow(SnapshotEnvelopeError)
@@ -527,7 +541,7 @@ describe("snapshotting", () => {
       // Reset (simulating new container) and load.
       yield* Effect.promise(() => __resetAgents())
 
-      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+      __setCaller(selfPrincipal("AutoSnapshotCounter"))
 
       yield* Effect.promise(() => dispatchLoadSnapshot(snapshot, wire(aliceWv)))
 
@@ -593,11 +607,10 @@ describe("snapshotting", () => {
     expect(envelope.state).toEqual({ value: "alice:init:save" })
 
     await __resetAgents()
-    __setGetEnvironmentForTest([
-      ["GOLEM_AGENT_TYPE", "HostCodecSnapshot"],
-      ["CODEC_MARKER", "load"],
-    ])
-    await withCaller(anonymous, () => dispatchLoadSnapshot(snapshot, wire(v.string("restored"))))
+    __setGetEnvironmentForTest([["CODEC_MARKER", "load"]])
+    await withCaller(selfPrincipal("HostCodecSnapshot"), () =>
+      dispatchLoadSnapshot(snapshot, wire(v.string("restored"))),
+    )
     const result = await withCaller(anonymous, () => guest.invoke("read", wire()))
     expect(read<string>(result!)).toBe("alice:init:save:load")
     expect(calls).toEqual(["constructor:init", "encode:save", "decode:load", "constructor:load"])
@@ -609,7 +622,7 @@ describe("snapshotting", () => {
     const snapshot = await dispatchSaveSnapshot()
 
     await __resetAgents()
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "DirectSnapshotAgent"]])
+    __setCaller(selfPrincipal("DirectSnapshotAgent"))
     await dispatchLoadSnapshot(snapshot, wire())
 
     expect(directInitCalls).toBe(1)
@@ -621,7 +634,7 @@ describe("snapshotting", () => {
     const stringCodec = await Effect.runPromise(toWitCodec(Schema.String))
     const aliceWv = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("alice"))
 
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+    __setCaller(selfPrincipal("AutoSnapshotCounter"))
 
     const wrong = encodeBinaryEnvelope(new Uint8Array([1, 2, 3]))
     await expect(dispatchLoadSnapshot(wrong, wire(aliceWv))).rejects.toThrow(SnapshotEnvelopeError)
@@ -631,7 +644,7 @@ describe("snapshotting", () => {
     const stringCodec = await Effect.runPromise(toWitCodec(Schema.String))
     const aliceWv = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("alice"))
 
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+    __setCaller(selfPrincipal("AutoSnapshotCounter"))
 
     const malformed = encodeJsonEnvelope({
       count: 1,
@@ -663,7 +676,7 @@ describe("snapshotting", () => {
       expect(customStore.saveCalls).toBe(1)
 
       yield* Effect.promise(() => __resetAgents())
-      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CustomSnapshotAgent"]])
+      __setCaller(selfPrincipal("CustomSnapshotAgent"))
 
       yield* Effect.promise(() => dispatchLoadSnapshot(snapshot, wire(carolWv)))
       expect(customStore.loadCalls).toBe(1)
@@ -688,7 +701,7 @@ describe("snapshotting", () => {
       const snapshot = yield* Effect.promise(() => dispatchSaveSnapshot())
 
       yield* Effect.promise(() => __resetAgents())
-      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CustomSnapshotAgent"]])
+      __setCaller(selfPrincipal("CustomSnapshotAgent"))
       yield* Effect.promise(() => loadSnapshot.load(snapshot, wire(daveWv)))
 
       expect(customStore.loadCalls).toBe(1)
@@ -703,7 +716,7 @@ describe("snapshotting", () => {
     const snapshot = await dispatchSaveSnapshot()
 
     await __resetAgents()
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CustomSnapshotAgent"]])
+    __setCaller(selfPrincipal("CustomSnapshotAgent"))
     await expect(loadSnapshot.load(snapshot, wire())).rejects.toBeDefined()
     expect(customStore.loadCalls).toBe(0)
   })
@@ -731,7 +744,7 @@ describe("snapshotting", () => {
       expect(configCustomStore.saveCalls).toBe(1)
 
       yield* Effect.promise(() => __resetAgents())
-      __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "ConfigCustomAgent"]])
+      __setCaller(selfPrincipal("ConfigCustomAgent"))
       __setGetConfigValueForTest((path) => {
         if (path.length === 1 && path[0] === "prefix") return schemaValueToWit(prefixWv)
         throw new Error(`unexpected config path: ${path.join(".")}`)
@@ -761,7 +774,7 @@ describe("snapshotting", () => {
     const snapshot = await dispatchSaveSnapshot()
 
     await __resetAgents()
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "ConfigCustomAgent"]])
+    __setCaller(selfPrincipal("ConfigCustomAgent"))
     const prefixB = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("B"))
     __setGetConfigValueForTest(() => schemaValueToWit(prefixB))
 
@@ -774,7 +787,7 @@ describe("snapshotting", () => {
     const stringCodec = await Effect.runPromise(toWitCodec(Schema.String))
     const carolWv = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("carol"))
 
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CustomSnapshotAgent"]])
+    __setCaller(selfPrincipal("CustomSnapshotAgent"))
 
     const wrong = encodeJsonEnvelope({ count: 0, owner: "carol" })
     await expect(dispatchLoadSnapshot(wrong, wire(carolWv))).rejects.toThrow(SnapshotEnvelopeError)
@@ -807,18 +820,63 @@ describe("snapshotting", () => {
     await expect(dispatchLoadSnapshot(fake, wire(aliceWv))).rejects.toThrow(/already initialized/)
   })
 
-  it("load fails with the missing card grant when GOLEM_AGENT_TYPE is not readable", async () => {
-    __setGetEnvironmentForTest([["GOLEM_AGENT_ID", "00000001-0000-8000-8000-000000000001"]])
-    const fake = encodeJsonEnvelope({ count: 0, owner: "x" })
-    await expect(dispatchLoadSnapshot(fake, wire())).rejects.toThrow(
+  // -------------------------------------------------------------------------
+  // The agent's identity during a load
+  // -------------------------------------------------------------------------
+
+  it("load takes the agent type from its caller and not from GOLEM_AGENT_TYPE", async () => {
+    await withCaller(anonymous, () => guest.initialize("DirectSnapshotAgent", wire()))
+    const snapshot = await dispatchSaveSnapshot()
+
+    await __resetAgents()
+    // The variable names another registered type, so a load that reads it restores the wrong agent.
+    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+    await withCaller(selfPrincipal("DirectSnapshotAgent"), () =>
+      dispatchLoadSnapshot(snapshot, wire()),
+    )
+
+    const out = await withCaller(anonymous, () => guest.invoke("value", wire()))
+    expect(read<number>(out!)).toBe(1)
+  })
+
+  it("custom: restore gets the agent ID from the caller of the load, without self metadata", async () => {
+    const stringCodec = await Effect.runPromise(toWitCodec(Schema.String))
+    const carolWv = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("carol"))
+    await withCaller(oidcBob, () => guest.initialize("CustomSnapshotAgent", wire(carolWv)))
+    const snapshot = await dispatchSaveSnapshot()
+
+    await __resetAgents()
+    // The variable is readable, so a load that still reads self metadata fails at that read.
+    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CustomSnapshotAgent"]])
+    __setSelfMetadataError(new Error("the card does not let the agent view itself"))
+    const readsBefore = callerReads()
+    await withCaller(selfPrincipal("CustomSnapshotAgent", "carol-agent"), () =>
+      dispatchLoadSnapshot(snapshot, wire(carolWv)),
+    )
+
+    expect(customStore.loadCalls).toBe(1)
+    expect(customStore.restoredAgentId).toBe(agentIdFor("carol-agent"))
+    expect(callerReads() - readsBefore).toBe(1)
+  })
+
+  it("load fails when its immediate caller is not an agent", async () => {
+    await withCaller(anonymous, () => guest.initialize("DirectSnapshotAgent", wire()))
+    const snapshot = await dispatchSaveSnapshot()
+
+    await __resetAgents()
+    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "DirectSnapshotAgent"]])
+    await expect(
+      withCaller(anonymous, () => dispatchLoadSnapshot(snapshot, wire())),
+    ).rejects.toThrow(
       new Error(
-        "load-snapshot: GOLEM_AGENT_TYPE is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE",
+        "load-snapshot: the immediate caller of a snapshot load must be the agent itself, but it is anonymous",
       ),
     )
+    expect(directInitCalls).toBe(1)
   })
 
   it("load rejects malformed multipart/mixed envelopes (no body)", async () => {
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+    __setCaller(selfPrincipal("AutoSnapshotCounter"))
     await expect(
       dispatchLoadSnapshot(
         {
@@ -831,7 +889,7 @@ describe("snapshotting", () => {
   })
 
   it("load rejects multipart/mixed without a boundary parameter", async () => {
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "AutoSnapshotCounter"]])
+    __setCaller(selfPrincipal("AutoSnapshotCounter"))
     await expect(
       dispatchLoadSnapshot({ payload: new Uint8Array(0), mimeType: "multipart/mixed" }, wire()),
     ).rejects.toThrow(UnsupportedSnapshotFormatError)
@@ -856,7 +914,7 @@ describe("snapshotting", () => {
       },
     })
     void CleanupOnRestoreFailure
-    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "CleanupOnRestoreFailure"]])
+    __setCaller(selfPrincipal("CleanupOnRestoreFailure"))
 
     await expect(
       dispatchLoadSnapshot(encodeBinaryEnvelope(new Uint8Array([1])), wire()),

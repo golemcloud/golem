@@ -16,10 +16,10 @@ import { decodeMultipart, encodeMultipart } from "../src/internal/multipart.js"
 import { decodeEnvelope, encodeMultipartJsonEnvelope } from "../src/internal/snapshotEnvelope.js"
 import { schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { v } from "../src/internal/schema-model/model.js"
-import { __setEnvironment, __resetEnvironment } from "./mocks/wasi-cli-environment.js"
+import { __resetEnvironment } from "./mocks/wasi-cli-environment.js"
 import { __setRestoreDatabaseSync, __resetSqliteExtensions } from "./mocks/node-sqlite.js"
-import { withCaller } from "./mocks/golem-agent-invocation-context.js"
-import { userPrincipal } from "./callers.js"
+import { __setCaller, withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { selfPrincipal, userPrincipal } from "./callers.js"
 
 const principal = userPrincipal("Árvíztűrő 🦀")
 const wire = schemaValueToWit(v.record([]))
@@ -124,7 +124,7 @@ const sqlite = defineAgent({
 })
 
 const setLoad = (name: string) => {
-  __setEnvironment([["GOLEM_AGENT_TYPE", name]])
+  __setCaller(selfPrincipal(name))
 }
 
 describe("explicit multipart snapshots", () => {

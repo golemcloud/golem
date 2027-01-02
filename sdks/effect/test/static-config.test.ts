@@ -28,7 +28,7 @@ import { compile, UnsupportedSchemaError } from "../src/WitCodec.js"
 import { StaticDefaultsConfig } from "../../../test-components/permissions-effect/src/static-config.js"
 import { __resetGetConfigValueImpl, __setGetConfigValueImpl } from "./mocks/golem-agent-host.js"
 import { __setCaller } from "./mocks/golem-agent-invocation-context.js"
-import { __setEnvironment } from "./mocks/wasi-cli-environment.js"
+import { selfPrincipal } from "./callers.js"
 
 const corpus = JSON.parse(
   readFileSync(new URL("../../../test-data/config-conformance/v1.json", import.meta.url), "utf8"),
@@ -983,8 +983,9 @@ describe("portable static config", () => {
     const snapshot = await saveSnapshot.save()
     expect(new TextDecoder().decode(snapshot.payload)).not.toContain("code-default")
     await __resetAgents()
-    __setEnvironment([["GOLEM_AGENT_TYPE", "EffectStaticDefaultsAgent"]])
+    __setCaller(selfPrincipal("EffectStaticDefaultsAgent"))
     await loadSnapshot.load(snapshot, id())
+    __setCaller(principal)
     expect(await read()).toEqual(corpus.staticCases[0].expected)
     const materializedReads = reads
     values = corpus.staticCases[3].expected

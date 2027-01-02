@@ -190,9 +190,22 @@ let _selfMetadata: AgentMetadata = {
 
 const _otherMetadata = new Map<string, AgentMetadata>()
 
-export const getSelfMetadata = async (): Promise<AgentMetadata> => _selfMetadata
+let _selfMetadataError: unknown = undefined
+
+export const getSelfMetadata = async (): Promise<AgentMetadata> => {
+  if (_selfMetadataError !== undefined) throw _selfMetadataError
+  return _selfMetadata
+}
 export const __setSelfMetadata = (next: AgentMetadata): void => {
   _selfMetadata = next
+}
+
+/**
+ * Makes `getSelfMetadata` fail with `error`, as the host does when the card does not let the
+ * agent view itself. `undefined` makes it answer again.
+ */
+export const __setSelfMetadataError = (error: unknown): void => {
+  _selfMetadataError = error
 }
 
 const agentIdKey = (id: AgentId): string => uuidToString(id.uuid)
