@@ -20,10 +20,18 @@ use crate::context::Context;
 use crate::error::NonSuccessfulExit;
 use crate::error::service::MapServiceError;
 use crate::model::agent::RawAgentId;
-use crate::model::card::{CardGetView, CardListView, CardRevokeView};
-use anyhow::bail;
-use golem_client::api::{CardClient, WorkerClient};
+use crate::model::card::{
+    ActorRevisionUpdate, AgentInitialCardAtCreationView, CardGetView, CardListView, CardRevokeView,
+    DeclaredInitialCard, DeploymentInitialCardsView,
+};
+use crate::model::environment::EnvironmentResolveMode;
+use anyhow::{anyhow, bail};
+use golem_client::api::{CardClient, ComponentClient, WorkerClient};
+use golem_common::model::OplogIndex;
+use golem_common::model::agent::{AgentOrigin, UpdateRecord};
 use golem_common::model::card::CardId;
+use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::oplog::PublicOplogEntry;
 use std::sync::Arc;
 
 pub struct CardCommandHandler {
@@ -78,12 +86,22 @@ impl CardCommandHandler {
     pub async fn handle_command(&self, subcommand: CardSubcommand) -> anyhow::Result<()> {
         match subcommand {
             CardSubcommand::List {
+                deployment: Some(deployment),
+                ..
+            } => self.cmd_list_deployment_initial_cards(deployment).await,
+            CardSubcommand::List {
+                agent: Some(agent),
+                at_creation: true,
+                ..
+            } => self.cmd_list_agent_initial_card_at_creation(agent).await,
+            CardSubcommand::List {
                 account,
                 agent,
                 include_root,
                 include_permission_shares,
                 include_environment_defaults,
                 include_agent_initials,
+                ..
             } => {
                 self.cmd_list(
                     account,
@@ -161,6 +179,131 @@ impl CardCommandHandler {
             .map_service_error()?;
 
         self.ctx.log_handler().log_output(CardListView { cards })?;
+
+        Ok(())
+    }
+
+    /// The initial cards that the components of a deployment declared. The server lists only
+    /// the components that the caller may view, so the view says that it can be partial.
+    async fn cmd_list_deployment_initial_cards(
+        &self,
+        deployment: DeploymentRevision,
+    ) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let components = self
+            .ctx
+            .golem_clients()
+            .await?
+            .component
+            .list_deployment_components(&environment.environment_id.0, deployment.into())
+            .await
+            .map_service_error()?
+            .values;
+
+        let mut cards = Vec::new();
+        for component in &components {
+            cards.extend(DeclaredInitialCard::all_declared_by(component)?);
+        }
+        cards.sort_by(|left, right| {
+            (&left.agent_type, &left.component_name)
+                .cmp(&(&right.agent_type, &right.component_name))
+        });
+
+        self.ctx
+            .log_handler()
+            .log_output(DeploymentInitialCardsView::new(deployment.get(), cards))?;
+
+        Ok(())
+    }
+
+    /// The initial card that the component revision declared which the agent was created with.
+    /// It reads the agent's metadata, its first oplog entry and the component revision, so it
+    /// does not load the agent. Each read checks its own permission; a refused read ends the
+    /// command without output.
+    async fn cmd_list_agent_initial_card_at_creation(
+        &self,
+        agent: RawAgentId,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+
+        let agent_handler = AgentCommandHandler::new(self.ctx.clone());
+        let metadata = agent_handler.agent_metadata_of(agent).await?;
+        let agent_id = metadata.agent_id;
+        let Some(agent_type) = metadata.agent_type_name.clone() else {
+            bail!("Actor {agent_id} has no actor type, so it has no initial card of an actor type");
+        };
+        let component = agent_handler.recorded_component_of(&metadata).await?;
+
+        let clients = self.ctx.golem_clients().await?;
+        let first_entry = clients
+            .worker
+            .get_oplog_entry(
+                &metadata.environment_id.0,
+                &agent_id.0,
+                OplogIndex::INITIAL.as_u64(),
+                None,
+                None,
+                Some(&metadata.fingerprint.0),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_service_error()?
+            .into_entry()
+            .map_err(anyhow::Error::msg)?;
+        let PublicOplogEntry::Create(create) = first_entry.entry else {
+            bail!("The first oplog entry of actor {agent_id} is not a Create entry");
+        };
+
+        let creation_component = clients
+            .component
+            .get_component_revision(&component.id.0, create.component_revision.into())
+            .await
+            .map_service_error_not_found_as_opt()?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Revision {} of component {} was not found, or you may not view it",
+                    create.component_revision,
+                    component.component_name
+                )
+            })?;
+        let card = DeclaredInitialCard::declared_by(&creation_component, &agent_type)?.ok_or_else(
+            || {
+                anyhow!(
+                    "Revision {} of component {} declares no initial card for actor type {}",
+                    create.component_revision,
+                    component.component_name,
+                    agent_type
+                )
+            },
+        )?;
+
+        let successful_updates = metadata
+            .updates
+            .iter()
+            .filter_map(|update| match update {
+                UpdateRecord::SuccessfulUpdate(update) => Some(ActorRevisionUpdate {
+                    timestamp: update.timestamp,
+                    target_revision: update.target_revision.get(),
+                }),
+                UpdateRecord::PendingUpdate(_) | UpdateRecord::FailedUpdate(_) => None,
+            })
+            .collect();
+
+        self.ctx
+            .log_handler()
+            .log_output(AgentInitialCardAtCreationView::new(
+                agent_id.0,
+                metadata.origin == AgentOrigin::Forked,
+                metadata.component_revision.get(),
+                successful_updates,
+                card,
+            ))?;
 
         Ok(())
     }

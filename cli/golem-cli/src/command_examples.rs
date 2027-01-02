@@ -909,7 +909,13 @@ pub const CARD_LIST: &str = "Examples:
   golem-cli card list --include-environment-defaults --include-actor-initials
 
   # List cards in an agent's runtime wallet
-  golem-cli card list --actor shopping-cart/123";
+  golem-cli card list --actor shopping-cart/123
+
+  # List the initial card that each actor type got from deployment 3 of the selected environment
+  golem-cli card list --deployment 3
+
+  # Show the initial card of the component revision that an actor was created with
+  golem-cli card list --actor shopping-cart/123 --at-creation";
 
 pub const CARD_GET: &str = "Examples:
   # Get a card by ID
