@@ -22,8 +22,8 @@
 //! when a call of the invocation needs what they recorded about its target, the binding of a
 //! persistent RPC client. A callee invocation runs from its
 //! `AgentInvocationStarted` entry to its `AgentInvocationSettled` entry, or to its
-//! `AgentInvocationFinished` or `AgentInvocationFailed` entry when no `AgentInvocationSettled`
-//! follows. On an agent that runs invocations concurrently, that range also holds entries of
+//! `AgentInvocationFinished` or `AgentInvocationFailed` entry when that entry awaits no
+//! settlement. On an agent that runs invocations concurrently, that range also holds entries of
 //! the other invocations.
 //!
 //! The walk finds the callee invocation as the call-tree walk of `golem invocation trace` does:
@@ -321,41 +321,110 @@ impl Frame {
     }
 }
 
-/// Where a callee invocation ends.
+/// Where a callee invocation ends. The stream reads the invocation from its start. A full
+/// `AgentInvocationSettled` entry of the invocation ends the range, and so does a full
+/// `AgentInvocationFinished` or `AgentInvocationFailed` entry of the invocation that awaits no
+/// settlement. An end entry that stays omitted shows neither its invocation ID nor
+/// `awaits_settlement`, so only for such an entry does a search by the invocation ID tell where
+/// the invocation ends. Without an end entry, the invocation still runs, and the range goes on to
+/// the end of the oplog. So does it after a terminal of the invocation that stays omitted and has
+/// no settlement yet, as the walk cannot tell whether the terminal awaits one.
 struct InvocationEnd {
     invocation_id: OwnedInvocationId,
-    /// The index of its `AgentInvocationSettled` entry, or of its `AgentInvocationFinished` or
-    /// `AgentInvocationFailed` entry when no settlement follows. A search finds the index, so an
-    /// end entry that stays omitted still ends the range.
+    /// The index where the range ends, once a search found it.
     index: Option<u64>,
+    /// The index of the `AgentInvocationFinished` or `AgentInvocationFailed` entry of the
+    /// invocation, once the stream read it or a search found it.
+    terminal: Option<u64>,
 }
 
 impl InvocationEnd {
-    /// Without an index, the invocation still ran when the walk searched, so the range ends at
-    /// its `AgentInvocationFinished` or `AgentInvocationFailed` entry if the stream reads one.
-    fn ends_at(&self, index: u64, source: &EntrySource) -> bool {
-        let id = self.invocation_id.id();
-        match self.index {
-            Some(end_index) => index >= end_index,
-            None => matches!(
-                source,
-                EntrySource::Full { entry, .. }
-                    if Search::Finished.matches(entry, id) || Search::Failed.matches(entry, id)
-            ),
+    fn new(invocation_id: OwnedInvocationId) -> Self {
+        Self {
+            invocation_id,
+            index: None,
+            terminal: None,
         }
     }
 
-    /// Without an index, the search that tells whether an `AgentInvocationFinished` or
-    /// `AgentInvocationFailed` entry that stays omitted is the one of the invocation.
-    fn omitted_terminal(&self, source: &EntrySource) -> Option<Search> {
-        let (None, EntrySource::Omitted { omitted, .. }) = (self.index, source) else {
-            return None;
+    /// The last index that a search found the invocation at, from its terminal or its end.
+    fn bound(&self) -> Option<u64> {
+        self.index.max(self.terminal)
+    }
+
+    /// Whether the range ends at the entry at `index`.
+    async fn ends_at<R: OplogReads>(
+        &mut self,
+        session: &OplogExportSession<R>,
+        index: u64,
+        source: &EntrySource,
+    ) -> anyhow::Result<bool> {
+        if let Some(end) = self.index {
+            return Ok(index >= end);
+        }
+        let id = self.invocation_id.id();
+        let omitted = match source {
+            EntrySource::Full { entry, .. } => {
+                let awaits_settlement = match &entry.entry {
+                    _ if Search::Settled.matches(entry, id) => return Ok(true),
+                    PublicOplogEntry::AgentInvocationFinished(finished)
+                        if Search::Finished.matches(entry, id) =>
+                    {
+                        finished.awaits_settlement
+                    }
+                    PublicOplogEntry::AgentInvocationFailed(failed)
+                        if Search::Failed.matches(entry, id) =>
+                    {
+                        failed.awaits_settlement
+                    }
+                    _ => return Ok(false),
+                };
+                self.terminal = Some(index);
+                return Ok(!awaits_settlement);
+            }
+            EntrySource::Omitted { omitted, .. } => omitted,
         };
-        [Search::Finished, Search::Failed]
+        let Some(search) = [Search::Settled, Search::Finished, Search::Failed]
             .into_iter()
             .find(|search| {
                 omitted.entry_type == search.entry_type() && search.attributed(&omitted.attribution)
             })
+        else {
+            return Ok(false);
+        };
+        if search == Search::Settled {
+            return Ok(
+                match find(session, &self.invocation_id, search, index - 1).await? {
+                    Found::At(found) | Found::Unread(found) => {
+                        self.index = Some(found);
+                        found == index
+                    }
+                    Found::Nothing => false,
+                },
+            );
+        }
+        match self.terminal {
+            Some(terminal) if terminal != index => return Ok(false),
+            Some(_) => {}
+            None => match find(session, &self.invocation_id, search, index - 1).await? {
+                Found::At(found) | Found::Unread(found) if found != index => {
+                    self.terminal = Some(found);
+                    return Ok(false);
+                }
+                Found::At(_) | Found::Unread(_) => {}
+                Found::Nothing => return Ok(false),
+            },
+        }
+        // The terminal of the invocation stays omitted, so the walk cannot read whether it
+        // awaits a settlement. Without a settlement, its background work can still run, so the
+        // range goes on.
+        self.terminal = Some(index);
+        if let Found::At(settled) | Found::Unread(settled) =
+            find(session, &self.invocation_id, Search::Settled, index).await?
+        {
+            self.index = Some(settled);
+        }
+        Ok(false)
     }
 }
 
@@ -454,13 +523,15 @@ impl<F: OplogReadsFactory, S: OplogExportSink> Walk<'_, F, S> {
         &mut self,
         session: &mut OplogExportSession<F::Reads>,
         frame: &mut Frame,
-        from: Option<u64>,
+        mut from: Option<u64>,
         query: Option<&str>,
         mut end: Option<InvocationEnd>,
     ) -> anyhow::Result<()> {
         let page_size = session.page_size();
         let mut cursor = None;
         let mut last_index = None;
+        // The last index before the stream read on after the end of the oplog.
+        let mut read_on_after = None;
         'pages: loop {
             let page = match session
                 .read_page(from, cursor.as_ref(), page_size, query)
@@ -479,23 +550,13 @@ impl<F: OplogReadsFactory, S: OplogExportSink> Walk<'_, F, S> {
                 let index = entry.index;
                 self.sink.entry(&entry)?;
                 last_index = Some(index);
-                let mut ends = end.as_ref().is_some_and(|end| end.ends_at(index, &source));
-                let mut failed_search = None;
-                // A terminal that the invocation wrote after the searches and that stays omitted
-                // ends the range only when a search finds it by the invocation ID. A terminal that
-                // the search finds later in the oplog ends the range there.
-                if let Some(end) = &mut end
-                    && let Some(search) = end.omitted_terminal(&source)
-                {
-                    match find(session, &end.invocation_id, search, index - 1).await {
-                        Ok(Found::At(found) | Found::Unread(found)) => {
-                            end.index = Some(found);
-                            ends = found == index;
-                        }
-                        Ok(Found::Nothing) => {}
-                        Err(error) => failed_search = Some(error),
-                    }
-                }
+                let (ends, failed_search) = match &mut end {
+                    Some(end) => match end.ends_at(session, index, &source).await {
+                        Ok(ends) => (ends, None),
+                        Err(error) => (false, Some(error)),
+                    },
+                    None => (false, None),
+                };
                 self.follow_links(session, frame, index, source).await?;
                 if let Some(error) = failed_search {
                     self.truncate(frame, last_index, &error);
@@ -505,10 +566,30 @@ impl<F: OplogReadsFactory, S: OplogExportSink> Walk<'_, F, S> {
                     break 'pages;
                 }
             }
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+            let Some(next) = page.next else {
+                // A search found an entry of the invocation after the last page, because the
+                // agent appended entries after the read of that page. The stream reads on after
+                // the last entry it read.
+                let Some(last) = last_index.filter(|last| {
+                    end.as_ref()
+                        .and_then(InvocationEnd::bound)
+                        .is_some_and(|bound| bound > *last)
+                }) else {
+                    break;
+                };
+                if read_on_after == Some(last) {
+                    let error = anyhow::anyhow!(
+                        "the oplog of the agent ends at {last}, before an entry that a search found"
+                    );
+                    self.truncate(frame, last_index, &error);
+                    break;
+                }
+                read_on_after = Some(last);
+                from = Some(last + 1);
+                cursor = None;
+                continue;
+            };
+            cursor = Some(next);
         }
         self.close(frame)
     }
@@ -790,24 +871,7 @@ impl<F: OplogReadsFactory, S: OplogExportSink> Walk<'_, F, S> {
             }
             Err(error) => return self.emit(frame, link.not_exported(read_failed(&error))),
         };
-        // An end entry that the session cannot read still ends the range, so the stream renders
-        // it as omitted and the coverage lists it. Each search selects only entries of its kind
-        // that carry the invocation's ID, so an omitted hit is that invocation's end entry.
-        let mut end_index = None;
-        for search in [Search::Settled, Search::Finished, Search::Failed] {
-            match find(callee, invocation_id, search, callee_index).await {
-                Ok(Found::At(index) | Found::Unread(index)) => {
-                    end_index = Some(index);
-                    break;
-                }
-                Ok(Found::Nothing) => {}
-                Err(error) => return self.emit(frame, link.not_exported(read_failed(&error))),
-            }
-        }
-        let end = InvocationEnd {
-            invocation_id: invocation_id.clone(),
-            index: end_index,
-        };
+        let end = InvocationEnd::new(invocation_id.clone());
         let call_index = link.oplog_index;
         self.emit(frame, link.paired(callee_index))?;
         self.agents.insert(callee.agent().agent_id);
@@ -1172,7 +1236,7 @@ fn read_failed(error: &anyhow::Error) -> NotExportedReason {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Search {
     Started,
     Settled,
