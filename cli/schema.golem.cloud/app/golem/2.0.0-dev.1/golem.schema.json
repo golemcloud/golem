@@ -735,6 +735,10 @@
         },
         "default": {
           "const": true
+        },
+        "fast": {
+          "const": true,
+          "description": "Marks a fast build preset. Deploying its artifact to a non-local server prints a warning."
         }
       }
     },

@@ -14,6 +14,7 @@ componentTemplates:
           copy:
             - command: cp "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.preinitialized.wasm" "{{ appRootDir }}/../{{ component_name | to_snake_case }}.wasm"
       quick:
+        fast: true
         customCommands:
           copy:
             - command: cp "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.dynamic.wasm" "{{ appRootDir }}/../{{ component_name | to_snake_case }}.wasm"

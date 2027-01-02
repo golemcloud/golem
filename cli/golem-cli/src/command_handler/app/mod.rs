@@ -1335,6 +1335,21 @@ impl AppCommandHandler {
                 .map_err(DeployError::BuildError)?;
         }
 
+        {
+            let app_ctx = self.ctx.app_context_lock().await;
+            let app_ctx = app_ctx.some_or_err().map_err(DeployError::PrepareError)?;
+            for warning in crate::app::build::presets::warnings(
+                app_ctx.application(),
+                self.ctx
+                    .manifest_environment()
+                    .and_then(|env| env.environment.server.as_ref()),
+            )
+            .await
+            {
+                log_warn_action("Deploying", warning);
+            }
+        }
+
         let Some((deploy_diff, deployment_version)) = self
             .prepare_deployment(
                 environment.clone(),

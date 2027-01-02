@@ -50,6 +50,7 @@ pub mod gen_bridge;
 pub mod go_inputs;
 pub mod go_toolchain;
 pub mod plan;
+pub mod presets;
 pub mod sizes;
 pub mod task_result_marker;
 pub mod up_to_date_check;

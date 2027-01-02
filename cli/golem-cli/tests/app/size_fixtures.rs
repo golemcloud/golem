@@ -1783,10 +1783,28 @@ async fn sdk_fixtures(sdk: Sdk) {
                 )
                 .await?;
                 let documents = deployment.stdout_json::<Value>();
+                ensure!(!deployment.stderr_contains("built with fast preset"), "built-in local deployment warned about a fast preset");
                 let plan = documents.iter().find(|document| document["$type"] == "deploy.plan")
                     .context("missing deploy.plan for changed fixture")?;
                 let planned_wasm_bytes = plan["uploadSizes"]["components"][component]["wasmBytes"]
                     .as_u64().context("missing fixture Wasm upload size")?;
+                if sdk == Sdk::Ts && kind == FixtureKind::StarterAgent && preset == "quick" {
+                    let manifest = ctx.cwd_path_join("golem.yaml");
+                    let original = std::fs::read(&manifest)?;
+                    let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&original)?;
+                    yaml["environments"]["local"]["server"] = serde_yaml::to_value(serde_json::json!({
+                        "url": ctx.worker_service_url(),
+                        "auth": {"staticToken": golem_client::LOCAL_WELL_KNOWN_TOKEN}
+                    }))?;
+                    for deployment in yaml["httpApi"]["deployments"]["local"].as_sequence_mut().context("missing local HTTP deployment")? {
+                        deployment["scheme"] = serde_yaml::Value::String("http".into());
+                    }
+                    std::fs::write(&manifest, serde_yaml::to_string(&yaml)?)?;
+                    let custom = command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::DEPLOY.into(), flag::FORMAT.into(), "json".into()]).await;
+                    std::fs::write(&manifest, original)?;
+                    let custom = custom?;
+                    ensure!(custom.stderr_contains(format!("component {component} built with fast preset(s) quick to a non-local environment")), "custom localhost deployment did not warn with component and build preset");
+                }
                 let unchanged = command(&ctx, vec![
                     flag::YES.into(), "-P".into(), preset.into(), cmd::DEPLOY.into(),
                     flag::FORMAT.into(), "json".into(),

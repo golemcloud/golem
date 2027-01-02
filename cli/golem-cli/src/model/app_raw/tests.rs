@@ -779,7 +779,7 @@ fn arb_initial_component_file_model() -> BoxedStrategy<InitialComponentFile> {
 
 fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
     (
-        any::<bool>(),
+        (any::<bool>(), any::<bool>()),
         arb_opt(arb_ident()),
         (
             arb_opt(arb_vec_merge_mode_model()),
@@ -809,7 +809,7 @@ fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
     )
         .prop_map(
             |(
-                is_default,
+                (is_default, is_fast),
                 component_wasm,
                 (build_merge_mode, build, custom_commands, clean),
                 (config, env_merge_mode, env),
@@ -817,6 +817,7 @@ fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
                 tools,
             )| ComponentPreset {
                 default: is_default.then_some(Marker),
+                fast: is_fast.then_some(Marker),
                 component_wasm,
                 dependencies: ComponentDependencies::default(),
                 node_http_routers: None,
@@ -2260,6 +2261,30 @@ fn schema_is_loadable_and_validates_empty_app() {
     };
 
     assert!(JSON_SCHEMA_VALIDATOR.is_valid(&serde_json::to_value(&app).unwrap()));
+}
+
+#[test]
+fn fast_preset_marker_schema_and_serde_agree() {
+    for marker in [
+        serde_json::json!(true),
+        serde_json::json!(false),
+        serde_json::json!("true"),
+        serde_json::json!(1),
+    ] {
+        let value = serde_json::json!({"components":{"app:main":{"presets":{"custom-dev":{"fast":marker}}}}});
+        let valid = marker == serde_json::json!(true);
+        assert_eq!(JSON_SCHEMA_VALIDATOR.is_valid(&value), valid, "{value}");
+        assert_eq!(
+            serde_json::from_value::<Application>(value.clone()).is_ok(),
+            valid,
+            "{value}"
+        );
+        assert_eq!(
+            serde_yaml::from_str::<Application>(&serde_yaml::to_string(&value).unwrap()).is_ok(),
+            valid,
+            "{value}"
+        );
+    }
 }
 
 #[test]

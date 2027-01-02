@@ -71,6 +71,7 @@ components:
       LOG_LEVEL: info
     presets:
       debug:
+        fast: true
         default: true
         env:
           LOG_LEVEL: debug
@@ -110,6 +111,7 @@ components:
       DATABASE_URL: postgresql://db:5432/app
     presets:
       debug:
+        fast: true
         default: true
         env:
           LOG_LEVEL: debug

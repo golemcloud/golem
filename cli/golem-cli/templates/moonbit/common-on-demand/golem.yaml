@@ -5,6 +5,7 @@ componentTemplates:
     guestLanguage: moonbit
     presets:
       debug:
+        fast: true
         default: true
         build:
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD reexports "GOLEM_MOONBIT_BUILD_SDK_PATH" "{{ componentDir }}"
@@ -52,6 +53,7 @@ componentTemplates:
           - "{{ componentBuildRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.agent.wasm"
         componentWasm: "{{ componentBuildRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.agent.wasm"
       debug-gc:
+        fast: true
         build:
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD reexports "GOLEM_MOONBIT_BUILD_SDK_PATH" "{{ componentDir }}"
           dir: "{{ componentBuildRootDir }}"

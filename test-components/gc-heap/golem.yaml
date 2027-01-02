@@ -30,6 +30,7 @@ componentTemplates:
       - "{{ cargoTarget }}/gc-initializer.wasm"
     presets:
       debug:
+        fast: true
         build:
         - command: wasm-tools compose "{{ cargoTarget }}/wasm32-wasip2/debug/{{ component_name | to_snake_case }}.wasm" -d "{{ cargoTarget }}/gc-probe.wasm" -o "{{ cargoTarget }}/wasm32-wasip2/debug/{{ component_name | to_snake_case }}_composed.wasm"
           sources:

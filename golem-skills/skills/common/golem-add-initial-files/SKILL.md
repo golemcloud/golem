@@ -94,6 +94,7 @@ components:
         targetPath: /etc/app/config.json
     presets:
       debug:
+        fast: true
         default: true
         files:
           - sourcePath: ./data/debug-config.json
@@ -134,6 +135,7 @@ components:
         targetPath: /data/schema.sql
     presets:
       debug:
+        fast: true
         default: true
         files:
           - sourcePath: ./data/debug-seed.sql

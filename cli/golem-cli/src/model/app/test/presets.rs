@@ -24,6 +24,49 @@ use serde_json::json;
 use test_r::test;
 
 #[test]
+fn fast_component_presets_inherit_without_spreading_to_other_selections() {
+    let source = indoc! { r#"
+        app: fast-presets
+        environments:
+          local:
+            server: local
+        componentTemplates:
+          base:
+            componentWasm: component.wasm
+            presets:
+              custom-dev:
+                fast: true
+              quick: {}
+        components:
+          app:main:
+            templates: base
+            presets:
+              custom-dev:
+                env:
+                  MODE: extended
+              quick: {}
+              another:
+                fast: true
+    "# };
+    for (selected, expected) in [
+        (vec!["custom-dev"], vec!["custom-dev"]),
+        (vec!["quick"], vec![]),
+        (vec!["quick", "another"], vec!["another"]),
+    ] {
+        let (app, _dir) = load_app_for_env(source, "local", &selected);
+        let name = parse_component_name("app:main");
+        assert_eq!(
+            app.component(&name)
+                .fast_presets()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn component_presets_use_last_custom_default_or_selector_order() {
     let source = indoc! { r#"
         app: hello-app

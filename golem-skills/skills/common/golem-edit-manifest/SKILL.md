@@ -99,6 +99,7 @@ components:
       - target/
     presets:                       # Named presets with overrides
       debug:
+        fast: true
         default: true
         env:
           LOG_LEVEL: debug
@@ -300,11 +301,14 @@ This assumes that `search` accepts binding parameter `index` and its implementat
 
 Both components and actors support `presets` — named configurations that can override the properties allowed at that level. Component presets can override component-layer fields (build, env, plugins, files, config, wasiConfig, clean, customCommands); actor presets can override actor-layer fields (env, plugins, files, config, wasiConfig). Presets cannot override structural fields like `dir` or `templates`. Mark one preset as default with `default: true`.
 
+Mark a fast component or component-template preset with `fast: true`. This marker is independent of `default: true` and does not change selection. The CLI records which preset built the artifact and warns when that fast build is deployed to a server other than the built-in `local` server. A custom URL on localhost still counts as non-local. The warning never rejects deployment. Actor and function presets do not accept the marker.
+
 ```yaml
 components:
   my-app:service:
     presets:
       debug:
+        fast: true
         default: true               # Selected by default
         env:
           LOG_LEVEL: debug

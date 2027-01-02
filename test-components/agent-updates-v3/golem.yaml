@@ -18,6 +18,7 @@ componentTemplates:
     templates: rust, rust-test-component
     presets:
       debug:
+        fast: true
         customCommands:
           copy:
           - command: cp "{{ cargoTarget }}/wasm32-wasip2/debug/it_agent_update.wasm" ../it_agent_update_v3_debug.wasm

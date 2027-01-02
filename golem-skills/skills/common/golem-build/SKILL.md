@@ -81,6 +81,7 @@ componentTemplates:
   rust:
     presets:
       debug:
+        fast: true
         default: true
         build:
         - command: cargo build --target wasm32-wasip2
@@ -93,6 +94,12 @@ The `build` section is a list of steps. Each step can be:
 - `preinitializeJs:` — preinitializes the JS runtime in the WASM (TypeScript/Effect/Scala only; the output has no core Wasm names, so trap backtraces show function indexes)
 
 Each step can specify `sources` and `targets` for incremental builds, `dir` for the working directory, and `env` for environment variables.
+
+### Fast Presets and Deployment
+
+Component and component-template presets can carry `fast: true`. Built-in templates mark `quick` for TypeScript, Effect and Scala, and `debug` for Rust, MoonBit and Go. MoonBit also marks `debug-gc`. The marker does not change preset selection or build commands.
+
+Golem records the preset that built each artifact under `golem-temp/build-presets/`, next to the size baseline. An up-to-date build preserves that record. Deploying a recorded fast build to any server other than the built-in `local` server prints a warning naming the component and preset, even when an up-to-date build reuses the artifact under a different current preset. Custom server URLs count as non-local even when they point at localhost. The warning never rejects the deployment. An artifact without a current build record has no fast-preset warning.
 
 ## Cleaning Build Artifacts
 

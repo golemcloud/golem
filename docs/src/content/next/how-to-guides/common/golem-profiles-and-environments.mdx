@@ -274,6 +274,8 @@ agents:
 
 **Actor presets** can override: `env`, `wasiConfig`, `plugins`, `files`, `config`.
 
+Component and component-template presets can also carry `fast: true`, independent of the `default` marker. Golem warns when an artifact built with a marked preset is deployed to a server other than built-in `local`, including a custom URL on localhost. The warning uses the recorded build preset even when the deploy skips rebuilding or selects another preset. It never rejects deployment. The marker does not change environment defaults.
+
 Presets **cannot** override structural fields like `dir` or `templates`.
 
 ### How presets are activated

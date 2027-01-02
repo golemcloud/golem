@@ -1149,6 +1149,8 @@ pub struct ComponentPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Marker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<Marker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component_wasm: Option<String>,
     #[serde(default, skip_serializing_if = "ComponentDependencies::is_empty")]
     pub dependencies: ComponentDependencies,
