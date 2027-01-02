@@ -788,7 +788,7 @@ pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePatter
         (
             R::Filesystem(FilesystemResourcePattern::Path(a)),
             R::Filesystem(FilesystemResourcePattern::Path(b)),
-        ) => path_contains(&a.segments, &b.segments),
+        ) => a.subsumes(b),
         (R::Network(a), R::Network(b)) => Subsumes::subsumes(a, b),
         (R::Secret(a), R::Secret(b)) => Subsumes::subsumes(a, b),
         (R::Tool(a), R::Tool(b)) => Subsumes::subsumes(a, b),
@@ -1290,39 +1290,6 @@ fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentP
                 (None, _) | (_, None) => false,
                 (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
                 _ => below[j + 1],
-            };
-        }
-        below = row;
-    }
-    below[0]
-}
-
-/// Whether the path pattern `parent` matches every path that `child` matches, with the same
-/// answers as the 1.6 subsumption of filesystem paths. The table holds one answer for each
-/// pair of positions, so the work is the product of the path lengths and needs no recursion.
-fn path_contains(
-    parent: &[FilesystemPathSegmentPattern],
-    child: &[FilesystemPathSegmentPattern],
-) -> bool {
-    use FilesystemPathSegmentPattern as S;
-    // `below[j]` answers for the positions (i + 1, j), and `row[j]` for (i, j).
-    let mut below = vec![false; child.len() + 1];
-    for i in (0..=parent.len()).rev() {
-        let mut row = vec![false; child.len() + 1];
-        for j in (0..=child.len()).rev() {
-            row[j] = match parent.get(i) {
-                None => j == child.len(),
-                Some(S::GlobStar) => {
-                    i + 1 == parent.len() || below[j] || (j < child.len() && row[j + 1])
-                }
-                Some(segment) => {
-                    let covers = match (segment, child.get(j)) {
-                        (S::Star, Some(S::Literal(_) | S::Star)) => true,
-                        (S::Literal(x), Some(S::Literal(y))) => x == y,
-                        _ => false,
-                    };
-                    covers && below[j + 1]
-                }
             };
         }
         below = row;

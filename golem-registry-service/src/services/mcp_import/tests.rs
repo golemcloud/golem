@@ -894,6 +894,96 @@ async fn import_initial_cards_require_delegation_and_retain_revoked_ancestry_acr
     );
 }
 
+/// The initial card of an import is a new card. The deployment refuses a path of 257 segments
+/// and accepts a path of 256 segments.
+#[test]
+#[timeout("60s")]
+async fn import_initial_cards_refuse_a_path_longer_than_a_permission_card_allows() {
+    use crate::repo::card::{CardRepo, DbCardRepo};
+    use crate::repo::model::card::CardRecord;
+    use crate::services::deployment::{DeployValidationError, DeploymentWriteError};
+    use golem_common::model::card::{
+        DelegationCard, DelegationSurface, parse_polymorphic_permission, permission_card_envelope,
+    };
+    use golem_common::model::component::AgentTypeInitialPermissions;
+
+    const TOO_LONG: &str =
+        "the path pattern has 257 segments; a permission card allows at most 256";
+    let read_grant = |path: &str| {
+        AgentTypeInitialPermissions::from_patterns(
+            vec![
+                parse_polymorphic_permission(&format!("filesystem(?agent) @ * : read : {path}"))
+                    .unwrap(),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        )
+    };
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    for _ in 0..4 {
+        upstream.reply(200, json!({"tools": []}));
+    }
+    let parent = read_grant("/**").to_polymorphic_card();
+    let parent_id = parent.card_id;
+    let envelope = permission_card_envelope(&parent.lower_positive, &[], &[], &[]).unwrap();
+    DbCardRepo::new(fixture.pool.clone())
+        .create(CardRecord::polymorphic_creation(parent, None))
+        .await
+        .unwrap();
+    let root = fixture
+        .services
+        .auth_service
+        .authenticate_token(
+            RegistryServiceConfig::default().initial_accounts["root"]
+                .token
+                .as_ref()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
+    let AuthCtx::User(mut user) = root else {
+        unreachable!()
+    };
+    user.delegation_surface = Some(DelegationSurface {
+        cards: vec![DelegationCard {
+            source_card_id: Some(parent_id),
+            lower_positive: envelope.lower_positive,
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+        }],
+    });
+    let deployer = AuthCtx::User(user);
+
+    let mut import = declaration(&upstream.url);
+    import.initial_card = Some(read_grant(&"/a".repeat(257)));
+    let refused = fixture
+        .deploy_imports(vec![import.clone()], "too-long", &deployer)
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(DeploymentWriteError::DeploymentValidationFailed(errors))
+                if matches!(
+                    errors.as_slice(),
+                    [DeployValidationError::InvalidMcpImport { index: 0, reason }]
+                        if reason.contains(TOO_LONG)
+                )
+        ),
+        "{refused:?}"
+    );
+
+    import.initial_card = Some(read_grant(&"/a".repeat(256)));
+    let deployed = fixture
+        .deploy_imports(vec![import], "longest", &deployer)
+        .await;
+    assert!(deployed.is_ok(), "{deployed:?}");
+}
+
 #[test]
 #[timeout("30s")]
 async fn deployment_warnings_preserve_collision_indices_and_do_not_cache() {

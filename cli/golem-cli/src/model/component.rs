@@ -128,11 +128,26 @@ fn parse_manifest_grants(
     grants
         .into_iter()
         .map(|grant| {
-            parse_polymorphic_manifest_permission_grant(&grant)
-                .map_err(|err| anyhow::anyhow!("invalid grant '{}': {}", grant, err))
+            let patterns = parse_polymorphic_manifest_permission_grant(&grant)
+                .map_err(|err| anyhow::anyhow!("invalid grant '{}': {}", grant, err))?;
+            for pattern in &patterns {
+                pattern.check_path_segment_limit().map_err(|err| {
+                    anyhow::anyhow!("invalid grant '{}': {}", grant_start(&grant), err)
+                })?;
+            }
+            Ok(patterns)
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .map(|grants| grants.into_iter().flatten().collect())
+}
+
+/// The start of a grant, for an error about a path that can be very long.
+fn grant_start(grant: &str) -> String {
+    const SHOWN_CHARS: usize = 100;
+    match grant.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}...", &grant[..end]),
+        None => grant.to_string(),
+    }
 }
 
 pub enum ComponentRevisionSelection {
@@ -1356,6 +1371,40 @@ mod tests {
     };
     use golem_schema::Empty;
     use test_r::test;
+
+    #[test]
+    fn manifest_grants_refuse_a_path_longer_than_a_permission_card_allows() {
+        let grant = |segments: usize| {
+            format!(
+                "filesystem(?agent) @ ?agent : read : {}",
+                "/a".repeat(segments)
+            )
+        };
+        assert!(
+            ParsedInitialPermissionCard::from_grant_strings(
+                vec![grant(256)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new()
+            )
+            .is_ok()
+        );
+        let error = ParsedInitialPermissionCard::from_grant_strings(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![grant(10_000)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(
+                "the path pattern has 10000 segments; a permission card allows at most 256"
+            ),
+            "{error}"
+        );
+        assert!(error.len() < 300, "{error}");
+    }
 
     #[test]
     fn tool_initial_card_preserves_polymorphic_grants_and_explicit_empty_replacement() {

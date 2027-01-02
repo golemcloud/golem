@@ -14,6 +14,7 @@
 
 use super::class::card_permission_classes;
 use super::class::*;
+use super::parsing::CardParseError;
 
 macro_rules! define_permission_pattern {
     ($($variant:ident: $class:ty,)+) => {
@@ -238,6 +239,15 @@ impl PermissionPattern {
     pub(crate) fn to_target(&self) -> PermissionTarget {
         permission_pattern_to_target_match!(self)
     }
+
+    /// Refuses a filesystem path pattern with more than [`MAX_PATH_SEGMENTS`] segments. Only the
+    /// code that makes a new card calls it.
+    pub fn check_path_segment_limit(&self) -> Result<(), CardParseError> {
+        match self {
+            Self::Filesystem(pattern) => pattern.resource.check_segment_limit(),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl PolymorphicPermissionPattern {
@@ -256,6 +266,15 @@ impl PolymorphicPermissionPattern {
     pub fn render_fields(&self) -> Result<RenderedPermissionFields, String> {
         super::rendering::render_polymorphic_permission_fields(self)
     }
+
+    /// Refuses a filesystem path pattern with more than [`MAX_PATH_SEGMENTS`] segments. Only the
+    /// code that makes a new card calls it.
+    pub fn check_path_segment_limit(&self) -> Result<(), CardParseError> {
+        match self {
+            Self::Filesystem(pattern) => pattern.resource.check_segment_limit(),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl PolymorphicManifestPermissionPattern {
@@ -265,6 +284,15 @@ impl PolymorphicManifestPermissionPattern {
 
     pub fn render(&self) -> Result<String, String> {
         super::rendering::render_polymorphic_manifest_permission(self)
+    }
+
+    /// Refuses a filesystem path pattern with more than [`MAX_PATH_SEGMENTS`] segments. Only the
+    /// code that makes a new card calls it.
+    pub fn check_path_segment_limit(&self) -> Result<(), CardParseError> {
+        match self {
+            Self::Filesystem(pattern) => pattern.resource.check_segment_limit(),
+            _ => Ok(()),
+        }
     }
 
     pub fn monomorphize_recipient(

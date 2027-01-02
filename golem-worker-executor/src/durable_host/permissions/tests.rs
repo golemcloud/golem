@@ -1695,3 +1695,76 @@ fn derive_expiry_handles_indefinite_parent_and_timestamp_overflow() {
         Err(permissions_types::PermissionError::InvalidPattern(_))
     ));
 }
+
+fn filesystem_grant_with_depth(segments: usize) -> permissions_types::PatternGrant {
+    permissions_types::PatternGrant {
+        resource_id: "/a".repeat(segments),
+        ..valid_filesystem_grant()
+    }
+}
+
+fn is_path_limit_error(
+    result: Result<(), permissions_types::PermissionError>,
+    segments: usize,
+) -> bool {
+    matches!(
+        result,
+        Err(permissions_types::PermissionError::InvalidPattern(message))
+            if message == format!(
+                "the path pattern has {segments} segments; a permission card allows at most 256"
+            )
+    )
+}
+
+#[test]
+fn a_derivation_request_refuses_a_path_longer_than_a_new_card_allows() {
+    use super::derive::check_requested_path_lengths;
+
+    let accepted = filesystem_grant_with_depth(256);
+    let refused = filesystem_grant_with_depth(257);
+    assert!(
+        check_requested_path_lengths([
+            std::slice::from_ref(&accepted),
+            std::slice::from_ref(&accepted),
+            std::slice::from_ref(&accepted),
+            std::slice::from_ref(&accepted),
+        ])
+        .is_ok()
+    );
+    for position in 0..4 {
+        let mut grant_sets: [&[permissions_types::PatternGrant]; 4] = [&[], &[], &[], &[]];
+        grant_sets[position] = std::slice::from_ref(&refused);
+        assert!(
+            is_path_limit_error(check_requested_path_lengths(grant_sets), 257),
+            "list {position}"
+        );
+    }
+
+    // A grant that does not parse is left to the code that parses the request later.
+    let unparsable = permissions_types::PatternGrant {
+        resource_id: "relative/path".to_string(),
+        ..valid_filesystem_grant()
+    };
+    assert!(parse_pattern_grant(&unparsable).is_err());
+    assert!(
+        check_requested_path_lengths([std::slice::from_ref(&unparsable), &[], &[], &[]]).is_ok()
+    );
+}
+
+#[test]
+fn parsed_derivation_grants_refuse_a_path_longer_than_a_new_card_allows() {
+    let parse = |segments: usize| {
+        parse_derived_grant_sets(
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&filesystem_grant_with_depth(segments)),
+        )
+        .unwrap()
+    };
+    assert!(parse(256).check_path_segment_limit().is_ok());
+    assert!(is_path_limit_error(
+        parse(257).check_path_segment_limit(),
+        257
+    ));
+}

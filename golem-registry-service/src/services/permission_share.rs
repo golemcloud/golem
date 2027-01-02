@@ -571,6 +571,9 @@ fn parse_and_validate_grants(
                 parse_permission_grant(grant).map_err(|err| invalid_grant(grant, err))?;
             for permission in &permissions {
                 validate_recipient(permission.recipient(), target_account)?;
+                permission
+                    .check_path_segment_limit()
+                    .map_err(|err| invalid_grant(&grant_start(grant), err))?;
             }
             Ok(permissions)
         })
@@ -628,6 +631,15 @@ fn derivation_error(error: CardAlgebraError) -> PermissionShareError {
     PermissionShareError::GrantNotDelegable(error.to_string())
 }
 
+/// The start of a grant, for an error about a path that can be very long.
+fn grant_start(grant: &str) -> String {
+    const SHOWN_CHARS: usize = 100;
+    match grant.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}...", &grant[..end]),
+        None => grant.to_string(),
+    }
+}
+
 fn invalid_grant(grant: &str, err: CardParseError) -> PermissionShareError {
     PermissionShareError::InvalidGrant {
         grant: grant.to_string(),
@@ -639,6 +651,35 @@ fn invalid_grant(grant: &str, err: CardParseError) -> PermissionShareError {
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn share_grants_refuse_a_path_longer_than_a_permission_card_allows() {
+        let grant = |segments: usize| {
+            format!(
+                "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ * : read : {}",
+                "/a".repeat(segments)
+            )
+        };
+        assert!(parse_and_validate_grants(&[grant(256)], "recipient@example.com").is_ok());
+
+        let too_long = grant(10_000);
+        let error =
+            parse_and_validate_grants(std::slice::from_ref(&too_long), "recipient@example.com")
+                .unwrap_err();
+        let PermissionShareError::InvalidGrant {
+            grant: shown,
+            message,
+        } = error
+        else {
+            panic!("expected an invalid grant, got {error:?}");
+        };
+        assert_eq!(
+            message,
+            "malformed card grant: the path pattern has 10000 segments; a permission card allows at most 256"
+        );
+        assert!(too_long.starts_with(shown.trim_end_matches("...")));
+        assert!(shown.len() < 200, "{shown}");
+    }
 
     #[test]
     fn tool_share_grants_use_primary_names_before_attenuation() {
