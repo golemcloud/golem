@@ -279,7 +279,6 @@ function componentRollupConfig() {
         output: {
             file: path.join(golemTemp, "ts-dist", componentName, "main.js"),
             format: "esm",
-            inlineDynamicImports: true,
             sourcemap: false,
         },
         external: externalPackages,

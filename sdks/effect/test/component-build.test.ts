@@ -109,7 +109,8 @@ const build = async (fixture: string, execute = true, outputOptions: OutputOptio
       ["node:process", process],
     ])
     for (const id of new Set([...chunk.imports, ...chunk.dynamicImports])) {
-      if (hosts.has(id)) continue
+      // Chunks of a split bundle are not host modules.
+      if (hosts.has(id) || id.endsWith(".js")) continue
       const alias = (config.resolve!.alias as Array<{ find: string; replacement: string }>).find(
         (a) => a.find === id,
       )
@@ -125,6 +126,7 @@ const build = async (fixture: string, execute = true, outputOptions: OutputOptio
       runtime: execute ? instantiate() : undefined,
       instantiate,
       chunk,
+      output,
       modules,
       capabilities: JSON.parse(String("source" in capabilities && capabilities.source)),
     }
@@ -147,6 +149,50 @@ it("builds JS guest bundle fixtures", async () => {
     "smoke.mjs.map": chunk.map!.toString() + "\n",
   })
 }, 30000)
+
+/** What the component templates write: the entry module and its lazy modules by name. */
+const buildSplit = async (fixture: string) => {
+  const { output } = await build(fixture, false, {
+    format: "es",
+    file: resolve(root, "main.js"),
+    inlineDynamicImports: undefined,
+  })
+  expect(output.map((item) => item.fileName).sort()).toEqual([
+    "capabilities.json",
+    "main.chunks.json",
+    "main.js",
+  ])
+  const entry = output.find((item): item is OutputChunk => item.type === "chunk")!
+  const asset = output.find((item) => item.fileName === "main.chunks.json")!
+  const chunksJson = String("source" in asset && asset.source)
+  return {
+    code: entry.code,
+    chunksJson,
+    chunks: JSON.parse(chunksJson) as Record<string, string>,
+  }
+}
+
+it("builds JS guest bundle fixtures with lazy modules", async () => {
+  const { code, chunksJson, chunks } = await buildSplit("lazy-imports")
+  expect(Object.keys(chunks).sort()).toEqual([
+    "chunk:b.js",
+    "chunk:c.js",
+    "chunk:late.js",
+    "chunk:shared.js",
+    "chunk:throws.js",
+  ])
+  expect(chunks["chunk:b.js"]).toContain('import("chunk:c.js")')
+  for (const source of [code, ...Object.values(chunks)])
+    expect(source).not.toMatch(/(from|import\()\s*["']\.\//)
+  expect(await buildSplit("lazy-imports")).toEqual({ code, chunksJson, chunks })
+  writeBundleFixture("effect", "lazy", { "main.js": code, "main.chunks.json": chunksJson })
+}, 60000)
+
+it("keeps an application without dynamic imports in one module", async () => {
+  const { code, chunks } = await buildSplit("js-guest-smoke")
+  expect(chunks).toEqual({})
+  expect(code).toBe((await build("js-guest-smoke", false, { format: "es" })).chunk.code)
+}, 60000)
 
 describe("capability-sensitive component exports", () => {
   it("keeps supported public subpath imports inside the modular component graph", async () => {

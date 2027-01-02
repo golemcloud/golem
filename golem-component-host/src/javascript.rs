@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::SystemTime;
-use wasm_rquickjs::OptimizeResult;
+use wasm_rquickjs::{LazyModule, OptimizeResult};
 
 pub const JS_COMPILATION_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Preinitializes the current JavaScript source in an unchanged guest template.
+/// The source can `import()` the `lazy_modules`, which otherwise stay unevaluated.
 /// Only compiled native code is cached; each call initializes a fresh instance.
 /// With `strip_core_names`, the output has no core Wasm `name` sections: trap backtraces show
 /// function indexes, which `wasm-rquickjs decode-names` resolves with the name table extracted
@@ -29,6 +30,7 @@ pub async fn preinitialize_js(
     input: &Utf8Path,
     output: &Utf8Path,
     source: String,
+    lazy_modules: &[LazyModule],
     cache_dir: Option<&Path>,
     strip_core_names: bool,
 ) -> anyhow::Result<OptimizeResult> {
@@ -69,6 +71,7 @@ pub async fn preinitialize_js(
         &wasm_rquickjs::OptimizeOptions {
             hostcall_fuel: Some(512 * 1024 * 1024),
             sources: Some(&sources),
+            lazy_modules,
             engine_config: Some(&engine_config),
             cache_config: cache_config.as_ref(),
             strip_core_names,
@@ -121,6 +124,7 @@ pub async fn template_name_table(
         template,
         &named,
         NAME_TABLE_STUB_APPLICATION.to_string(),
+        &[],
         None,
         false,
     )

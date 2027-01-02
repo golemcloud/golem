@@ -100,7 +100,7 @@ async function build(name, pluginOptions = {}, format = 'cjs', outputOptions = {
       inlineDynamicImports: true,
       ...outputOptions,
     });
-    return { ...output[0], unminified };
+    return { ...output[0], unminified, output };
   } finally {
     await bundle.close();
   }
@@ -119,6 +119,48 @@ it('builds JS guest bundle fixtures', async () => {
     'smoke.mjs.map': chunk.map.toString() + '\n',
   });
 }, 30000);
+
+/** What the component templates write: the entry module and its lazy modules by name. */
+async function buildSplit(name, pluginOptions = {}) {
+  const { output } = await build(name, pluginOptions, 'es', {
+    file: path.resolve(fixtures, 'main.js'),
+    inlineDynamicImports: undefined,
+  });
+  expect(output.map((item) => item.fileName).sort()).toEqual(['main.chunks.json', 'main.js']);
+  const [entry, chunks] = ['main.js', 'main.chunks.json'].map((file) =>
+    output.find((item) => item.fileName === file),
+  );
+  return { code: entry.code, chunksJson: chunks.source, chunks: JSON.parse(chunks.source) };
+}
+
+it('builds JS guest bundle fixtures with lazy modules', async () => {
+  const { code, chunksJson, chunks } = await buildSplit('lazy-imports');
+  // Next to these, Rollup puts code that the entry shares with them into a chunk of its own.
+  expect(Object.keys(chunks)).toEqual(
+    expect.arrayContaining(
+      ['b', 'c', 'late', 'lazy-imports', 'shared', 'throws'].map((name) => `chunk:${name}.js`),
+    ),
+  );
+  expect(chunks['chunk:b.js']).toContain('import("chunk:c.js")');
+  for (const source of [code, ...Object.values(chunks)]) expect(source).not.toMatch(/["']\.\//);
+  expect(await buildSplit('lazy-imports')).toEqual({ code, chunksJson, chunks });
+  writeBundleFixture('ts', 'lazy', { 'main.js': code, 'main.chunks.json': chunksJson });
+
+  const http = await buildSplit('lazy-node-http', {
+    nodeHttpRouters: { 3000: { name: 'LazyWeb', mount: '/lazy' } },
+  });
+  expect(Object.keys(http.chunks)).toContain('chunk:b.js');
+  writeBundleFixture('ts', 'lazy-node-http', {
+    'main.js': http.code,
+    'main.chunks.json': http.chunksJson,
+  });
+}, 60000);
+
+it('keeps an application without dynamic imports in one module', async () => {
+  const { code, chunks } = await buildSplit('agent-tool');
+  expect(chunks).toEqual({});
+  expect(code).toBe((await build('agent-tool', {}, 'es')).code);
+}, 60000);
 
 it('keeps JS guest fixture outputs isolated by SDK and application', () => {
   const directory = fs.mkdtempSync(path.join(tmpdir(), 'golem-js-bundles-'));

@@ -345,12 +345,16 @@ build:
 
   - injectToPrebuiltQuickjs: golem-temp/quickjs.wasm  # Inject JS into prebuilt QuickJS
     module: dist/bundle.js
+    lazyModules: dist/bundle.chunks.json               # Optional; modules that evaluate on first import()
     into: golem-temp/output.wasm
 
   - preinitializeJs: golem-temp/quickjs.wasm           # Pre-initialize with JS source
     module: dist/bundle.js
+    lazyModules: dist/bundle.chunks.json               # Optional; same format as above
     into: golem-temp/preinit.wasm
 ```
+
+`lazyModules` names a JSON file whose object maps `chunk:<name>` module names to JavaScript sources. The TypeScript and Effect component bundlers write it as `main.chunks.json` next to `main.js`.
 
 ## Custom Commands
 

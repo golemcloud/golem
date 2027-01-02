@@ -1352,13 +1352,13 @@ For registry-backed functions, the generator reads only the release's safe funct
   <Field meta={{
     path: "components.<component-name>.build[*].injectToPrebuiltQuickjs",
   }}>
-    ***Prebuilt QuickJS WASM input path***. Requires `module` (the JavaScript module path) and `into` (the output WASM path). All paths resolve against the effective component directory.
+    ***Prebuilt QuickJS WASM input path***. Requires `module` (the JavaScript module path) and `into` (the output WASM path). `lazyModules` optionally names a JSON file whose object maps `chunk:<name>` names to module sources; the module can `import()` them by name, and each evaluates on its first import. All paths resolve against the effective component directory.
   </Field>
 
   <Field meta={{
     path: "components.<component-name>.build[*].preinitializeJs",
   }}>
-    ***Prebuilt QuickJS WASM template path*** for JavaScript preinitialization. Requires `module` (the bundled JavaScript path) and `into` (the output WASM path). The initializer receives the source separately so the template's compiled native code can be reused. All paths resolve against the effective component directory. The output has no core Wasm `name` sections, so trap backtraces show function indexes; `wasm-rquickjs decode-names` (`wasm-rquickjs` CLI 0.5.8 or later) resolves them with the name table published next to the template. Frames of adapters that Wasmtime generates between components have no table entry and stay unresolved. The sbt and Mill plugins write that table next to the template in `.generated/`.
+    ***Prebuilt QuickJS WASM template path*** for JavaScript preinitialization. Requires `module` (the bundled JavaScript path) and `into` (the output WASM path). `lazyModules` works as for `injectToPrebuiltQuickjs`. The initializer receives the source separately so the template's compiled native code can be reused. All paths resolve against the effective component directory. The output has no core Wasm `name` sections, so trap backtraces show function indexes; `wasm-rquickjs decode-names` (`wasm-rquickjs` CLI 0.5.8 or later) resolves them with the name table published next to the template. Frames of adapters that Wasmtime generates between components have no table entry and stay unresolved. The sbt and Mill plugins write that table next to the template in `.generated/`.
   </Field>
 
   <Field

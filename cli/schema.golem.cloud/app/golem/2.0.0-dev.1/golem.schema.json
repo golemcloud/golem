@@ -1881,6 +1881,10 @@
           "type": "string",
           "description": "Path to the JS module"
         },
+        "lazyModules": {
+          "type": "string",
+          "description": "Path to a JSON object of lazily evaluated modules: chunk:<name> names with their sources, which the JS module can import()"
+        },
         "into": {
           "type": "string",
           "description": "Path to the output WASM component containing the injected JS module"
@@ -1904,6 +1908,10 @@
         "module": {
           "type": "string",
           "description": "Path to the JS module passed to the template's initializer"
+        },
+        "lazyModules": {
+          "type": "string",
+          "description": "Path to a JSON object of lazily evaluated modules: chunk:<name> names with their sources, which the JS module can import()"
         },
         "into": {
           "type": "string",

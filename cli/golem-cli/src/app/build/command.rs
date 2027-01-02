@@ -34,10 +34,12 @@ use crate::process::{CommandExt, normalized_program_name, resolve_command_for_ex
 use anyhow::{Context as AnyhowContext, anyhow};
 use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tokio::process::Command;
-use wasm_rquickjs::{EmbeddingMode, GenerationTarget, JsModuleSpec, WrapperCrateOptions};
+use wasm_rquickjs::{
+    EmbeddingMode, GenerationTarget, JsModuleSpec, LazyModule, WrapperCrateOptions,
+};
 
 pub async fn execute_build_command(
     ctx: &BuildContext<'_>,
@@ -76,6 +78,20 @@ pub async fn execute_build_command(
     }
 }
 
+fn read_lazy_modules(path: Option<&Utf8Path>) -> anyhow::Result<Vec<LazyModule>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let json = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read lazy JS modules from {path}"))?;
+    let modules: BTreeMap<String, String> = serde_json::from_str(&json)
+        .with_context(|| format!("Failed to parse lazy JS modules from {path}"))?;
+    Ok(modules
+        .into_iter()
+        .map(|(name, source)| LazyModule { name, source })
+        .collect())
+}
+
 fn execute_inject_to_prebuilt_quick_js(
     ctx: &BuildContext<'_>,
     base_build_dir: &Path,
@@ -84,6 +100,10 @@ fn execute_inject_to_prebuilt_quick_js(
     let base_build_dir = Utf8Path::from_path(base_build_dir).unwrap();
     let base_wasm = base_build_dir.join(&command.inject_to_prebuilt_quickjs);
     let js_module = base_build_dir.join(&command.module);
+    let lazy_modules = command
+        .lazy_modules
+        .as_ref()
+        .map(|path| base_build_dir.join(path));
     let target = base_build_dir.join(&command.into);
 
     ctx.new_task_up_to_date_check()
@@ -91,7 +111,7 @@ fn execute_inject_to_prebuilt_quick_js(
             build_dir: base_build_dir.as_std_path(),
             command,
         })?
-        .with_sources(|| [&base_wasm, &js_module])
+        .with_sources(|| [&base_wasm, &js_module].into_iter().chain(&lazy_modules))
         .with_targets(|| [&target])
         .run_or_skip(
             || {
@@ -110,8 +130,13 @@ fn execute_inject_to_prebuilt_quick_js(
 
                 fs::create_dir_all(fs::parent_or_err(target.as_std_path())?)?;
 
-                wasm_rquickjs::inject_js_into_component(&base_wasm, &target, &[&js_source])
-                    .context("Failed to inject JS into QuickJS WASM component")
+                wasm_rquickjs::inject_js_with_lazy_modules(
+                    &base_wasm,
+                    &target,
+                    &[&js_source],
+                    &read_lazy_modules(lazy_modules.as_deref())?,
+                )
+                .context("Failed to inject JS into QuickJS WASM component")
             },
             || {
                 log_skipping_up_to_date(format!(
@@ -132,6 +157,10 @@ async fn execute_preinitialize_js(
     let base_build_dir = Utf8Path::from_path(base_build_dir).unwrap();
     let input = base_build_dir.join(&command.preinitialize_js);
     let js_module = base_build_dir.join(&command.module);
+    let lazy_modules = command
+        .lazy_modules
+        .as_ref()
+        .map(|path| base_build_dir.join(path));
     let output = base_build_dir.join(&command.into);
 
     ctx.new_task_up_to_date_check()
@@ -139,7 +168,7 @@ async fn execute_preinitialize_js(
             build_dir: base_build_dir.as_std_path(),
             command,
         })?
-        .with_sources(|| [&input, &js_module])
+        .with_sources(|| [&input, &js_module].into_iter().chain(&lazy_modules))
         .with_targets(|| [&output])
         .run_async_or_skip(
             || async {
@@ -161,6 +190,7 @@ async fn execute_preinitialize_js(
                     &input,
                     &output,
                     source,
+                    &read_lazy_modules(lazy_modules.as_deref())?,
                     Some(&ctx.application_context().js_compilation_cache_dir),
                     true,
                 )
@@ -309,6 +339,7 @@ fn execute_quickjs_create(
         js_modules.push(JsModuleSpec {
             name: name.clone(),
             mode,
+            lazy: false,
         });
     }
 

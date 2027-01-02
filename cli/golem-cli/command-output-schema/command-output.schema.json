@@ -7404,6 +7404,7 @@
       "properties": {
         "injectToPrebuiltQuickjs": { "type": "string" },
         "module": { "type": "string" },
+        "lazyModules": { "type": "string" },
         "into": { "type": "string" }
       },
       "additionalProperties": false
@@ -7414,6 +7415,7 @@
       "properties": {
         "preinitializeJs": { "type": "string" },
         "module": { "type": "string" },
+        "lazyModules": { "type": "string" },
         "into": { "type": "string" }
       },
       "additionalProperties": false
