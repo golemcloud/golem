@@ -28,5 +28,8 @@ wasi-logger = "0.1"
 bash-shell = { path = "../shell", features = ["test-support"] }
 tokio = { version = "1", features = ["rt"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true
