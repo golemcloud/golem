@@ -399,6 +399,55 @@ async fn last_update_outcome(
         .ok_or_else(|| anyhow!("the update has no outcome"))
 }
 
+/// The invocation returns before it writes its snapshot. Rejecting records any earlier can
+/// leave the update free to select that snapshot, even in a full-replay run.
+async fn snapshots_before_update(
+    agent: &Agent,
+    executor: &TestWorkerExecutor,
+) -> anyhow::Result<Vec<OplogIndex>> {
+    poll_some(
+        SNAPSHOT_TIMEOUT,
+        "a usable snapshot after the last invocation",
+        || async {
+            let oplog = executor
+                .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+                .await?;
+            let newest = oplog
+                .iter()
+                .rev()
+                .take_while(|entry| {
+                    !matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                })
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Snapshot(snapshot) => Some(snapshot),
+                    _ => None,
+                });
+            let Some(snapshot) = newest else {
+                return Ok(None);
+            };
+            if let Some(name) = &snapshot.filesystem_snapshot
+                && !oplog.iter().any(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PublicOplogEntry::SnapshotConfirmed(confirmed)
+                            if &confirmed.filesystem_snapshot == name
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            Ok(Some(
+                oplog
+                    .into_iter()
+                    .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+                    .map(|entry| entry.oplog_index)
+                    .collect(),
+            ))
+        },
+    )
+    .await
+}
+
 /// Runs `steps` on a new agent with snapshots after each invocation, with the updates of
 /// `strategy`.
 async fn run_automatic_history(
@@ -433,33 +482,7 @@ async fn run_automatic_history(
                                 Ok((agent, results, with_tail, assisted))
                             }
                             AutomaticStep::AutomaticUpdate { set, reject_last } => {
-                                // The last record is usable: it has no name, or its
-                                // confirmation is in the oplog.
-                                poll_some(
-                                    SNAPSHOT_TIMEOUT,
-                                    "the newest snapshot of the history",
-                                    || async {
-                                        let records = agent.records(executor).await?;
-                                        Ok(records
-                                            .snapshots
-                                            .last()
-                                            .is_none_or(|name| {
-                                                name.as_deref()
-                                                    .is_none_or(|name| records.is_confirmed(name))
-                                            })
-                                            .then_some(()))
-                                    },
-                                )
-                                .await?;
-                                let records = executor
-                                    .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
-                                    .await?
-                                    .into_iter()
-                                    .filter(|entry| {
-                                        matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-                                    })
-                                    .map(|entry| entry.oplog_index)
-                                    .collect::<Vec<_>>();
+                                let records = snapshots_before_update(&agent, executor).await?;
                                 let rejected = match (strategy, reject_last) {
                                     (UpdateStrategy::FullReplay, _) => records.clone(),
                                     (UpdateStrategy::Assisted, true) => {

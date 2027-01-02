@@ -908,7 +908,8 @@ async fn recovery_server_unwind_closes_pending_frame_read() {
         conn.write_all(&[0x81]).unwrap();
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _server = server;
-            panic!("native client failure");
+            // Exercise Drop during unwinding without spending the timeout in the panic hook.
+            std::panic::resume_unwind(Box::new("native client failure"));
         }));
         assert!(failure.is_err());
         match conn.read(&mut [0]) {
