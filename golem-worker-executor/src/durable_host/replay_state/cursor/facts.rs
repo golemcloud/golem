@@ -212,6 +212,19 @@ impl ClaimFacts {
         self.observations_by_parent = HashMap::new();
     }
 
+    /// The first `Start` below the parent of `claim` with the identity of `claim`, claimed or not.
+    pub fn first_child(&self, claim: &StartClaim) -> Option<OplogIndex> {
+        self.children
+            .get(&claim.expected_parent_start_index()?)?
+            .iter()
+            .copied()
+            .find(|index| {
+                self.starts
+                    .get(index)
+                    .is_some_and(|start| claim.matches_recorded(start))
+            })
+    }
+
     pub fn has_descendant(&self, root: OplogIndex) -> bool {
         self.children.contains_key(&root)
     }

@@ -722,6 +722,33 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
+    /// The recorded response of the host-internal child `Child` of this replaying call, if the
+    /// child completed. Only reads it: the claim of the child stays with
+    /// [`Self::invoke_host_internal_access`].
+    pub(crate) async fn recorded_host_internal_response<Child: HostPayloadPair>(
+        &self,
+        replay_state: &ReplayState,
+        oplog: &Arc<dyn Oplog>,
+        function_type: &DurableFunctionType,
+    ) -> Result<Option<Child::Resp>, WorkerExecutorError> {
+        let claim = StartClaim::owned(&Child::HOST_FUNCTION_NAME, function_type, self.start_idx)
+            .with_observational_owner(self.execution_scope.observational_owner)
+            .with_invocation_id(self.execution_scope.invocation_id);
+        match replay_state.recorded_child_terminal(&claim).await? {
+            Some((start_index, OplogEntry::End { response, .. })) => {
+                completion_replay::decode_completed_response::<Child>(
+                    oplog,
+                    start_index,
+                    response,
+                    self.execution_scope.retry_from,
+                )
+                .await
+                .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Records a cancellable child whose result is consumed by the host. Its End is sufficient
     /// for replay: there is no guest delivery token, terminal observer, or replay-tail gate.
     /// The outer session must remain alive until the host continuation finishes.

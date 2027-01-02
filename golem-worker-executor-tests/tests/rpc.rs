@@ -117,6 +117,7 @@ mod invocation_result;
 mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
+mod timed_input;
 mod transient_remote_failures;
 mod type_resolution;
 mod wake_rpc_waiters;

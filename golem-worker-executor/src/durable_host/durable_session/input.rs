@@ -703,6 +703,31 @@ impl StreamSession {
         Ok(recordings)
     }
 
+    /// Whether the session has input streams at the root of `value` and recorded the mapping of
+    /// each of them, as [`Self::materialize_agent_input`] does. Takes no stream out of `value`.
+    pub(crate) async fn has_recorded_agent_input(
+        &self,
+        value: &SchemaValue,
+        graph: &SchemaGraph,
+        root: &SchemaType,
+    ) -> Result<bool, SessionError> {
+        let mut inputs = 0u64;
+        encode_recursive_stream_value_with_schema(value, graph, root, |_, _| {
+            let transport_stream_id = inputs;
+            inputs += 1;
+            Ok(transport_stream_id)
+        })?;
+        self.recover_session_mappings().await?;
+        let metadata = self.current_control_metadata().await?;
+        Ok(inputs > 0
+            && (0..inputs).all(|transport_stream_id| {
+                self.binding(transport_stream_id).is_some_and(|binding| {
+                    binding.role == SessionStreamRole::Input
+                        && metadata.has_explicit_mapping(&binding)
+                })
+            }))
+    }
+
     /// Replaces input stream handles with consumers backed by this session journal.
     pub async fn materialize_agent_input(
         &self,
@@ -712,6 +737,7 @@ impl StreamSession {
         component_revision: golem_common::model::component::ComponentRevision,
     ) -> Result<SessionValue, SessionError> {
         preflight_recursive_stream_value(value)?;
+        let binding = self.input_binding.clone().lock_owned().await;
         let mut next_stream_index = 0u64;
         let recordings = Self::retain_input_recording(value, graph, root)?;
         let retained_bytes =
@@ -737,6 +763,7 @@ impl StreamSession {
                     retained_bytes,
                     false,
                     move |_, admission| async move {
+                        let _binding = binding;
                         let _guard = session.session_lock.lock().await;
                         let session_for_write = session.clone();
                         admission
@@ -895,13 +922,24 @@ impl StreamSession {
                     }
                 }
             } else {
+                let coordinate = StreamRegistrationCoordinate::Root {
+                    invocation_id: self.session_key.clone(),
+                    root_kind: StreamRootKind::MethodInput,
+                    recursive_value_path: pending.path,
+                };
+                // A call that an update interrupted before it mapped its inputs maps them with
+                // the new revision, and a registration never changes.
+                let component_revision = self
+                    .producer
+                    .handle_for_coordinate(&coordinate)
+                    .await
+                    .map_err(SessionError::from)?
+                    .map_or(component_revision, |registered| {
+                        registered.component_revision
+                    });
                 let request = ProducerRegistrationRequest {
                     entity_parent_start_index: self.entity_parent_start_index,
-                    coordinate: StreamRegistrationCoordinate::Root {
-                        invocation_id: self.session_key.clone(),
-                        root_kind: StreamRootKind::MethodInput,
-                        recursive_value_path: pending.path,
-                    },
+                    coordinate,
                     source_invocation: self.session_reference.clone(),
                     component_revision,
                     element_schema_fingerprint: pending.element_schema_fingerprint,
@@ -956,7 +994,17 @@ impl StreamSession {
                     let nested_tx = nested_tx.clone();
                     tasks.spawn(async move {
                         if streams.require_root_attachment_before_production {
-                            streams.wait_for_active_attachment(&drain.handle).await?;
+                            // The task outlives the Store of the source. The drain of the next
+                            // Store registers the same stream, so a drain whose source was
+                            // aborted must end here instead of replacing that registration.
+                            let source = drain.endpoint.lifecycle();
+                            tokio::select! {
+                                biased;
+                                _ = source.cancelled() => return Ok(()),
+                                admitted = streams.wait_for_input_admission(&drain.handle) => {
+                                    admitted?
+                                }
+                            }
                         }
                         streams.drain_output(drain, graph, nested_tx).await
                     });
@@ -1002,6 +1050,52 @@ impl StreamSession {
             value: encoded,
             mappings,
         })
+    }
+
+    /// Waits until the target may read this input.
+    ///
+    /// The guest observes when a write ends, and the oplog does not record it. In the recorded
+    /// run no write ended before the target attached to the stream or the stream ended, so the
+    /// replay first has to pass that record.
+    ///
+    /// A recorded item proves that the target attached. The replay of the recorded items cannot
+    /// wait for the attachment itself: a fork, a revert or the deletion of the target removes it.
+    /// Only a dispatch after the replay restores it, and a completed or dropped call has none.
+    pub(super) async fn wait_for_input_admission(
+        &self,
+        handle: &DurableStreamHandle,
+    ) -> Result<(), SessionError> {
+        if let Some(replay_state) = &self.replay_state {
+            let binding = self
+                .producer
+                .local_binding(0, handle, SessionStreamRole::Input)
+                .await
+                .map_err(SessionError::from)?;
+            let StreamRecordReference::Local(LocalStreamId(registration)) = binding.source else {
+                unreachable!("a local binding refers to a stream of its producer")
+            };
+            // The target attached before a stream recorded an item, so only the end of a stream
+            // without items can come before the attachment.
+            let ended_unread = self
+                .producer
+                .terminal_event(handle)
+                .await
+                .map_err(SessionError::from)?
+                .filter(|terminal| terminal.producer_sequence == 0)
+                .map(|terminal| terminal.offset.producer_oplog_index());
+            replay_state
+                .await_stream_opened(registration, ended_unread)
+                .await;
+        }
+        let recorded = self
+            .producer
+            .input_high_water(handle.stream_id)
+            .await
+            .map_err(SessionError::from)?;
+        match recorded {
+            Some(_) => Ok(()),
+            None => self.wait_for_active_attachment(handle).await,
+        }
     }
 
     #[cfg(test)]

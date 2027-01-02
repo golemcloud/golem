@@ -28,6 +28,7 @@ use crate::durable_host::durability::retry_backoff_waits_durably;
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_session::durable_stream_mapping_from_proto;
 use crate::durable_host::durable_stream::SessionError;
+use crate::durable_host::replay_state::ReplayState;
 use crate::durable_host::secrets::secret_hold_targets_for_value;
 use crate::services::HasOplog;
 use crate::services::HasWorker;
@@ -151,6 +152,7 @@ pub struct CallerStreamsContext<Ctx: WorkerCtx> {
     parent_key: golem_common::model::InvocationId,
     entity_parent_start_index: Option<OplogIndex>,
     rpc: Arc<dyn crate::services::rpc::Rpc>,
+    replay_state: ReplayState,
 }
 
 impl<Ctx: WorkerCtx> CallerStreamsContext<Ctx> {
@@ -162,6 +164,7 @@ impl<Ctx: WorkerCtx> CallerStreamsContext<Ctx> {
             })?,
             entity_parent_start_index: ctx.entity_parent_start_index(),
             rpc: ctx.rpc(),
+            replay_state: ctx.state.replay_state.clone(),
         })
     }
 }
@@ -185,6 +188,7 @@ pub async fn caller_durable_rpc_streams<Ctx: WorkerCtx>(
         parent_key,
         entity_parent_start_index,
         rpc,
+        replay_state,
     } = context;
     let caller = worker.get_initial_worker_metadata();
     let producer = worker.durable_stream_producer().await?;
@@ -217,6 +221,7 @@ pub async fn caller_durable_rpc_streams<Ctx: WorkerCtx>(
     .with_rpc(rpc)
     .with_consumer_journal(worker.durable_stream_consumer_journal())
     .with_auth_ctx(Arc::new(auth_ctx))
+    .with_replay_state(replay_state)
     .require_root_attachment_before_production();
     streams
         .recover_session_mappings()

@@ -18,6 +18,8 @@ use crate::durable_host::concurrent::{ReplayCallHandle, Resolution, ResolutionOu
 use crate::services::oplog::{Oplog, OplogOps};
 use golem_common::model::card::{CardHolder, CardId, InvocationWalletPin, StoredCard};
 use golem_common::model::component::ComponentRevision;
+use golem_common::model::durable_stream::StreamAttachmentKey;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
@@ -26,7 +28,10 @@ use golem_common::model::oplog::{
     StartIdentityField,
 };
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
-use golem_common::model::{AgentInvocationPayload, AgentInvocationResult, OwnedAgentId, Timestamp};
+use golem_common::model::{
+    AgentFingerprint, AgentId, AgentInvocationPayload, AgentInvocationResult, OwnedAgentId,
+    StreamId, Timestamp,
+};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use metrohash::MetroHash128;
 use std::collections::{HashMap, HashSet};
@@ -476,6 +481,52 @@ type OrderingPoints = HashMap<(OplogIndex, u64), OplogIndex>;
 type CancelDeliveries =
     HashMap<(golem_common::model::InvocationId, Option<OplogIndex>), OplogIndex>;
 
+/// The first visible `AttachmentActivated` record of each durable stream that the agent produces.
+///
+/// A fork copies these records with the stream IDs of its source, which derive from the identity
+/// of the source, while its own streams have IDs of the fork. Only the position of a stream's
+/// registration is the same in both, so a lookup starts from that position.
+#[derive(Debug, Default)]
+struct StreamActivations {
+    first: HashMap<StreamId, OplogIndex>,
+    /// The agent and the agents that it was forked from, as far as they recorded an activation.
+    producers: HashSet<(EnvironmentId, AgentId, AgentFingerprint)>,
+}
+
+impl StreamActivations {
+    fn record(&mut self, key: &StreamAttachmentKey, index: OplogIndex) {
+        self.first.entry(key.stream_id).or_insert(index);
+        self.producers.insert((
+            key.producer_environment_id,
+            key.producer,
+            key.expected_producer_fingerprint,
+        ));
+    }
+
+    /// Adds the records of a later range.
+    fn extend(&mut self, later: Self) {
+        for (stream_id, index) in later.first {
+            self.first.entry(stream_id).or_insert(index);
+        }
+        self.producers.extend(later.producers);
+    }
+
+    fn truncate_after(&mut self, target: OplogIndex) {
+        self.first.retain(|_, index| *index <= target);
+    }
+
+    fn first_of_stream_registered_at(&self, registration: OplogIndex) -> Option<OplogIndex> {
+        self.producers
+            .iter()
+            .filter_map(|(environment_id, producer, fingerprint)| {
+                let stream_id =
+                    StreamId::derive(*environment_id, producer, *fingerprint, registration);
+                self.first.get(&stream_id).copied()
+            })
+            .min()
+    }
+}
+
 /// An invocation boundary in [`InvocationBoundaries`]: its kind and the invocation it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedBoundary {
@@ -549,6 +600,7 @@ struct ScannedRecoveryMetadata {
     completion_markers: CompletionMarkers,
     ordering_points: OrderingPoints,
     cancel_deliveries: CancelDeliveries,
+    stream_activations: StreamActivations,
     stream_observations: StreamObservationPositions,
     transaction_markers: TransactionMarkers,
     claim_delta: cursor::ClaimDelta,
@@ -949,6 +1001,9 @@ struct ReplayCursor {
     /// prefix by the same scans as the delivery markers. A delivery that finds its marker here
     /// replays at the marker; one that does not took place after the recorded history.
     cancel_deliveries: std::sync::Mutex<CancelDeliveries>,
+    /// The first visible attachment to each produced stream, built and kept in sync with the
+    /// visible prefix by the same scans as the delivery markers.
+    stream_activations: std::sync::Mutex<StreamActivations>,
     /// Transaction protocol markers are resolved by scope owner, never by cursor position.
     transaction_markers: std::sync::Mutex<TransactionMarkers>,
     /// Retained accepted output writes and their ancestor links, independent of Start claims

@@ -22,6 +22,7 @@ mod gc_timing;
 mod handle_probe;
 mod http_router;
 mod input_gc;
+mod timed_input;
 
 fn encode_single_parameter<T: IntoSchema>(
     value: T,

@@ -514,6 +514,7 @@ impl StreamSession {
         &self,
         accepted: &[StreamSessionMappingRecord],
     ) -> Result<(), SessionError> {
+        drop(self.input_binding.lock().await);
         let unbound = self
             .mappings
             .read()

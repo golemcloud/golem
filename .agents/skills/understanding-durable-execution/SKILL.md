@@ -5198,6 +5198,9 @@ A streaming RPC is an ordinary durable RPC whose method carries input or output 
   Terminal outputs reconstruct from committed records without reattachment.
   The persisted request also retains the original logical streaming origin, so retries and caller
   forks do not rewrite who originated the logical RPC.
+- **A replaying caller binds its recorded inputs before it waits for the result.** Otherwise the
+  guest's writes and the replay cursor wait for each other. Write completions of RPC inputs are not
+  recorded; see `reference/streams.md`, "Replay of a caller's RPC inputs".
 
 Forks copy ordinary oplog entries and append a `ForkCut`. That marker clips retained stream history,
 resets live controls, and stores the creation receipt; it does not carry handle aliases or authorship
