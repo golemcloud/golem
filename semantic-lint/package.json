@@ -1,0 +1,30 @@
+{
+  "name": "golem-semantic-lint",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "scripts": {
+    "cli": "node cli.ts",
+    "verify-setup": "node setup.ts",
+    "typecheck": "tsc --noEmit",
+    "typecheck:plugin": "node check-plugin.ts",
+    "test": "node --test *.test.ts",
+    "lint": "oxlint --deny-warnings",
+    "format": "dprint fmt",
+    "format:check": "dprint check",
+    "check": "npm run verify-setup && npm run typecheck && npm run lint && npm run format:check && npm test && npm run cli -- validate && npm run cli -- fixtures"
+  },
+  "dependencies": {
+    "@ast-grep/cli": "0.51.4",
+    "picomatch": "4.0.7",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/picomatch": "4.0.3",
+    "dprint": "0.65.0",
+    "oxlint": "1.94.0",
+    "typescript": "7.0.2"
+  }
+}

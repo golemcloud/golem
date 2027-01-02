@@ -88,3 +88,4 @@ docs/snippets/loop.log
 /sdks/moonbit/scripts/.mooncakes
 
 /.github/main-validation/node_modules/
+/semantic-lint/node_modules/
