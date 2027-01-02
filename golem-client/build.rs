@@ -237,6 +237,22 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::external_agent_secret::AgentSecretUpdate",
             ),
             (
+                "AgentSecretOAuthDto",
+                "golem_common::model::agent_secret::AgentSecretOAuthDto",
+            ),
+            (
+                "OAuthDefinition",
+                "golem_common::model::agent_secret::OAuthDefinition",
+            ),
+            (
+                "OAuthSecretStatus",
+                "golem_common::model::agent_secret::OAuthSecretStatus",
+            ),
+            (
+                "SecretSelector",
+                "golem_common::model::agent_secret::SecretSelector",
+            ),
+            (
                 "ExternalSchemaValue",
                 "golem_common::schema::ExternalSchemaValue",
             ),

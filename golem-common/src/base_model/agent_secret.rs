@@ -19,8 +19,11 @@ use crate::base_model::render_config_path;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId};
 use crate::schema::{SchemaGraph, SchemaValue};
-use crate::{declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid};
-use serde::{Deserialize, Serialize};
+use crate::{
+    declare_enums, declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid,
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
 
@@ -327,6 +330,113 @@ impl From<AgentSecretPath> for CanonicalAgentSecretPath {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase", deny_unknown_fields))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OAuthDefinition {
+    pub authorization_server: String,
+    pub client_id: String,
+    #[serde(
+        default,
+        deserialize_with = "supplied_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "full", oai(skip_serializing_if_is_none))]
+    pub client_secret: Option<SecretSelector>,
+    pub scopes: Vec<String>,
+    pub resource: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(deny_unknown_fields))]
+#[serde(deny_unknown_fields)]
+pub struct SecretSelector {
+    #[serde(rename = "$secret")]
+    #[cfg_attr(feature = "full", oai(rename = "$secret"))]
+    pub path: String,
+}
+
+#[cfg(feature = "full")]
+impl OAuthDefinition {
+    /// The path of the secret in the same environment that holds the client secret.
+    pub fn client_secret_path(&self) -> Result<Option<CanonicalAgentSecretPath>, String> {
+        self.client_secret
+            .as_ref()
+            .map(|selector| {
+                crate::schema::config::parse_catalog_path(&selector.path)
+                    .map(CanonicalAgentSecretPath)
+            })
+            .transpose()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.authorization_server.is_empty()
+            || self.client_id.is_empty()
+            || self.resource.is_empty()
+            || self.scopes.iter().any(String::is_empty)
+        {
+            return Err("OAuth names, resource and scopes must not be empty".to_string());
+        }
+        self.client_secret_path().map(|_| ())
+    }
+
+    /// Whether consent for one definition also covers the other. The order of scopes has no
+    /// meaning.
+    pub fn is_equivalent(&self, other: &Self) -> bool {
+        let scopes = |definition: &Self| {
+            definition
+                .scopes
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        self.authorization_server == other.authorization_server
+            && self.client_id == other.client_id
+            && self.client_secret == other.client_secret
+            && self.resource == other.resource
+            && scopes(self) == scopes(other)
+    }
+}
+
+/// Accepts a missing field but not an explicit null.
+pub(crate) fn supplied_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+declare_enums! {
+    #[derive(derive_more::FromStr)]
+    #[from_str(rename_all = "kebab-case")]
+    pub enum OAuthSecretStatus {
+        /// No consent has completed for the current definition.
+        PendingConsent,
+        Granted,
+        /// One caller owns the refresh token until it saves, restores or fails its claim.
+        Refreshing,
+        /// The refresh token was rejected, or it is unknown whether the server consumed it.
+        ReauthorizationRequired,
+        Disconnected,
+    }
+}
+
+crate::declare_datetime_struct! {
+    crate::base_model::agent_secret::AgentSecretOAuthDto,
+    [
+        /// The definition and state of an OAuth-backed secret, without its tokens.
+    ],
+    [],
+    [],
+    pub struct AgentSecretOAuthDto {
+        pub definition: OAuthDefinition,
+        pub status: OAuthSecretStatus,
+        /// When the current access token expires, if the authorization server told.
+        pub access_expires_at: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
+    }
+}
+
 declare_structs! {
     pub struct AgentSecretDto {
         pub id: AgentSecretId,
@@ -336,17 +446,20 @@ declare_structs! {
         pub secret_type: SchemaGraph,
         pub has_value: bool,
         pub destinations: Vec<String>,
+        pub oauth: Option<AgentSecretOAuthDto>,
     }
 
     pub struct AgentSecretCreation {
         pub path: AgentSecretPath,
         pub secret_type: SchemaGraph,
         pub secret_value: Option<SchemaValue>,
+        pub oauth: Option<OAuthDefinition>,
     }
 
     pub struct AgentSecretUpdate {
         pub current_revision: AgentSecretRevision,
-        pub secret_value: OptionalFieldUpdate<SchemaValue>
+        pub secret_value: OptionalFieldUpdate<SchemaValue>,
+        pub oauth: Option<OAuthDefinition>,
     }
 }
 

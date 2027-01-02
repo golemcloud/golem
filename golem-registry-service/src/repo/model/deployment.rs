@@ -1441,9 +1441,9 @@ impl DeploymentRevisionCreationRecord {
                     Ok::<_, anyhow::Error>(AgentSecretRevisionRecord {
                         agent_secret_id: r.agent_secret_id.0,
                         revision_id: r.current_revision.next()?.into(),
-                        agent_secret_revision_data: Blob::new(AgentSecretRevisionData {
-                            secret_value: Some(r.new_secret_value),
-                        }),
+                        agent_secret_revision_data: Blob::new(AgentSecretRevisionData::Value(
+                            Some(r.new_secret_value),
+                        )),
                         destinations: AgentSecretDestinations::Copy,
                         audit: DeletableRevisionAuditFields::new(actor.0),
                     })

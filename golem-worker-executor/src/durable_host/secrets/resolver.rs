@@ -744,6 +744,7 @@ mod tests {
                 destinations: vec!["https://*.example.com".parse().unwrap()],
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(SchemaValue::String("private-value-not-returned".into())),
+                oauth: None,
             })),
             ..Default::default()
         };

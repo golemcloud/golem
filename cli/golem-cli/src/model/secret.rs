@@ -35,6 +35,8 @@ pub struct SecretView {
     pub secret_type: SchemaGraph,
     pub has_value: bool,
     pub destinations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<golem_common::model::agent_secret::AgentSecretOAuthDto>,
 }
 
 impl From<AgentSecretDto> for SecretView {
@@ -47,6 +49,7 @@ impl From<AgentSecretDto> for SecretView {
             secret_type: value.secret_type,
             has_value: value.has_value,
             destinations: value.destinations,
+            oauth: value.oauth,
         }
     }
 }
@@ -227,6 +230,19 @@ fn secret_view_fields(view: &SecretView) -> Vec<(String, String)> {
         .fmt_field("Destinations", &view.destinations, |values| {
             values.join(", ")
         });
+    if let Some(oauth) = &view.oauth {
+        fields
+            .field(
+                "Authorization Server",
+                &oauth.definition.authorization_server,
+            )
+            .field("OAuth Status", &oauth.status)
+            .fmt_field_option(
+                "Access Token Expires",
+                &oauth.access_expires_at,
+                ToString::to_string,
+            );
+    }
 
     fields.build()
 }
@@ -361,6 +377,7 @@ mod tests {
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             has_value: true,
             destinations: vec!["https://example.com".to_string()],
+            oauth: None,
         }
         .into()
     }

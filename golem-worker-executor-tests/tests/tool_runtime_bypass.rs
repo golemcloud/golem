@@ -265,6 +265,7 @@ async fn fixture(
             revision: AgentSecretRevision::INITIAL,
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::String(value.to_string())),
+            oauth: None,
         });
     }
     let executor = start_with_overrides(

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::{ConfigError, ConfigOrigin, parse_catalog_path, valid_catalog_name};
+use crate::base_model::agent_secret::{OAuthDefinition, SecretSelector, supplied_value};
 use crate::base_model::quota::{EnforcementAction, ResourceLimit};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -74,28 +75,6 @@ pub enum SecretDefinition {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OAuthDefinition {
-    pub authorization_server: String,
-    pub client_id: String,
-    #[serde(
-        default,
-        deserialize_with = "supplied_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub client_secret: Option<SecretSelector>,
-    pub scopes: Vec<String>,
-    pub resource: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecretSelector {
-    #[serde(rename = "$secret")]
-    pub path: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourceInitializer {
     pub limit: ResourceLimit,
     pub enforcement_action: EnforcementAction,
@@ -127,12 +106,6 @@ struct RawSecretDeclaration {
         skip_serializing_if = "Option::is_none"
     )]
     destinations: Option<Vec<String>>,
-}
-
-fn supplied_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<RawSecretDeclaration> for SecretDeclaration {
@@ -267,19 +240,9 @@ fn validate_entries(
                         }
                     }
                     SecretDefinition::OAuth(oauth) => {
-                        if oauth.authorization_server.is_empty()
-                            || oauth.client_id.is_empty()
-                            || oauth.resource.is_empty()
-                            || oauth.scopes.iter().any(String::is_empty)
-                        {
-                            return Err(origin
-                                .child("$oauth")
-                                .error("OAuth names, resource and scopes must not be empty"));
-                        }
-                        if let Some(selector) = &oauth.client_secret {
-                            parse_catalog_path(&selector.path)
-                                .map_err(|error| origin.child("$oauth").error(error))?;
-                        }
+                        oauth
+                            .validate()
+                            .map_err(|error| origin.child("$oauth").error(error))?;
                     }
                 }
             }

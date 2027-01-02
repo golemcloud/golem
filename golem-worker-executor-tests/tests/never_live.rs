@@ -846,6 +846,7 @@ async fn never_live_reveal_replays_completed_revisions_but_does_not_repair_a_sta
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String("snapshot-secret-value".to_string())),
         destinations: vec![],
+        oauth: None,
     });
     let source = agent_key!("SecretHandleAgent", "never-live-reveal");
     let source_id = executor.start_agent(&component.id, source.clone()).await?;

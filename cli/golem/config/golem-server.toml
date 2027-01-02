@@ -218,6 +218,10 @@ document_bytes = 1048576
 request_bytes = 65536
 timeout = "20s"
 
+[advanced.registry_service.oauth_secrets]
+allow_loopback = false
+allowed_private_ranges = []
+
 [advanced.registry_service.resource_grants]
 cleanup_interval = "1m"
 
@@ -1117,6 +1121,10 @@ username = "golem"
 # document_bytes = 1048576
 # request_bytes = 65536
 # timeout = "20s"
+#
+# [advanced.registry_service.oauth_secrets]
+# allow_loopback = false
+# allowed_private_ranges = []
 #
 # [advanced.registry_service.resource_grants]
 # cleanup_interval = "1m"

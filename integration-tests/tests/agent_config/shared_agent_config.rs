@@ -150,6 +150,7 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
                 secret_value: OptionalFieldUpdate::Set(external(
                     SECRET_AFTER_ROTATION.to_string().to_value(),
                 )),
+                oauth: None,
             },
         )
         .await?;
@@ -250,6 +251,7 @@ async fn agent_reads_secret_updated_from_default(
                 path: AgentSecretPath(vec!["secret".into()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: None,
+                oauth: None,
             },
         )
         .await?;
@@ -304,6 +306,7 @@ async fn agent_fails_on_missing_environment_secret_value(
                 path: AgentSecretPath(vec!["secret".into()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: None,
+                oauth: None,
             },
         )
         .await?;

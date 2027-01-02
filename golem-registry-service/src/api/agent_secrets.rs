@@ -15,6 +15,8 @@
 use super::{ApiError, ApiResult};
 use crate::services::agent_secret::AgentSecretService;
 use crate::services::auth::AuthService;
+use crate::services::oauth_flow::OAuthCallback;
+use crate::services::oauth_secret::OAuthSecretService;
 use golem_common::model::Page;
 use golem_common::model::agent_secret::{
     AgentSecretDto as DomainAgentSecretDto, AgentSecretId, AgentSecretRevision,
@@ -26,17 +28,44 @@ use golem_common::model::external_agent_secret::{
     AgentSecretCreation, AgentSecretDto, AgentSecretUpdate,
 };
 use golem_service_base::api_tags::ApiTags;
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::GolemSecurityScheme;
 use golem_service_support::recorded_http_api_request;
-use poem_openapi::OpenApi;
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
+use poem_openapi::{Object, OpenApi};
 use std::sync::Arc;
 use tracing::Instrument;
 
+#[derive(Object)]
+#[oai(rename_all = "camelCase")]
+pub struct AgentSecretAuthorizationRequest {
+    /// Receives the result of the consent: an HTTPS URL, or an HTTP URL on the loopback
+    /// interface. It must be registered with the OAuth client.
+    pub redirect_url: String,
+}
+
+#[derive(Object)]
+#[oai(rename_all = "camelCase")]
+pub struct AgentSecretAuthorization {
+    /// The page of the authorization server where the operator gives the consent.
+    pub authorization_url: String,
+}
+
+/// The query parameters that the authorization server added to the redirect URL.
+#[derive(Object)]
+pub struct AgentSecretAuthorizationCallback {
+    pub state: String,
+    /// The `iss` parameter.
+    pub issuer: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+}
+
 pub struct AgentSecretsApi {
     agent_secret_service: Arc<AgentSecretService>,
+    oauth_secret_service: Arc<OAuthSecretService>,
     auth_service: Arc<AuthService>,
 }
 
@@ -63,12 +92,19 @@ fn parse_destinations(destinations: &[String]) -> ApiResult<Vec<SecretDestinatio
 impl AgentSecretsApi {
     pub fn new(
         agent_secret_service: Arc<AgentSecretService>,
+        oauth_secret_service: Arc<OAuthSecretService>,
         auth_service: Arc<AuthService>,
     ) -> Self {
         Self {
             agent_secret_service,
+            oauth_secret_service,
             auth_service,
         }
+    }
+
+    async fn dto(&self, secret: AgentSecret) -> ApiResult<AgentSecretDto> {
+        let secret = self.oauth_secret_service.for_operator(secret).await?;
+        Ok(DomainAgentSecretDto::from(secret).into())
     }
 
     /// Create a new agent secret
@@ -111,8 +147,7 @@ impl AgentSecretsApi {
             .create(environment_id, payload.into(), destinations, &auth)
             .await?;
 
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// List all agent secrets of the environment
@@ -152,12 +187,11 @@ impl AgentSecretsApi {
             .list_in_environment(environment_id, &auth)
             .await?;
 
-        let converted = result
-            .into_iter()
-            .map(|value| AgentSecretDto::from(DomainAgentSecretDto::from(value)))
-            .collect();
-
-        Ok(Json(Page { values: converted }))
+        let mut values = Vec::with_capacity(result.len());
+        for secret in result {
+            values.push(self.dto(secret).await?);
+        }
+        Ok(Json(Page { values }))
     }
 
     /// Get an agent secret in an environment by its path segments.
@@ -192,8 +226,7 @@ impl AgentSecretsApi {
             .get_in_environment(environment_id, path, &auth)
             .await?;
 
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Get agent secret by id.
@@ -231,8 +264,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .get(agent_secret_id, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Update agent secret
@@ -277,8 +309,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .update(agent_secret_id, data.into(), destinations, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
     }
 
     /// Delete agent secret
@@ -318,10 +349,145 @@ impl AgentSecretsApi {
             .agent_secret_service
             .delete(agent_secret_id, current_revision, &auth)
             .await?;
-        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
-        Ok(Json(result))
+        Ok(Json(self.dto(result).await?))
+    }
+
+    /// Start the OAuth consent of an OAuth-backed agent secret.
+    ///
+    /// A working grant stays in use until the consent completes.
+    #[oai(
+        path = "/agent-secrets/:agent_secret_id/oauth/authorize",
+        method = "post",
+        operation_id = "authorize_agent_secret"
+    )]
+    async fn authorize_agent_secret(
+        &self,
+        agent_secret_id: Path<AgentSecretId>,
+        request: Json<AgentSecretAuthorizationRequest>,
+        token: GolemSecurityScheme,
+    ) -> ApiResult<Json<AgentSecretAuthorization>> {
+        let record = recorded_http_api_request!(
+            "authorize_agent_secret",
+            agent_secret_id = agent_secret_id.0.to_string()
+        );
+
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+
+        let response = self
+            .authorize_agent_secret_internal(agent_secret_id.0, request.0, auth)
+            .instrument(record.span.clone())
+            .await;
+
+        record.result(response)
+    }
+
+    async fn authorize_agent_secret_internal(
+        &self,
+        agent_secret_id: AgentSecretId,
+        request: AgentSecretAuthorizationRequest,
+        auth: AuthCtx,
+    ) -> ApiResult<Json<AgentSecretAuthorization>> {
+        let url = self
+            .oauth_secret_service
+            .authorize(agent_secret_id, &request.redirect_url, &auth)
+            .await?;
+        Ok(Json(AgentSecretAuthorization {
+            authorization_url: url.into(),
+        }))
+    }
+
+    /// Complete the OAuth consent of an OAuth-backed agent secret.
+    ///
+    /// The request carries the values that the redirect URL received. The account that started the
+    /// consent must complete it.
+    #[oai(
+        path = "/agent-secrets/:agent_secret_id/oauth/complete",
+        method = "post",
+        operation_id = "complete_agent_secret_authorization"
+    )]
+    async fn complete_agent_secret_authorization(
+        &self,
+        agent_secret_id: Path<AgentSecretId>,
+        callback: Json<AgentSecretAuthorizationCallback>,
+        token: GolemSecurityScheme,
+    ) -> ApiResult<Json<AgentSecretDto>> {
+        let record = recorded_http_api_request!(
+            "complete_agent_secret_authorization",
+            agent_secret_id = agent_secret_id.0.to_string()
+        );
+
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+
+        let response = self
+            .complete_agent_secret_authorization_internal(agent_secret_id.0, callback.0, auth)
+            .instrument(record.span.clone())
+            .await;
+
+        record.result(response)
+    }
+
+    async fn complete_agent_secret_authorization_internal(
+        &self,
+        agent_secret_id: AgentSecretId,
+        callback: AgentSecretAuthorizationCallback,
+        auth: AuthCtx,
+    ) -> ApiResult<Json<AgentSecretDto>> {
+        let callback = OAuthCallback {
+            state: callback.state,
+            issuer: callback.issuer,
+            code: callback.code,
+            error: callback.error,
+        };
+        let result = self
+            .oauth_secret_service
+            .complete(agent_secret_id, callback, &auth)
+            .await?;
+        Ok(Json(self.dto(result).await?))
+    }
+
+    /// End the OAuth grant of an OAuth-backed agent secret.
+    ///
+    /// Removes the refresh token and any started consent.
+    #[oai(
+        path = "/agent-secrets/:agent_secret_id/oauth/disconnect",
+        method = "post",
+        operation_id = "disconnect_agent_secret"
+    )]
+    async fn disconnect_agent_secret(
+        &self,
+        agent_secret_id: Path<AgentSecretId>,
+        token: GolemSecurityScheme,
+    ) -> ApiResult<Json<AgentSecretDto>> {
+        let record = recorded_http_api_request!(
+            "disconnect_agent_secret",
+            agent_secret_id = agent_secret_id.0.to_string()
+        );
+
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+
+        let response = self
+            .disconnect_agent_secret_internal(agent_secret_id.0, auth)
+            .instrument(record.span.clone())
+            .await;
+
+        record.result(response)
+    }
+
+    async fn disconnect_agent_secret_internal(
+        &self,
+        agent_secret_id: AgentSecretId,
+        auth: AuthCtx,
+    ) -> ApiResult<Json<AgentSecretDto>> {
+        let result = self
+            .oauth_secret_service
+            .disconnect(agent_secret_id, &auth)
+            .await?;
+        Ok(Json(self.dto(result).await?))
     }
 }
+
+#[cfg(test)]
+mod oauth_tests;
 
 #[cfg(test)]
 mod tests {
@@ -368,6 +534,7 @@ mod tests {
                 resolved_at: Timestamp::new(0, 0).unwrap(),
                 category: None,
             })),
+            oauth: None,
         };
 
         let json = serde_json::to_value(creation).unwrap();

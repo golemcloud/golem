@@ -1196,13 +1196,38 @@ struct SecretListingFixture {
     secrets: golem_registry_service::services::agent_secret::AgentSecretService,
 }
 
+pub fn agent_secret_service(
+    deps: &Deps,
+    services: &EnvironmentServiceDeps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> golem_registry_service::services::agent_secret::AgentSecretService {
+    use golem_registry_service::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
+    use golem_registry_service::repo::oauth_secret::{DbOAuthSecretRepo, OAuthSecretRepo};
+
+    let (secrets, oauth): (Arc<dyn AgentSecretRepo>, Arc<dyn OAuthSecretRepo>) = match &deps.test_db
+    {
+        TestDb::Postgres(pool) => (
+            Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+            Arc::new(DbOAuthSecretRepo::new(pool.clone())),
+        ),
+        TestDb::Sqlite(pool) => (
+            Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+            Arc::new(DbOAuthSecretRepo::new(pool.clone())),
+        ),
+    };
+    golem_registry_service::services::agent_secret::AgentSecretService::new(
+        secrets,
+        oauth,
+        services.environment_service.clone(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    )
+}
+
 async fn secret_listing_fixture(
     deps: &Deps,
     decisions: golem_registry_service::services::decision::Decisions,
 ) -> SecretListingFixture {
-    use golem_registry_service::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
-    use golem_registry_service::services::agent_secret::AgentSecretService;
-
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
     let env = deps.create_env(app.revision.application_id).await;
@@ -1232,16 +1257,7 @@ async fn secret_listing_fixture(
         .get(environment_id, false, &AuthCtx::System)
         .await
         .unwrap();
-    let repo: Arc<dyn AgentSecretRepo> = match &deps.test_db {
-        TestDb::Postgres(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
-        TestDb::Sqlite(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
-    };
-    let secrets = AgentSecretService::new(
-        repo,
-        services.environment_service.clone(),
-        deps.test_registry_change_notifier(),
-        decisions,
-    );
+    let secrets = agent_secret_service(deps, &services, decisions);
     SecretListingFixture {
         environment,
         paths,
@@ -4858,9 +4874,9 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
     revision.revision_id += 1;
     revision.destinations = AgentSecretDestinations::Copy;
     revision.agent_secret_revision_data = Blob::new(
-        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData {
-            secret_value: Some(SchemaValue::String("changed".to_string())),
-        },
+        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData::Value(Some(
+            SchemaValue::String("changed".to_string()),
+        )),
     );
     let _ = deps
         .agent_secret_repo
@@ -4898,7 +4914,8 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
                 .revision
                 .agent_secret_revision_data
                 .value()
-                .secret_value
+                .clone()
+                .into_secret_value()
                 == Some(SchemaValue::String(value.to_string()))
         );
     }
@@ -4962,7 +4979,11 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         if mode == AgentSecretReadMode::Historical {
             let old = old.unwrap();
             assert_eq!(
-                old.revision.agent_secret_revision_data.value().secret_value,
+                old.revision
+                    .agent_secret_revision_data
+                    .value()
+                    .clone()
+                    .into_secret_value(),
                 Some(SchemaValue::String("original".to_string()))
             );
             assert_eq!(
@@ -5189,7 +5210,8 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
                             .revision
                             .agent_secret_revision_data
                             .value()
-                            .secret_value
+                            .clone()
+                            .into_secret_value()
                             == Some(SchemaValue::String("original".to_string()))
                     );
                     assert_eq!(
@@ -6533,13 +6555,13 @@ pub async fn test_environment_default_card_tracks_application_rename(deps: &Deps
     );
 }
 
-struct EnvironmentServiceDeps {
+pub struct EnvironmentServiceDeps {
     environment_service: Arc<EnvironmentService>,
     component_service: Arc<ComponentService>,
     card_service: CardService,
 }
 
-fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
+pub fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
     environment_service_deps_with_card_decisions(deps, None)
 }
 

@@ -17,6 +17,7 @@ use crate::repo::model::security_scheme::SecuritySchemeRepoError;
 use crate::repo::security_scheme::SecuritySchemeRepo;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::account_usage::error::AccountUsageError;
+use crate::services::oauth_flow::{CallbackRejection, OAuthCallback, issued_tokens, state_hash};
 use crate::services::security_scheme::authorize_security_scheme_permission;
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::{Environment, EnvironmentId};
@@ -31,12 +32,14 @@ use golem_mcp_import::transport::{HttpSend, TransportError};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::RepoError;
 use jiff::Timestamp;
-use oauth2::{AuthorizationCode, PkceCodeVerifier, RefreshToken, TokenResponse};
+use oauth2::{PkceCodeVerifier, RefreshToken};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
 pub mod http_policy;
+
+const STATE_CONTEXT: &str = "golem MCP OAuth callback state";
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpOAuthError {
@@ -78,6 +81,16 @@ error_forwarding!(
     SecuritySchemeRepoError
 );
 
+impl From<CallbackRejection> for McpOAuthError {
+    fn from(rejection: CallbackRejection) -> Self {
+        match rejection {
+            CallbackRejection::Issuer(error) => error.into(),
+            CallbackRejection::ConsentDenied => Self::ConsentDenied,
+            CallbackRejection::Invalid => Self::InvalidCallback,
+        }
+    }
+}
+
 impl SafeDisplay for McpOAuthError {
     fn to_safe_string(&self) -> String {
         match self {
@@ -117,14 +130,6 @@ impl McpImportAuth {
             }
         }
     }
-}
-
-/// Values decoded once from the provider callback; descriptions are not retained.
-pub struct McpOAuthCallback {
-    pub state: String,
-    pub issuer: Option<String>,
-    pub code: Option<String>,
-    pub error: Option<String>,
 }
 
 pub struct McpOAuthService {
@@ -352,7 +357,7 @@ impl McpOAuthService {
     pub async fn complete_operator(
         &self,
         target: impl Into<McpImportTarget>,
-        callback: McpOAuthCallback,
+        callback: OAuthCallback,
         auth: &AuthCtx,
     ) -> Result<SecuritySchemeName, McpOAuthError> {
         let target = target.into();
@@ -506,7 +511,7 @@ impl McpOAuthService {
         self.grants
             .begin_authorization(
                 key,
-                state_hash(request.state.secret()),
+                state_hash(STATE_CONTEXT, request.state.secret()),
                 (Timestamp::now() + jiff::SignedDuration::from_mins(10)).into(),
                 McpOAuthFlowSecrets {
                     pkce_verifier: request.verifier.secret().clone(),
@@ -527,7 +532,7 @@ impl McpOAuthService {
     pub async fn complete<S: HttpSend<Error = McpOAuthError> + Send>(
         &self,
         expected_target: impl Into<McpImportTarget>,
-        callback: McpOAuthCallback,
+        callback: OAuthCallback,
         auth: &AuthCtx,
         sender: &mut S,
     ) -> Result<SecuritySchemeName, McpOAuthError> {
@@ -536,7 +541,7 @@ impl McpOAuthService {
             .grants
             .claim_callback(
                 expected_target.environment_id().0,
-                &state_hash(&callback.state),
+                &state_hash(STATE_CONTEXT, &callback.state),
                 Timestamp::now().into(),
             )
             .await?
@@ -557,21 +562,12 @@ impl McpOAuthService {
             }
             let server =
                 AuthorizationServer::validate(session.server.clone(), &session.server.issuer)?;
-            oauth::validate_callback_issuer(
-                server.issuer(),
-                server.requires_callback_issuer(),
-                callback.issuer.as_deref(),
-            )?;
-            let code = match (callback.code, callback.error) {
-                (Some(code), None) if !code.is_empty() => code,
-                (None, Some(_)) => return Err(McpOAuthError::ConsentDenied),
-                _ => return Err(McpOAuthError::InvalidCallback),
-            };
+            let code = callback.code(&server)?;
             let issued_at = Timestamp::now();
             let token = client(&server, scheme, &key.resource_url)?
                 .exchange_code(
                     sender,
-                    AuthorizationCode::new(code),
+                    code,
                     PkceCodeVerifier::new(claim.flow.pkce_verifier.clone()),
                     callback.issuer.as_deref(),
                     self.limits,
@@ -887,10 +883,6 @@ pub(crate) struct McpRuntimeContext {
     pub(crate) sender: HttpSender<http_policy::McpHttpPolicy>,
 }
 
-fn state_hash(state: &str) -> Vec<u8> {
-    blake3::derive_key("golem MCP OAuth callback state", state.as_bytes()).to_vec()
-}
-
 fn client(
     server: &AuthorizationServer,
     scheme: &SecurityScheme,
@@ -900,7 +892,7 @@ fn client(
     Ok(server.client(
         scheme.client_id.as_str(),
         (!secret.is_empty()).then_some(secret.as_str()),
-        scheme.redirect_url.as_str(),
+        Some(scheme.redirect_url.as_str()),
         resource,
     )?)
 }
@@ -911,36 +903,17 @@ fn tokens(
     session: McpOAuthSession,
     previous: Option<&McpOAuthTokens>,
 ) -> Result<McpOAuthTokens, McpOAuthError> {
-    let expires_at = response
-        .expires_in()
-        .map(|duration| {
-            jiff::SignedDuration::try_from(duration)
-                .ok()
-                .and_then(|duration| issued_at.checked_add(duration).ok())
-                .ok_or_else(|| TransportError::Protocol("invalid OAuth token expiry".into()))
-        })
-        .transpose()?;
-    if expires_at.is_some_and(|expiry| expiry <= Timestamp::now()) {
-        return Err(
-            TransportError::Protocol("OAuth provider issued an expired token".into()).into(),
-        );
-    }
+    let issued = issued_tokens(
+        response,
+        issued_at,
+        previous.and_then(|tokens| tokens.refresh_token.as_deref()),
+        previous.map_or(&session.scopes, |tokens| &tokens.scopes),
+    )?;
     Ok(McpOAuthTokens {
-        access_token: response.access_token().secret().clone(),
-        refresh_token: response
-            .refresh_token()
-            .map(|token| token.secret().clone())
-            .or_else(|| previous.and_then(|token| token.refresh_token.clone())),
-        expires_at,
-        scopes: response
-            .scopes()
-            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_else(|| {
-                previous
-                    .map(|token| &token.scopes)
-                    .unwrap_or(&session.scopes)
-                    .clone()
-            }),
+        access_token: issued.access_token,
+        refresh_token: issued.refresh_token,
+        expires_at: issued.expires_at,
+        scopes: issued.scopes,
         session,
     })
 }

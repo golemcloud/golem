@@ -277,7 +277,8 @@ impl From<std::sync::Arc<McpOAuthError>> for GrpcApiError {
             McpOAuthError::Transport(transport)
                 if !matches!(
                     transport,
-                    golem_mcp_import::transport::TransportError::Network
+                    golem_mcp_import::transport::TransportError::Unreachable
+                        | golem_mcp_import::transport::TransportError::Network
                         | golem_mcp_import::transport::TransportError::Timeout
                 ) && !matches!(transport, golem_mcp_import::transport::TransportError::HttpStatus(status) if *status == 429 || *status >= 500) =>
             {
@@ -642,6 +643,7 @@ mod tests {
             ));
         }
         for error in [
+            TransportError::Unreachable,
             TransportError::Network,
             TransportError::Timeout,
             TransportError::HttpStatus(503),

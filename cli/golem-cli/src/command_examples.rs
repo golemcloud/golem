@@ -960,6 +960,9 @@ pub const SECRET_CREATE: &str = "Examples:
   # Create a secret with allowed destinations
   golem-cli secret create apiKey --type String --value 'sk-abc123' --destination https://api.example.com --destination 'https://*.example.org'
 
+  # Create an OAuth-backed secret, whose access token Golem obtains by consent and refreshes
+  golem-cli secret create githubToken --oauth-authorization-server https://login.example.com --oauth-client-id my-client --oauth-client-secret githubClientSecret --oauth-scope repo --oauth-resource https://api.example.com --destination https://api.example.com
+
   # Create the secret, or update its value if it already exists
   golem-cli secret create apiKey --type String --value 'sk-abc123' --update-existing
 

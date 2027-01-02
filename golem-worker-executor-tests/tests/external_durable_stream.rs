@@ -318,6 +318,7 @@ fn bearer_secret(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value: Some(secret_value),
+        oauth: None,
     })
 }
 
@@ -2318,6 +2319,7 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value: Some(secret_value),
+        oauth: None,
     });
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(secrets.clone()),

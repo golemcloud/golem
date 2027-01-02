@@ -5,7 +5,8 @@
 use super::ApiResult;
 use crate::repo::model::mcp_oauth::{McpImportTarget, McpOAuthGrantStatus};
 use crate::services::auth::AuthService;
-use crate::services::mcp_oauth::{McpOAuthCallback, McpOAuthError, McpOAuthService};
+use crate::services::mcp_oauth::{McpOAuthError, McpOAuthService};
+use crate::services::oauth_flow::OAuthCallback;
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::{McpImportDeployment, McpImportSource};
@@ -126,7 +127,7 @@ impl McpImportOAuthApi {
                 .service
                 .complete_operator(
                     target,
-                    McpOAuthCallback {
+                    OAuthCallback {
                         state: callback.state,
                         issuer: callback.issuer,
                         code: callback.code,
@@ -249,7 +250,7 @@ impl McpImportOAuthApi {
                 .service
                 .complete_operator(
                     &source,
-                    McpOAuthCallback {
+                    OAuthCallback {
                         state: callback.state,
                         issuer: callback.issuer,
                         code: callback.code,

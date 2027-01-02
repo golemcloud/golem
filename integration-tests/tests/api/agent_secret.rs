@@ -99,6 +99,7 @@ fn secret_creation(path: &[&str], value: Option<bool>) -> AgentSecretCreation {
         path: AgentSecretPath(path.iter().map(|segment| segment.to_string()).collect()),
         secret_type: SchemaGraph::anonymous(SchemaType::bool()),
         secret_value: value.map(|value| external(SchemaValue::Bool(value))),
+        oauth: None,
     }
 }
 
@@ -108,6 +109,7 @@ fn set_value(current_revision: AgentSecretRevision, value: SchemaValue) -> Agent
         destinations: None,
         current_revision,
         secret_value: OptionalFieldUpdate::Set(external(value)),
+        oauth: None,
     }
 }
 
@@ -529,6 +531,7 @@ async fn unset_secret_value(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
                 destinations: None,
                 current_revision: created.revision,
                 secret_value: OptionalFieldUpdate::Unset,
+                oauth: None,
             },
         )
         .await?;

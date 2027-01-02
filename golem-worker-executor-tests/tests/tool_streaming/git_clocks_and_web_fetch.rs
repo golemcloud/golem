@@ -2551,6 +2551,7 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
         revision: AgentSecretRevision::INITIAL,
         secret_type,
         secret_value: Some(secret_value),
+        oauth: None,
     });
     let secret = SchemaValue::Option {
         inner: Some(Box::new(SchemaValue::Secret(SecretValuePayload {

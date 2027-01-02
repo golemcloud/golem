@@ -558,6 +558,7 @@ mod tests {
                 secret_value: Some(SchemaValue::String("present".to_string())),
                 owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
                 destinations: vec![],
+                oauth: None,
             },
         );
 
@@ -643,6 +644,7 @@ mod tests {
                 secret_value: Some(SchemaValue::Bool(true)),
                 owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
                 destinations: vec![],
+                oauth: None,
             },
         );
 
@@ -746,6 +748,7 @@ mod tests {
                 }),
                 owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
                 destinations: vec![],
+                oauth: None,
             },
         );
 

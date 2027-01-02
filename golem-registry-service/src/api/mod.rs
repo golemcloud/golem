@@ -123,6 +123,7 @@ pub fn make_open_api_service(services: &Services) -> OpenApiService<Apis, ()> {
             ),
             AgentSecretsApi::new(
                 services.agent_secret_service.clone(),
+                services.oauth_secret_service.clone(),
                 services.auth_service.clone(),
             ),
             ApplicationsApi::new(

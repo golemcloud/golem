@@ -14,10 +14,11 @@
 
 use super::agent_secret::{AgentSecretError, AgentSecretService};
 use super::deployment::{DeploymentError, DeploymentService};
+use super::oauth_secret::{OAuthSecretError, OAuthSecretService};
 use super::retry_policy::{RetryPolicyError, RetryPolicyService};
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{SafeDisplay, error_forwarding};
@@ -25,6 +26,7 @@ use golem_service_base::model::AgentDeploymentDetails;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::environment::EnvironmentState;
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvironmentStateError {
@@ -44,12 +46,14 @@ error_forwarding!(
     EnvironmentStateError,
     DeploymentError,
     AgentSecretError,
+    OAuthSecretError,
     RetryPolicyError
 );
 
 pub struct EnvironmentStateService {
     pub deployment_service: Arc<DeploymentService>,
     pub agent_secret_service: Arc<AgentSecretService>,
+    pub oauth_secret_service: Arc<OAuthSecretService>,
     pub retry_policy_service: Arc<RetryPolicyService>,
 }
 
@@ -57,11 +61,13 @@ impl EnvironmentStateService {
     pub fn new(
         deployment_service: Arc<DeploymentService>,
         agent_secret_service: Arc<AgentSecretService>,
+        oauth_secret_service: Arc<OAuthSecretService>,
         retry_policy_service: Arc<RetryPolicyService>,
     ) -> Self {
         Self {
             deployment_service,
             agent_secret_service,
+            oauth_secret_service,
             retry_policy_service,
         }
     }
@@ -124,6 +130,8 @@ impl EnvironmentStateService {
         })
     }
 
+    /// A live read of the current revision of an OAuth-backed secret refreshes an expired access
+    /// token.
     pub async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
@@ -133,8 +141,28 @@ impl EnvironmentStateService {
         selector: AgentSecretRevisionSelector,
         mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, EnvironmentStateError> {
-        self.agent_secret_service
+        let secret = self
+            .agent_secret_service
             .get_revision_unchecked(environment_id, owner, agent_secret_id, path, selector, mode)
+            .await?;
+        match (&secret, selector, mode) {
+            (
+                Some(AgentSecret { oauth: Some(_), .. }),
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live,
+            ) => Ok(self.oauth_secret_service.current(agent_secret_id).await?),
+            _ => Ok(secret),
+        }
+    }
+
+    pub async fn report_agent_secret_unauthorized(
+        &self,
+        agent_secret_id: AgentSecretId,
+        revision: AgentSecretRevision,
+        grant_generation: Uuid,
+    ) -> Result<(), EnvironmentStateError> {
+        self.oauth_secret_service
+            .report_unauthorized(agent_secret_id, revision, grant_generation)
             .await
             .map_err(Into::into)
     }
