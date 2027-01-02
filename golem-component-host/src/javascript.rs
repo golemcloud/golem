@@ -1,6 +1,9 @@
 // Copyright 2024-2026 Golem Cloud
 // Licensed under the Golem Source License v1.1 (http://license.golem.cloud/LICENSE).
 
+mod source_locations;
+
+use self::source_locations::BundledModule;
 use anyhow::{Context, anyhow};
 use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
@@ -29,6 +32,45 @@ pub async fn preinitialize_js(
     input: &Utf8Path,
     output: &Utf8Path,
     source: String,
+    cache_dir: Option<&Path>,
+    strip_core_names: bool,
+) -> anyhow::Result<OptimizeResult> {
+    optimize_js(input, output, &[source], cache_dir, strip_core_names)
+        .await
+        .map_err(|error| preinitialization_error(component_name, error, None))
+}
+
+/// Like [`preinitialize_js`], for the bundled application in the file `module`.
+///
+/// When the initializer traps, the error also names the source files and lines of the JavaScript
+/// stack with the source map in `<module>.map`. Sources are named relative to `app_root`.
+pub async fn preinitialize_js_module(
+    component_name: &ComponentName,
+    input: &Utf8Path,
+    output: &Utf8Path,
+    module: &Utf8Path,
+    app_root: &Path,
+    cache_dir: Option<&Path>,
+    strip_core_names: bool,
+) -> anyhow::Result<OptimizeResult> {
+    let sources = [std::fs::read_to_string(module)
+        .with_context(|| format!("Failed to read JS module from {module}"))?];
+    optimize_js(input, output, &sources, cache_dir, strip_core_names)
+        .await
+        .map_err(|error| {
+            let module = BundledModule {
+                path: module,
+                source: &sources[0],
+                app_root,
+            };
+            preinitialization_error(component_name, error, Some(module))
+        })
+}
+
+async fn optimize_js(
+    input: &Utf8Path,
+    output: &Utf8Path,
+    sources: &[String],
     cache_dir: Option<&Path>,
     strip_core_names: bool,
 ) -> anyhow::Result<OptimizeResult> {
@@ -61,14 +103,13 @@ pub async fn preinitialize_js(
             .with_files_total_size_soft_limit(JS_COMPILATION_CACHE_MAX_BYTES);
         config
     });
-    let sources = [source];
     let result = wasm_rquickjs::optimize_component_with_options(
         input,
         output,
         "wizer-initialize",
         &wasm_rquickjs::OptimizeOptions {
             hostcall_fuel: Some(512 * 1024 * 1024),
-            sources: Some(&sources),
+            sources: Some(sources),
             engine_config: Some(&engine_config),
             cache_config: cache_config.as_ref(),
             strip_core_names,
@@ -85,7 +126,7 @@ pub async fn preinitialize_js(
             tracing::warn!(error = %error, "Failed to trim JavaScript compilation cache");
         }
     }
-    result.map_err(|error| preinitialization_error(component_name, error))
+    result
 }
 
 /// An application module that satisfies the guest slot of the agent and oplog processor templates
@@ -129,8 +170,12 @@ pub async fn template_name_table(
     wasm_rquickjs::names::extract(&bytes)
 }
 
-fn preinitialization_error(component_name: &ComponentName, error: anyhow::Error) -> anyhow::Error {
-    let failed = format!("Failed to pre-initialize component {component_name}");
+fn preinitialization_error(
+    component_name: &ComponentName,
+    error: anyhow::Error,
+    module: Option<BundledModule<'_>>,
+) -> anyhow::Error {
+    let mut failed = format!("Failed to pre-initialize component {component_name}");
     if error.downcast_ref::<wasmtime::WasmBacktrace>().is_none() {
         return error.context(failed);
     }
@@ -148,7 +193,17 @@ fn preinitialization_error(component_name: &ComponentName, error: anyhow::Error)
                 .trim()
                 .to_string()
         })
-        .filter(|diagnostic| !diagnostic.is_empty());
+        .filter(|diagnostic| !diagnostic.is_empty())
+        .map(|diagnostic| match &module {
+            Some(module) => {
+                let resolved = module.resolve(&diagnostic);
+                if let Some(location) = resolved.location {
+                    failed = format!("{failed} at {location}");
+                }
+                resolved.text
+            }
+            None => diagnostic,
+        });
 
     let root_cause = error.root_cause();
     let reported_abort = guest_stderr.is_some()

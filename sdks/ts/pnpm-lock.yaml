@@ -142,6 +142,9 @@ importers:
       '@noble/hashes':
         specifier: ^1.8.0
         version: 1.8.0
+      magic-string:
+        specifier: ^0.30.21
+        version: 0.30.21
       terser:
         specifier: ^5.46.2
         version: 5.46.2

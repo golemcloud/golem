@@ -93,7 +93,9 @@ const configuration = () => ({
     file: `${golemTemp}/ts-dist/${componentName}/main.js`,
     format: "esm",
     inlineDynamicImports: true,
-    sourcemap: false,
+    // `golem build` names source files in a failed pre-initialization with main.js.map. The bundle
+    // does not refer to the map, so the component contains neither.
+    sourcemap: "hidden",
   },
   external: externalPackages,
   onLog,
@@ -108,6 +110,7 @@ const configuration = () => ({
     json(),
     typescript({
       noEmitOnError: true,
+      sourceMap: true,
       include: parsedTsConfig.fileNames,
     }),
     {

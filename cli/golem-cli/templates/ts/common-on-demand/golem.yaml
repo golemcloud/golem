@@ -20,6 +20,7 @@ componentTemplates:
           - "{{ componentBuildRootDir }}/package.json"
           targets:
           - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js"
+          - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js.map"
           - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.modules.json"
         - preinitializeJs: "{{ componentBuildRootDir }}/node_modules/@golemcloud/golem-ts-sdk/wasm/agent_guest.wasm"
           module: "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js"
@@ -40,6 +41,7 @@ componentTemplates:
           - "{{ componentBuildRootDir }}/package.json"
           targets:
           - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js"
+          - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js.map"
           - "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.modules.json"
         - injectToPrebuiltQuickjs: "{{ componentBuildRootDir }}/node_modules/@golemcloud/golem-ts-sdk/wasm/agent_guest.wasm"
           module: "{{ golemTempDir }}/ts-dist/{{ component_name | to_kebab_case }}/main.js"

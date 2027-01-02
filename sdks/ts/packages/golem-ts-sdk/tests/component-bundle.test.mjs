@@ -6,7 +6,7 @@ import ts from 'typescript';
 import path from 'node:path';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
+import { createRequire, SourceMap } from 'node:module';
 import { z } from 'zod';
 import { compileSchema } from '../src/schema/adapter';
 import { typedSchemaValueToWit, schemaValueFromWit } from '../src/internal/schema-model';
@@ -81,15 +81,17 @@ async function build(name, pluginOptions = {}, format = 'cjs', outputOptions = {
       {
         name: 'fixture-typescript',
         transform(_code, id) {
-          if (id.endsWith('.ts'))
-            return {
-              // Like @rollup/plugin-typescript, emit from its TypeScript program
-              // rather than preserving an earlier plugin's transformed source.
-              code: ts.transpileModule(fs.readFileSync(id, 'utf8'), {
-                compilerOptions: config.options,
-              }).outputText,
-              map: null,
-            };
+          if (!id.endsWith('.ts')) return;
+          // Like @rollup/plugin-typescript, emit from its TypeScript program
+          // rather than preserving an earlier plugin's transformed source.
+          const { outputText, sourceMapText } = ts.transpileModule(fs.readFileSync(id, 'utf8'), {
+            compilerOptions: { ...config.options, sourceMap: true },
+            fileName: id,
+          });
+          return {
+            code: outputText.replace(/\n\/\/# sourceMappingURL=.*\s*$/, '\n'),
+            map: { ...JSON.parse(sourceMapText), sources: [id] },
+          };
         },
       },
     ],
@@ -119,6 +121,88 @@ it('builds JS guest bundle fixtures', async () => {
     'smoke.mjs.map': chunk.map.toString() + '\n',
   });
 }, 30000);
+
+it.each(['config-read', 'throw', 'package'])(
+  'builds JS guest bundle fixtures for a failed %s',
+  async (failure) => {
+    // `golem build` resolves the sources of the map relative to the bundle.
+    const file = path.resolve(
+      process.env.GOLEM_JS_GUEST_BUNDLE_DIR ?? fixtures,
+      `ts/${failure}/main.js`,
+    );
+    const chunk = await build(`preinit-failure/src/${failure}`, {}, 'es', {
+      file,
+      sourcemap: 'hidden',
+    });
+    writeBundleFixture('ts', failure, {
+      'main.js': chunk.code,
+      'main.js.map': chunk.map.toString(),
+    });
+  },
+  30000,
+);
+
+describe('source maps', () => {
+  /** The source file, line and column (from 1) of the only occurrence of `text` in the bundle. */
+  function sourcePosition(chunk, text) {
+    const offset = chunk.code.indexOf(text);
+    expect(offset).toBeGreaterThanOrEqual(0);
+    expect(chunk.code.indexOf(text, offset + 1)).toBe(-1);
+    const before = chunk.code.slice(0, offset).split('\n');
+    const entry = new SourceMap(JSON.parse(chunk.map.toString())).findEntry(
+      before.length - 1,
+      before.at(-1).length,
+    );
+    return {
+      file: path.basename(entry.originalSource),
+      line: entry.originalLine + 1,
+      column: entry.originalColumn + 1,
+    };
+  }
+
+  it.each([
+    [
+      'preinit-failure/src/throw',
+      {},
+      '"retries are missing"',
+      'limits.ts',
+      "'retries are missing'",
+    ],
+    ['preinit-failure/src/config-read', {}, '["verbose"]', 'settings.ts', "['verbose']"],
+    [
+      'node-http-auto-modules',
+      {
+        nodeHttpRouters: {
+          3000: { name: 'AutoWeb', mount: '/auto' },
+          3001: { name: 'Dependency', mount: '/dependency' },
+        },
+      },
+      '__golemAutoCallback',
+      'node-http-auto.ts',
+      '__golemAutoCallback',
+    ],
+  ])(
+    'maps the minified %s to its sources without changing it',
+    async (name, options, minified, file, original) => {
+      const mapped = await build(name, options, 'es', { sourcemap: 'hidden' });
+      const source = fs
+        .readFileSync(path.join(fixtures, path.dirname(name), file), 'utf8')
+        .split('\n');
+      const line = source.findIndex((text) => text.includes(original));
+      expect(sourcePosition(mapped, minified)).toEqual({
+        file,
+        line: line + 1,
+        column: source[line].indexOf(original) + 1,
+      });
+
+      const unmapped = await build(name, options, 'es', { sourcemap: false });
+      expect(unmapped.map).toBeNull();
+      expect(mapped.code).toBe(unmapped.code);
+      expect(mapped.code).not.toContain('sourceMappingURL');
+    },
+    60000,
+  );
+});
 
 it('keeps JS guest fixture outputs isolated by SDK and application', () => {
   const directory = fs.mkdtempSync(path.join(tmpdir(), 'golem-js-bundles-'));

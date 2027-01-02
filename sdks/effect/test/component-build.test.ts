@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { SourceMap } from "node:module"
+import { basename, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { rollup, type OutputChunk, type OutputOptions } from "rollup"
 import ts from "typescript"
@@ -48,10 +49,20 @@ const sourcePlugin = () => ({
     if (
       (id.startsWith(resolve(root, "test/fixtures/") + "/") || id.startsWith(httpContract + "/")) &&
       id.endsWith(".ts")
-    )
-      return ts.transpileModule(readFileSync(id, "utf8"), {
-        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-      }).outputText
+    ) {
+      const { outputText, sourceMapText } = ts.transpileModule(readFileSync(id, "utf8"), {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          sourceMap: true,
+        },
+        fileName: id,
+      })
+      return {
+        code: outputText.replace(/\n\/\/# sourceMappingURL=.*\s*$/, "\n"),
+        map: { ...JSON.parse(sourceMapText!), sources: [id] },
+      }
+    }
     if (!id.startsWith(sdk + "/")) return null
     if (id === resolve(sdk, "index.js")) {
       const name = "index"
@@ -146,6 +157,36 @@ it("builds JS guest bundle fixtures", async () => {
     "smoke.mjs": chunk.code,
     "smoke.mjs.map": chunk.map!.toString() + "\n",
   })
+}, 30000)
+
+it("builds JS guest bundle fixtures for a failed config read, with a source map", async () => {
+  const fixture = "preinit-failure/src/config-read"
+  // `golem build` resolves the sources of the map relative to the bundle.
+  const file = resolve(process.env.GOLEM_JS_GUEST_BUNDLE_DIR ?? root, "effect/config-read/main.js")
+  const output = { format: "es", file } as const
+  const { chunk } = await build(fixture, false, { ...output, sourcemap: "hidden" })
+  writeBundleFixture("effect", "config-read", {
+    "main.js": chunk.code,
+    "main.js.map": chunk.map!.toString(),
+  })
+
+  const call = 'getConfigValue(["verbose"]'
+  const before = chunk.code.slice(0, chunk.code.indexOf(call)).split("\n")
+  const position = new SourceMap(JSON.parse(chunk.map!.toString())).findEntry(
+    before.length - 1,
+    before.at(-1)!.length,
+  )
+  const source = readFileSync(
+    resolve(root, "test/fixtures/capabilities/preinit-failure/src/settings.ts"),
+    "utf8",
+  ).split("\n")
+  const line = source.findIndex((text) => text.includes(call))
+  expect(position).toMatchObject({ originalLine: line, originalColumn: source[line].indexOf(call) })
+  expect(basename((position as { originalSource: string }).originalSource)).toBe("settings.ts")
+
+  const { chunk: unmapped } = await build(fixture, false, { ...output, sourcemap: false })
+  expect(chunk.code).toBe(unmapped.code)
+  expect(chunk.code).not.toContain("sourceMappingURL")
 }, 30000)
 
 describe("capability-sensitive component exports", () => {

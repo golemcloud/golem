@@ -6,7 +6,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use golem_common::model::component::ComponentName;
 use golem_component_host::extraction::extract_agent_type_schemas;
 use golem_component_host::javascript::{
-    JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js, template_name_table,
+    JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js, preinitialize_js_module, template_name_table,
 };
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
@@ -284,9 +284,9 @@ export default getConfigValue(['greeting'], graph);"#,
     .await?;
     assert_eq!(
         text,
-        "Failed to pre-initialize component js-guest:config-read: wizer pre-initialization \
+        "Failed to pre-initialize component js-guest:config-read:\nwizer pre-initialization \
          called unknown import `golem:agent/host@2.0.0#get-config-value` — this import is not \
-         available during pre-initialization"
+         available during pre-initialization\nStack:\n    at user:4:45"
     );
     Ok(())
 }
@@ -335,9 +335,9 @@ export default getConfigValue(['greeting'], graph);"#,
     .await?;
     assert_eq!(
         text,
-        "Failed to pre-initialize component js-guest:stderr-host-call: wizer pre-initialization \
-         called unknown import `golem:agent/host@2.0.0#get-config-value` — this import is not \
-         available during pre-initialization\nraw stderr line"
+        "Failed to pre-initialize component js-guest:stderr-host-call:\nraw stderr line\nwizer \
+         pre-initialization called unknown import `golem:agent/host@2.0.0#get-config-value` — this \
+         import is not available during pre-initialization\nStack:\n    at user:5:45"
     );
     Ok(())
 }
@@ -357,9 +357,9 @@ export default await beginCustomDurableInvocationAsync('f', { graph, value }, { 
     .await?;
     assert_eq!(
         text,
-        "Failed to pre-initialize component js-guest:await-async-import: wizer pre-initialization \
+        "Failed to pre-initialize component js-guest:await-async-import:\nwizer pre-initialization \
          called unknown import `golem:durability/durability@1.6.0#begin-custom-durable-invocation-async` \
-         — this import is not available during pre-initialization"
+         — this import is not available during pre-initialization\nStack:\n    at user:5:22"
     );
     Ok(())
 }
@@ -402,11 +402,130 @@ async fn non_trap_failure_keeps_original_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bundle(sdk: &str) -> anyhow::Result<PathBuf> {
+fn bundle(sdk: &str, file: &str) -> anyhow::Result<PathBuf> {
     let directory = std::env::var_os("GOLEM_JS_GUEST_BUNDLE_DIR").context(
         "GOLEM_JS_GUEST_BUNDLE_DIR is unset; run cargo make js-guest-tests to prepare and test fresh bundles",
     )?;
-    Ok(PathBuf::from(directory).join(sdk).join("smoke/smoke.mjs"))
+    Ok(PathBuf::from(directory).join(sdk).join(file))
+}
+
+/// Preinitializes the bundled fixture `failure` of an SDK and returns the reported failure.
+async fn bundled_preinitialization_failure(
+    sdk: &str,
+    failure: &str,
+    keep_map: bool,
+) -> anyhow::Result<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (package, fixtures) = match sdk {
+        "ts" => ("sdks/ts/packages/golem-ts-sdk", "tests/components"),
+        _ => ("sdks/effect", "test/fixtures/capabilities"),
+    };
+    let package = root.join(package).canonicalize()?;
+    let guest = package.join("wasm/agent_guest.wasm");
+    let directory = tempfile::tempdir()?;
+    let mut module = bundle(sdk, &format!("{failure}/main.js"))?;
+    if !keep_map {
+        let copy = directory.path().join("main.js");
+        std::fs::copy(&module, &copy)?;
+        module = copy;
+    }
+    let output = directory.path().join("initialized.wasm");
+    let error = preinitialize_js_module(
+        &ComponentName(format!("{sdk}:{failure}")),
+        Utf8Path::from_path(&guest).context("Non-UTF-8 guest path")?,
+        Utf8Path::from_path(&output).context("Non-UTF-8 temporary path")?,
+        Utf8Path::from_path(&module).context("Non-UTF-8 bundle path")?,
+        &package.join(fixtures).join("preinit-failure"),
+        None,
+        true,
+    )
+    .await
+    .expect_err("preinitialization must fail");
+    Ok(format!("{error:#}"))
+}
+
+#[test]
+#[timeout("120s")]
+async fn bundled_config_read_names_typescript_source() -> anyhow::Result<()> {
+    let text = bundled_preinitialization_failure("ts", "config-read", true).await?;
+    assert!(
+        text.starts_with("Failed to pre-initialize component ts:config-read at src/settings.ts:7:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown import `golem:agent/host@2.0.0#get-config-value`"),
+        "{text}"
+    );
+    assert!(!text.contains("user:"), "{text}");
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn bundled_config_read_names_effect_source() -> anyhow::Result<()> {
+    let text = bundled_preinitialization_failure("effect", "config-read", true).await?;
+    assert!(
+        text.starts_with(
+            "Failed to pre-initialize component effect:config-read at src/settings.ts:11:"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown import `golem:agent/host@2.0.0#get-config-value`"),
+        "{text}"
+    );
+    // The module that ran the effect, after the frames of the shared Effect runtime.
+    assert!(text.contains("src/settings.ts:15:"), "{text}");
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn bundled_throw_names_every_source_file_of_the_stack() -> anyhow::Result<()> {
+    let text = bundled_preinitialization_failure("ts", "throw", true).await?;
+    assert!(
+        text.starts_with("Failed to pre-initialize component ts:throw at src/limits.ts:7:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("JavaScript error: TypeError: retries are missing\n"),
+        "{text}"
+    );
+    assert!(text.contains("at readLimits (src/limits.ts:7:"), "{text}");
+    assert!(text.contains("src/throw.ts:3:"), "{text}");
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn bundled_package_failure_names_package_file_and_calling_source() -> anyhow::Result<()> {
+    let text = bundled_preinitialization_failure("ts", "package", true).await?;
+    assert!(
+        text.starts_with("Failed to pre-initialize component ts:package at src/package.ts:4:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("at abytes (node_modules/@noble/hashes/esm/utils.js:25:"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn bundled_failure_without_source_map_keeps_bundle_positions() -> anyhow::Result<()> {
+    let text = bundled_preinitialization_failure("ts", "config-read", false).await?;
+    assert!(
+        text.starts_with("Failed to pre-initialize component ts:config-read:\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown import `golem:agent/host@2.0.0#get-config-value`"),
+        "{text}"
+    );
+    assert!(text.contains("user:1:"), "{text}");
+    assert!(text.contains("main.js.map cannot be read"), "{text}");
+    Ok(())
 }
 
 #[test]
@@ -415,7 +534,7 @@ async fn typescript_guest() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     smoke_test(
         &root.join("sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm"),
-        &bundle("ts")?,
+        &bundle("ts", "smoke/smoke.mjs")?,
         "TS initialized value: 41, clock: 0",
         &["save string rejection", "save Error rejection"],
     )
@@ -428,7 +547,7 @@ async fn effect_guest() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     smoke_test(
         &root.join("sdks/effect/wasm/agent_guest.wasm"),
-        &bundle("effect")?,
+        &bundle("effect", "smoke/smoke.mjs")?,
         "Effect initialized value: 29, clock: 0",
         &[
             "save string rejection",
@@ -450,7 +569,7 @@ async fn template_name_table_decodes_stripped_application() -> anyhow::Result<()
         root.join("sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm"),
     )
     .unwrap();
-    let source = std::fs::read_to_string(bundle("ts")?)?;
+    let source = std::fs::read_to_string(bundle("ts", "smoke/smoke.mjs")?)?;
     let dir = tempfile::tempdir()?;
     let dir = Utf8Path::from_path(dir.path()).unwrap();
     let component = ComponentName("js-guest:names".to_string());
@@ -501,7 +620,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
     )
     .unwrap();
     let cache_test = ComponentName("js-guest:cache".to_string());
-    let source = std::fs::read_to_string(bundle("ts")?)?;
+    let source = std::fs::read_to_string(bundle("ts", "smoke/smoke.mjs")?)?;
     let edited = source.replace("TS initialized value:", "Edited TS initialized value:");
     assert_ne!(
         source, edited,
@@ -691,7 +810,7 @@ async fn compilation_cache_evicts_cold_entries_together() -> anyhow::Result<()> 
     )
     .unwrap();
     let cache_test = ComponentName("js-guest:cache".to_string());
-    let source = std::fs::read_to_string(bundle("ts")?)?;
+    let source = std::fs::read_to_string(bundle("ts", "smoke/smoke.mjs")?)?;
     let directory = tempfile::tempdir()?;
     let directory = Utf8Path::from_path(directory.path()).unwrap();
     let cache = directory.join("native-cache");

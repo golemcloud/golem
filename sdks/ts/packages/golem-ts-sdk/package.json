@@ -103,6 +103,7 @@
   "description": "",
   "dependencies": {
     "@noble/hashes": "^1.8.0",
+    "magic-string": "^0.30.21",
     "terser": "^5.46.2"
   },
   "peerDependencies": {

@@ -284,6 +284,7 @@ sigstore-crypto = "0.17.0"
 sigstore-types = "0.17.0"
 similar = "2.7.0"
 socket2 = "0.6"
+sourcemap = "9.3.2"
 sqlparser = { version = "=0.62.0", features = ["visitor"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "uuid", "migrate", "derive", "time", "json", "bigdecimal", "mac_address", "bit-vec", "ipnetwork", ] }
 sqlx-core = { version = "0.8" }

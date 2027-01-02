@@ -109,6 +109,18 @@ The CLI shows a diff of the changes it wants to make. Review the diff — it wil
 ### TypeScript or Effect `tsconfig.json` Issues
 If `moduleResolution` is not set to `"bundler"`, the build will fail during type checking. The CLI auto-fixes this during the check step.
 
+### Failed to pre-initialize component
+The `optimized` preset of TypeScript, Effect and Scala runs the module code during the build. When that code throws or calls a host import other than outgoing HTTP, the build fails. For TypeScript and Effect, the error names the source file, line and column, and its stack uses source positions:
+```
+Failed to pre-initialize component app:main at src/settings.ts:7:46:
+wizer pre-initialization called unknown import `golem:agent/host@2.0.0#get-config-value` — this import is not available during pre-initialization
+Stack:
+    at src/settings.ts:7:46
+```
+Fix: move the host call into the actor's `init` or into a method. A failure inside an npm package keeps the package file in the stack (`node_modules/<package>/...`), and the first line names the application code that called it. For a call that spans several lines, the reported line can be the line of an argument.
+
+The positions come from the source map that the bundler writes next to the bundle (`main.js.map`). When a custom Rollup configuration writes no map, the stack keeps bundle positions such as `user:1:2345`, and a note says so. Set `output.sourcemap` to `"hidden"` to write the map. The component never contains it.
+
 ### Up-to-Date Check Confusion
 `golem build` tracks file hashes to skip unchanged steps. If files were modified outside the build (e.g., by `cargo build`), the check may be stale. Force a full rebuild:
 ```shell
