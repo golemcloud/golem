@@ -160,7 +160,8 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::ToolResultContract { .. }
         | OplogEntry::WebhookClosed { .. }
         | OplogEntry::PromiseCompleted { .. }
-        | OplogEntry::WebhookGate { .. } => Ok(false),
+        | OplogEntry::WebhookGate { .. }
+        | OplogEntry::UpdateDrainStarted { .. } => Ok(false),
     }
 }
 
@@ -230,7 +231,9 @@ fn remove_claims_from_invocation(
     payload: &mut StoredAgentInvocationPayload,
 ) -> Result<bool, String> {
     match payload {
-        StoredAgentInvocationPayload::ManualUpdate { requester } => Ok(requester.remove_claims()),
+        StoredAgentInvocationPayload::ManualUpdate { requester, .. } => {
+            Ok(requester.remove_claims())
+        }
         StoredAgentInvocationPayload::AgentInitialization { caller, .. }
         | StoredAgentInvocationPayload::AgentMethod { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }

@@ -21,11 +21,12 @@ use super::{
     extract_caller, extract_owned_agent_id, from_proto_invocation_context, golem,
 };
 use crate::services::{HasAgentTypesService, HasComponentService};
-use crate::worker::{CancelInvocationOutcome, CreateIntent};
+use crate::worker::{CancelInvocationOutcome, CreateIntent, UpdateDrain};
 use golem_common::model::agent::{InvocationFreshnessDisposition, ParsedAgentKey};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
 use std::sync::Arc;
+use std::time::Duration;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -606,6 +607,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             UpdateMode::Automatic => WorkerUpdateMode::Automatic,
             UpdateMode::Manual => WorkerUpdateMode::Manual,
         };
+        if mode == WorkerUpdateMode::Automatic
+            && (request.drain_timeout_nanos.is_some() || request.cancel_in_flight)
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "The drain timeout and the cancellation of running invocations apply only to \
+                 manual updates; an automatic update does not wait for the agent to become idle",
+            ));
+        }
+        let drain = UpdateDrain {
+            timeout: request
+                .drain_timeout_nanos
+                .map_or(UpdateDrain::default().timeout, Duration::from_nanos),
+            cancel_in_flight: request.cancel_in_flight,
+        };
 
         Worker::<Ctx>::update(
             self,
@@ -613,6 +628,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             mode,
             target_revision,
             request.disable_wakeup,
+            drain,
             caller,
             request
                 .expected_fingerprint

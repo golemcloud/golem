@@ -151,3 +151,4 @@ view-hosted-tool: agent : view [none] @ agent ; tool : view [none] @ tool ; link
 read-agent-output: invocation : read [none] @ agent
 limit-agent-type: agent : limit [none] @ agent-type
 create-expiring-session: agent : invoke [method] @ agent ; invocation : cancel [none] @ agent ; linked by same-target(0, 1)
+cancel-agent-invocations: invocation : cancel [none] @ agent

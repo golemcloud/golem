@@ -6,8 +6,8 @@ use super::{
     apply_delayed_retry_commands_after_unload, catch_invocation_loop_panic,
     coalesce_delayed_retry_prefix, coalesce_filesystem_limit_update,
     failed_agent_invocation_outcome, finish_filesystem_limit_unload,
-    infrastructure_failure_outcome, measured_capture, monthly_resource_admission,
-    monthly_resource_admission_for_capacity, periodic_failure_outcome,
+    infrastructure_failure_outcome, invocation_snapshot_due, measured_capture,
+    monthly_resource_admission, monthly_resource_admission_for_capacity, periodic_failure_outcome,
     periodic_snapshot_failure_outcome, publish_unload_outcome, run_invocation_loop_task,
     should_terminally_interrupt_ephemeral, snapshot_action_at, snapshot_baseline_timestamp,
     spawn_module_owned_unload, successful_agent_invocation_outcome,
@@ -369,6 +369,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -433,6 +434,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();
@@ -506,6 +508,61 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
             Timestamp::from(2000)
         ),
         SelectedWork::ApplyPendingUpdate
+    ));
+}
+
+/// The timeout of a manual update ends once the agent is idle, so a snapshot that is due at the
+/// same idle does not delay the update. A request that only reads the Store goes first.
+#[test]
+fn a_manual_update_goes_before_a_queued_snapshot() {
+    use super::{
+        AgentStatusRecord, PendingInvocationRef, QueuedWorkerInvocation, ResidentQueue,
+        SelectedWork,
+    };
+
+    let update = PendingInvocationRef {
+        ancestors_here: Default::default(),
+        timestamp: Timestamp::from(1000),
+        not_before: None,
+        oplog_index: OplogIndex::from_u64(3),
+        idempotency_key: None,
+        manual_update_target_revision: Some(
+            golem_common::model::component::ComponentRevision::new(2).unwrap(),
+        ),
+        operation: None,
+        caller_waits: true,
+        creation_record: None,
+        drain_deadline: None,
+    };
+    let mut queue = ResidentQueue::default();
+    queue.push_snapshot_front();
+    let (sender, _receiver) = futures::channel::oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+    let mut next = |pending: Vec<PendingInvocationRef>| {
+        SelectedWork::next(
+            &mut queue,
+            Arc::new(AgentStatusRecord {
+                pending_invocations: pending.into(),
+                ..Default::default()
+            }),
+            &serial_policy(),
+            Occupancy::Idle,
+            false,
+            Timestamp::from(2000),
+        )
+    };
+
+    assert!(matches!(
+        next(vec![update.clone()]),
+        SelectedWork::Resident(QueuedWorkerInvocation::GetWalletCards { .. })
+    ));
+    assert!(matches!(
+        next(vec![update.clone()]),
+        SelectedWork::Durable(pending, _) if pending == update
+    ));
+    assert!(matches!(
+        next(vec![]),
+        SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
     ));
 }
 
@@ -2621,4 +2678,16 @@ fn invocation_tracing_span_carries_the_invocation_and_its_target(tracing: &Traci
         assert_eq!(fields.get(target.0), Some(&target.1), "{fields:?}");
         assert_eq!(fields.get(absent), None, "{fields:?}");
     }
+}
+
+#[test]
+fn a_snapshot_every_n_invocations_is_due_again_n_invocations_after_a_pause_without_one() {
+    assert!(!invocation_snapshot_due(2, 0, 3));
+    assert!(invocation_snapshot_due(3, 0, 3));
+    // The last pause ended without a snapshot when four invocations had completed.
+    assert!(!invocation_snapshot_due(6, 4, 3));
+    assert!(invocation_snapshot_due(7, 4, 3));
+    // A snapshot after that pause reset the count.
+    assert!(!invocation_snapshot_due(2, 4, 3));
+    assert!(invocation_snapshot_due(3, 4, 3));
 }

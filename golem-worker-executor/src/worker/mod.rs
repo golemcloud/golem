@@ -110,6 +110,7 @@ pub(crate) use invocation_loop::ResidentWork;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
+pub use lifecycle::UpdateDrain;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
 pub use state_actor::PendingRpcCancellation;
 
@@ -216,7 +217,7 @@ use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
 use golem_common::model::agent::{
     AgentMode, InvocationFreshnessDisposition, OwnerKind, ParsedAgentKey, ResolvedOwnerContext,
-    Snapshotting, SnapshottingConfig,
+    Snapshotting, SnapshottingTrigger,
 };
 use golem_common::model::card::{CardId, StoredCard, card_matches_agent_recipient};
 use golem_common::model::component::CanonicalFilePath;
@@ -744,7 +745,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     infrastructure_recovery_retry_config: RetryConfig,
     infrastructure_recovery_attempt: AtomicU32,
     oom_retry_config: RetryConfig,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
 
     last_resume_request: Mutex<Timestamp>,
     /// When the current generation decided to stop the agent for a failure
@@ -778,6 +779,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
+    update_drains: std::sync::Mutex<lifecycle::UpdateDrains>,
     /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
     /// with the call tree of each awaiter.
     awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
@@ -984,9 +986,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(crate) fn next_infrastructure_recovery_delay(&self) -> Duration {
-        let attempt = self
-            .infrastructure_recovery_attempt
-            .fetch_add(1, Ordering::AcqRel);
+        self.infrastructure_recovery_delay(
+            self.infrastructure_recovery_attempt
+                .fetch_add(1, Ordering::AcqRel),
+        )
+    }
+
+    /// The delay before the retry of an operation that failed `attempt` times before.
+    fn infrastructure_recovery_delay(&self, attempt: u32) -> Duration {
         let capped_attempt = attempt.min(
             self.infrastructure_recovery_retry_config
                 .max_attempts
@@ -1002,7 +1009,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(crate) fn snapshot_policy(&self) -> &SnapshotPolicy {
-        &self.snapshot_policy
+        &self.automatic_snapshots.policy
+    }
+
+    /// How long a due automatic snapshot stops the start of new invocations while the agent is
+    /// busy.
+    pub(crate) fn idle_admission_pause(&self) -> Duration {
+        self.automatic_snapshots.idle_admission_pause
     }
 
     pub fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync> {
@@ -1531,9 +1544,26 @@ pub enum RetryDecision {
     ReacquirePermits,
 }
 
+/// When the agent takes automatic snapshots, as its agent type and the executor's configuration
+/// set it.
+#[derive(Clone, Debug, PartialEq)]
+struct AutomaticSnapshots {
+    policy: SnapshotPolicy,
+    idle_admission_pause: Duration,
+}
+
+impl AutomaticSnapshots {
+    fn disabled() -> Self {
+        Self {
+            policy: SnapshotPolicy::Disabled,
+            idle_admission_pause: Duration::ZERO,
+        }
+    }
+}
+
 struct ResolvedAgentProperties {
     agent_mode: AgentMode,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
 }
 
 #[derive(Debug)]
@@ -1609,7 +1639,7 @@ pub(crate) struct GetOrCreateWorkerResult {
     persisted_status: Option<AgentStatusRecord>,
     execution_status: Arc<std::sync::RwLock<ExecutionStatus>>,
     owner_context: ResolvedOwnerContext,
-    snapshot_policy: SnapshotPolicy,
+    automatic_snapshots: AutomaticSnapshots,
     pub(crate) oplog: Arc<dyn Oplog>,
     /// Loaded during `get_or_create_worker_metadata` and stored on the
     /// [`Worker`] so the read-only cache can resolve metadata without a new

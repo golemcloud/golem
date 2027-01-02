@@ -23,7 +23,6 @@ use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
-use super::lifecycle::UpdateRefusal;
 use super::state_actor::{
     DeliveryAppendOutcome, InvocationAdmission, InvocationAppendOutcome, InvocationObservation,
     ResultGenerations, SendAppendError, SendOutcome, SendRefusal, SendTarget, StoredAppend,
@@ -948,7 +947,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // execution is still reachable from the request that started it.
                 //
                 // Captured before the wait span rather than inside it, unlike
-                // `enqueue_worker_invocation_with_effect`: N callers coalesce onto one
+                // `enqueue_worker_invocation_admitted`: N callers coalesce onto one
                 // execution, so linking to any one
                 // caller's wait would pick an arbitrary winner. The request that owns the
                 // execution is the honest originator.
@@ -1640,34 +1639,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             payload,
         })
     }
-    /// Enqueue invocation of an exported function. Uses
-    /// `UnknownAssumeMutating` as a safe default for callers without
-    /// classification; the epoch is no longer bumped at enqueue time.
-    pub(in crate::worker) async fn enqueue_worker_invocation(
-        &self,
-        invocation: AgentInvocation,
-    ) -> Result<OplogIndex, WorkerExecutorError> {
-        match self
-            .enqueue_worker_invocation_with_effect(
-                invocation,
-                read_only_cache::InvocationEffect::UnknownAssumeMutating,
-                None,
-            )
-            .await?
-        {
-            EnqueueInvocationOutcome::Appended {
-                stored: StoredAppend::Reported(index),
-                ..
-            } => Ok(index),
-            EnqueueInvocationOutcome::Appended {
-                stored: StoredAppend::Unreported(error),
-                ..
-            } => Err(error.into()),
-            EnqueueInvocationOutcome::Existing => {
-                unreachable!("keyless manual update admission always appends an oplog entry")
-            }
-        }
-    }
     pub(in crate::worker) async fn pending_invocation_entry(
         &self,
         oplog: &Arc<dyn Oplog>,
@@ -1710,41 +1681,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// For `ReadOnly`, returns the epoch captured before admission. Populating
     /// the cache later must use this captured epoch, not the current one, to
     /// avoid storing a stale result under a post-mutation epoch.
-    pub(in crate::worker) async fn enqueue_worker_invocation_with_effect(
-        &self,
-        invocation: AgentInvocation,
-        read_only_cache_effect: read_only_cache::InvocationEffect,
-        not_before: Option<Timestamp>,
-    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
-        self.enqueue_worker_invocation_with_attachment(
-            invocation,
-            read_only_cache_effect,
-            not_before,
-            None,
-            true,
-        )
-        .await
-    }
-
-    pub(in crate::worker) async fn enqueue_worker_invocation_with_attachment(
-        &self,
-        invocation: AgentInvocation,
-        read_only_cache_effect: read_only_cache::InvocationEffect,
-        not_before: Option<Timestamp>,
-        attachment: Option<StreamSessionAttachedRecord>,
-        caller_waits: bool,
-    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
-        self.enqueue_worker_invocation_admitted(
-            invocation,
-            read_only_cache_effect,
-            not_before,
-            attachment,
-            None,
-            caller_waits,
-        )
-        .await
-    }
-
     pub async fn enqueue_worker_invocation_admitted(
         &self,
         invocation: AgentInvocation,
@@ -1796,14 +1732,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             if let Some(err) = instance_guard.startup_failure().cloned() {
-                drop(instance_guard);
-                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
-                    && let Some(refusal) = UpdateRefusal::of_manual_update(
-                        self.try_get_repaired_status().await?.status,
-                    )
-                {
-                    return Err(refusal.error());
-                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
@@ -1994,14 +1922,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                 }
             } else {
-                // A keyless update has no key to look up after a failed report, so the stored
-                // entry is reported as stored, and the loop is woken for it.
-                self.state_actor
-                    .append_manual_update(entry, instance_guard)
-                    .await
-                    .inspect_err(|error| {
-                        self.retire_if_shard_lost(error);
-                    })?
+                return Err(WorkerExecutorError::runtime(
+                    "only a manual update has no idempotency key, and `enqueue_manual_update` accepts it",
+                ));
             };
             if let StoredAppend::Unreported(_) = stored {
                 return Ok(EnqueueInvocationOutcome::Appended {

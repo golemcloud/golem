@@ -322,6 +322,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                     data,
                     filesystem_snapshot,
                     bootstrap,
+                    parked_invocations,
                 })) => Ok({
                     let (snapshot_bytes, mime_type) = match data {
                         PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
@@ -341,6 +342,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                         },
                         filesystem_snapshot,
                         bootstrap: bootstrap.map(oplog_region_to_wit),
+                        parked_invocations,
                     })
                 }) }
     OplogProcessorCheckpoint { record OplogProcessorCheckpointParams => OplogProcessorCheckpointParameters {
@@ -539,6 +541,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     ToolResultContract { record ToolResultContractParams => ToolResultContractParameters {
         timestamp: timestamp_to_instant(timestamp),
         result: result.map(|schema| encode_graph(&schema)).transpose().map_err(|error| error.to_string())?,
+    } }
+    UpdateDrainStarted { record UpdateDrainStartedParams => UpdateDrainStartedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        update_attempt_index: update_attempt_index.into(),
+        deadline: timestamp_to_instant(deadline),
     } }
 });
 

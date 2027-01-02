@@ -40,6 +40,7 @@ const KINDS = {
   PendingUpdate: ['ENQUEUED UPDATE', 'update', 1],
   SuccessfulUpdate: ['SUCCESSFUL UPDATE', 'update', 1],
   FailedUpdate: ['FAILED UPDATE', 'update', 1],
+  UpdateDrainStarted: ['UPDATE DRAIN STARTED', 'update', 1],
   CreateResource: ['CREATE RESOURCE', 'resource', 1],
   DropResource: ['DROP RESOURCE', 'resource', 1],
   Log: ['LOG', 'log', 1],

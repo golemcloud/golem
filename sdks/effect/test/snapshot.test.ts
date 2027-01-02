@@ -119,7 +119,10 @@ const customStore: {
 const CustomSnapshotAgent = defineAgent({
   name: "CustomSnapshotAgent",
   id: { name: Schema.String },
-  snapshotting: Snapshot.custom({ policy: Snapshot.policy.periodic(Duration.seconds(30)) }),
+  snapshotting: Snapshot.custom({
+    policy: Snapshot.policy.periodic(Duration.seconds(30)),
+    idleAdmissionPause: Duration.millis(250),
+  }),
   methods: {
     value: method({ input: {}, success: Schema.Number }),
     add: method({ input: { by: Schema.Number }, success: Schema.Number }),
@@ -270,7 +273,10 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "AutoSnapshotCounter")!
       expect(t.snapshotting).toEqual({
         tag: "enabled",
-        val: { tag: "every-n-invocation", val: 5 },
+        val: {
+          trigger: { tag: "every-n-invocation", val: 5 },
+          idleAdmissionPause: undefined,
+        },
       })
     }),
   )
@@ -281,10 +287,32 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "CustomSnapshotAgent")!
       expect(t.snapshotting.tag).toBe("enabled")
       if (t.snapshotting.tag !== "enabled") throw new Error()
-      expect(t.snapshotting.val.tag).toBe("periodic")
-      if (t.snapshotting.val.tag !== "periodic") throw new Error()
-      // 30 s in nanoseconds
-      expect(t.snapshotting.val.val).toBe(30_000_000_000n)
+      // Durations are nanoseconds.
+      expect(t.snapshotting.val).toEqual({
+        trigger: { tag: "periodic", val: 30_000_000_000n },
+        idleAdmissionPause: 250_000_000n,
+      })
+    }),
+  )
+
+  it.effect("refuses durations that do not fit in 64-bit nanoseconds", () =>
+    Effect.gen(function* () {
+      const longest = Duration.nanos(18_446_744_073_709_551_615n)
+      const compile = (policy: Snapshot.SnapshotPolicy, idleAdmissionPause?: Duration.Input) =>
+        Snapshot.compileSnapshot("Long", Snapshot.custom({ policy, idleAdmissionPause }))
+
+      const accepted = yield* compile(Snapshot.policy.periodic(longest), longest)
+      expect(accepted.witConfig).toEqual({
+        trigger: { tag: "periodic", val: 18_446_744_073_709_551_615n },
+        idleAdmissionPause: 18_446_744_073_709_551_615n,
+      })
+
+      for (const tooLong of [Duration.nanos(18_446_744_073_709_551_616n), Duration.infinity]) {
+        const pause = yield* Effect.flip(compile(Snapshot.policy.everyN(5), tooLong))
+        expect(pause.message).toContain("'idleAdmissionPause' must be at most")
+        const period = yield* Effect.flip(compile(Snapshot.policy.periodic(tooLong)))
+        expect(period.message).toContain("'periodic' must be at most")
+      }
     }),
   )
 

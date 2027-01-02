@@ -73,6 +73,7 @@ hmac = { workspace = true }
 http = { workspace = true }
 http-auth = { workspace = true }
 humansize = { workspace = true }
+humantime = { workspace = true }
 include_dir = { workspace = true }
 indexmap = { workspace = true }
 indoc = { workspace = true }

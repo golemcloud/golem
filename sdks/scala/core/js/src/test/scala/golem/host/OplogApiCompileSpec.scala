@@ -157,6 +157,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.WebhookClosed(p)                    => s"webhook-closed(${p.number})"
     case OplogEntry.PromiseCompleted(p)                 => s"promise-completed(${p.number})"
     case OplogEntry.WebhookGate(p)                      => s"webhook-gate(${p.number},${p.open})"
+    case OplogEntry.UpdateDrainStarted(p)               => s"update-drain-started(${p.updateAttemptIndex},${p.deadline})"
     case OplogEntry.SpanClosed(ts, idx, sf)             => s"span-closed($ts,$idx,${sf.outcome})"
     case e: OplogEntry.FilesystemOrderingPoint          => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case e: OplogEntry.RpcWaiterRegistered              => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
@@ -221,6 +222,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.WebhookClosed(WebhookClosedParameters(ts, BigInt(3))),
       OplogEntry.PromiseCompleted(PromiseCompletedParameters(ts, BigInt(4), sampleTyped)),
       OplogEntry.WebhookGate(WebhookGateParameters(ts, BigInt(3), open = false)),
+      OplogEntry.UpdateDrainStarted(UpdateDrainStartedParameters(ts, BigInt(7), ts)),
       OplogEntry.BeginRemoteTransaction(BeginRemoteTransactionParameters(ts, "tx-1")),
       OplogEntry.PreCommitRemoteTransaction(RemoteTransactionParameters(ts, BigInt(10))),
       OplogEntry.PreRollbackRemoteTransaction(RemoteTransactionParameters(ts, BigInt(11))),
@@ -325,7 +327,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 56)
+      assertTrue(distinctTags.size == 57)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

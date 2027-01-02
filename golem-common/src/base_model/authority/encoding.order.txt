@@ -157,3 +157,4 @@ view-hosted-tool
 read-agent-output
 limit-agent-type
 create-expiring-session
+cancel-agent-invocations

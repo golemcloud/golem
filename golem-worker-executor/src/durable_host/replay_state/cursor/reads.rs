@@ -1311,8 +1311,12 @@ impl ReplayState {
     /// cursor operation (see [`Self::run_owned_cursor_op`]): queued on the cursor locks, it could
     /// be granted them while a Store-holding host call blocks the event loop and claims through
     /// the same locks.
-    pub async fn wait_for_agent_invocation_started_at_head(
+    ///
+    /// The reader holds the value `park` returns while it waits for cursor progress, and only
+    /// then.
+    pub async fn wait_for_agent_invocation_started_at_head<P>(
         &self,
+        park: impl Fn() -> P,
     ) -> Result<bool, WorkerExecutorError> {
         enum Head {
             Started,
@@ -1361,7 +1365,10 @@ impl ReplayState {
             match head {
                 Head::Started => return Ok(true),
                 Head::Drained => return Ok(false),
-                Head::Other => progress.await,
+                Head::Other => {
+                    let _parked = park();
+                    progress.await
+                }
             }
         }
     }
@@ -2010,6 +2017,26 @@ impl CursorTx<'_> {
 }
 
 impl ReplayState {
+    /// The divergence of a replay whose guest code is idle while the recorded entry at the head
+    /// waits for the guest code that recorded it, such as the delivery of a host call that the
+    /// replayed code never made. `None` when the head does not wait for guest code: replay
+    /// starts the invocation of an `AgentInvocationStarted` itself, and ends at the replay tail.
+    pub(crate) async fn unconsumed_head(
+        &self,
+    ) -> Result<Option<WorkerExecutorError>, WorkerExecutorError> {
+        self.run_owned_cursor_op(|state| async move {
+            let st = state.cursor.state.lock().await;
+            Ok(match st.replay_buffer.front() {
+                None | Some((_, OplogEntry::AgentInvocationStarted { .. })) => None,
+                Some((index, head)) => Some(boundary_divergence(
+                    *index,
+                    format!("{head:?} at {index}, which no replayed guest code consumed"),
+                )),
+            })
+        })
+        .await
+    }
+
     /// Whether the readers of this cursor wait for an entry of another open invocation at the
     /// head, where they report a divergence otherwise, in each revision replay passes through.
     pub fn overlap(&self) -> ReplayOverlap {
@@ -2073,8 +2100,8 @@ impl ReplayState {
     /// not mark it already: from then on the other readers leave the terminal at the head, and a
     /// claim that finds no `Start` before it waits for this read instead of reporting a
     /// divergence. Like the ordinary reader, it waits on an agent-attributed or unattributed head
-    /// that a background task may still consume. Once every guest task exited, the driver's
-    /// deadlock detection turns a wait on a head nobody consumes into an error.
+    /// that a background task may still consume. Once the agent is idle, the run of the event loop
+    /// turns a wait on a head nobody consumes into a divergence ([`Self::unconsumed_head`]).
     ///
     /// At [`TerminalRead::AfterOwnWork`] the invocation's own work ended, and the anchor closes at
     /// the terminal: the invocation's own retained `Start`s are live-only abandoned progress,
@@ -2149,14 +2176,14 @@ impl ReplayState {
             progress.as_mut().enable();
             let bodies = self.cursor.reconstruction_claims.subscribe_bodies();
             let fences = self.cursor.reconstruction_claims.subscribe_fences();
-            park.set(None);
+            park.look();
             match self
                 .look_for_settlement(anchor, invocation_id, None)
                 .await?
             {
                 AnchorClose::Settled(settled) => return Ok(settled),
-                AnchorClose::Waits => {}
-                AnchorClose::WaitsForOtherWork(index) => park.set(Some(index)),
+                AnchorClose::Waits => park.wait(None),
+                AnchorClose::WaitsForOtherWork(index) => park.wait(Some(index)),
             }
             self.wait_while_blocked(BlockedOn::Reconstruction { bodies, fences }, progress)
                 .await?;

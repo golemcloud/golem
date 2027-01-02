@@ -635,6 +635,10 @@ impl PublicOplogEntry {
                     || Self::string_match("resume-requested", &[], query_path, query)
                     || Self::requester_match(&params.requester, query_path, query)
             }
+            PublicOplogEntry::UpdateDrainStarted(_params) => {
+                Self::string_match("updatedrainstarted", &[], query_path, query)
+                    || Self::string_match("update-drain-started", &[], query_path, query)
+            }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 Self::string_match("cancel", &[], query_path, query)
                     || Self::string_match("cancel-invocation", &[], query_path, query)

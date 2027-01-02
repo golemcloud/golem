@@ -483,6 +483,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. } => None,
         };
 

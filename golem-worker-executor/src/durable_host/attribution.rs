@@ -325,6 +325,17 @@ impl InvocationAttribution {
         self.has_task_group_of(|group| group == key)
     }
 
+    /// The invocations that have an export task, or a subtask of one, that has not exited yet.
+    pub fn task_group_keys(&self) -> HashSet<InvocationKey> {
+        self.state
+            .lock()
+            .unwrap()
+            .groups
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// The invocations whose work can still run: those that have an export task, or a subtask of
     /// one, that has not exited yet, and those that a store task, a host stream or a host future
     /// still belongs to.

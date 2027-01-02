@@ -57,6 +57,7 @@ pub mod fuel;
 pub mod gc_heap;
 pub mod hot_update;
 pub mod http;
+mod idle_admission;
 pub mod ignite_service;
 pub mod in_function_retry;
 pub mod indexed_storage;

@@ -1130,7 +1130,7 @@ impl ResidentWorker {
                 },
             )),
             owner_context: ResolvedOwnerContext::Agent(Box::new(parsed)),
-            snapshot_policy: SnapshotPolicy::Disabled,
+            automatic_snapshots: AutomaticSnapshots::disabled(),
             oplog: oplog.clone(),
             initial_component: Some(Arc::new(component)),
             reconstructed_ephemeral: false,
@@ -1437,7 +1437,7 @@ async fn a_manual_update_after_a_failed_report_is_stored_and_found_by_the_repair
             "manual update report unavailable".into(),
         )));
     let first = worker
-        .enqueue_manual_update(target, Caller::anonymous())
+        .enqueue_manual_update(target, Caller::anonymous(), Default::default(), false)
         .await;
     resident.indexed.set_read_error(None);
     assert!(
@@ -1462,6 +1462,108 @@ async fn a_manual_update_after_a_failed_report_is_stored_and_found_by_the_repair
         "{:?}",
         status.pending_invocations
     );
+    resident.stop().await;
+}
+
+/// A manual update with `cancelInFlight` requests the cancel of the invocations that its drain
+/// waits for. An invocation that started after the drain timed out gets no request.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_manual_update_cancels_no_invocation_that_started_after_it() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let before = InvocationId(uuid::Uuid::from_u128(0x1064));
+    let after = InvocationId(uuid::Uuid::from_u128(0x1065));
+    worker
+        .add_and_commit_oplog(initialization_started(before))
+        .await
+        .unwrap();
+    let update = worker
+        .enqueue_manual_update(
+            ComponentRevision::new(3).unwrap(),
+            Caller::anonymous(),
+            Default::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    worker
+        .add_and_commit_oplog(initialization_started(after))
+        .await
+        .unwrap();
+    let last = resident.oplog.current_oplog_index().await;
+
+    worker.cancel_invocations_started_before(update).await;
+
+    assert_eq!(resident.oplog.current_oplog_index().await, last.next());
+    let request = resident.oplog.read(TEST_READ, last.next()).await.unwrap();
+    assert!(
+        matches!(
+            &request,
+            OplogEntry::InvocationCancelRequested { invocation_id, .. } if *invocation_id == before
+        ),
+        "{request:?}"
+    );
+    resident.stop().await;
+}
+
+/// A cancel request that fails stops no other request of the same manual update, and the next
+/// try sends only the missing one.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_failed_cancel_request_of_a_manual_update_stops_no_other_one() {
+    use crate::storage::keyvalue::KeyValueStorageError;
+    use std::collections::BTreeSet;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    // Pending work puts the agent in the recovery index already, and the first cancel request
+    // then writes no index entry.
+    let status = worker.try_get_repaired_status().await.unwrap();
+    for pending in status.pending_invocations.iter() {
+        worker
+            .cancel_invocation(pending.idempotency_key.unwrap(), None)
+            .await
+            .unwrap();
+    }
+    let started = [0x1064, 0x1065].map(|key| InvocationId(uuid::Uuid::from_u128(key)));
+    for key in started {
+        worker
+            .add_and_commit_oplog(initialization_started(key))
+            .await
+            .unwrap();
+    }
+    worker
+        .add_and_commit_oplog(OplogEntry::suspend())
+        .await
+        .unwrap();
+    let last = resident.oplog.current_oplog_index().await;
+
+    // The first request on a suspended agent writes the recovery index before its entry.
+    resident.kv_faults.fail(
+        "add_before_commit",
+        1,
+        KeyValueStorageError::Other("recovery index outage".into()),
+    );
+    worker.cancel_invocations_started_before(last.next()).await;
+    assert_eq!(resident.oplog.current_oplog_index().await, last.next());
+
+    worker.cancel_invocations_started_before(last.next()).await;
+    assert_eq!(
+        resident.oplog.current_oplog_index().await,
+        last.next().next()
+    );
+    let mut requested = BTreeSet::new();
+    for index in [last.next(), last.next().next()] {
+        let entry = resident.oplog.read(TEST_READ, index).await.unwrap();
+        let OplogEntry::InvocationCancelRequested { invocation_id, .. } = entry else {
+            panic!("a cancel request at {index}: {entry:?}");
+        };
+        requested.insert(invocation_id);
+    }
+    assert_eq!(requested, BTreeSet::from(started));
     resident.stop().await;
 }
 

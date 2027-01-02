@@ -109,6 +109,8 @@ const (
 	PromiseCompleted = oplogwit.PublicOplogEntryPromiseCompleted
 	// The owner opened or closed the gate of a webhook
 	WebhookGate = oplogwit.PublicOplogEntryWebhookGate
+	// The drain of a manual update that was requested without waking the agent started
+	UpdateDrainStarted = oplogwit.PublicOplogEntryUpdateDrainStarted
 	// Sets or overwrites a named retry policy
 	SetRetryPolicy = oplogwit.PublicOplogEntrySetRetryPolicy
 	// Removes a named retry policy by name

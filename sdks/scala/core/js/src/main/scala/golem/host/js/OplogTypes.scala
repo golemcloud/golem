@@ -823,6 +823,15 @@ sealed trait JsWebhookGateParameters extends js.Object {
   def open: Boolean         = js.native
 }
 
+// --- UpdateDrainStartedParameters ---
+
+@js.native
+sealed trait JsUpdateDrainStartedParameters extends js.Object {
+  def timestamp: JsDatetime         = js.native
+  def updateAttemptIndex: js.BigInt = js.native
+  def deadline: JsDatetime          = js.native
+}
+
 // --- SecretStandInCreatedParameters ---
 
 @js.native

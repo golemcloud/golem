@@ -353,6 +353,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Ok(status) => status,
             Err(error) => return SnapshotRecoveryResult::Failed(error, FailureProvenance::Host),
         };
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .loaded_parked_invocations = status
+            .history
+            .snapshots
+            .get(&snapshot_index)
+            .map_or(0, |snapshot| snapshot.parked_invocations);
         let (data_payload, mime_type) = match worker.oplog().retained_snapshot(
             &worker.agent_id(),
             &status,
@@ -637,15 +647,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether the replay after the application snapshot of this start, which diverged from the
-    /// oplog with `error`, rejects its record now, as [`start_outcome::decide`] decides: only a
-    /// periodic record, and only while the start still replays it.
+    /// oplog with `error`, rejects its record, as [`start_outcome::decide`] decides: only a
+    /// periodic record, and only before the start hands the agent over to the invocation loop.
     pub(in crate::durable_host) fn rejects_diverged_record(
         store: &mut (impl AsContextMut<Data = Ctx> + Send),
         error: &WorkerExecutorError,
     ) -> bool {
         let ctx = store.as_context().data().durable_ctx();
         ctx.state.snapshot_replay_purpose == SnapshotReplayPurpose::PeriodicRecovery
-            && !ctx.is_live()
             && matches!(
                 ctx.start_action(
                     None,
@@ -667,15 +676,25 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         error: &impl std::fmt::Display,
         emit_failure: bool,
     ) -> RetryDecision {
-        let snapshot_index = store
-            .as_context()
-            .data()
-            .durable_ctx()
-            .state
-            .last_snapshot_index
-            .expect("an automatic snapshot tail is only replayed after loading a snapshot");
+        let (snapshot_index, parked_invocations) = {
+            let context = store.as_context();
+            let state = &context.data().durable_ctx().state;
+            (
+                state
+                    .last_snapshot_index
+                    .expect("an automatic snapshot tail is only replayed after loading a snapshot"),
+                state.loaded_parked_invocations,
+            )
+        };
+        let cause = match parked_invocations {
+            0 => String::new(),
+            parked => format!(
+                "; {}",
+                golem_common::model::oplog::parked_invocations_cause(parked)
+            ),
+        };
         let error = format!(
-            "Snapshot recovery at {snapshot_index} diverged from the recorded oplog: {error}; retrying without this snapshot, from the previous usable periodic record or else the authoritative baseline"
+            "Snapshot recovery at {snapshot_index} diverged from the recorded oplog: {error}{cause}; retrying without this snapshot, from the previous usable periodic record or else the authoritative baseline"
         );
         warn!(%error, "Abandoning periodic snapshot");
         if emit_failure

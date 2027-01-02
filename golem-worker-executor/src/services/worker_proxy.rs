@@ -1024,6 +1024,8 @@ impl WorkerProxy for RemoteWorkerProxy {
                     disable_wakeup,
                     environment_id: Some(owned_agent_id.environment_id.into()),
                     caller: Some(requester.clone().into()),
+                    drain_timeout_nanos: None,
+                    cancel_in_flight: false,
                 }))
             })
             .await?

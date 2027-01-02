@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
+use crate::durable_host::replay_state::{
+    InvocationOverlap, ReplayedInvocationResult, TerminalRead,
+};
 use crate::services::oplog::OplogError;
 use crate::worker::tool_result_contracts::ToolContractUse;
 use golem_common::model::durable_stream::SessionFailure;
@@ -513,8 +515,8 @@ impl InvocationTerminalReader {
     /// The recorded terminal of the invocation, or `None` at the replay tail.
     ///
     /// The read runs cursor operations and oplog reads outside the Store's runtime. Only while
-    /// it waits for cursor progress, which only the owner's runtime makes, can the driver of
-    /// the Store report a deadlock. Until it returns, the replay of the busy period does not
+    /// it waits for cursor progress, which only the owner's runtime makes, can the agent be idle
+    /// and the wait be reported as a divergence. Until it returns, the replay of the busy period does not
     /// reach its end, so the invocation receives a terminal the read consumed before replay
     /// hands it over.
     pub(crate) async fn read(
@@ -574,6 +576,11 @@ impl SettlementWalk {
         self.park.index().is_some()
     }
 
+    /// Whether the walk reads the cursor now, and may consume the entry at the head.
+    pub(crate) fn looks(&self) -> bool {
+        self.park.looks()
+    }
+
     #[cfg(test)]
     pub(crate) fn waits_at(&self) -> Option<OplogIndex> {
         self.park.index()
@@ -629,6 +636,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             runtime: self.runtime_suspension.clone(),
             read,
         })
+    }
+
+    /// The cursor of the replay of this Store.
+    pub(crate) fn replay_state(&self) -> ReplayState {
+        self.state.replay_state.clone()
     }
 
     /// Keeps the terminal that replay consumed when the export of the invocation returned, for
@@ -710,6 +722,91 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
     ) -> Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>> {
         self.state.invocation_state_mut().replayed_terminal.take()
+    }
+
+    /// Fails when `result` of the loop's invocation differs from the terminal that replay stashed
+    /// for it. The terminal stays stashed for the result reader.
+    pub(crate) async fn check_replayed_invocation_terminal(
+        &mut self,
+        full_function_name: &str,
+        result: &InvokeResult,
+    ) -> Result<(), WorkerExecutorError> {
+        let Some(terminal) = self.state.invocation_state().replayed_terminal.clone() else {
+            return Ok(());
+        };
+        match result {
+            InvokeResult::Succeeded { result, .. } => {
+                let replayed = self
+                    .state
+                    .replay_state
+                    .agent_invocation_finished(terminal?)
+                    .await?;
+                self.check_replayed_success(full_function_name, &replayed, result)
+                    .await
+            }
+            InvokeResult::MethodFailed { error, .. } => {
+                let anchor = self.invocation_anchor().ok_or_else(|| {
+                    WorkerExecutorError::runtime("method failure has no invocation start")
+                })?;
+                ReplayState::agent_method_failure(
+                    terminal?,
+                    anchor,
+                    error,
+                    self.entity_parent_start_index(),
+                )
+                .map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails when `result` of the loop's invocation differs from its recorded result `replayed`.
+    async fn check_replayed_success(
+        &mut self,
+        full_function_name: &str,
+        replayed: &ReplayedInvocationResult,
+        result: &AgentInvocationResult,
+    ) -> Result<(), WorkerExecutorError> {
+        let finished_index = replayed.finished_index;
+        if let Some(index) = replayed.returned_index {
+            let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
+                WorkerExecutorError::runtime(
+                    "agent invocation finished without a current invocation",
+                )
+            })?;
+            let worker = self.public_state.worker();
+            let producer = worker.durable_stream_producer().await?;
+            let session_key = producer.qualify_session(
+                &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
+                    invocation_id,
+                ),
+            );
+            let status = worker
+                .oplog()
+                .raw_durable_stream_session_status(&session_key)
+                .await;
+            let expected = status
+                .status
+                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+                .and_then(|status| status.invocation_result);
+            if expected != Some(index) {
+                return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    finished_index,
+                    format!("FinishedResult::Returned({expected:?})"),
+                    format!("FinishedResult::Returned({index})"),
+                ));
+            }
+        } else if !replayed.result.replay_equivalent(result) {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                finished_index,
+                format!(
+                    "{full_function_name} => {:?}",
+                    replayed.result.redacted_debug()
+                ),
+                format!("{full_function_name} => {:?}", result.redacted_debug()),
+            ));
+        }
+        Ok(())
     }
 
     /// Marks that the loop's invocation recorded its result at the export's return. A later
@@ -2057,46 +2154,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 }
             };
             if let Some(replayed) = response {
+                self.check_replayed_success(full_function_name, &replayed, &output.result)
+                    .await?;
                 let finished_index = replayed.finished_index;
                 let recorded_result = replayed.result;
-                if let Some(index) = replayed.returned_index {
-                    let worker = self.public_state.worker();
-                    let producer = worker.durable_stream_producer().await?;
-                    let session_key = producer.qualify_session(
-                        &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
-                            invocation_id,
-                        ),
-                    );
-                    let status = worker
-                        .oplog()
-                        .raw_durable_stream_session_status(&session_key)
-                        .await;
-                    let expected = status
-                        .status
-                        .map_err(|error| {
-                            error.into_worker_executor_error(WorkerExecutorError::runtime)
-                        })?
-                        .and_then(|status| status.invocation_result);
-                    if expected != Some(index) {
-                        return Err(WorkerExecutorError::unexpected_oplog_entry(
-                            finished_index,
-                            format!("FinishedResult::Returned({expected:?})"),
-                            format!("FinishedResult::Returned({index})"),
-                        ));
-                    }
-                } else if !recorded_result.replay_equivalent(&output.result) {
-                    return Err(WorkerExecutorError::unexpected_oplog_entry(
-                        finished_index,
-                        format!(
-                            "{full_function_name} => {:?}",
-                            recorded_result.redacted_debug()
-                        ),
-                        format!(
-                            "{full_function_name} => {:?}",
-                            output.result.redacted_debug()
-                        ),
-                    ));
-                }
                 if self.invocation_changes_state(full_function_name, &recorded_result) {
                     self.state.last_state_change = Some(finished_index);
                 }

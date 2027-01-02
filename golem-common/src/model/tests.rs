@@ -2141,6 +2141,7 @@ fn agent_status_record_has_pending_work_for_pending_invocations() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -2160,6 +2161,7 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..Default::default()
@@ -2202,6 +2204,7 @@ fn needs_start_covers_every_status_and_kind_of_work() {
         operation: None,
         caller_waits: false,
         creation_record: None,
+        drain_deadline: None,
     };
     let status = |agent_status, never_live, due, not_due, pending_update| {
         let mut status = AgentStatusRecord {
@@ -2524,8 +2527,10 @@ fn manual_update_payload_round_trips_the_requester() {
 
     let target_revision = ComponentRevision::new(3).unwrap();
     let invocation = AgentInvocation::ManualUpdate {
+        idempotency_key: InvocationId(uuid::Uuid::from_u128(17)),
         target_revision,
         requester: sample_caller(),
+        drain: Default::default(),
     };
     assert_eq!(invocation.caller(), None);
 
@@ -2535,7 +2540,13 @@ fn manual_update_payload_round_trips_the_requester() {
         AgentInvocationPayload::ManualUpdate {
             target_revision,
             requester: sample_caller(),
+            drain: Default::default(),
         }
+    );
+    assert_eq!(
+        idempotency_key,
+        InvocationId(uuid::Uuid::from_u128(17)),
+        "the admission of a manual update keeps the ID of its request"
     );
     let decoded: AgentInvocationPayload = deserialize(&serialize(&payload).unwrap()).unwrap();
     assert_eq!(decoded, payload);

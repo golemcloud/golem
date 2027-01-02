@@ -31,7 +31,6 @@ use crate::model::tool::{ToolActivationSnapshot, ToolName};
 use crate::model::webhook::WebhookRequest;
 use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
 use crate::schema::{ResultValuePayload, SchemaGraph, SchemaValue, TypedSchemaValue};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentInvocationKind {
@@ -45,14 +44,40 @@ pub enum AgentInvocationKind {
     WebhookDelivery,
 }
 
+/// How a manual update waits for the agent to become idle.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ManualUpdateDrain {
+    /// The update fails when the agent is not idle within this time.
+    pub timeout_nanos: u64,
+    /// Request the cancellation of the running invocations and their background work.
+    pub cancel_in_flight: bool,
+    /// The end of the timeout. `None` for an update that was accepted without waking an agent
+    /// that did not run: its timeout starts when the agent runs next.
+    pub deadline: Option<Timestamp>,
+}
+
+impl Default for ManualUpdateDrain {
+    fn default() -> Self {
+        Self {
+            timeout_nanos: 60_000_000_000,
+            cancel_in_flight: false,
+            deadline: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub enum AgentInvocation {
     ManualUpdate {
+        /// Identifies this request; [`crate::model::ScheduledAction::ExpireUpdateDrain`] names it.
+        idempotency_key: InvocationId,
         target_revision: ComponentRevision,
         /// Who asked for the update. It is not a caller: the update's snapshot save runs as the
         /// agent itself, never as the requester.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         idempotency_key: InvocationId,
@@ -134,6 +159,7 @@ pub enum AgentInvocationPayload {
         target_revision: ComponentRevision,
         /// Who asked for the update.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         input: SchemaValue,
@@ -250,6 +276,7 @@ pub enum StoredAgentInvocationPayload {
     ManualUpdate {
         /// Who asked for the update.
         requester: Caller,
+        drain: ManualUpdateDrain,
     },
     AgentInitialization {
         input: SchemaValue,
@@ -304,10 +331,11 @@ impl StoredAgentInvocationPayload {
     ) -> Result<AgentInvocationPayload, String> {
         type Op = InvocationRequestOperation;
         Ok(match (self, operation) {
-            (Self::ManualUpdate { requester }, Op::ManualUpdate { target_revision }) => {
+            (Self::ManualUpdate { requester, drain }, Op::ManualUpdate { target_revision }) => {
                 AgentInvocationPayload::ManualUpdate {
                     target_revision,
                     requester,
+                    drain,
                 }
             }
             (Self::AgentInitialization { input, caller }, Op::AgentInitialization) => {
@@ -468,9 +496,10 @@ impl AgentInvocationPayload {
             Self::ManualUpdate {
                 target_revision,
                 requester,
+                drain,
             } => (
                 Op::ManualUpdate { target_revision },
-                Stored::ManualUpdate { requester },
+                Stored::ManualUpdate { requester, drain },
             ),
             Self::AgentInitialization { input, caller } => (
                 Op::AgentInitialization,
@@ -1051,9 +1080,12 @@ impl AgentInvocation {
             AgentInvocationPayload::ManualUpdate {
                 target_revision,
                 requester,
+                drain,
             } => Self::ManualUpdate {
+                idempotency_key,
                 target_revision,
                 requester,
+                drain,
             },
             AgentInvocationPayload::AgentInitialization { input, caller } => {
                 Self::AgentInitialization {
@@ -1159,13 +1191,16 @@ impl AgentInvocation {
     ) {
         match self {
             Self::ManualUpdate {
+                idempotency_key,
                 target_revision,
                 requester,
+                drain,
             } => (
-                InvocationId(Uuid::new_v4()),
+                idempotency_key,
                 AgentInvocationPayload::ManualUpdate {
                     target_revision,
                     requester,
+                    drain,
                 },
                 InvocationContextStack::fresh(),
                 InvocationAncestors::default(),
@@ -1443,6 +1478,9 @@ pub struct PendingInvocationRef {
     pub caller_waits: bool,
     /// The creation record of the entry, when it has one.
     pub creation_record: Option<crate::base_model::InvocationCreationRecord>,
+    /// The deadline of the drain of a manual update, when an `UpdateDrainStarted` entry started
+    /// it. `None` for a drain that started with its admission: the request holds its deadline.
+    pub drain_deadline: Option<Timestamp>,
 }
 
 impl PendingInvocationRef {
@@ -1468,10 +1506,10 @@ impl PendingInvocationRef {
 /// Admission reads the list on every new request and on every pass of the invocation loop. So
 /// that those reads do not scan the list, which holds every scheduled invocation that is not
 /// due yet, it keeps a summary beside the list: the entries due without a deadline, the sorted
-/// deadlines of the scheduled entries, and how many entries list invocations of their own agent.
-/// Manual updates count in neither the pending bound nor the summary. The summary is derived
-/// from the list: every change goes through this type, and the stored form is the list alone,
-/// encoded as a plain list.
+/// deadlines of the scheduled entries, how many entries list invocations of their own agent, and
+/// how many are manual updates. Manual updates do not count in the pending bound. The summary is
+/// derived from the list: every change goes through this type, and the stored form is the list
+/// alone, encoded as a plain list.
 #[derive(Clone, Default)]
 pub struct PendingInvocations {
     list: Vec<PendingInvocationRef>,
@@ -1486,6 +1524,7 @@ struct PendingSummary {
     deadlines: Deadlines,
     /// Entries whose call tree lists an invocation of their own agent.
     listing_own_agent: usize,
+    manual_updates: usize,
 }
 
 /// The deadlines of the scheduled entries. They are in ascending order, except after a
@@ -1570,6 +1609,7 @@ impl PendingSummary {
             change(&mut self.listing_own_agent);
         }
         if pending.is_manual_update() {
+            change(&mut self.manual_updates);
             return None;
         }
         if pending.not_before.is_none() {
@@ -1606,6 +1646,17 @@ impl PendingInvocations {
             }
             kept
         });
+    }
+
+    /// Stores the deadline of the drain of the manual update admitted at `admission_index`.
+    pub fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        if let Some(update) = self
+            .list
+            .iter_mut()
+            .find(|pending| pending.oplog_index == admission_index)
+        {
+            update.drain_deadline = Some(deadline);
+        }
     }
 
     pub fn remove(&mut self, index: usize) -> PendingInvocationRef {
@@ -1657,6 +1708,13 @@ impl PendingInvocations {
         *unscheduled >= bound || *unscheduled + deadlines.due(now) >= bound
     }
 
+    /// The first manual update, in arrival order. It reads the list only when there is one.
+    pub fn first_manual_update(&self) -> Option<&PendingInvocationRef> {
+        (self.summary.manual_updates > 0)
+            .then(|| self.list.iter().find(|pending| pending.is_manual_update()))
+            .flatten()
+    }
+
     /// Whether an entry's call tree lists an invocation of its own agent. Only such an entry can
     /// wait for its own call tree.
     pub fn any_lists_own_agent(&self) -> bool {
@@ -1681,6 +1739,10 @@ impl PendingBatch<'_> {
 
     pub fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
         self.pending.retain(keep)
+    }
+
+    pub fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        self.pending.start_update_drain(admission_index, deadline)
     }
 }
 
@@ -1754,6 +1816,7 @@ mod request_equality_tests {
     use crate::schema::tool::{CommandTree, Tool};
     use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
     use test_r::test;
+    use uuid::Uuid;
 
     fn tool_request(input: TypedSchemaValue) -> AgentInvocationPayload {
         let source = ToolSource::Component {
@@ -2234,6 +2297,7 @@ mod pending_invocations_tests {
     use crate::base_model::AncestorInvocation;
     use proptest::prelude::*;
     use test_r::test;
+    use uuid::Uuid;
 
     #[derive(Debug, Clone)]
     enum Change {
@@ -2307,6 +2371,7 @@ mod pending_invocations_tests {
             },
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }
     }
 
@@ -2368,6 +2433,10 @@ mod pending_invocations_tests {
                 prop_assert_eq!(
                     pending.any_lists_own_agent(),
                     pending.iter().any(|entry| !entry.ancestors_here.is_empty())
+                );
+                prop_assert_eq!(
+                    pending.first_manual_update(),
+                    pending.iter().find(|entry| entry.is_manual_update())
                 );
             }
         }

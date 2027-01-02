@@ -967,6 +967,12 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
                     ));
                 }
+                if params.parked_invocations > 0 {
+                    logln(format!(
+                        "{pad}parked invocations: {}",
+                        format_id(&params.parked_invocations)
+                    ));
+                }
                 log_snapshot_data(pad, &params.data);
             }
             PublicOplogEntry::SnapshotConfirmed(params) => {
@@ -1373,6 +1379,21 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}value:             {}",
                     typed_schema_value_to_string(&params.value)
+                ));
+            }
+            PublicOplogEntry::UpdateDrainStarted(params) => {
+                logln(format_message_highlight("UPDATE DRAIN STARTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}update attempt:    {}",
+                    format_id(&params.update_attempt_index)
+                ));
+                logln(format!(
+                    "{pad}deadline:          {}",
+                    format_id(&params.deadline)
                 ));
             }
             PublicOplogEntry::WebhookGate(params) => {

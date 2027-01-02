@@ -28,7 +28,7 @@ mod tests {
     };
     use golem_rust::golem_agentic::golem::agent::common::{
         AgentConfigDeclaration, AgentConfigSource, AgentMode, AgentType, AgentTypeKind,
-        CachePolicy, Snapshotting, SnapshottingConfig,
+        CachePolicy, Snapshotting, SnapshottingConfig, SnapshottingTrigger,
     };
     use golem_rust::golem_schema::http::wit::wire::{DurableStreamSlotSource, HttpRouteMode};
     use golem_rust::schema::VariantValuePayload;
@@ -2121,7 +2121,7 @@ mod tests {
         }
     }
 
-    #[agent_definition(snapshotting = "every(10)")]
+    #[agent_definition(snapshotting = "every(10)", idle_admission_pause = "250ms")]
     trait AgentSnapshottingEveryN {
         fn new(init: String) -> Self;
         fn echo(&self, message: String) -> String;
@@ -2169,7 +2169,10 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::Default)
+                    Snapshotting::Enabled(SnapshottingConfig {
+                        trigger: SnapshottingTrigger::Default,
+                        idle_admission_pause: None,
+                    })
                 ),
                 "Enabled should use Default config"
             );
@@ -2179,7 +2182,10 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::Periodic(5000000000))
+                    Snapshotting::Enabled(SnapshottingConfig {
+                        trigger: SnapshottingTrigger::Periodic(5000000000),
+                        idle_admission_pause: None,
+                    })
                 ),
                 "Periodic should have correct duration"
             );
@@ -2189,9 +2195,12 @@ mod tests {
             assert!(
                 matches!(
                     agent.snapshotting,
-                    Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(10))
+                    Snapshotting::Enabled(SnapshottingConfig {
+                        trigger: SnapshottingTrigger::EveryNInvocation(10),
+                        idle_admission_pause: Some(250000000),
+                    })
                 ),
-                "EveryNInvocation should have correct count"
+                "EveryNInvocation should have correct count and pause"
             );
         }
     }

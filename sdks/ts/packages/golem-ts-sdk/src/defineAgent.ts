@@ -24,7 +24,12 @@ import type { InputRecord, MethodHasHttpOf } from './method';
 import type { AgentId } from './agentId';
 import type { InvocationContext } from './caller';
 import type { RejectLiveValues } from './liveValues';
-import { registerAgentInitiator, registerAgentType, RegisteredAgent } from './runtime';
+import {
+  registerAgentInitiator,
+  registerAgentType,
+  RegisteredAgent,
+  snapshotPolicyOf,
+} from './runtime';
 import { ConfigSpec, type ConfigObjectShapeOf } from './config';
 import { HttpMountSpec } from './http';
 import type { MountSpecCovering, WebhookVarsValid } from './httpTypes';
@@ -305,10 +310,19 @@ export type SnapshotPolicy =
   | { periodicSeconds: number }
   | { everyNInvocations: number };
 
+interface SnapshotPauseOption {
+  /**
+   * How long an automatic snapshot that is due may stop the start of new invocations, so that a
+   * busy agent becomes idle for it. The server default applies when it is absent.
+   */
+  idleAdmissionPauseSeconds?: number;
+}
+
 /**
  * Snapshotting configuration. Use `{ policy, state }` for automatic schema-driven
  * save and restoration. A bare {@link SnapshotPolicy} requires a custom
- * `snapshot: { save, load }` implementation when enabled. Explicit `{ multipart:
+ * `snapshot: { save, load }` implementation when enabled, and so does `{ policy,
+ * idleAdmissionPauseSeconds }`. Explicit `{ multipart:
  * { state }, policy? }` always requires both hooks and keeps live state independent
  * of saved schema. Save returns schema input; load receives validated output.
  * Schema-backed snapshots preserve bigint values through lossless JSON encoding.
@@ -317,8 +331,13 @@ export type SnapshotPolicy =
  */
 export type SnapshottingSpec<StateSchema extends StandardSchemaV1 = StandardSchemaV1> =
   | SnapshotPolicy
-  | { policy?: SnapshotPolicy; state: StateSchema; multipart?: never }
-  | { policy?: SnapshotPolicy; multipart: { state: StateSchema }; state?: never };
+  | ({ policy?: SnapshotPolicy; state?: never; multipart?: never } & SnapshotPauseOption)
+  | ({ policy?: SnapshotPolicy; state: StateSchema; multipart?: never } & SnapshotPauseOption)
+  | ({
+      policy?: SnapshotPolicy;
+      multipart: { state: StateSchema };
+      state?: never;
+    } & SnapshotPauseOption);
 
 interface AgentSpecBase<
   Id extends IdRecord,
@@ -517,9 +536,11 @@ export function defineAgent<
       implemented = true;
       if (registered) {
         try {
-          const policy = spec.snapshotting;
+          const snapshotting = spec.snapshotting;
+          const policy = snapshotPolicyOf(snapshotting);
           const enabled = policy !== undefined && policy !== 'disabled';
-          const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
+          const hasStateSchema =
+            typeof snapshotting === 'object' && snapshotting !== null && 'state' in snapshotting;
           const hasCustomSnapshot = impl.snapshot !== undefined;
           if (
             hasCustomSnapshot &&

@@ -163,6 +163,8 @@ pub(all) struct AgentInfo {
   mode : AgentMode
   serial : Bool
   snapshotting : AgentSnapshotting
+  /// The idle admission pause of an automatic snapshot, in seconds.
+  idle_admission_pause : UInt64?
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
   constructor_prompt_hint : String?
@@ -361,6 +363,36 @@ fn extract_agent_snapshotting(
 
 ///|
 let max_uint64 : UInt64 = 18446744073709551615
+
+///|
+/// The longest pause that a `UInt64` holds in nanoseconds.
+let max_idle_admission_pause_seconds : UInt64 = max_uint64 / 1_000_000_000
+
+///|
+/// Extracts the pause in seconds from the labeled prop `idle_admission_pause="<duration>"` of a
+/// `#derive.agent` attribute.
+fn extract_idle_admission_pause(
+  attrs : @list.List[@attribute.Attribute],
+) -> UInt64? raise AgentParseError {
+  for attr in attrs {
+    guard attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) else {
+      continue
+    }
+    for prop in props {
+      if prop is Labeled("idle_admission_pause", String(s)) {
+        let seconds = parse_duration_seconds(s)
+        if seconds > max_idle_admission_pause_seconds {
+          raise AgentParseError(
+            "Invalid idle_admission_pause '\{s}': the longest pause is \{max_idle_admission_pause_seconds} seconds",
+          )
+        }
+        return Some(seconds)
+      }
+    }
+  }
+  None
+}
 
 ///|
 /// Parses a snapshotting value string like "disabled", "default",
@@ -1536,6 +1568,7 @@ pub fn parse_agents(
   let agent_modes : Map[String, AgentMode] = Map([])
   let agent_serial : Map[String, Bool] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
+  let agent_idle_admission_pause : Map[String, UInt64?] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
     String,
@@ -1598,6 +1631,9 @@ pub fn parse_agents(
           agent_modes[name] = mode
           agent_serial[name] = extract_agent_serial(type_decl.attrs)
           agent_snapshotting[name] = snapshotting
+          agent_idle_admission_pause[name] = extract_idle_admission_pause(
+            type_decl.attrs,
+          )
           if router {
             if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
               raise AgentParseError(
@@ -1924,6 +1960,14 @@ pub fn parse_agents(
         "Agent '\{name}' is ephemeral and declares snapshotting, but ephemeral agents take no snapshots. Remove the snapshotting option or make the agent durable.",
       )
     }
+    let idle_admission_pause = agent_idle_admission_pause
+      .get(name)
+      .unwrap_or(None)
+    if snapshotting is Disabled && idle_admission_pause is Some(_) {
+      raise AgentParseError(
+        "Agent '\{name}' declares idle_admission_pause, which applies only to an agent with enabled snapshotting",
+      )
+    }
     let has_json_derives = agent_json_derives.get(name).unwrap_or(false)
     if !(snapshotting is Disabled) &&
       !has_json_derives &&
@@ -1945,6 +1989,7 @@ pub fn parse_agents(
           mode: agent_modes.get(name).unwrap_or(Durable),
           serial: agent_serial.get(name).unwrap_or(false),
           snapshotting,
+          idle_admission_pause,
           constructor_params: params,
           constructor_description: ctor_desc,
           constructor_prompt_hint: ctor_hint,

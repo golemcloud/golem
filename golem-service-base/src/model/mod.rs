@@ -190,6 +190,28 @@ pub struct UpdateWorkerRequest {
     #[serde(default)]
     #[oai(default)]
     pub disable_wakeup: bool,
+    /// How long a manual update waits for the agent to become idle, in nanoseconds. Meanwhile the
+    /// agent starts no invocation. An update that waits longer fails with `update-drain-timeout`.
+    /// The default is 60 seconds. With `disableWakeup`, the time of an agent that does not run
+    /// starts when the agent runs next. Only for manual updates.
+    #[serde(default)]
+    pub drain_timeout_nanos: Option<u64>,
+    /// Request the cancellation of every running invocation and its background work, so that the
+    /// agent becomes idle sooner. With `disableWakeup`, an agent that does not run gets the
+    /// requests when it runs next. A request that fails does not fail the update. Needs the
+    /// permission to cancel every invocation of the agent. Only for manual updates.
+    #[serde(default)]
+    #[oai(default)]
+    pub cancel_in_flight: bool,
+}
+
+/// How a manual update waits for the agent to become idle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateDrainOptions {
+    /// The executor's default applies when it is absent.
+    pub timeout_nanos: Option<u64>,
+    /// Request the cancellation of every running invocation and its background work.
+    pub cancel_in_flight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Object)]

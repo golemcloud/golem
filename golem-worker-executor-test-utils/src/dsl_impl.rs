@@ -66,7 +66,7 @@ use golem_common::schema::{SchemaGraph, SchemaValue, TypedSchemaValue};
 use golem_common::widen_infallible;
 use golem_schema::schema::render::from_json_value;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_service_base::model::ComponentFileSystemNode;
+use golem_service_base::model::{ComponentFileSystemNode, UpdateDrainOptions};
 use golem_service_base::replayable_stream::ReplayableStream;
 use golem_test_framework::components::redis::Redis;
 use golem_test_framework::dsl::invocation_session::{
@@ -1287,15 +1287,33 @@ impl TestDsl for TestWorkerExecutor {
         target_revision: ComponentRevision,
         disable_wakeup: bool,
     ) -> anyhow::Result<()> {
-        self.update_worker_as_caller(
+        self.manual_update_worker_with_drain(
+            agent_id,
+            target_revision,
+            disable_wakeup,
+            UpdateDrainOptions::default(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, target_revision, disable_wakeup, ?drain))]
+    async fn manual_update_worker_with_drain(
+        &self,
+        agent_id: &OwnedAgentId,
+        target_revision: ComponentRevision,
+        disable_wakeup: bool,
+        drain: UpdateDrainOptions,
+    ) -> anyhow::Result<OplogIndex> {
+        self.request_update(
             agent_id,
             AgentUpdateMode::Manual,
             target_revision,
             disable_wakeup,
+            drain,
             self.requester(),
         )
         .await
-        .map(|_| ())
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, ?mode, target_revision, disable_wakeup))]
@@ -1307,33 +1325,15 @@ impl TestDsl for TestWorkerExecutor {
         disable_wakeup: bool,
         caller: Caller,
     ) -> anyhow::Result<OplogIndex> {
-        let response = self
-            .client
-            .clone()
-            .update_worker(UpdateWorkerRequest {
-                agent_id: Some(agent_id.agent_id.into()),
-                environment_id: Some(agent_id.environment_id.into()),
-                target_revision: target_revision.into(),
-                mode: UpdateMode::from(mode).into(),
-                auth_ctx: Some(self.auth_ctx().into()),
-                disable_wakeup,
-                caller: Some(caller.into()),
-                expected_fingerprint: None,
-            })
-            .await?
-            .into_inner();
-
-        match response.result {
-            Some(update_worker_response::Result::Success(index)) => Ok(OplogIndex::from_u64(index)),
-            Some(update_worker_response::Result::Failure(error)) => {
-                let message = format!("Failed to update worker: {error:?}");
-                Err(anyhow::Error::new(
-                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
-                )
-                .context(message))
-            }
-            _ => Err(anyhow!("Failed to update worker: unknown error")),
-        }
+        self.request_update(
+            agent_id,
+            mode,
+            target_revision,
+            disable_wakeup,
+            UpdateDrainOptions::default(),
+            caller,
+        )
+        .await
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id))]
@@ -1520,6 +1520,46 @@ impl TestDsl for TestWorkerExecutor {
 }
 
 impl TestWorkerExecutor {
+    async fn request_update(
+        &self,
+        agent_id: &OwnedAgentId,
+        mode: AgentUpdateMode,
+        target_revision: ComponentRevision,
+        disable_wakeup: bool,
+        drain: UpdateDrainOptions,
+        caller: Caller,
+    ) -> anyhow::Result<OplogIndex> {
+        let response = self
+            .client
+            .clone()
+            .update_worker(UpdateWorkerRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                target_revision: target_revision.into(),
+                mode: UpdateMode::from(mode).into(),
+                auth_ctx: Some(self.auth_ctx().into()),
+                disable_wakeup,
+                caller: Some(caller.into()),
+                expected_fingerprint: None,
+                drain_timeout_nanos: drain.timeout_nanos,
+                cancel_in_flight: drain.cancel_in_flight,
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            Some(update_worker_response::Result::Success(index)) => Ok(OplogIndex::from_u64(index)),
+            Some(update_worker_response::Result::Failure(error)) => {
+                let message = format!("Failed to update worker: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
+            }
+            _ => Err(anyhow!("Failed to update worker: unknown error")),
+        }
+    }
+
     /// Reads the file at `path` of the agent in `mode` and gives where the read found it.
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, ?mode))]
     /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the

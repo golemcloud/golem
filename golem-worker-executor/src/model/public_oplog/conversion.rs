@@ -1186,6 +1186,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 requester: PublicCaller::new(&requester, claims),
             })),
+            OplogEntry::UpdateDrainStarted {
+                timestamp,
+                update_attempt_index,
+                deadline,
+            } => Ok(PublicOplogEntry::UpdateDrainStarted(
+                UpdateDrainStartedParams {
+                    timestamp,
+                    update_attempt_index,
+                    deadline,
+                },
+            )),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,
@@ -1272,6 +1283,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 mime_type,
                 filesystem_snapshot,
                 bootstrap,
+                parked_invocations,
                 ..
             } => {
                 let bytes: Vec<u8> = oplog_service
@@ -1291,6 +1303,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     data: snapshot_data,
                     filesystem_snapshot: filesystem_snapshot.map(String::from),
                     bootstrap,
+                    parked_invocations,
                 }))
             }
             OplogEntry::SnapshotConfirmed {

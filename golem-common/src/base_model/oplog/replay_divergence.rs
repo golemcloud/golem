@@ -107,11 +107,21 @@ impl Display for ReplayDivergence {
         if let Some(start) = &self.replay_start
             && start.names_a_snapshot()
         {
-            write!(
-                f,
-                "; replay started {start}; a snapshot load that differs from the live state is a \
-                 common cause"
-            )?;
+            match start {
+                ReplayStart::Snapshot(ReplaySnapshotStart {
+                    parked_invocations: parked @ 1..,
+                    ..
+                }) => write!(
+                    f,
+                    "; replay started {start}; {}",
+                    parked_invocations_cause(*parked)
+                )?,
+                _ => write!(
+                    f,
+                    "; replay started {start}; a snapshot load that differs from the live state is \
+                     a common cause"
+                )?,
+            }
         }
         Ok(())
     }
@@ -129,11 +139,26 @@ declare_unions! {
     }
 }
 
+/// Why the replay after a snapshot that was taken while `parked` invocations had parked tasks
+/// can diverge.
+pub fn parked_invocations_cause(parked: u32) -> String {
+    format!(
+        "{parked} invocation(s) had tasks that waited only on in-guest state when the snapshot was \
+         taken, and a snapshot does not hold such a parked task: work that woke one is missing \
+         from this replay"
+    )
+}
+
 impl ReplayStart {
-    pub fn snapshot(snapshot_index: OplogIndex, rejected_snapshots: Vec<OplogIndex>) -> Self {
+    pub fn snapshot(
+        snapshot_index: OplogIndex,
+        rejected_snapshots: Vec<OplogIndex>,
+        parked_invocations: u32,
+    ) -> Self {
         Self::Snapshot(ReplaySnapshotStart {
             snapshot_index,
             rejected_snapshots,
+            parked_invocations,
         })
     }
 
@@ -184,7 +209,9 @@ impl Display for ReplayStart {
 
 /// A replay that started from the snapshot at `snapshot_index`. `rejected_snapshots` holds the
 /// oplog indexes of the automatic snapshots that the recovery rejected before it, in ascending
-/// order.
+/// order. `parked_invocations` counts the invocations whose tasks waited only on in-guest state when the
+/// snapshot was taken: the snapshot does not hold them, so an invocation that wakes one of them
+/// diverges in this replay.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "full",
@@ -196,6 +223,7 @@ impl Display for ReplayStart {
 pub struct ReplaySnapshotStart {
     pub snapshot_index: OplogIndex,
     pub rejected_snapshots: Vec<OplogIndex>,
+    pub parked_invocations: u32,
 }
 
 /// A replay without a snapshot. `rejected_snapshots` holds the oplog indexes of the automatic
@@ -421,6 +449,8 @@ declare_enums! {
         /// An operational failure: storage, load, quota, an infrastructure or non-deterministic
         /// error.
         Operational,
+        /// The agent did not become idle within the drain timeout of a manual update.
+        DrainTimeout,
         /// Snapshot, restore and other failures.
         Other,
     }

@@ -62,7 +62,7 @@ For tool clients, distinguish native async nested `invoke-and-await` from indepe
    invocation and result. A proof-bearing awaited read-only cache hit or follower records an `AwaitedRpcRecord::Observed` receipt with its exact output, not a separate invocation. Other observations persist neither. A trigger
    (`requires_own_record`) skips the cache hit because its handle observes the invocation by ID. Attempts are not executions. Owner:
    `durable_host/rpc/mod.rs`
-   (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
+   (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_admitted`
    (`lookup_invocation_result` dedupe before appending `PendingAgentInvocation`).
 
 ```diagram
@@ -2232,6 +2232,8 @@ order and skips hints. Key kinds:
   are `hint: true`, not call terminals. The raw begin entry requires `original_begin_index`:
   the owning transaction scope's `Start`. The scope's durable `End` response is
   `HostResponse::GolemRdbmsTransactionTerminal { outcome }`; phase hints do not replace it.
+- `UpdateDrainStarted { update_attempt_index, deadline }` (hint): the drain of a manual update that was
+  accepted with `disable_wakeup` started, at the first instance start after its admission.
 - `ToolResultContract { digest, contract }` (hint): the declared result schema of a tool, or that the
   tool declares no result. `Start`, `End`, `AgentInvocationFinished` and `StreamSession` can name it by
   index in `tool_contract`, outside their payloads. The writer appends the contract before the entry
@@ -3284,7 +3286,7 @@ a_retry_policy_scope_reopened_by_replay_keeps_retrying_after_a_restart}` and
 `tests/scope_cards.rs::card_decisions_survive_reconstruction`.
 
 ## Invocation queue and results
-`enqueue_worker_invocation_with_effect` (`worker/mod.rs`): dedupe via `lookup_invocation_result`
+`enqueue_worker_invocation_admitted` (`worker/mod.rs`): dedupe via `lookup_invocation_result`
 (anything other than `LookupResult::New` returns without appending), then append
 `PendingAgentInvocation` and commit before the caller learns the invocation was accepted. The
 invocation loop appends `AgentInvocationStarted`, runs the guest, and
@@ -3649,7 +3651,32 @@ the serial gate the loop starts the next invocation. The admission policy picks 
 (`invocation_loop/admission.rs`): the first due pending invocation in arrival order decides, and
 while it waits no later one starts. A non-serial agent starts it while fewer than
 `limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
-only while the agent is idle. The constructor run holds the admission gate on every agent,
+only while the agent is idle. A pending manual update drains the agent: from its acceptance only
+the constructor goes before it, and also invocations accepted earlier wait. Its drain timeout is
+the scheduled action `ExpireUpdateDrain`, stored before the update is accepted, and the deadline is
+also in the update's request payload (`ManualUpdateDrain`). The deadline decides, not the delivery:
+`Worker::expire_update_drain`, or `end_update_drain` when the delivery is late, fails the update
+(`UpdateFailureClass::DrainTimeout`) when the agent was busy after the deadline (`busy_after`). A
+resident agent that runs nothing is not busy. An expiry starts an unloaded agent when its own
+update is still pending, because the status does not show work that outlived its invocation, or when
+it timed out that update; it never starts the agent for another update. An update that is accepted with `disable_wakeup` while the agent does not run has
+no deadline: the next instance start schedules the expiry, stores the deadline in the hint
+`UpdateDrainStarted { update_attempt_index, deadline }` and sends the cancel requests
+(`follow_update_drain`, which retries a failed read while the update is pending). A later start
+keeps the stored deadline, which the status holds in `PendingInvocationRef::drain_deadline`, also
+when the entry is in a reverted region. Cancel requests are best effort, and an instance start sends
+the missing ones again. When replay hands over work that still runs, the agent is busy
+(`recovered_work_runs`), and an update whose deadline passed during the replay fails then. An
+automatic snapshot that is due at the idle that the update waits for runs after the update
+(`SelectedWork::next`). One that is due while the agent is busy also stops admission, until idle or for the idle
+admission pause of the agent type (`SnapshotPause`); then the agent goes on without a snapshot
+until the next due point. `OplogEntry::Snapshot::parked_invocations` counts the invocations whose task
+waited only on in-guest state at the snapshot; a divergence of the replay after such a snapshot
+names them as the cause. The save hook runs beside such a parked task: its call settles when the
+agent is idle, not when every guest task exited (`SettlementDeadline::RootReturnedToIdle`), and a
+hook that still waits when the agent is idle traps with `AsyncDeadlock`, because nothing can
+continue it. A hook that failed does not settle: its Store runs no more guest code.
+The constructor run holds the admission gate on every agent,
 serial or not: nothing starts while it has no result, and after its result its background work
 follows the ordinary rules (a constructor error is recorded after its background work, so that
 work holds the gate too). A snapshot load holds the gate as well, without a rule in the policy:
@@ -3724,7 +3751,12 @@ walk runs inside an event-loop run (`SettlementWalk`), because entries before th
 `Settled` may belong to other work of the agent that must still replay. The walk waits at such an
 entry, on a serial agent too: `WalkPark` holds its index, and when the agent is idle the invocation
 loop calls `close_anchor_at_idle`, which reports the entry as a divergence if it is still at the
-head. An entry of the closing invocation itself is a divergence at once. After `Settled` replay
+head. An entry of the closing invocation itself is a divergence at once. A terminal read has the same
+end: when the agent is idle while an invocation still waits for its recorded terminal, no guest code
+is left to consume the entry at the head, and `ReplayState::unconsumed_head` reports it as a
+divergence, on serial and non-serial agents. The wait for the next `AgentInvocationStarted` of a
+non-serial agent has it too while no invocation is in flight, for entries that work of a settled
+invocation recorded and an application snapshot missed. After `Settled` replay
 runs the Store until the agent is idle, as the live serial gate does, before it reads the next
 `AgentInvocationStarted`. The
 abandoned-`Start` check (`replay_state/abandoned.rs`) runs at the anchor's close, not at the

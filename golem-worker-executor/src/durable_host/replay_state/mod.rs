@@ -218,7 +218,7 @@ use abandoned::AbandonedStarts;
 pub(crate) use claims::{
     CustomStartClaimOutcome, HostInternalCalls, ReplayStartClaimOutcome, StartClaim,
 };
-pub use cursor::{CallPin, FrameRef, FrameStore, ReplayRead};
+pub use cursor::{CallPin, FrameRef, FrameStore, ReplayRead, ReplayedInvocationResult};
 pub use http::{HttpFrameIndex, HttpRequestFrames};
 pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
@@ -514,21 +514,40 @@ pub enum SettledAt {
 /// work of the agent, while it does. The driver of the Store reads it to decide the walk when the
 /// agent is idle.
 #[derive(Debug, Default)]
-pub(crate) struct WalkPark(std::sync::atomic::AtomicU64);
+pub(crate) struct WalkPark {
+    /// The index of the entry, or 0.
+    entry: std::sync::atomic::AtomicU64,
+    /// The walk reads the cursor.
+    looks: std::sync::atomic::AtomicBool,
+}
 
 impl WalkPark {
     pub(crate) fn index(&self) -> Option<OplogIndex> {
-        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+        match self.entry.load(std::sync::atomic::Ordering::Acquire) {
             0 => None,
             index => Some(OplogIndex::from_u64(index)),
         }
     }
 
-    fn set(&self, index: Option<OplogIndex>) {
-        self.0.store(
+    pub(crate) fn looks(&self) -> bool {
+        self.looks.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The walk reads the cursor, and waits at no entry.
+    fn look(&self) {
+        self.looks.store(true, std::sync::atomic::Ordering::Release);
+        self.entry.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The walk waits for cursor progress: for other work at the entry `index`, or for the work
+    /// of an open invocation or entity body.
+    fn wait(&self, index: Option<OplogIndex>) {
+        self.entry.store(
             index.map_or(0, |index| index.as_u64()),
             std::sync::atomic::Ordering::Release,
         );
+        self.looks
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

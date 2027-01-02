@@ -20,7 +20,7 @@ use crate::durable_host::durability::{
     ClassifiedHostError, DurabilityHost, DurableCallTrapContextMarker, DurableRecoveryFailure,
     DurableRecoveryFailureKind, SemanticTrapRetryOverrideMarker,
 };
-use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
+use crate::durable_host::replay_state::{InvocationOverlap, ReplayState, TerminalRead};
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::tail_work::TailWorkCounts;
 use crate::durable_host::tool::operation::OwnerFailureWinner;
@@ -35,6 +35,7 @@ use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::{GuestCallEnd, PublicWorkerIo, ResultRecordedAt, WorkerCtx};
 use futures::FutureExt;
+use futures::future::Either;
 use golem_common::model::AgentId;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
@@ -166,6 +167,14 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         {
             return Ok(None);
         }
+        // A manual update that was accepted after the loop selected this invocation holds it, as
+        // in `AdmissionPolicy::next`.
+        if operation != golem_common::model::InvocationRequestOperation::AgentInitialization
+            && status.pending_invocations.first_manual_update().is_some()
+        {
+            return Ok(None);
+        }
+        self.mark_busy();
         if session_guard.is_some()
             && self
                 .durable_stream_session_status(&idempotency_key)
@@ -1440,6 +1449,14 @@ impl InFlightInvocation {
         }
     }
 
+    /// The result of an invocation that ended, and waits for the agent's idle.
+    pub fn result_at_idle(&self) -> Option<&InvokeResult> {
+        match &self.0.phase {
+            InFlightPhase::AwaitingIdle { result } => Some(result),
+            _ => None,
+        }
+    }
+
     /// Runs every phase of the invocation of a serial agent, each wait alone: records the result
     /// through `recorder` at the export's return, drains the invocation's background work,
     /// settles it, waits at the serial gate and ends its call.
@@ -1477,9 +1494,20 @@ impl InFlightInvocation {
                 // A replayed call that the guest dropped resolves through its claim or a
                 // `ReplayCancelWaiter`, never through the dropped-call queue, so no drain has to
                 // record an entry before the recorded terminal is read.
-                run_guest_call_until_return(store, async |_accessor| read.as_mut().await)
-                    .await
-                    .map(|read| Waited::TerminalRead(Box::new(read)))
+                let unconsumed = unconsumed_head(store.data().durable_ctx());
+                run_event_loop_until(
+                    store,
+                    async |_accessor| {
+                        tokio::select! {
+                            biased;
+                            read = read.as_mut() => read,
+                            divergence = unconsumed => Err(divergence),
+                        }
+                    },
+                    false,
+                )
+                .await
+                .map(|read| Waited::TerminalRead(Box::new(read)))
             }
             InFlightPhase::Draining { .. } => {
                 run_until_settled(store).await.map(|()| Waited::Drained)
@@ -2216,7 +2244,8 @@ pub enum BusyStop<W> {
 /// the run returns.
 ///
 /// The run detects no deadlock: an export that waits on in-guest state may be woken by an
-/// invocation that starts later.
+/// invocation that starts later. In replay, a wait for a recorded terminal ends with a divergence
+/// once the agent is idle ([`unconsumed_head`]).
 pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     store: &mut StoreContextMut<'_, Ctx>,
     invocations: &mut [&mut InFlightInvocation],
@@ -2269,6 +2298,10 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             _ => None,
         })
         .collect::<Vec<_>>();
+    let reading = invocations
+        .iter()
+        .position(|invocation| matches!(invocation.0.phase, InFlightPhase::ReadingTerminal { .. }))
+        .map(|index| (index, store.data().durable_ctx().replay_state()));
     let waits = invocations
         .iter_mut()
         .enumerate()
@@ -2287,6 +2320,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
         draining,
         oldest_cancel_delivery,
         walks,
+        reading,
         awaiting_idle,
     };
     let stop = run_event_loop_until(
@@ -2337,6 +2371,8 @@ pub(crate) struct BusyWaits<'a> {
         Option<Arc<crate::durable_host::cancel_delivery::CancelDelivery>>,
     /// The settlement walks among `waits`.
     pub(crate) walks: Vec<(usize, SettlementWalk)>,
+    /// The oldest invocation that waits for its recorded terminal, with the cursor that reads it.
+    pub(crate) reading: Option<(usize, ReplayState)>,
     /// The last invocation of the busy period, when it waits for the agent's idle.
     pub(crate) awaiting_idle: Option<usize>,
 }
@@ -2356,14 +2392,22 @@ impl BusyWaits<'_> {
             draining,
             oldest_cancel_delivery,
             walks,
+            reading,
             awaiting_idle,
         } = self;
         let oldest_draining = draining.first().map(|(index, _, _)| *index);
-        // The Store has one idle wait. The agent's idle ends a drain first; the walks then take
-        // their turn in a later run. An invocation that waits for the agent's idle never runs
-        // beside a walk.
-        let walks_wait_for_idle = !walks.is_empty() && draining.is_empty();
-        let idle_tracker = tracker.clone();
+        // The Store has one idle wait. The agent's idle ends a drain first; the walks and the
+        // terminal read then take their turn in a later run. An invocation that waits for the
+        // agent's idle never runs beside them.
+        let mut idle = draining.is_empty().then(|| {
+            Box::pin(stop_at_idle(
+                runtime.clone(),
+                tracker.clone(),
+                walks,
+                reading,
+                awaiting_idle,
+            ))
+        });
         let mut drained = oldest_draining.map(|oldest| {
             (
                 oldest,
@@ -2382,16 +2426,6 @@ impl BusyWaits<'_> {
                 )),
             )
         });
-        let waiting_walks = walks.clone();
-        let mut idle = (awaiting_idle.is_some() || walks_wait_for_idle).then(|| {
-            Box::pin(runtime.idle(move || {
-                idle_tracker.counts().total() == 0
-                    && (awaiting_idle.is_some()
-                        || waiting_walks
-                            .iter()
-                            .any(|(_, walk)| walk.waits_for_other_work()))
-            }))
-        });
         let mut wake = std::pin::pin!(wake);
         std::future::poll_fn(|cx| {
             // An interrupt stops the run also when every export waits on in-guest state,
@@ -2407,19 +2441,9 @@ impl BusyWaits<'_> {
                 }
             }
             if let Some(idle) = idle.as_mut()
-                && idle.as_mut().poll(cx).is_ready()
+                && let std::task::Poll::Ready((index, waited)) = idle.as_mut().poll(cx)
             {
-                // A walk that looks again since the idle point goes on in the next run.
-                let index = awaiting_idle
-                    .or_else(|| {
-                        walks
-                            .iter()
-                            .find(|(_, walk)| walk.waits_for_other_work())
-                            .or(walks.first())
-                            .map(|(index, _)| *index)
-                    })
-                    .expect("only an invocation in flight waits for the agent's idle");
-                return std::task::Poll::Ready(Stop::Waited(index, Waited::Idle));
+                return std::task::Poll::Ready(Stop::Waited(index, waited));
             }
             if let Some((oldest, drained)) = drained.as_mut()
                 && drained.as_mut().poll(cx).is_ready()
@@ -2429,6 +2453,80 @@ impl BusyWaits<'_> {
             wake.as_mut().poll(cx).map(Stop::Woken)
         })
         .await
+    }
+}
+
+/// What an idle agent decides in a busy-period run without a drain, and for which invocation: the
+/// last invocation of the busy period ends, a walk that waits for other work is decided, or the
+/// terminal read of `reading` ends with a divergence when no code is left that could consume the
+/// entry at the head. It never completes when nothing waits for the agent's idle.
+async fn stop_at_idle(
+    runtime: Arc<crate::worker::suspension::RuntimeStore>,
+    tracker: crate::durable_host::tail_work::TailWorkTracker,
+    walks: Vec<(usize, SettlementWalk)>,
+    mut reading: Option<(usize, ReplayState)>,
+    awaiting_idle: Option<usize>,
+) -> (usize, Waited) {
+    loop {
+        if awaiting_idle.is_none() && reading.is_none() && walks.is_empty() {
+            return std::future::pending().await;
+        }
+        let reads = reading.is_some();
+        let waiting = walks.clone();
+        let tracker = tracker.clone();
+        runtime
+            .idle(move || {
+                tracker.counts().total() == 0
+                    && (awaiting_idle.is_some()
+                        || waiting.iter().any(|(_, walk)| walk.waits_for_other_work())
+                        // A walk that reads the cursor may consume the head.
+                        || (reads && !waiting.iter().any(|(_, walk)| walk.looks())))
+            })
+            .await;
+        if let Some(index) = awaiting_idle {
+            return (index, Waited::Idle);
+        }
+        if let Some((index, _)) = walks.iter().find(|(_, walk)| walk.waits_for_other_work()) {
+            return (*index, Waited::Idle);
+        }
+        match reading.take() {
+            Some((index, replay_state)) => match replay_state.unconsumed_head().await {
+                Ok(Some(divergence)) | Err(divergence) => {
+                    return (index, Waited::TerminalRead(Box::new(Err(divergence))));
+                }
+                // Replay itself consumes the head.
+                Ok(None) => {}
+            },
+            // The walk looks again since the idle point, and goes on in the next run.
+            None => {
+                let (index, _) = walks
+                    .first()
+                    .expect("only an invocation in flight waits for the agent's idle");
+                return (*index, Waited::Idle);
+            }
+        }
+    }
+}
+
+/// Completes in replay with the divergence of a recorded entry that the replayed guest code never
+/// consumes: the agent is idle, so no code is left that could consume it. Every reader of the
+/// cursor in the run marks its own work ([`crate::worker::suspension::RuntimeStore::root_waits_outside`]),
+/// so an idle agent has no read in progress either. Without a runtime observer it never completes.
+pub(crate) fn unconsumed_head<Ctx: WorkerCtx>(
+    ctx: &crate::durable_host::DurableWorkerCtx<Ctx>,
+) -> impl Future<Output = WorkerExecutorError> + Send + 'static {
+    let runtime = ctx.runtime_suspension.clone();
+    let tracker = ctx.tail_work_tracker();
+    let replay_state = ctx.replay_state();
+    async move {
+        if let Some(runtime) = runtime {
+            runtime.idle(move || tracker.counts().total() == 0).await;
+            match replay_state.unconsumed_head().await {
+                Ok(Some(divergence)) | Err(divergence) => return divergence,
+                Ok(None) => {}
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -3241,6 +3339,9 @@ pub(crate) async fn run_stream_producers_settled<Ctx: WorkerCtx, R>(
 #[derive(Clone, Copy)]
 pub(crate) enum SettlementDeadline {
     RootReturned,
+    /// As [`Self::RootReturned`], but the call settles when the agent is idle, so a guest task
+    /// of an earlier invocation that waits only on in-guest state stays in the Store.
+    RootReturnedToIdle,
     GuestTasksExited,
     /// The drain of an invocation whose result was recorded at the export's return. It is not
     /// bounded by `limits.tail_work_settle_timeout`.
@@ -3264,6 +3365,12 @@ pub(crate) async fn run_guest_call_settled_at<Ctx: WorkerCtx, R>(
     let drain_started = std::sync::Arc::new(tokio::sync::Notify::new());
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
+    // A Store without a runtime observer drains every guest task instead.
+    let to_idle = runtime
+        .clone()
+        .filter(|_| matches!(deadline, SettlementDeadline::RootReturnedToIdle))
+        .map(|runtime| (runtime, tracker.clone()));
+    let settles_at_idle = to_idle.is_some();
     let fun = {
         let drain_started = drain_started.clone();
         let runtime = runtime.clone();
@@ -3276,8 +3383,14 @@ pub(crate) async fn run_guest_call_settled_at<Ctx: WorkerCtx, R>(
                 .scoped(Some(invocation_key), fun(accessor))
                 .await;
             finalization.begin();
-            if matches!(deadline, SettlementDeadline::RootReturned) {
+            if matches!(
+                deadline,
+                SettlementDeadline::RootReturned | SettlementDeadline::RootReturnedToIdle
+            ) {
                 drain_started.notify_one();
+            }
+            if let Some((runtime, tracker)) = to_idle {
+                runtime.idle(move || tracker.counts().total() == 0).await;
             }
             result
         }
@@ -3305,9 +3418,12 @@ pub(crate) async fn run_guest_call_settled_at<Ctx: WorkerCtx, R>(
             .durable_ctx()
             .arm_tail_work_deadline(drain_started)
     });
-    let future = store
-        .as_context_mut()
-        .run_concurrent_and_settle(fun, &mut settled);
+    let store_context = store.as_context_mut();
+    let future = if settles_at_idle {
+        Either::Left(store_context.run_concurrent(fun))
+    } else {
+        Either::Right(store_context.run_concurrent_and_settle(fun, &mut settled))
+    };
     let result = match runtime {
         Some(runtime) => {
             runtime
@@ -4297,12 +4413,43 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         PreparedCall::SaveSnapshot { .. } => {
             let guest = load_save_snapshot_guest(store, instance)?;
             let _usage = prepare_metered_guest_call(store, display_name, false).await?;
-            let result = run_guest_call_settled(store, async |accessor| {
-                attribution
-                    .armed(invocation_key, guest.call_save(accessor))
-                    .await
-            })
+            let idle = store.data().durable_ctx().runtime_suspension.clone();
+            let tracker = store.data().durable_ctx().tail_work_tracker();
+            let saved = run_event_loop_until(
+                store,
+                async |accessor| {
+                    let save = attribution.armed(invocation_key, guest.call_save(accessor));
+                    let Some(runtime) = idle else {
+                        return save.await;
+                    };
+                    tokio::select! {
+                        biased;
+                        saved = save => return saved,
+                        () = runtime.idle(move || tracker.counts().total() == 0) => {}
+                    }
+                    // No other invocation starts during a save, so nothing can continue a hook that
+                    // waits while the agent is idle. The failed Store task ends the run as a trap,
+                    // so no later invocation runs beside the hook.
+                    accessor.spawn(async move |_: &Accessor<Ctx>| {
+                        Err(wasmtime::Trap::AsyncDeadlock.into())
+                    })?;
+                    std::future::pending().await
+                },
+                false,
+            )
             .await;
+            let result = match saved {
+                Ok(Ok(snapshot)) => run_guest_call_settled_at(
+                    store,
+                    async |_accessor| (),
+                    SettlementDeadline::RootReturnedToIdle,
+                )
+                .await
+                .map(|()| Ok(snapshot)),
+                // The Store of a failed hook runs no more guest code, so what the hook left never
+                // ends.
+                failed => failed,
+            };
             let consumed_fuel =
                 finish_invocation_and_get_fuel_consumption(store, display_name).await?;
             match result {

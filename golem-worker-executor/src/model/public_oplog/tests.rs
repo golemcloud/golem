@@ -4558,6 +4558,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
                 start: OplogIndex::from_u64(3),
                 end: OplogIndex::from_u64(7),
             }),
+            parked_invocations: 2,
         })
         .await
         .unwrap();
@@ -4651,6 +4652,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             }
         )
     );
+    assert_eq!(snapshot.parked_invocations, 2);
     assert_eq!(
         snapshot.bootstrap,
         Some(OplogRegion {
@@ -6154,6 +6156,7 @@ async fn pending_update_public_form_shows_the_requester() {
     let (operation, stored) = AgentInvocationPayload::ManualUpdate {
         target_revision,
         requester: requester.clone(),
+        drain: Default::default(),
     }
     .into_stored();
     raw_oplog

@@ -16,10 +16,16 @@
 //!
 //! Pending invocations start in arrival order: the first due one decides, and while it waits no
 //! later one starts. An invocation of an agent that is not serial starts while fewer than the
-//! running bound run; a serial agent starts one only while it is idle. A manual update starts
-//! only while the agent is idle, whatever its `serial` flag, so the invocations that arrive after
-//! it wait for the update. Monthly caps are checked when the selected invocation starts
-//! (`monthly_resource_admission`): a cap that suspends the agent leaves it pending.
+//! running bound run; a serial agent starts one only while it is idle. A pending manual update
+//! drains the agent: from its acceptance no other invocation starts, also not one that arrived
+//! before it, and the update starts once the agent is idle, whatever its `serial` flag. Only the
+//! constructor goes first. An update whose drain timeout passes first fails
+//! (`Worker::expire_update_drain`), and the invocations start again. Monthly caps are checked when
+//! the selected invocation starts (`monthly_resource_admission`): a cap that suspends the agent
+//! leaves it pending.
+//!
+//! An automatic snapshot that is due while an agent that is not serial is busy also holds
+//! admission, for a bounded time: see [`SnapshotPause`].
 //!
 //! The constructor run and a snapshot load hold the admission gate on every agent, serial or
 //! not: no invocation starts while they run, and the arriving ones stay pending. The constructor
@@ -32,8 +38,8 @@
 use crate::durable_host::replay_state::InvocationOverlap;
 use golem_common::base_model::{AncestorInvocation, LocalAncestors};
 use golem_common::model::{
-    AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
-    Timestamp,
+    AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, PendingInvocations,
+    RunningInvocations, Timestamp,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -41,6 +47,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// What the agent runs when the loop selects its next work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,30 +172,35 @@ impl AdmissionPolicy {
     /// The pending invocation to start next. `pending` is in arrival order.
     pub fn next<'a>(
         &self,
-        pending: &'a [PendingInvocationRef],
+        pending: &'a PendingInvocations,
         occupancy: Occupancy,
         now: Timestamp,
     ) -> Admission<'a> {
         let Some(first_due) = pending.iter().find(|pending| pending.is_due(now)) else {
             return Admission::NothingDue;
         };
+        let next = if first_due.operation == Some(InvocationOperation::Constructor) {
+            first_due
+        } else {
+            pending.first_manual_update().unwrap_or(first_due)
+        };
         // The loop applies a pending update before it asks, so no update is pending here.
         match self.wait(
-            first_due.is_manual_update(),
-            first_due.operation.as_ref(),
+            next.is_manual_update(),
+            next.operation.as_ref(),
             occupancy,
             false,
         ) {
             Some(wait) => Admission::Wait(wait),
-            None => Admission::Start(first_due),
+            None => Admission::Start(next),
         }
     }
 
     /// Whether a new invocation of `operation`, appended behind `pending`, would wait under the
     /// rules of [`Self::next`]: each due pending invocation ahead of it, in arrival order, either
-    /// waits, and the new one waits with it, or starts and takes a running slot. A pending
-    /// update waits for idle and holds them all, and so does `agent_work_runs`: a snapshot load,
-    /// save or hook that runs.
+    /// waits, and the new one waits with it, or starts and takes a running slot. `update_pending`
+    /// ([`update_pending`]) waits for idle and holds them all, and so does `agent_work_runs`: a
+    /// snapshot load, save or hook that runs.
     pub fn would_wait(
         &self,
         pending: &[PendingInvocationRef],
@@ -270,7 +282,7 @@ impl AdmissionPolicy {
             return if self.would_wait(
                 &status.pending_invocations,
                 request.operation,
-                !status.pending_updates.is_empty(),
+                update_pending(status),
                 resident.agent_work_runs(),
                 occupancy,
                 now,
@@ -327,7 +339,7 @@ impl AdmissionPolicy {
         self.would_wait(
             &status.pending_invocations[..position],
             operation,
-            !status.pending_updates.is_empty(),
+            update_pending(status),
             resident.agent_work_runs(),
             Occupancy::new(&status.running, status.running.settling().next().is_some()),
             now,
@@ -366,6 +378,66 @@ impl AdmissionPolicy {
         }
     }
 }
+
+/// Whether an update holds the start of every other invocation: an accepted manual update that
+/// drains the agent, or an update that the next generation of the agent applies.
+fn update_pending(status: &AgentStatusRecord) -> bool {
+    !status.pending_updates.is_empty() || status.pending_invocations.first_manual_update().is_some()
+}
+
+/// The admission pause of an automatic snapshot, which is taken only while the agent is idle.
+/// From its due point, no pending invocation starts until the busy period ended, and the snapshot
+/// is taken, or until the pause ended, and the agent goes on without one until the next due point.
+/// Requests that arrive meanwhile are accepted as pending and count against the pending bound.
+/// The pause is resident: a new generation of the agent starts without one.
+#[derive(Debug, Default)]
+pub struct SnapshotPause {
+    until: Option<Instant>,
+}
+
+/// What a due automatic snapshot does before the loop selects its next work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DueSnapshot {
+    /// No snapshot is due.
+    NotDue,
+    /// The agent is idle: take the snapshot now.
+    Take,
+    /// The agent is busy: start nothing.
+    HoldAdmission,
+    /// The pause ended and the agent is still busy: start invocations again without a snapshot.
+    GiveUp,
+}
+
+impl SnapshotPause {
+    /// Marks a snapshot as due at `now`. A pause that already runs keeps its end.
+    pub fn due(&mut self, now: Instant, pause: std::time::Duration) {
+        // A pause whose end the clock cannot represent is as good as a very long one.
+        self.until.get_or_insert_with(|| {
+            now.checked_add(pause)
+                .unwrap_or_else(|| now + MAX_SNAPSHOT_PAUSE)
+        });
+    }
+
+    /// When the running pause ends.
+    pub fn ends_at(&self) -> Option<Instant> {
+        self.until
+    }
+
+    /// The step of the due snapshot at `now`. `Take` and `GiveUp` end the pause.
+    pub fn step(&mut self, busy: bool, now: Instant) -> DueSnapshot {
+        let step = match self.until {
+            None => return DueSnapshot::NotDue,
+            Some(_) if !busy => DueSnapshot::Take,
+            Some(until) if now < until => return DueSnapshot::HoldAdmission,
+            Some(_) => DueSnapshot::GiveUp,
+        };
+        self.until = None;
+        step
+    }
+}
+
+/// The end of a pause that the clock cannot represent.
+const MAX_SNAPSHOT_PAUSE: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the running Store of an agent does that the folded status of the agent does not show. The
 /// owner creates it once, and every clone is a view of the same work. It outlives a Store: a
@@ -829,6 +901,7 @@ mod tests {
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }
     }
 
@@ -885,6 +958,10 @@ mod tests {
 
     const NOW: u64 = 2000;
 
+    fn queued<const N: usize>(pending: [PendingInvocationRef; N]) -> PendingInvocations {
+        Vec::from(pending).into()
+    }
+
     fn started(admission: Admission<'_>) -> Option<u64> {
         match admission {
             Admission::Start(pending) => Some(pending.oplog_index.as_u64()),
@@ -898,7 +975,7 @@ mod tests {
             NonZeroUsize::new(3).unwrap(),
             InvocationOverlap::Overlapping,
         );
-        let queue = [pending(5, None), pending(6, None)];
+        let queue = queued([pending(5, None), pending(6, None)]);
         let now = Timestamp::from(NOW);
         for occupancy in [
             Occupancy::Idle,
@@ -933,16 +1010,16 @@ mod tests {
             operation: Some(operation),
             ..pending(5, None)
         };
-        let tool = [
+        let tool = queued([
             with_operation(InvocationOperation::Tool("tool:t/run".to_string())),
             pending(6, None),
-        ];
+        ]);
         assert_eq!(started(policy.next(&tool, running(1), now)), Some(5));
         assert_eq!(
             policy.next(&tool, running(2), now),
             Admission::Wait(AdmissionWait::RunningBoundFull)
         );
-        let internal = [with_operation(InvocationOperation::Internal)];
+        let internal = queued([with_operation(InvocationOperation::Internal)]);
         assert_eq!(
             policy.next(&internal, running(1), now),
             Admission::Wait(AdmissionWait::RunsAlone)
@@ -957,7 +1034,7 @@ mod tests {
     fn a_serial_agent_starts_an_invocation_only_while_idle() {
         let policy =
             AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), InvocationOverlap::Serial);
-        let queue = [pending(5, None)];
+        let queue = queued([pending(5, None)]);
         let now = Timestamp::from(NOW);
         assert_eq!(started(policy.next(&queue, Occupancy::Idle, now)), Some(5));
         for occupancy in [Occupancy::BackgroundWork, running(1)] {
@@ -977,11 +1054,11 @@ mod tests {
         );
         let now = Timestamp::from(NOW);
         // A scheduled invocation that is not due yet does not hold the ones behind it.
-        let queue = [
+        let queue = queued([
             pending(4, Some(NOW + 1)),
             pending(5, None),
             pending(6, None),
-        ];
+        ]);
         assert_eq!(started(policy.next(&queue, running(1), now)), Some(5));
         assert_eq!(
             started(policy.next(&queue, running(1), Timestamp::from(NOW + 1))),
@@ -989,26 +1066,82 @@ mod tests {
         );
         // A manual update waits for idle; the invocation that arrived after it waits with it,
         // although the running bound has room for it.
-        let queue = [manual_update(5), pending(6, None)];
+        // One that arrived before the update waits too, except the constructor.
+        for queue in [
+            [manual_update(5), pending(6, None)],
+            [pending(4, None), manual_update(5)],
+        ] {
+            let queue = queued(queue);
+            assert_eq!(
+                policy.next(&queue, running(1), now),
+                Admission::Wait(AdmissionWait::UpdateWaitsForIdle)
+            );
+            assert_eq!(
+                policy.next(&queue, Occupancy::BackgroundWork, now),
+                Admission::Wait(AdmissionWait::UpdateWaitsForIdle)
+            );
+            assert_eq!(started(policy.next(&queue, Occupancy::Idle, now)), Some(5));
+        }
+        let constructor = PendingInvocationRef {
+            operation: Some(InvocationOperation::Constructor),
+            ..pending(4, None)
+        };
         assert_eq!(
-            policy.next(&queue, running(1), now),
-            Admission::Wait(AdmissionWait::UpdateWaitsForIdle)
+            started(policy.next(
+                &queued([constructor, manual_update(5)]),
+                Occupancy::Idle,
+                now
+            )),
+            Some(4)
         );
         assert_eq!(
-            policy.next(&queue, Occupancy::BackgroundWork, now),
-            Admission::Wait(AdmissionWait::UpdateWaitsForIdle)
-        );
-        assert_eq!(started(policy.next(&queue, Occupancy::Idle, now)), Some(5));
-        assert_eq!(
-            policy.next(&[pending(4, Some(NOW + 1))], Occupancy::Idle, now),
+            policy.next(&queued([pending(4, Some(NOW + 1))]), Occupancy::Idle, now),
             Admission::NothingDue
         );
     }
 
     #[test]
+    fn a_due_snapshot_waits_for_idle_at_most_for_its_pause() {
+        use std::time::Duration;
+
+        let due_at = Instant::now();
+        let at = |millis| due_at + Duration::from_millis(millis);
+        let mut pause = SnapshotPause::default();
+        assert_eq!(pause.step(true, due_at), DueSnapshot::NotDue);
+
+        // Due and idle.
+        pause.due(due_at, Duration::from_millis(100));
+        assert_eq!(pause.step(false, due_at), DueSnapshot::Take);
+        assert_eq!(pause.step(false, due_at), DueSnapshot::NotDue);
+
+        // Due and busy, idle within the pause.
+        pause.due(due_at, Duration::from_millis(100));
+        assert_eq!(pause.step(true, at(99)), DueSnapshot::HoldAdmission);
+        assert_eq!(pause.step(false, at(99)), DueSnapshot::Take);
+
+        // Busy for the whole pause. Another due point during the pause does not extend it, and
+        // the next one after it starts a pause of its own.
+        pause.due(due_at, Duration::from_millis(100));
+        pause.due(at(90), Duration::from_millis(100));
+        assert_eq!(pause.step(true, at(99)), DueSnapshot::HoldAdmission);
+        assert_eq!(pause.step(true, at(100)), DueSnapshot::GiveUp);
+        assert_eq!(pause.step(true, at(101)), DueSnapshot::NotDue);
+        pause.due(at(200), Duration::from_millis(100));
+        assert_eq!(pause.step(true, at(299)), DueSnapshot::HoldAdmission);
+
+        // A pause of zero never holds admission.
+        let mut pause = SnapshotPause::default();
+        pause.due(due_at, Duration::ZERO);
+        assert_eq!(pause.step(true, due_at), DueSnapshot::GiveUp);
+        let mut pause = SnapshotPause::default();
+        pause.due(due_at, Duration::from_nanos(u64::MAX));
+        assert_eq!(pause.step(true, due_at), DueSnapshot::HoldAdmission);
+    }
+
+    #[test]
     fn the_constructor_run_holds_the_gate_on_every_agent_until_its_result() {
         let now = Timestamp::from(NOW);
-        let queue = [pending(5, None)];
+        let queue = queued([pending(5, None)]);
         let mut constructing = started_invocations(&[InvocationOperation::Constructor]);
         for overlap in [InvocationOverlap::Overlapping, InvocationOverlap::Serial] {
             let policy = AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), overlap);
@@ -1025,7 +1158,7 @@ mod tests {
             }
             assert_eq!(
                 policy.next(
-                    &[manual_update(5)],
+                    &queued([manual_update(5)]),
                     Occupancy::new(&constructing, false),
                     now
                 ),
@@ -1460,6 +1593,9 @@ mod tests {
             let behind = status(vec![method_call(5), method_call(6)]);
             assert!(awaits(overlapping(2), &behind, 6, &[invocation(1)]));
             assert!(!awaits(overlapping(2), &behind, 5, &[invocation(1)]));
+            // A manual update drains the agent, also when it arrived after the awaited call.
+            let draining = status(vec![method_call(6), manual_update(7)]);
+            assert!(awaits(overlapping(4), &draining, 6, &[invocation(1)]));
             // A schedule that is not due yet starts at its deadline if the rules let it then.
             let scheduled = status(vec![PendingInvocationRef {
                 operation: Some(method()),
@@ -1502,10 +1638,10 @@ mod tests {
                     constructing_occupancy,
                 ] {
                     for operation in &operations {
-                        let queue = [PendingInvocationRef {
+                        let queue = queued([PendingInvocationRef {
                             operation: Some(operation.clone()),
                             ..pending(5, None)
-                        }];
+                        }]);
                         assert_eq!(
                             policy.would_wait(&[], operation, false, false, occupancy, now),
                             matches!(policy.next(&queue, occupancy, now), Admission::Wait(_)),

@@ -553,6 +553,10 @@ impl Walker<'_, '_> {
                                     "rejectedSnapshots",
                                     tuple(start.rejected_snapshots.iter().map(idx).collect()),
                                 )
+                                .add(
+                                    "parkedInvocations",
+                                    number(u64::from(start.parked_invocations)),
+                                )
                                 .build(),
                         )
                         .build(),
@@ -1625,6 +1629,7 @@ impl Walker<'_, '_> {
                 data,
                 filesystem_snapshot,
                 bootstrap,
+                parked_invocations,
             }) => Fields::new()
                 .add("data", removed_snapshot(data))
                 .opt(
@@ -1632,6 +1637,7 @@ impl Walker<'_, '_> {
                     filesystem_snapshot.as_ref().map(|s| self.tok(s)),
                 )
                 .opt("bootstrap", bootstrap.as_ref().map(oplog_region))
+                .add("parkedInvocations", number(u64::from(*parked_invocations)))
                 .build(),
             PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
                 timestamp: _,
@@ -1956,6 +1962,14 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("number", number(*promise_number))
                 .add("value", self.customer(value))
+                .build(),
+            PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+                timestamp: _,
+                update_attempt_index,
+                deadline,
+            }) => Fields::new()
+                .add("updateAttemptIndex", idx(update_attempt_index))
+                .add("deadline", self.datetime(deadline))
                 .build(),
             PublicOplogEntry::WebhookGate(WebhookGateParams {
                 timestamp: _,

@@ -262,7 +262,7 @@ declare module 'golem:agent/common@2.0.0' {
     constructor: AgentConstructor;
     methods: AgentMethod[];
   };
-  export type SnapshottingConfig =
+  export type SnapshottingTrigger =
   {
     tag: 'default'
   } |
@@ -274,6 +274,14 @@ declare module 'golem:agent/common@2.0.0' {
   {
     tag: 'every-n-invocation'
     val: number
+  };
+  export type SnapshottingConfig = {
+    trigger: SnapshottingTrigger;
+    /**
+     * How long an automatic snapshot that is due may stop the start of new invocations, so
+     * that the agent becomes idle. The server default applies when it is `none`.
+     */
+    idleAdmissionPause?: Duration;
   };
   export type Snapshotting =
   {

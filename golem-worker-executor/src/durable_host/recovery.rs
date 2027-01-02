@@ -19,7 +19,7 @@ use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
     Stepped, Waited, invoke_primary_observed, record_invocation_outcome, record_result_at_return,
-    run_busy_period,
+    run_busy_period, unconsumed_head,
 };
 use golem_common::model::agent::AgentInvocationKind;
 use std::future::Future;
@@ -31,6 +31,26 @@ use wasmtime::StoreContextMut;
 struct ReplayRecorder {
     uses_streams: bool,
     outcome: Option<ReturnRecorded>,
+}
+
+impl ReplayRecorder {
+    /// Takes the failure to record the result, such as a result that differs from the recorded
+    /// one.
+    fn take_failure(&mut self) -> Option<WorkerExecutorError> {
+        match self.outcome.take() {
+            Some(
+                ReturnRecorded::Succeeded(Err(error))
+                | ReturnRecorded::MethodFailed(Err(
+                    crate::worker::MethodFailureSettlementError::Invocation(error)
+                    | crate::worker::MethodFailureSettlementError::Recovery(error),
+                )),
+            ) => Some(error),
+            recorded => {
+                self.outcome = recorded;
+                None
+            }
+        }
+    }
 }
 
 impl<Ctx: WorkerCtx> ReturnRecorder<Ctx> for ReplayRecorder {
@@ -297,6 +317,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .durable_ctx_mut()
                         .process_pending_replay_events()
                         .await?;
+                    // The live loop must not find that a replayed result differs from its
+                    // record: then the snapshot that replay started from can no longer be
+                    // rejected.
+                    if let Some(error) = Self::diverged_result(store, &busy).await? {
+                        break Err(error);
+                    }
                     break Ok(PreparedInstance::Ready(
                         busy.drain(..).map(ReplayInFlight::into_recovered).collect(),
                     ));
@@ -329,17 +355,40 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         // With other invocations in flight, the next one starts at the first
                         // guest block after its `AgentInvocationStarted` reached the head, as
                         // the live start waited for one before recording it.
-                        let gate = store
+                        let runtime = store
                             .as_context_mut()
                             .exclusive_ref()?
                             .durable_ctx()
                             .runtime_suspension
-                            .clone()
-                            .filter(|_| !busy.is_empty());
+                            .clone();
+                        let gate = runtime.clone().filter(|_| !busy.is_empty());
+                        // With no invocation in flight, only work that settled invocations left
+                        // can consume the entries before the next start. An application snapshot
+                        // can miss that work.
+                        let unconsumed = if busy.is_empty() {
+                            Some(unconsumed_head(
+                                store.as_context_mut().exclusive_ref()?.durable_ctx(),
+                            ))
+                        } else {
+                            None
+                        };
                         Box::pin(async move {
-                            let at_head = replay_state
-                                .wait_for_agent_invocation_started_at_head()
-                                .await?;
+                            let at_head = {
+                                let outside =
+                                    runtime.as_ref().map(|runtime| runtime.root_waits_outside());
+                                let started_at_head = replay_state
+                                    .wait_for_agent_invocation_started_at_head(|| {
+                                        outside.as_ref().map(|outside| outside.parked())
+                                    });
+                                match unconsumed {
+                                    Some(unconsumed) => tokio::select! {
+                                        biased;
+                                        at_head = started_at_head => at_head?,
+                                        divergence = unconsumed => return Err(divergence),
+                                    },
+                                    None => started_at_head.await?,
+                                }
+                            };
                             if at_head && let Some(runtime) = gate {
                                 runtime.next_guest_block().await;
                             }
@@ -446,6 +495,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         };
                         match stepped {
                             Stepped::Waiting(in_flight) => {
+                                // The read of the recorded result can bring the cursor to the
+                                // replay tail, where replay hands over what is in flight. A
+                                // result that diverged from the record must fail the replay
+                                // before that.
+                                if let Some(error) = replay.recorder.take_failure() {
+                                    break Err(error);
+                                }
                                 busy.insert(
                                     index,
                                     ReplayInFlight {
@@ -585,7 +641,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             store.with_data(|ctx| ctx.set_suspended());
         }
         // Result validation can consume the final recorded entry before detecting a mismatch.
-        // Its typed replay error, rather than the resulting live cursor, identifies divergence.
+        // Its typed replay error identifies divergence, also when the cursor is live by then.
         if let Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) = &result
             && Self::primary_rejects_diverged_record(store, error)
         {
@@ -827,6 +883,33 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         ))
     }
 
+    /// The divergence of an invocation in `busy` whose result differs from the recorded terminal
+    /// that replay consumed for it.
+    async fn diverged_result(
+        store: &mut PrimaryRuntime<Ctx>,
+        busy: &[ReplayInFlight<Ctx>],
+    ) -> Result<Option<WorkerExecutorError>, WorkerExecutorError> {
+        for ReplayInFlight {
+            in_flight, replay, ..
+        } in busy
+        {
+            let Some(result) = in_flight.result_at_idle() else {
+                continue;
+            };
+            let context = store.as_context_mut();
+            let mut ctx = context.exclusive()?;
+            let durable_ctx = ctx.durable_ctx_mut();
+            durable_ctx.focus_invocation(InvocationKey::Invocation(replay.idempotency_key));
+            if let Err(error) = durable_ctx
+                .check_replayed_invocation_terminal(&replay.full_function_name, result)
+                .await
+            {
+                return Ok(Some(error));
+            }
+        }
+        Ok(None)
+    }
+
     /// Handles the end of the replayed invocation `replay` with `invoke_result`: settles a
     /// result that was not recorded at the export's return, and decides what a failure means
     /// for the replay.
@@ -848,6 +931,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 return ReplayedOutcome::Stop(Err(error));
             }
         }
+        if let Some(error) = replay.recorder.take_failure() {
+            return ReplayedOutcome::Stop(Err(error));
+        }
         let recorded = replay.recorder.outcome.take();
         let BegunReplay {
             oplog_index,
@@ -862,13 +948,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             (*oplog_index, *idempotency_key, *uses_streams);
 
         let recorded_success = match recorded {
-            Some(
-                ReturnRecorded::Succeeded(Err(error))
-                | ReturnRecorded::MethodFailed(Err(
-                    crate::worker::MethodFailureSettlementError::Invocation(error)
-                    | crate::worker::MethodFailureSettlementError::Recovery(error),
-                )),
-            ) => return ReplayedOutcome::Stop(Err(error)),
             Some(ReturnRecorded::Succeeded(Ok(())))
                 if matches!(invoke_result, Ok(InvokeResult::Succeeded { .. })) =>
             {
@@ -1054,6 +1133,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Err(WorkerExecutorError::UnexpectedOplogEntry { .. }) => true,
             Err(_) => false,
         };
+        // The trap of an invocation that went on live is a new failure.
+        let still_replays = !store
+            .as_context_mut()
+            .exclusive_ref()?
+            .durable_ctx()
+            .is_live();
         // A divergence at a recorded entry keeps its structure, so that the start records its
         // index and steps on the failed update.
         let divergence_error = match &invoke_result {
@@ -1067,6 +1152,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // divergence that ends the replay names the snapshot that the replay started
                 // from.
                 let error = if snapshot_divergence
+                    && still_replays
                     && Self::primary_rejects_diverged_record(store, &error)
                 {
                     error
@@ -1089,6 +1175,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // usable periodic record or from its authoritative baseline.
             Some(TrapType::Error { error, .. })
                 if snapshot_divergence
+                    && still_replays
                     && Self::primary_rejects_diverged_record(
                         store,
                         &WorkerExecutorError::runtime(error.message()),
@@ -1262,9 +1349,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .collect();
             rejected.sort();
             divergence.replay_start = Some(match state.last_snapshot_index {
-                Some(snapshot_index) => {
-                    golem_common::model::oplog::ReplayStart::snapshot(snapshot_index, rejected)
-                }
+                Some(snapshot_index) => golem_common::model::oplog::ReplayStart::snapshot(
+                    snapshot_index,
+                    rejected,
+                    state.loaded_parked_invocations,
+                ),
                 None => golem_common::model::oplog::ReplayStart::full_replay(rejected),
             });
         }

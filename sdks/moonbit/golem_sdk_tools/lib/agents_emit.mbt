@@ -62,22 +62,26 @@ fn mode_str(mode : AgentMode) -> String {
 
 ///|
 /// Renders the `@common.Snapshotting` value for an agent.
-fn snapshotting_str(s : AgentSnapshotting) -> String raise AgentParseError {
-  match s {
-    Disabled => "@common.Snapshotting::Disabled"
-    Default =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Default)"
+fn snapshotting_str(agent : AgentInfo) -> String raise AgentParseError {
+  // The WIT `duration` is in nanoseconds.
+  let trigger = match agent.snapshotting {
+    Disabled => return "@common.Snapshotting::Disabled"
+    Default => "Default"
     Periodic(n) => {
       if n > max_uint64 / 1_000_000_000 {
         raise AgentParseError(
           "Periodic snapshot interval is too long in nanoseconds",
         )
       }
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n * 1000000000UL}UL))"
+      "Periodic(\{n * 1000000000UL}UL)"
     }
-    EveryNInvocation(n) =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::EveryNInvocation(\{n}U))"
+    EveryNInvocation(n) => "EveryNInvocation(\{n}U)"
   }
+  let pause = match agent.idle_admission_pause {
+    Some(seconds) => "Some(\{seconds * 1000000000UL}UL)"
+    None => "None"
+  }
+  "@common.Snapshotting::Enabled({ trigger: @common.SnapshottingTrigger::\{trigger}, idle_admission_pause: \{pause} })"
 }
 
 ///|
@@ -207,9 +211,7 @@ fn emit_agent_type_def(
   buf.write_string("      mode: \{mode_str(agent.mode)},\n")
   buf.write_string("      serial: \{agent.serial},\n")
   buf.write_string("      http_mount: \{http_mount_str(agent.http_mount)},\n")
-  buf.write_string(
-    "      snapshotting: \{snapshotting_str(agent.snapshotting)},\n",
-  )
+  buf.write_string("      snapshotting: \{snapshotting_str(agent)},\n")
   buf.write_string("      config: \{config_entries_str(agent)},\n")
   buf.write_string("      a2a: \{a2a_str(agent.a2a)},\n")
   buf.write_string(

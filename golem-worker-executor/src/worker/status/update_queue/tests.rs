@@ -69,6 +69,7 @@ fn manual_invocation(target: u64) -> OplogEntry {
         }),
         payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
         })),
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
         trace_states: Vec::new(),
@@ -357,6 +358,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 operation: None,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             },
             PendingInvocationRef {
                 ancestors_here: Default::default(),
@@ -368,6 +370,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 operation: None,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             },
         ]
         .into(),

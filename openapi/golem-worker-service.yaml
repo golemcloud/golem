@@ -9354,6 +9354,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
       discriminator:
         propertyName: type
         mapping:
@@ -9432,6 +9433,7 @@ components:
           PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
           WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
           ToolResultContract: '#/components/schemas/PublicOplogEntry_r#ToolResultContractParams'
+          UpdateDrainStarted: '#/components/schemas/PublicOplogEntry_r#UpdateDrainStartedParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -10376,6 +10378,18 @@ components:
             - ToolResultContract
             example: ToolResultContract
       - $ref: '#/components/schemas/r#ToolResultContractParams'
+    PublicOplogEntry_r#UpdateDrainStartedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - UpdateDrainStarted
+            example: UpdateDrainStarted
+      - $ref: '#/components/schemas/r#UpdateDrainStartedParams'
     PublicOplogEntry_r#WebhookClosedParams:
       allOf:
       - type: object
@@ -11465,10 +11479,13 @@ components:
       description: |-
         A replay that started from the snapshot at `snapshot_index`. `rejected_snapshots` holds the
         oplog indexes of the automatic snapshots that the recovery rejected before it, in ascending
-        order.
+        order. `parked_invocations` counts the invocations whose tasks waited only on in-guest state when the
+        snapshot was taken: the snapshot does not hold them, so an invocation that wakes one of them
+        diverges in this replay.
       required:
       - snapshotIndex
       - rejectedSnapshots
+      - parkedInvocations
       properties:
         snapshotIndex:
           type: integer
@@ -11478,6 +11495,9 @@ components:
           items:
             type: integer
             format: uint64
+        parkedInvocations:
+          type: integer
+          format: uint32
     ReplayStart:
       type: object
       description: |-
@@ -13587,6 +13607,7 @@ components:
       - target-rejected
       - interrupted
       - operational
+      - drain-timeout
       - other
     UpdateRecord:
       type: object
@@ -13650,6 +13671,22 @@ components:
           format: uint64
         disableWakeup:
           type: boolean
+          default: false
+        drainTimeoutNanos:
+          type: integer
+          format: uint64
+          description: |-
+            How long a manual update waits for the agent to become idle, in nanoseconds. Meanwhile the
+            agent starts no invocation. An update that waits longer fails with `update-drain-timeout`.
+            The default is 60 seconds. With `disableWakeup`, the time of an agent that does not run
+            starts when the agent runs next. Only for manual updates.
+        cancelInFlight:
+          type: boolean
+          description: |-
+            Request the cancellation of every running invocation and its background work, so that the
+            agent becomes idle sooner. With `disableWakeup`, an agent that does not run gets the
+            requests when it runs next. A request that fails does not fail the update. Needs the
+            permission to cancel every invocation of the agent. Only for manual updates.
           default: false
     UpdateWorkerResponse:
       type: object
@@ -14992,6 +15029,7 @@ components:
       required:
       - timestamp
       - data
+      - parkedInvocations
       properties:
         timestamp:
           type: string
@@ -15002,6 +15040,9 @@ components:
           type: string
         bootstrap:
           $ref: '#/components/schemas/OplogRegion'
+        parkedInvocations:
+          type: integer
+          format: uint32
     r#SpanClosedParams:
       type: object
       title: r#SpanClosedParams
@@ -15175,6 +15216,23 @@ components:
           allOf:
           - $ref: '#/components/schemas/SchemaGraph'
           - description: '`None` when the tool declares no result.'
+    r#UpdateDrainStartedParams:
+      type: object
+      title: r#UpdateDrainStartedParams
+      required:
+      - timestamp
+      - updateAttemptIndex
+      - deadline
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        updateAttemptIndex:
+          type: integer
+          format: uint64
+        deadline:
+          type: string
+          format: date-time
     r#WebhookClosedParams:
       type: object
       title: r#WebhookClosedParams

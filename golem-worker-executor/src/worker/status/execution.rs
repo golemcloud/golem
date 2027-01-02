@@ -229,6 +229,7 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::WebhookClosed { .. } => {}
             OplogEntry::PromiseCompleted { .. } => {}
             OplogEntry::WebhookGate { .. } => {}
+            OplogEntry::UpdateDrainStarted { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}

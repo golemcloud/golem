@@ -48,7 +48,7 @@ pub use network::{
     HttpClientEnabledConfig, WorkerServiceGrpcConfig,
 };
 mod oplog;
-pub use oplog::{OplogConfig, OplogSweepConfig, SnapshotPolicy};
+pub use oplog::{OplogConfig, OplogSweepConfig, SnapshotPolicy, SnapshotsConfig};
 mod resources;
 pub use resources::{
     MemoryConfig, QuotaServiceConfig, ResourceLimitsConfig, ResourceLimitsDisabledConfig,
@@ -120,6 +120,8 @@ pub struct GolemConfig {
     pub compiled_component_service: CompiledComponentServiceConfig,
     pub shard_manager: GrpcShardManagerConfig,
     pub oplog: OplogConfig,
+    #[serde(default)]
+    pub snapshots: SnapshotsConfig,
     pub suspend: SuspendConfig,
     pub active_agents: ActiveAgentsConfig,
     #[serde(default)]
@@ -275,6 +277,8 @@ impl SafeDisplay for GolemConfig {
         );
         let _ = writeln!(&mut result, "oplog:");
         let _ = writeln!(&mut result, "{}", self.oplog.to_safe_string_indented());
+        let _ = writeln!(&mut result, "snapshots:");
+        let _ = writeln!(&mut result, "{}", self.snapshots.to_safe_string_indented());
         let _ = writeln!(&mut result, "suspend:");
         let _ = writeln!(&mut result, "{}", self.suspend.to_safe_string_indented());
         let _ = writeln!(&mut result, "active_agents:");
@@ -448,6 +452,7 @@ impl Default for GolemConfig {
             compiled_component_service: CompiledComponentServiceConfig::default(),
             shard_manager: GrpcShardManagerConfig::default(),
             oplog: OplogConfig::default(),
+            snapshots: SnapshotsConfig::default(),
             suspend: SuspendConfig::default(),
             scheduler: SchedulerConfig::default(),
             active_agents: ActiveAgentsConfig::default(),

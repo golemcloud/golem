@@ -119,7 +119,7 @@ use golem_service_base::model::auth::{
 };
 use golem_service_base::model::component::Component;
 use golem_service_base::model::{
-    AgentLogPage, ComponentFileSystemNode, FileReadResponse, GetOplogResponse,
+    AgentLogPage, ComponentFileSystemNode, FileReadResponse, GetOplogResponse, UpdateDrainOptions,
 };
 use std::pin::Pin;
 use std::{collections::HashMap, sync::Arc};
@@ -637,6 +637,17 @@ impl AgentAccess {
             CatalogOperation::UpdateAgentRevision,
             AgentVerb::UpdateRevision,
             AgentResourcePattern::Empty,
+        )
+        .called_by(requester)
+    }
+
+    /// The cancellation of every running invocation of the agent, decided for the requester that
+    /// the request names.
+    fn cancel_invocations(requester: Option<Caller>) -> Self {
+        Self::agent(
+            CatalogOperation::CancelAgentInvocations,
+            AgentVerb::CancelInvocation,
+            AgentResourcePattern::Any,
         )
         .called_by(requester)
     }
@@ -2449,6 +2460,7 @@ impl WorkerService {
         update_mode: AgentUpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        drain: UpdateDrainOptions,
         expected_fingerprint: Option<AgentFingerprint>,
         requester: Option<Caller>,
         auth_ctx: AuthCtx,
@@ -2471,6 +2483,15 @@ impl WorkerService {
                 surface,
             )
             .await?;
+        if drain.cancel_in_flight {
+            self.authorize_managed(
+                &agent,
+                &auth_ctx,
+                &AgentAccess::cancel_invocations(requester),
+                surface,
+            )
+            .await?;
+        }
 
         self.worker_client
             .update(
@@ -2478,6 +2499,7 @@ impl WorkerService {
                 update_mode,
                 target_revision,
                 disable_wakeup,
+                drain,
                 agent.requester,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,

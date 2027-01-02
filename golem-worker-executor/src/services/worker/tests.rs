@@ -411,6 +411,7 @@ fn invocation_pair(
             }),
             payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
@@ -2452,6 +2453,7 @@ async fn invocation_result_index_keeps_the_creation_record_of_an_earlier_chunk()
                 payload: OplogPayload::Inline(Box::new(
                     StoredAgentInvocationPayload::ManualUpdate {
                         requester: golem_common::model::caller::Caller::anonymous(),
+                        drain: Default::default(),
                     },
                 )),
                 trace_id: TraceId::generate(),
@@ -3340,6 +3342,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -4880,6 +4883,7 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
             }),
             OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             TraceId::generate(),
             Vec::new(),
@@ -4990,6 +4994,7 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             }),
             OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             TraceId::generate(),
             Vec::new(),
@@ -5024,6 +5029,7 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             operation: None,
             caller_waits: true,
             creation_record: None,
+            drain_deadline: None,
         }]
         .into(),
         ..AgentStatusRecord::default()
@@ -5266,6 +5272,7 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
             }),
             OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             TraceId::generate(),
             Vec::new(),

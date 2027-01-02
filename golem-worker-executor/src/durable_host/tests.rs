@@ -2861,6 +2861,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2910,6 +2911,7 @@ fn owner_with_pending(status: AgentStatus, key: InvocationId, delivery: bool) ->
         ancestors_here: Default::default(),
         caller_waits: false,
         creation_record: None,
+        drain_deadline: None,
     });
     if delivery {
         status.webhook_deliveries.insert(
@@ -3073,6 +3075,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
         operation: None,
         caller_waits: true,
         creation_record: None,
+        drain_deadline: None,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),

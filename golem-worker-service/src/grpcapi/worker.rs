@@ -58,6 +58,7 @@ use golem_common::model::{
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::proto_agent_id_string;
+use golem_service_base::model::UpdateDrainOptions;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
 use golem_service_support::recorded_grpc_api_request;
@@ -1054,6 +1055,10 @@ impl WorkerGrpcApi {
     ) -> Result<OplogIndex, GrpcAgentError> {
         let worker_update_mode: AgentUpdateMode = request.mode().into();
         let disable_wakeup = request.disable_wakeup;
+        let drain = UpdateDrainOptions {
+            timeout_nanos: request.drain_timeout_nanos,
+            cancel_in_flight: request.cancel_in_flight,
+        };
         let auth: AuthCtx = request
             .auth_ctx
             .ok_or(bad_request_error("auth_ctx not found"))?
@@ -1072,6 +1077,7 @@ impl WorkerGrpcApi {
                 worker_update_mode,
                 target_revision,
                 disable_wakeup,
+                drain,
                 None,
                 Some(requester),
                 auth,

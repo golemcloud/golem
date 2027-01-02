@@ -450,7 +450,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
 /// Inserts `output` into the cache under `key`, whose epoch must be the value
 /// captured at enqueue (see
-/// [`Worker::enqueue_worker_invocation_with_effect`]).
+/// [`Worker::enqueue_worker_invocation_admitted`]).
 ///
 /// Performs a final epoch recheck against `read_only_cache_epoch` before
 /// inserting and drops the populate if a mutating invocation has completed

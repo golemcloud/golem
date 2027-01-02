@@ -15,10 +15,11 @@
 // An agent whose custom snapshot load does not reproduce its live state: `approx` is a running
 // sum of the added string lengths while live, but `save` leaves it out and `load` derives it from
 // the length of the saved items' JSON. A replay that starts from a snapshot of this agent returns
-// a different `add` result than the one recorded, and diverges.
+// a different `add` result than the one recorded, and diverges. So does the error of
+// `refuseStream`, whose terminal is recorded after its own work.
 
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineAgent, method, s } from '@golemcloud/golem-ts-sdk';
 
 export const SnapshotMismatchAgent = defineAgent({
   name: 'SnapshotMismatchAgent',
@@ -26,6 +27,8 @@ export const SnapshotMismatchAgent = defineAgent({
   snapshotting: { everyNInvocations: 2 },
   methods: {
     add: method({ input: { s: z.string() }, returns: z.number() }),
+    /** Throws an error with the sum instead of returning the stream. */
+    refuseStream: method({ input: {}, returns: s.stream(z.number()) }),
   },
 });
 
@@ -36,6 +39,9 @@ export const SnapshotMismatchAgentImpl = SnapshotMismatchAgent.implement({
       this.items.push(s);
       this.approx += s.length;
       return this.approx;
+    },
+    refuseStream() {
+      throw new Error(`the sum is ${this.approx}`);
     },
   },
   snapshot: {

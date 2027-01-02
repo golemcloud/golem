@@ -15,7 +15,7 @@ rewinding a cursor.
 ## Invocation acceptance and results
 
 - An invocation is accepted only after its `PendingAgentInvocation` entry is committed
-  (`enqueue_worker_invocation_with_effect`). Never report acceptance to a caller — local or
+  (`enqueue_worker_invocation_admitted`). Never report acceptance to a caller — local or
   remote — before that commit.
 - A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
   existing owner without creating it, and one status job (`StatusJob::AppendSend`) checks the
@@ -126,7 +126,9 @@ rewinding a cursor.
   period (`PreparedInstance::Ready`, `BusyInvocation::recovered`), which the loop drives before
   it first enters idle. Which pending invocation starts is the admission policy's decision
   (`invocation_loop/admission.rs`: arrival order, the running bound, the serial gate, a
-  manual update only while idle, and nothing while the constructor run has no result); do not
+  manual update only while idle, before every other invocation but the constructor, nothing
+  while the constructor run has no result, and nothing during the pause of a due automatic
+  snapshot, `SnapshotPause`); do not
   pick pending work around it. While a busy period lasts, resident requests that only read the
   Store run between its runs (`QueuedWorkerInvocation::waits_for_idle` is false for all but a
   guest snapshot); a guest snapshot and a pending update wait for its end, and nothing new

@@ -75,6 +75,7 @@ use golem_common::model::{
 };
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
 use golem_component_host::extraction::extract_component_metadata;
+use golem_service_base::model::UpdateDrainOptions;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_support::cache::{
     BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
@@ -1069,6 +1070,8 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     mode: AgentUpdateMode::Automatic,
                     target_revision: target_revision.into(),
                     disable_wakeup: Some(disable_wakeup),
+                    drain_timeout_nanos: None,
+                    cancel_in_flight: None,
                 },
             )
             .await?;
@@ -1095,6 +1098,8 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     mode: AgentUpdateMode::Automatic,
                     target_revision: target_revision.into(),
                     disable_wakeup: Some(disable_wakeup),
+                    drain_timeout_nanos: None,
+                    cancel_in_flight: None,
                 },
             )
             .await?;
@@ -1107,12 +1112,29 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         target_revision: ComponentRevision,
         disable_wakeup: bool,
     ) -> anyhow::Result<()> {
+        self.manual_update_worker_with_drain(
+            agent_id,
+            target_revision,
+            disable_wakeup,
+            UpdateDrainOptions::default(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn manual_update_worker_with_drain(
+        &self,
+        agent_id: &OwnedAgentId,
+        target_revision: ComponentRevision,
+        disable_wakeup: bool,
+        drain: UpdateDrainOptions,
+    ) -> anyhow::Result<OplogIndex> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
-        client
+        let response = client
             .update_worker(
                 &agent_id.environment_id.0,
                 &agent_id.agent_id.0,
@@ -1121,10 +1143,12 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     mode: AgentUpdateMode::Manual,
                     target_revision: target_revision.into(),
                     disable_wakeup: Some(disable_wakeup),
+                    drain_timeout_nanos: drain.timeout_nanos,
+                    cancel_in_flight: Some(drain.cancel_in_flight),
                 },
             )
             .await?;
-        Ok(())
+        Ok(OplogIndex::from_u64(response.update_attempt_index))
     }
 
     async fn update_worker_as_caller(

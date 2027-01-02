@@ -2895,6 +2895,7 @@ async fn selected_snapshot_leaves_only_post_snapshot_invocation_pin_for_root() {
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_invocations: 0,
         },
         invocation_started(pin.clone()),
         start_now(),
@@ -16457,6 +16458,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
             wallet_generation: 7,
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_invocations: 0,
         },
         start_now(),
         OplogEntry::CardDerived {
@@ -17586,7 +17588,7 @@ async fn replay_does_not_end_while_a_terminal_read_is_in_progress() {
         .expect("the invocation terminal is recorded");
     assert!(rs.at_replay_tail());
 
-    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head());
+    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head(|| ()));
     assert!(
         tokio::time::timeout(Duration::from_millis(200), head.as_mut())
             .await

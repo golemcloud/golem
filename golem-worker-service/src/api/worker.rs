@@ -312,6 +312,10 @@ impl WorkerApi {
                     params.0.mode,
                     params.0.target_revision,
                     params.0.disable_wakeup,
+                    UpdateDrainOptions {
+                        timeout_nanos: params.0.drain_timeout_nanos,
+                        cancel_in_flight: params.0.cancel_in_flight,
+                    },
                     expected_fingerprint.0,
                     // A REST request records its own caller as the requester.
                     None,

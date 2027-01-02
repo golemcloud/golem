@@ -94,6 +94,7 @@ pub(super) enum DeadlineOrder {
 trait PendingList {
     fn push(&mut self, pending: PendingInvocationRef);
     fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool);
+    fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp);
 }
 
 impl PendingList for PendingBatch<'_> {
@@ -104,6 +105,10 @@ impl PendingList for PendingBatch<'_> {
     fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
         PendingBatch::retain(self, keep)
     }
+
+    fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        PendingBatch::start_update_drain(self, admission_index, deadline)
+    }
 }
 
 impl PendingList for PendingInvocations {
@@ -113,6 +118,10 @@ impl PendingList for PendingInvocations {
 
     fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
         PendingInvocations::retain(self, keep)
+    }
+
+    fn start_update_drain(&mut self, admission_index: OplogIndex, deadline: Timestamp) {
+        PendingInvocations::start_update_drain(self, admission_index, deadline)
     }
 }
 
@@ -160,8 +169,14 @@ fn fold_pending_invocations(
                         .unwrap_or_default(),
                     caller_waits: *caller_waits,
                     creation_record: creation_record.as_deref().cloned(),
+                    drain_deadline: None,
                 });
             }
+            OplogEntry::UpdateDrainStarted {
+                update_attempt_index,
+                deadline,
+                ..
+            } => result.start_update_drain(*update_attempt_index, *deadline),
             OplogEntry::AgentInvocationStarted {
                 invocation_id: idempotency_key,
                 ..

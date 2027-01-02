@@ -100,6 +100,7 @@ message OplogEntry {
     InvocationCancelDeliveredParameters InvocationCancelDelivered = 88;
     AwaitedRpcParameters AwaitedRpc = 89;
     ToolResultContractParameters ToolResultContract = 90;
+    UpdateDrainStartedParameters UpdateDrainStarted = 91;
   }
 }
 
@@ -145,6 +146,13 @@ message WebhookGateParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 number = 2;
   bool open = 3;
+}
+
+message UpdateDrainStartedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 update_attempt_index = 2;
+  // Required.
+  google.protobuf.Timestamp deadline = 3;
 }
 
 enum PendingInvocationRemovalReason {
@@ -280,6 +288,8 @@ message ReplayStart {
 message ReplaySnapshotStart {
   uint64 snapshot_index = 1;
   repeated uint64 rejected_snapshots = 2;
+  // The invocations whose tasks waited only on in-guest state when the snapshot was taken.
+  uint32 parked_invocations = 3;
 }
 
 // A replay without a snapshot, after the recovery rejected these snapshots.
@@ -327,6 +337,7 @@ enum UpdateFailureClass {
   UPDATE_FAILURE_CLASS_INTERRUPTED = 4;
   UPDATE_FAILURE_CLASS_OPERATIONAL = 5;
   UPDATE_FAILURE_CLASS_OTHER = 6;
+  UPDATE_FAILURE_CLASS_DRAIN_TIMEOUT = 7;
 }
 
 message StartParameters {
@@ -1027,6 +1038,8 @@ message SnapshotDataParameters {
   }
   optional string filesystem_snapshot = 5;
   optional OplogRegion bootstrap = 6;
+  // The invocations whose tasks waited only on in-guest state when the snapshot was taken.
+  uint32 parked_invocations = 7;
 }
 
 message SnapshotConfirmedParameters {

@@ -31,8 +31,8 @@ use golem_common::base_model::agent::{
     A2aDetails, A2aSkill, AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding,
     AgentIdBindingDetails, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions,
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, Snapshotting,
-    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SystemVariable,
-    SystemVariableSegment,
+    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SnapshottingTrigger,
+    SystemVariable, SystemVariableSegment,
 };
 use golem_common::base_model::caller::{
     AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Claims, GolemSubject, Pair,
@@ -1061,24 +1061,36 @@ impl From<Snapshotting> for wire::Snapshotting {
 
 impl From<wire::SnapshottingConfig> for SnapshottingConfig {
     fn from(value: wire::SnapshottingConfig) -> Self {
-        match value {
-            wire::SnapshottingConfig::Default => Self::Default(Empty {}),
-            wire::SnapshottingConfig::Periodic(nanos) => Self::Periodic(SnapshottingPeriodic {
-                duration_nanos: nanos,
-            }),
-            wire::SnapshottingConfig::EveryNInvocation(n) => {
-                Self::EveryNInvocation(SnapshottingEveryNInvocation { count: n })
-            }
+        Self {
+            trigger: match value.trigger {
+                wire::SnapshottingTrigger::Default => SnapshottingTrigger::Default(Empty {}),
+                wire::SnapshottingTrigger::Periodic(nanos) => {
+                    SnapshottingTrigger::Periodic(SnapshottingPeriodic {
+                        duration_nanos: nanos,
+                    })
+                }
+                wire::SnapshottingTrigger::EveryNInvocation(n) => {
+                    SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation { count: n })
+                }
+            },
+            idle_admission_pause_nanos: value.idle_admission_pause,
         }
     }
 }
 
 impl From<SnapshottingConfig> for wire::SnapshottingConfig {
     fn from(value: SnapshottingConfig) -> Self {
-        match value {
-            SnapshottingConfig::Default(_) => Self::Default,
-            SnapshottingConfig::Periodic(periodic) => Self::Periodic(periodic.duration_nanos),
-            SnapshottingConfig::EveryNInvocation(every_n) => Self::EveryNInvocation(every_n.count),
+        Self {
+            trigger: match value.trigger {
+                SnapshottingTrigger::Default(_) => wire::SnapshottingTrigger::Default,
+                SnapshottingTrigger::Periodic(periodic) => {
+                    wire::SnapshottingTrigger::Periodic(periodic.duration_nanos)
+                }
+                SnapshottingTrigger::EveryNInvocation(every_n) => {
+                    wire::SnapshottingTrigger::EveryNInvocation(every_n.count)
+                }
+            },
+            idle_admission_pause: value.idle_admission_pause_nanos,
         }
     }
 }

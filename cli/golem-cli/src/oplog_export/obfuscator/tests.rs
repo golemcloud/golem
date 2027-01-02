@@ -3669,6 +3669,7 @@ fn snapshot_data_removed() {
             ),
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_invocations: 0,
         }),
     );
     let text = json(&rendered(KeepFlags::default(), &entry, None).entry);
@@ -4558,6 +4559,11 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             number: 4,
             value: marker_value(),
         }),
+        PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+            timestamp: ts(),
+            update_attempt_index: OplogIndex::from_u64(11),
+            deadline: ts(),
+        }),
         PublicOplogEntry::WebhookGate(WebhookGateParams {
             timestamp: ts(),
             number: 3,
@@ -4591,6 +4597,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(1),
                 end: OplogIndex::from_u64(2),
             }),
+            parked_invocations: 0,
         }),
         PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
             timestamp: ts(),
@@ -4903,7 +4910,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 70, "{kinds:?}");
+    assert_eq!(kinds.len(), 71, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

@@ -22,6 +22,7 @@ pub(crate) use stream::insecure_connector;
 
 use crate::command::shared_args::{
     AgentFunctionArgument, AgentFunctionName, AgentIdArgs, PostDeployArgs, StreamArgs,
+    UpdateDrainArgs,
 };
 use crate::command::shared_args::{OplogExportArgs, OplogViewerArgs};
 use crate::command::worker::{AgentSubcommand, InvocationStdinFormat, InvocationStdoutFormat};
@@ -273,6 +274,7 @@ impl AgentCommandHandler {
                     target_revision,
                     r#await,
                     disable_wakeup,
+                    drain,
                 } => {
                     self.cmd_update(
                         agent_id,
@@ -280,6 +282,7 @@ impl AgentCommandHandler {
                         target_revision,
                         r#await,
                         disable_wakeup,
+                        drain,
                     )
                     .await
                 }
@@ -2236,6 +2239,7 @@ impl AgentCommandHandler {
         target_revision: Option<ComponentRevision>,
         await_update: bool,
         disable_wakeup: bool,
+        drain: UpdateDrainArgs,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
@@ -2301,6 +2305,7 @@ impl AgentCommandHandler {
                 target_revision,
                 await_update,
                 disable_wakeup,
+                drain,
             )
             .await
         {
@@ -2810,6 +2815,7 @@ impl AgentCommandHandler {
                     target_revision,
                     false,
                     disable_wakeup,
+                    UpdateDrainArgs::default(),
                 )
                 .await;
 
@@ -2867,6 +2873,7 @@ impl AgentCommandHandler {
         target_revision: ComponentRevision,
         await_update: bool,
         disable_wakeup: bool,
+        drain: UpdateDrainArgs,
     ) -> anyhow::Result<OplogIndex> {
         log_warn_action(
             "Triggering update",
@@ -2891,6 +2898,8 @@ impl AgentCommandHandler {
                     mode: client_update_mode,
                     target_revision: target_revision.into(),
                     disable_wakeup: Some(disable_wakeup),
+                    drain_timeout_nanos: drain.timeout_nanos(),
+                    cancel_in_flight: Some(drain.cancel_in_flight),
                 },
             )
             .await

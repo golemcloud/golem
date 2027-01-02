@@ -6,6 +6,7 @@ impl SelectedWork {
     /// The next work of the loop. While a busy period lasts (`busy`), resident requests that
     /// only read the Store run beside its invocations, a guest snapshot and a pending update
     /// wait for its end, and nothing new starts while an update waits, so the busy period ends.
+    /// An automatic snapshot that is due decides before this ([`SnapshotPause`]).
     pub(super) fn next(
         queue: &mut ResidentQueue,
         status: Arc<AgentStatusRecord>,
@@ -26,7 +27,14 @@ impl SelectedWork {
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
-        if let Some(invocation) = queue.pop_work() {
+        // The timeout of a manual update ends once the agent is idle, so an automatic snapshot
+        // that is due at the same time runs after the update.
+        let resident = if status.pending_invocations.first_manual_update().is_some() {
+            queue.pop_work_beside_invocations()
+        } else {
+            queue.pop_work()
+        };
+        if let Some(invocation) = resident {
             return Self::Resident(invocation);
         }
         if !status.pending_updates.is_empty() {
@@ -71,8 +79,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         // from the same account can start without evicting this one. Invocations that replay
         // handed over keep the agent busy, so the loop drives them first instead.
         let recovered_in_flight = !self.busy.is_empty();
-        if !recovered_in_flight {
+        if recovered_in_flight {
+            self.parent.recovered_work_runs().await;
+        } else {
             self.check_no_active_tail_work_on_idle().await;
+            self.parent.mark_idle();
         }
         if !recovered_in_flight && let Err(error) = self.release_concurrent_agent_permit().await {
             error!(error = %error, "Failed to close worker resource billing window");
@@ -231,15 +242,6 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                                 continue;
                             }
                             CommandOutcome::WaitForWakeup => {
-                                // The fairness yield after an invocation whose settlement waits
-                                // for the next start wakes the loop again at once, so it does not
-                                // wait with the settlement uncommitted.
-                                if self.parent.settlement_commit_deferred() {
-                                    InvocationLoop::<Ctx>::defer_wakeup(
-                                        self.deferred_wakeups,
-                                        WorkerCommand::WorkAvailable,
-                                    );
-                                }
                                 break CommandOutcome::Continue;
                             }
                             other => {
@@ -300,6 +302,17 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         self.abort_idle_snapshot_task();
         self.waiting_for_command.store(false, Ordering::Release);
+        // The invocations that an admission pause held must not wait for the wakeup of an agent
+        // that suspends during the pause: the agent starts again for them.
+        if self.snapshot_pause.ends_at().is_some()
+            && self
+                .parent
+                .get_last_known_status()
+                .await
+                .has_pending_work(Timestamp::now_utc())
+        {
+            self.parent.publish_resume(Timestamp::now_utc()).await;
+        }
         // The outer loop decides with the folded status, which must show the settlement.
         if let Err(error) = self.parent.commit_deferred_settlement().await {
             warn!(%agent_id, %error, "Failed to commit a deferred invocation settlement");
@@ -396,6 +409,36 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             return Ok(SelectedWork::Idle(status));
         }
         let now = Timestamp::now_utc();
+        let paused = match self
+            .snapshot_pause
+            .step(!self.busy.is_empty(), tokio::time::Instant::now())
+        {
+            DueSnapshot::NotDue => false,
+            DueSnapshot::Take => {
+                *self.snapshot_given_up_at = 0;
+                queue.push_snapshot_front();
+                false
+            }
+            DueSnapshot::HoldAdmission => true,
+            DueSnapshot::GiveUp => {
+                debug!(
+                    agent_id = %self.owned_agent_id.agent_id,
+                    "The agent stayed busy for the whole admission pause of its due snapshot; \
+                     continuing without the snapshot"
+                );
+                *self.last_periodic_attempt = Some(now);
+                *self.snapshot_given_up_at = status.invocations_since_snapshot;
+                false
+            }
+        };
+        if paused {
+            return Ok(match queue.pop_work_beside_invocations() {
+                Some(work) => SelectedWork::Resident(work),
+                // The pending invocations start again when the pause ends, so none of them waits
+                // for its own caller here.
+                None => SelectedWork::Idle(status),
+            });
+        }
         let selected = if self.busy.admission_waits() {
             SelectedWork::Idle(status)
         } else {
@@ -705,15 +748,21 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         outcome: CommandOutcome,
         completed: bool,
     ) -> CommandOutcome {
+        if self.busy.is_empty() {
+            self.parent.mark_idle();
+        }
         match outcome {
             CommandOutcome::Continue => {
-                if (completed
+                if completed
                     || !matches!(
                         self.parent.snapshot_policy(),
                         SnapshotPolicy::EveryNInvocation { .. }
-                    ))
-                    && self.on_external_invocation_completed().await
+                    )
                 {
+                    self.on_external_invocation_completed().await;
+                }
+                // The next selection takes the due snapshot, or pauses admission for it.
+                if self.snapshot_pause.ends_at().is_some() {
                     return CommandOutcome::Continue;
                 }
                 // Fairness: after completing one external durable
@@ -733,7 +782,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 {
                     // More durable work remains — self-wake so we return
                     // to the outer loop, release the permit (entering
-                    // idle), and re-enter through the scheduler queue.
+                    // idle), and re-enter through the scheduler queue. A busy
+                    // period took the commands that announced this work, and a
+                    // deferred settlement must not wait for another command.
+                    InvocationLoop::<Ctx>::defer_wakeup(
+                        self.deferred_wakeups,
+                        WorkerCommand::WorkAvailable,
+                    );
                     return CommandOutcome::WaitForWakeup;
                 }
                 // Revisit commands that arrived during execution before entering idle.
@@ -779,8 +834,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     filesystem_snapshot_slot: self.filesystem_snapshot_slot,
                     uses_streams: false,
                 };
+                self.parent.mark_busy();
                 let (outcome, ended) =
                     with_end(invocation.take_guest_snapshot(), Timestamp::now_utc).await;
+                self.parent.mark_idle();
                 *self.last_periodic_attempt = Some(ended);
                 return outcome;
             }

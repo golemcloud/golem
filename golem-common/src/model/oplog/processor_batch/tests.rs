@@ -534,7 +534,7 @@ where
 
 fn caller_of(payload: &StoredAgentInvocationPayload) -> &Caller {
     match payload {
-        StoredAgentInvocationPayload::ManualUpdate { requester } => requester,
+        StoredAgentInvocationPayload::ManualUpdate { requester, .. } => requester,
         StoredAgentInvocationPayload::AgentInitialization { caller, .. }
         | StoredAgentInvocationPayload::AgentMethod { caller, .. }
         | StoredAgentInvocationPayload::ExternalTool { caller, .. }
@@ -590,6 +590,7 @@ fn every_kind_of_invocation_loses_the_users_claims() {
     let payloads = [
         StoredAgentInvocationPayload::ManualUpdate {
             requester: sample_caller(),
+            drain: Default::default(),
         },
         StoredAgentInvocationPayload::AgentInitialization {
             input: SchemaValue::Record { fields: Vec::new() },

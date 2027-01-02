@@ -1020,6 +1020,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 wallet_generation,
                 filesystem_snapshot,
                 bootstrap,
+                parked_invocations,
                 ..
             } => Entry::Snapshot(RawSnapshotParameters {
                 data: Some(oplog_payload_to_proto(data)?),
@@ -1031,6 +1032,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 wallet_generation,
                 filesystem_snapshot: filesystem_snapshot.map(String::from),
                 bootstrap: bootstrap.map(oplog_region_to_proto),
+                parked_invocations,
             }),
             OplogEntry::SnapshotConfirmed {
                 filesystem_snapshot,
@@ -1185,6 +1187,16 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 golem_api_grpc::proto::golem::worker::RawPromiseCompletedParameters {
                     number,
                     value: Some(oplog_payload_to_proto(value)?),
+                },
+            ),
+            OplogEntry::UpdateDrainStarted {
+                update_attempt_index,
+                deadline,
+                ..
+            } => Entry::UpdateDrainStarted(
+                golem_api_grpc::proto::golem::worker::RawUpdateDrainStartedParameters {
+                    update_attempt_index: update_attempt_index.into(),
+                    deadline: Some(deadline.into()),
                 },
             ),
             OplogEntry::WebhookGate { number, open, .. } => Entry::WebhookGate(
@@ -1927,6 +1939,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         .map(|name| name.parse())
                         .transpose()?,
                     bootstrap: p.bootstrap.map(oplog_region_from_proto),
+                    parked_invocations: p.parked_invocations,
                 })
             }
             Entry::SnapshotConfirmed(p) => Ok(OplogEntry::SnapshotConfirmed {
@@ -2081,6 +2094,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 number: p.number,
                 value: oplog_payload_from_proto(p.value.ok_or("Missing value")?)?,
+            }),
+            Entry::UpdateDrainStarted(p) => Ok(OplogEntry::UpdateDrainStarted {
+                timestamp,
+                update_attempt_index: OplogIndex::from_u64(p.update_attempt_index),
+                deadline: p.deadline.ok_or("Missing deadline")?.into(),
             }),
             Entry::WebhookGate(p) => Ok(OplogEntry::WebhookGate {
                 timestamp,

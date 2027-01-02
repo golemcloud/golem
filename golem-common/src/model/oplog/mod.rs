@@ -28,7 +28,8 @@ pub use crate::base_model::OplogIndex;
 pub use crate::base_model::oplog::{
     OplogEntry, PublicOplogEntry, PublicOplogEntryWithIndex, ReplayDivergence, ReplayFullStart,
     ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
-    StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
+    StartIdentityField, UpdateFailureClass, attachment, parked_invocations_cause,
+    public_oplog_entry,
 };
 pub use awaited_rpc::*;
 pub use payload::*;
@@ -212,6 +213,7 @@ impl OplogEntry {
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. }
             | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
@@ -353,6 +355,7 @@ impl OplogEntry {
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
             | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -434,7 +437,8 @@ impl OplogScopeProjection {
             | OplogEntry::ToolResultContract { .. }
             | OplogEntry::WebhookClosed { .. }
             | OplogEntry::PromiseCompleted { .. }
-            | OplogEntry::WebhookGate { .. } => None,
+            | OplogEntry::WebhookGate { .. }
+            | OplogEntry::UpdateDrainStarted { .. } => None,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::CreateResource { .. }

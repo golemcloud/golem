@@ -117,11 +117,14 @@ message Snapshotting {
 }
 
 message SnapshottingConfig {
-  oneof value {
+  oneof trigger {
     golem.common.Empty default = 1;
     uint64 periodic_nanos = 2;
     uint32 every_n_invocation = 3;
   }
+  // How long a due automatic snapshot may stop the start of new invocations. The executor's
+  // default applies when it is absent.
+  optional uint64 idle_admission_pause_nanos = 4;
 }
 
 message AgentHttpAuthDetails {

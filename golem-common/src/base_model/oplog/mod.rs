@@ -726,11 +726,15 @@ oplog_entry! {
             /// durable calls that the core initializer of the running revision made, live or in
             /// replay. `None` when the initializer made no durable call.
             bootstrap: Option<OplogRegion>,
+            /// The number of invocations with tasks that were alive and waited only on in-guest
+            /// state when the snapshot was taken. The snapshot does not hold those tasks.
+            parked_invocations: u32,
         }
         public {
             data: PublicSnapshotData,
             filesystem_snapshot: Option<String>,
             bootstrap: Option<OplogRegion>,
+            parked_invocations: u32,
         }
     },
     /// Checkpoint for oplog processor plugin delivery tracking
@@ -1446,6 +1450,25 @@ oplog_entry! {
         public {
             /// `None` when the tool declares no result.
             result: Option<SchemaGraph>,
+        }
+    },
+    /// Starts the drain of the manual update that `update_attempt_index` admitted without waking
+    /// the agent. It is committed when the agent wakes for the first time after the admission, and
+    /// every later start of the agent keeps its deadline. The request of an update that wakes the
+    /// agent holds the deadline itself.
+    UpdateDrainStarted {
+        hint: true
+        wit_raw_type: "update-drain-started-parameters"
+        wit_public_type: "update-drain-started-parameters"
+        raw {
+            /// The `PendingAgentInvocation` of the update.
+            update_attempt_index: OplogIndex,
+            /// The update fails when the agent is not idle by then.
+            deadline: Timestamp,
+        }
+        public {
+            update_attempt_index: OplogIndex,
+            deadline: Timestamp,
         }
     }
 }

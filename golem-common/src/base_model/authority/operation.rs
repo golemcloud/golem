@@ -567,6 +567,12 @@ catalog! {
         (Verb::Agent(AgentVerb::Invoke), Method, [Agent]),
         (Verb::Invocation(InvocationVerb::Cancel), None, [Agent]),
     ] linked by [SameTarget(0, 1)],
+
+    /// Cancelling every running invocation of an agent, as an update that does not wait for them
+    /// asks for. It needs `cancel` on all invocations of the agent.
+    CancelAgentInvocations("cancel-agent-invocations") => [
+        (Verb::Invocation(InvocationVerb::Cancel), None, [Agent]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

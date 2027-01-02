@@ -24,11 +24,12 @@ use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocation, InvocationId, OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentId, AgentInvocation, InvocationId, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tracing::warn;
 
 /// Work delivered only to the already existing scheduling incarnation.
@@ -38,6 +39,13 @@ pub enum ExactExistingDelivery {
     /// Starts the agent only when its status leaves work that only a start runs.
     StartPendingWork,
     CompletePromise(PromiseId),
+    /// Fails the manual update that the request `update` asked for, unless the agent became idle
+    /// for it by `deadline`.
+    ExpireUpdateDrain {
+        update: InvocationId,
+        deadline: Timestamp,
+        drain_timeout: Duration,
+    },
 }
 
 /// Service for activating workers in the background
@@ -673,6 +681,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
             ExactExistingDelivery::Resume => {}
             ExactExistingDelivery::StartPendingWork => {
                 Worker::start_for_pending_work(worker).await?;
+                return Ok(true);
+            }
+            ExactExistingDelivery::ExpireUpdateDrain {
+                update,
+                deadline,
+                drain_timeout,
+            } => {
+                worker
+                    .expire_update_drain(update, deadline, drain_timeout)
+                    .await?;
                 return Ok(true);
             }
             ExactExistingDelivery::CompletePromise(promise_id) => {

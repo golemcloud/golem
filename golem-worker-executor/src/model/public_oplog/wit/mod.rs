@@ -86,7 +86,7 @@ use golem_common::model::oplog::public_oplog_entry::{
     SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
     StreamTerminalParams, StringAttributeValue, SuccessfulUpdateParams, SuspendParams,
     ToolAttachmentControlParams, ToolAttachmentReadParams, ToolResultContractParams,
-    WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
+    UpdateDrainStartedParams, WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
 };
 
 use golem_common::model::Timestamp;

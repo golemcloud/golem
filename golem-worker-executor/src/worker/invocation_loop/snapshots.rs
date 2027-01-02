@@ -73,17 +73,17 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         CommandOutcome::WaitForWakeup
     }
 
-    /// Counts a completed external invocation and gives whether a snapshot is the next action.
-    pub(super) async fn on_external_invocation_completed(&mut self) -> bool {
-        match self.parent.snapshot_policy() {
+    /// Marks an automatic snapshot as due when the completed external invocation reached its due
+    /// point.
+    pub(super) async fn on_external_invocation_completed(&mut self) {
+        let due = match self.parent.snapshot_policy() {
             SnapshotPolicy::EveryNInvocation { count } => {
                 let status = self.parent.get_last_known_status().await;
-                if status.invocations_since_snapshot >= u64::from(*count) {
-                    self.inject_snapshot_as_next_action().await;
-                    true
-                } else {
-                    false
-                }
+                invocation_snapshot_due(
+                    status.invocations_since_snapshot,
+                    *self.snapshot_given_up_at,
+                    *count,
+                )
             }
             SnapshotPolicy::Periodic { .. } => {
                 self.last_state_change = self
@@ -92,17 +92,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     .await
                     .with_data(|ctx| ctx.durable_ctx().last_state_change());
                 let status = self.parent.get_last_known_status().await;
-                if matches!(
+                matches!(
                     self.periodic_snapshot_action(&status),
                     PeriodicSnapshotAction::DueNow
-                ) {
-                    self.inject_snapshot_as_next_action().await;
-                    true
-                } else {
-                    false
-                }
+                )
             }
             SnapshotPolicy::Disabled => false,
+        };
+        if due {
+            self.snapshot_pause.due(
+                tokio::time::Instant::now(),
+                self.parent.idle_admission_pause(),
+            );
         }
     }
 
@@ -730,6 +731,23 @@ pub(super) async fn with_end<T>(
     (outcome, now())
 }
 
+/// Whether a snapshot that is taken every `count` invocations is due after
+/// `invocations_since_snapshot` invocations. `given_up_at` is that number when the last admission
+/// pause ended without a snapshot, and the next due point is `count` invocations after it; it is
+/// from before a later snapshot when it is higher than the number now.
+pub(super) fn invocation_snapshot_due(
+    invocations_since_snapshot: u64,
+    given_up_at: u64,
+    count: u16,
+) -> bool {
+    let since = if given_up_at <= invocations_since_snapshot {
+        invocations_since_snapshot - given_up_at
+    } else {
+        invocations_since_snapshot
+    };
+    since >= u64::from(count)
+}
+
 /// The time that the period of the next periodic snapshot starts at: the later of the last
 /// automatic snapshot record and the end of the last periodic snapshot, which can end without a
 /// record, or the creation of the agent before both. So a snapshot that writes no record, or that
@@ -920,6 +938,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
             ctx.wallet_generation(),
             name,
             ctx.bootstrap_range(),
+            ctx.live_invocation_tasks(),
         ))
     }
 

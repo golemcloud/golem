@@ -4369,6 +4369,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 replay_start: Some(golem_common::model::oplog::ReplayStart::snapshot(
                     OplogIndex::from_u64(19),
                     vec![OplogIndex::from_u64(23)],
+                    2,
                 )),
             })),
         }),
@@ -4507,18 +4508,21 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 start: OplogIndex::from_u64(3),
                 end: OplogIndex::from_u64(7),
             }),
+            parked_invocations: 2,
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: timestamp(),
             data: json_snapshot(),
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_invocations: 0,
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: timestamp(),
             data: multipart_snapshot(),
             filesystem_snapshot: None,
             bootstrap: None,
+            parked_invocations: 0,
         }),
         PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
             timestamp: timestamp(),
@@ -4600,6 +4604,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 ),
                 golem_common::schema::SchemaValue::String("done".to_string()),
             ),
+        }),
+        PublicOplogEntry::UpdateDrainStarted(UpdateDrainStartedParams {
+            timestamp: timestamp(),
+            update_attempt_index: OplogIndex::from_u64(7),
+            deadline: timestamp(),
         }),
         PublicOplogEntry::WebhookGate(WebhookGateParams {
             timestamp: timestamp(),
@@ -5099,27 +5108,29 @@ fn arb_cache_policy() -> BoxedStrategy<golem_common::model::agent::CachePolicy> 
 }
 
 fn arb_snapshotting() -> BoxedStrategy<golem_common::model::agent::Snapshotting> {
-    prop_oneof![
-        Just(golem_common::model::agent::Snapshotting::Disabled(
-            golem_schema::Empty {}
-        )),
-        Just(golem_common::model::agent::Snapshotting::Enabled(
-            golem_common::model::agent::SnapshottingConfig::Default(golem_schema::Empty {},)
-        )),
+    use golem_common::model::agent::{
+        Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic,
+        SnapshottingTrigger,
+    };
+    let trigger = prop_oneof![
+        Just(SnapshottingTrigger::Default(golem_schema::Empty {})),
         arb_small_u64().prop_map(|duration_nanos| {
-            golem_common::model::agent::Snapshotting::Enabled(
-                golem_common::model::agent::SnapshottingConfig::Periodic(
-                    golem_common::model::agent::SnapshottingPeriodic { duration_nanos },
-                ),
-            )
+            SnapshottingTrigger::Periodic(SnapshottingPeriodic { duration_nanos })
         }),
         any::<u16>().prop_map(|count| {
-            golem_common::model::agent::Snapshotting::Enabled(
-                golem_common::model::agent::SnapshottingConfig::EveryNInvocation(
-                    golem_common::model::agent::SnapshottingEveryNInvocation { count },
-                ),
-            )
+            SnapshottingTrigger::EveryNInvocation(SnapshottingEveryNInvocation { count })
         }),
+    ];
+    prop_oneof![
+        Just(Snapshotting::Disabled(golem_schema::Empty {})),
+        (trigger, proptest::option::of(arb_small_u64())).prop_map(
+            |(trigger, idle_admission_pause_nanos)| {
+                Snapshotting::Enabled(SnapshottingConfig {
+                    trigger,
+                    idle_admission_pause_nanos,
+                })
+            }
+        ),
     ]
     .boxed()
 }

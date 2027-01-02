@@ -100,7 +100,8 @@ object HttpCorpusSpec extends ZIOSpecDefault {
         )
       ),
       snapshotting =
-        if (input.obj.get("snapshot").exists(_.bool)) Snapshotting.Enabled(SnapshottingConfig.Default)
+        if (input.obj.get("snapshot").exists(_.bool))
+          Snapshotting.Enabled(SnapshottingConfig(SnapshottingTrigger.Default))
         else Snapshotting.Disabled
     )
   }

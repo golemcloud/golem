@@ -420,6 +420,7 @@ before (value) {}
         .map(|name| name.parse())
         .transpose()?,
         bootstrap: params.bootstrap.map(oplog_region_from_wit),
+        parked_invocations: params.parked_invocations,
     } }
     OplogProcessorCheckpoint { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -667,6 +668,11 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         digest: params.digest.try_into().map_err(|_| "Invalid tool result contract digest".to_string())?,
         contract: oplog_payload_from_wit(params.contract),
+    } }
+    UpdateDrainStarted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        update_attempt_index: golem_common::base_model::OplogIndex::from_u64(params.update_attempt_index),
+        deadline: timestamp_from_datetime(params.deadline),
     } }
 });
 
@@ -988,6 +994,7 @@ before (value) {}
         wallet_generation: wallet_generation,
         filesystem_snapshot: filesystem_snapshot.map(String::from),
         bootstrap: bootstrap.map(oplog_region_to_wit),
+        parked_invocations: parked_invocations,
     } }
     OplogProcessorCheckpoint { record () => RawOplogProcessorCheckpointParameters {
         timestamp: timestamp_to_instant(timestamp),
@@ -1230,5 +1237,10 @@ before (value) {}
         timestamp: timestamp_to_instant(timestamp),
         digest: digest.to_vec(),
         contract: oplog_payload_to_wit(contract)?,
+    } }
+    UpdateDrainStarted { record () => UpdateDrainStartedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        update_attempt_index: update_attempt_index.into(),
+        deadline: timestamp_to_instant(deadline),
     } }
 });

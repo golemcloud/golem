@@ -114,7 +114,33 @@ impl SafeDisplay for OplogConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// How the executor takes automatic snapshots.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotsConfig {
+    /// How long a due automatic snapshot stops the start of new invocations, so that the agent
+    /// becomes idle, for an agent type that sets no pause of its own.
+    #[serde(with = "humantime_serde")]
+    pub default_idle_admission_pause: Duration,
+}
+
+impl SafeDisplay for SnapshotsConfig {
+    fn to_safe_string(&self) -> String {
+        format!(
+            "default idle admission pause: {:?}",
+            self.default_idle_admission_pause
+        )
+    }
+}
+
+impl Default for SnapshotsConfig {
+    fn default() -> Self {
+        Self {
+            default_idle_admission_pause: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "config")]
 #[derive(Default)]
 pub enum SnapshotPolicy {

@@ -753,7 +753,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /**
    * Why an update failed
    */
-  export type UpdateFailureClass = "divergence" | "target-trap" | "not-replayable" | "target-rejected" | "interrupted" | "operational" | "other";
+  export type UpdateFailureClass = "divergence" | "target-trap" | "not-replayable" | "target-rejected" | "interrupted" | "operational" | "drain-timeout" | "other";
   /**
    * A recovery replay from a loaded snapshot
    */
@@ -765,6 +765,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * ascending order
      */
     rejectedSnapshots: OplogIndex[];
+    /** The invocations whose tasks waited only on in-guest state when the snapshot was taken */
+    parkedInvocations: number;
   };
   /**
    * Where a recovery replay started
@@ -1051,6 +1053,11 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
+    /**
+     * The invocations whose tasks waited only on in-guest state when the snapshot was taken.
+     * The snapshot does not hold them.
+     */
+    parkedInvocations: number;
   };
   /**
    * The store holds the named filesystem snapshot from this point
@@ -1708,6 +1715,8 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
+    /** The invocations whose tasks waited only on in-guest state when the snapshot was taken */
+    parkedInvocations: number;
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;
@@ -1794,6 +1803,17 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     number: bigint;
     open: boolean;
+  };
+  /**
+   * The drain of a manual update that was requested without waking the agent: it started when the
+   * agent woke
+   */
+  export type UpdateDrainStartedParameters = {
+    timestamp: Datetime;
+    /** The request of the update */
+    updateAttemptIndex: OplogIndex;
+    /** The update fails when the agent is not idle by then */
+    deadline: Datetime;
   };
   export type OplogEntry =
   /** The initial agent oplog entry */
@@ -2153,6 +2173,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'tool-result-contract'
     val: RawToolResultContractParameters
+  } |
+  /** The drain of a manual update that was requested without waking the agent started */
+  {
+    tag: 'update-drain-started'
+    val: UpdateDrainStartedParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2512,6 +2537,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'tool-result-contract'
     val: ToolResultContractParameters
+  } |
+  /** The drain of a manual update that was requested without waking the agent started */
+  {
+    tag: 'update-drain-started'
+    val: UpdateDrainStartedParameters
   };
   /**
    * The kind of an entity that runs inside an agent

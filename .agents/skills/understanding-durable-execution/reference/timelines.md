@@ -112,7 +112,7 @@ replay-to-live transition before live disposal under the original `Start`.
 ## 5. One invocation, end to end
 
 ```
-#20 PendingAgentInvocation { invocation_id: I, payload } (h)   enqueue_worker_invocation_with_effect,
+#20 PendingAgentInvocation { invocation_id: I, payload } (h)   enqueue_worker_invocation_admitted,
                                                      committed before the caller sees "accepted"
 #21 AgentInvocationStarted { invocation_id: I, ... } invocation loop picked it up
 #22..#40 durable calls of the invocation

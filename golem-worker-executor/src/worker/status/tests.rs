@@ -4853,6 +4853,8 @@ async fn single_manual_update() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -4936,6 +4938,8 @@ async fn single_manual_failed_update() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -4984,6 +4988,8 @@ async fn single_manual_failed_update_during_snapshot() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -5031,6 +5037,8 @@ async fn manual_failure_before_pending_update_does_not_remove_automatic_update()
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual)
         .build();
@@ -5064,12 +5072,16 @@ async fn reverted_manual_failure_does_not_reassign_a_later_failure() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual())
         .revert(OplogIndex::from_u64(2))
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual())
         .build();
@@ -5102,6 +5114,8 @@ fn manual_failure_identity_is_chunk_independent_across_reverted_admission() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .revert(OplogIndex::INITIAL)
         .failed_update(manual())
@@ -5173,10 +5187,14 @@ async fn manual_failure_removes_only_one_same_target_admission() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .failed_update(manual)
         .build();
@@ -5843,6 +5861,8 @@ async fn single_manual_update_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -5898,6 +5918,8 @@ async fn multiple_manual_updates_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .host_call(
             "b",
@@ -5916,6 +5938,8 @@ async fn multiple_manual_updates_with_revert() {
         .pending_invocation(AgentInvocation::ManualUpdate {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
+            drain: Default::default(),
+            idempotency_key: golem_common::model::InvocationId::new(),
         })
         .agent_invocation_finished(
             AgentInvocationResult::AgentInitialization,
@@ -8586,6 +8610,7 @@ impl TestCaseBuilder {
                 wallet_generation: 0,
                 filesystem_snapshot: filesystem_snapshot.clone(),
                 bootstrap: None,
+                parked_invocations: 0,
             },
             move |mut status| {
                 if let Some(last) = &status.last_automatic_snapshot
@@ -8728,6 +8753,7 @@ impl TestCaseBuilder {
                 operation,
                 caller_waits: true,
                 creation_record: None,
+                drain_deadline: None,
             });
             status
         })
@@ -12166,6 +12192,7 @@ fn update_fields_snapshot(filesystem_snapshot: Option<FilesystemSnapshotName>) -
         wallet_generation: 0,
         filesystem_snapshot,
         bootstrap: None,
+        parked_invocations: 0,
     }
 }
 
@@ -12330,6 +12357,7 @@ fn update_fields_carry_the_bootstrap_ranges_of_snapshots_and_snapshot_based_upda
         wallet_generation: 0,
         filesystem_snapshot: None,
         bootstrap: Some(snapshot_bootstrap.clone()),
+        parked_invocations: 0,
     };
 
     let fields = empty_update_fields()
@@ -12551,6 +12579,7 @@ mod region_fold {
             }),
             payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
                 requester: golem_common::model::caller::Caller::anonymous(),
+                drain: Default::default(),
             })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
@@ -12774,6 +12803,7 @@ mod region_fold {
             wallet_generation: 0,
             filesystem_snapshot: None,
             bootstrap: Some(selected_range.clone()),
+            parked_invocations: 0,
         };
         let strategy = OplogEntry::pending_update(
             UpdateDescription::SnapshotAssistedAutomatic {
@@ -13298,6 +13328,45 @@ mod invocation_payloads {
         assert_eq!(full.pending_invocations.len(), 2);
         assert_eq!(full.pending_invocations[0].not_before, Some(deadline));
         assert_eq!(full.pending_invocations[1].not_before, None);
+    }
+
+    #[test]
+    fn a_stored_drain_deadline_belongs_to_its_update_at_every_fold_split() {
+        let deadline = Timestamp::from(123_456);
+        let entries = BTreeMap::from([
+            (idx(2), serialized(manual_invocation(2))),
+            (idx(3), serialized(manual_invocation(3))),
+            (idx(4), OplogEntry::update_drain_started(idx(3), deadline)),
+        ]);
+        let fold = |initial, entries| {
+            super::super::update_status_with_new_entries(
+                AgentMode::Durable,
+                initial,
+                entries,
+                &RetryConfig::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        for split in 2..=5 {
+            let mut prefix = entries.clone();
+            let suffix = prefix.split_off(&idx(split));
+            let checkpoint = fold(AgentStatusRecord::default(), prefix);
+            let bytes = golem_common::serialization::serialize(&checkpoint).unwrap();
+            let restored = golem_common::serialization::deserialize(&bytes).unwrap();
+            let status = fold(restored, suffix);
+
+            assert_eq!(
+                status
+                    .pending_invocations
+                    .iter()
+                    .map(|update| (update.oplog_index, update.drain_deadline))
+                    .collect::<Vec<_>>(),
+                vec![(idx(2), None), (idx(3), Some(deadline))],
+                "split at {split}"
+            );
+        }
     }
 
     #[test]

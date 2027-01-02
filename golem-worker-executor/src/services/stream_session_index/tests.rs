@@ -142,6 +142,7 @@ async fn a_manual_update_has_no_pending_stream_request() {
     let (operation, payload) = AgentInvocationPayload::ManualUpdate {
         target_revision: ComponentRevision::new(2).unwrap(),
         requester: Caller::anonymous(),
+        drain: Default::default(),
     }
     .into_stored();
     let admission = oplog

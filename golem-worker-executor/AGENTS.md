@@ -88,7 +88,15 @@ agent's idle: the last invocation in flight waits after its settlement until the
 resumed after its invocation settled run without another invocation, and their entries lie
 before the next start; while another invocation is in flight it ends at once. Between the runs
 of a busy period, resident requests that only read the Store run; a guest snapshot and a pending
-update wait for the period's end, and nothing new starts while an update waits. An interrupt
+update wait for the period's end, and nothing new starts while an update waits. From its
+acceptance a manual update holds every other invocation but the constructor, until the agent is
+idle or the drain times out (`Worker::expire_update_drain`, which starts an unloaded agent to
+find out whether work outlived its invocation). The drain of an agent that does not
+run starts at the next instance start when the update was accepted with `disable_wakeup`
+(`Worker::follow_update_drain`), which stores the deadline as an `UpdateDrainStarted` entry. An
+automatic snapshot that is due at the same idle runs after the update. One that is due
+while the agent is busy holds admission too, at most for the idle admission pause
+(`admission.rs::SnapshotPause`). An interrupt
 stops every invocation of the busy period at its next run, also when each one waits on in-guest
 state. Stream inputs do
 not delay this terminal. Input reads after the return are background work. An input still open
