@@ -22,6 +22,7 @@ import golem.runtime.tool.host.ToolHostApi
 import golem.tool.{ByteStreamFailure, ToolInputStream}
 import zio.blocks.async.*
 import zio.blocks.streams.{JvmType, Stream}
+import zio.blocks.streams.internal.StreamError
 import zio.ZIO
 import zio.test.*
 
@@ -57,6 +58,43 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
     StreamFixture(value.asInstanceOf[js.Object], () => closes, () => iterators)
   }
 
+  private final class FailingStreamFixture {
+    var returns               = 0
+    var pulls                 = 0
+    private val done          = js.Dynamic.literal("done" -> true, "value" -> 0)
+    var released              = false
+    private val returned      = Promise[Unit]()
+    private val entered       = Promise[Unit]()
+    val returnEntered         = entered.future
+    def releaseReturn(): Unit = { released = true; returned.success(()) }
+    private val iterator      = js.Dynamic.literal(
+      "next" -> (((() => {
+        pulls += 1
+        js.Promise.resolve(
+          js.Dynamic.literal(
+            "done"  -> false,
+            "value" -> js.Dynamic
+              .literal("tag" -> "err", "val" -> js.Dynamic.literal("tag" -> "failed", "val" -> "boom"))
+          )
+        )
+      }): js.Function0[js.Promise[js.Dynamic]])),
+      "return" -> (((() => {
+        returns += 1
+        entered.trySuccess(())
+        golem.FutureInterop.toPromise(returned.future.map(_ => done)(golem.concurrent.Implicits.global))
+      }): js.Function0[js.Promise[js.Dynamic]]))
+    )
+    val stream: js.Object = {
+      val value = js.Dynamic.literal()
+      js.Dynamic.global.Reflect.set(
+        value,
+        js.Symbol.asyncIterator,
+        ((() => iterator.asInstanceOf[JsByteStreamIterator]): js.Function0[JsByteStreamIterator])
+      )
+      value.asInstanceOf[js.Object]
+    }
+  }
+
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolStreamLifecycleSpec")(
       test("input and output wrappers close their JS iterators at most once") {
@@ -90,6 +128,32 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
           _ <- ZIO.fromFuture(_ => input.cancel())
           _ <- ZIO.fromFuture(_ => input.close())
         } yield assertTrue(fixture.closeCount() == 1, fixture.iteratorCount() == 1)
+      },
+      test("reading a failure item closes the tool input's JS iterator before failing") {
+        import golem.concurrent.Implicits.global
+        val fixture = new FailingStreamFixture
+        val input   = new JsToolInputStream(fixture.stream.asInstanceOf[ToolHostApi.RawByteStream])
+        val read    = input.stream.startAsync.toFuture.flatMap(_.read[Any](()).toFuture)
+        // Whether return() had resolved when the read completed: the failure must wait for it.
+        val completedAfterReturn = read.transform(_ => scala.util.Success(fixture.released))
+        for {
+          _ <-
+            ZIO.fromFuture(_ => Future.firstCompletedOf(Seq(fixture.returnEntered, completedAfterReturn.map(_ => ()))))
+          returnsBefore = fixture.returns
+          _            <- ZIO.succeed(fixture.releaseReturn())
+          outcome      <- ZIO.fromFuture(_ => read).either
+          afterReturn  <- ZIO.fromFuture(_ => completedAfterReturn)
+          _            <- ZIO.fromFuture(_ => input.close())
+        } yield assertTrue(
+          afterReturn,
+          returnsBefore == 1,
+          outcome.left.exists {
+            case error: StreamError => error.value == ByteStreamFailure.Failed("boom")
+            case _                  => false
+          },
+          fixture.pulls == 1,
+          fixture.returns == 1
+        )
       },
       test("host stdin closure cancels a custom input source exactly once") {
         val blocked = Promise[Unit]()
