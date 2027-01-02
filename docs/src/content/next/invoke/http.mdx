@@ -85,16 +85,15 @@ DELETE /v1/runtime/envs/{environment_id}/agents/{agent_id}/invocations/{idempote
 ## Invoke a native function
 
 ```
-POST /v1/runtime/envs/{environment_id}/invoke-tool
+POST /v1/runtime/envs/{environment_id}/tools/{tool}/invocations
 ```
 
-Select the deployed declaration with `toolName`. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that actor. No consumer component or actor constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
+Select the deployed declaration with `{tool}` in the path. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that actor. No consumer component or actor constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
 
 For example, suppose the declared `search` function has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options:
 
 ```json
 {
-  "toolName": "search",
   "commandPath": ["query"],
   "input": {
     "graph": {
@@ -132,13 +131,28 @@ Supply all fields, including defaults and absent optional values. An optional sc
 
 ### Invocation modes and results
 
-- `await` waits for the function to complete.
+- `await` waits for up to one second after acceptance. A completed result returns inline with HTTP 200; otherwise HTTP 202 returns the accepted invocation ID. The invocation continues after the response.
 - `schedule` enqueues the invocation and returns without waiting. Set `scheduleAt` to an RFC 3339 date-time to delay it.
-- `lookup` observes an existing invocation without starting it. Supply its `idempotencyKey` and the same owner, function, and command path, but omit `input` and `scheduleAt`.
 
-Use the `Idempotency-Key` header to identify the invocation. The response carries `agentId` and `idempotencyKey`. A completed function result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a function failure is not necessarily an HTTP error. A scheduled or pending invocation can have no result yet.
+Send a request key only in the `Idempotency-Key` header. A key or tool name in the body is rejected. Both HTTP 200 and 202 carry `Golem-Invocation-Id` and `Golem-Environment-Id`; use the returned ID with `GET /v1/runtime/envs/{environment_id}/invocations/{id}` to read the result later. The response body also carries `invocationId` and the final UUID as `idempotencyKey`. A completed function result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a function failure is not necessarily an HTTP error. A scheduled or pending invocation can have no result yet.
 
 This endpoint does not attach byte stdin, stdout, or stderr. Use the [streaming invocation protocol](/next/stream-session-public-protocol-v1) for those streams, or the [CLI](/next/invoke/cli#byte-streams-and-invocation-controls).
+
+### Manage a standalone invocation
+
+Use the accepted public ID, `tool:<tool name>.<UUID>`, in the same environment:
+
+```text
+POST /v1/runtime/envs/{environment_id}/invocations/{id}/interrupt
+POST /v1/runtime/envs/{environment_id}/invocations/{id}/resume
+GET /v1/runtime/envs/{environment_id}/invocations/{id}/oplog?count=100
+```
+
+Interrupt preserves the accepted invocation for resume. Resume continues that invocation without submitting another one. These operations require separate `tool : interrupt` and `tool : resume` grants on the declaration. Invoke permission, view permission, and having started the invocation grant neither operation.
+
+Oplog pages require a tool-owned `oplog : read` grant covering the requested index range. Actor-owned oplog grants do not cover standalone functions. Supply `from` for the first index, or pass the previous page's `next` cursor as `cursor`. Without either, the page begins at the retained start. `count` bounds the page. Large entries can remain omitted. Claims stay hidden unless `include=claims` is supplied and authorized. Host-managed values stay redacted.
+
+These endpoints manage only standalone invocations. An authorized request for an actor method or a hosted function returns HTTP 400 with `STANDALONE_INVOCATION_REQUIRED`; use actor management for those invocations. Unauthorized requests do not disclose that classification.
 
 ## The REST wire form
 

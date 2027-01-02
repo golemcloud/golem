@@ -112,6 +112,100 @@ fn is_allowed(decision: &Decision) -> bool {
     matches!(decision, Decision::Allow(_))
 }
 
+#[test]
+fn standalone_management_grants_are_independent_and_owner_scoped() {
+    use crate::base_model::InvocationId;
+    use crate::base_model::authority::{InvocationOwner, InvocationTarget};
+
+    let operations = [
+        (
+            CatalogOperation::InterruptToolInvocation,
+            "tool",
+            "interrupt",
+            "*",
+        ),
+        (
+            CatalogOperation::ResumeToolInvocation,
+            "tool",
+            "resume",
+            "*",
+        ),
+        (
+            CatalogOperation::ReadToolInvocationOplog,
+            "oplog",
+            "read",
+            "start=7:end=11",
+        ),
+    ];
+    let owner = "acme/shop/prod/bash";
+    let target = Target::Invocation(InvocationTarget {
+        invocation_id: InvocationId(Uuid::from_u128(7)),
+        owner: InvocationOwner::Tool(tool_target()),
+    });
+    for (index, (name, class, verb, resource)) in operations.iter().enumerate() {
+        let operation = Operation::single(*name, Resource::None, target.clone()).unwrap();
+        let requested =
+            grant(&format!("{class}({owner}) @ acme : {verb} : {resource}")).to_target();
+        for (grant_index, (_, granted_class, granted_verb, granted_resource)) in
+            operations.iter().enumerate()
+        {
+            let text =
+                format!("{granted_class}({owner}) @ acme : {granted_verb} : {granted_resource}");
+            let decided = decide_with_checks(
+                &surface(&[&text], &[], &[]),
+                &operation,
+                &[vec![requested.clone()].into()],
+            );
+            assert_eq!(
+                is_allowed(&decided),
+                index == grant_index,
+                "{name:?}: {text}"
+            );
+        }
+        for wrong_owner in ["acme/shop/prod/python", "acme/shop/staging/bash"] {
+            let text = format!("{class}({wrong_owner}) @ acme : {verb} : {resource}");
+            assert!(!is_allowed(&decide_with_checks(
+                &surface(&[&text], &[], &[]),
+                &operation,
+                &[vec![requested.clone()].into()]
+            )));
+        }
+        for old_verb in ["invoke", "view"] {
+            let text = format!("tool({owner}) @ acme : {old_verb} : *");
+            assert!(!is_allowed(&decide_with_checks(
+                &surface(&[&text], &[], &[]),
+                &operation,
+                &[vec![requested.clone()].into()]
+            )));
+        }
+        let text = format!("{class}({owner}) @ acme : {verb} : {resource}");
+        assert!(!is_allowed(&decide_with_checks(
+            &surface(&[&text], &[&text], &[]),
+            &operation,
+            &[vec![requested.clone()].into()]
+        )));
+        if *class == "oplog" {
+            let agent_grant = "oplog(acme/shop/prod/*/*) @ acme : read : *";
+            assert!(!is_allowed(&decide_with_checks(
+                &surface(&[agent_grant], &[], &[]),
+                &operation,
+                &[vec![requested.clone()].into()]
+            )));
+            let agent_check = check("oplog", "read", "start=7:end=11");
+            assert!(!surface(&[&text], &[], &[]).authorize(&agent_check).unwrap());
+            for range in ["start=6:end=11", "start=7:end=12", "start=7", "*"] {
+                let requested =
+                    grant(&format!("oplog({owner}) @ acme : read : {range}")).to_target();
+                assert!(!is_allowed(&decide_with_checks(
+                    &surface(&[&text], &[], &[]),
+                    &operation,
+                    &[vec![requested].into()]
+                )));
+            }
+        }
+    }
+}
+
 /// One 1.6 case that the subsumption tests do not hold as a table: the grants of a surface, the
 /// operation that the check belongs to, and today's 1.6 check. These cases add upper bounds,
 /// negative grants and oplog ranges to the shared tables below.

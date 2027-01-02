@@ -174,7 +174,7 @@ pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
-impl RenderFragment for super::owner::FilesystemOwnerPattern {
+impl RenderFragment for super::owner::AgentOrToolOwnerPattern {
     fn render_fragment(&self) -> Result<String, String> {
         match self {
             Self::Agent(owner) => owner.render_fragment(),
@@ -183,7 +183,7 @@ impl RenderFragment for super::owner::FilesystemOwnerPattern {
     }
 }
 
-impl RenderFragment for super::owner::PolymorphicFilesystemOwnerPattern {
+impl RenderFragment for super::owner::PolymorphicAgentOrToolOwnerPattern {
     fn render_fragment(&self) -> Result<String, String> {
         match self {
             Self::Agent(owner) => owner.render_fragment(),
@@ -611,7 +611,7 @@ render_verb!(OplogVerb { Read => "read" });
 render_verb!(ConfigVerb { Read => "read" });
 render_verb!(SecretVerb { Hold => "hold", Mint => "mint", Reveal => "reveal" });
 render_verb!(AgentVerb { Invoke => "invoke", View => "view", Delete => "delete", SimulateCrash => "simulate-crash", Resume => "resume", UpdateRevision => "update-revision", Fork => "fork", Revert => "revert", CancelInvocation => "cancel-invocation", ActivatePlugin => "activate-plugin", DeactivatePlugin => "deactivate-plugin" });
-render_verb!(ToolVerb { Invoke => "invoke", View => "view" });
+render_verb!(ToolVerb { Invoke => "invoke", View => "view", Interrupt => "interrupt", Resume => "resume" });
 render_verb!(KvVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(BlobVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(RdbmsVerb { Query => "query", Mutate => "mutate", Unanalyzed => "unanalyzed" });

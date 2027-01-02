@@ -904,10 +904,10 @@ async fn standalone_tool_oplog_processors_exclude_component_baseline(
         response.status,
         response.body
     );
+    let result = serde_json::to_string(&response.final_result.context("completed tool result")?)?;
     assert!(
-        response.body.contains("no-stream:processor-recipients"),
-        "{}",
-        response.body
+        result.contains("no-stream:processor-recipients"),
+        "{result}"
     );
 
     processors

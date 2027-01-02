@@ -55,7 +55,7 @@ use crate::command_handler::ssh::NOT_RUN_EXIT;
 use crate::context::{Context, application_source_from_global_flags};
 use crate::error::{ContextInitHintError, HintError, NonSuccessfulExit, PipedExitCode};
 use crate::log::{
-    Output, RawOutputReservation, TracingSuppression, end_on_closed_pipe,
+    Output, RawOutputDiagnostics, RawOutputReservation, end_on_closed_pipe,
     keep_running_on_closed_output, log_anyhow_error, logln, print_bytes, print_line,
     set_log_output, watch_for_closed_stdout,
 };
@@ -157,6 +157,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
         {
             Ok(ok) => Ok(ok),
             Err(error) => {
+                let _diagnostics = RawOutputDiagnostics::new();
                 set_log_output(Output::Stderr);
                 if let Some(hint_error) = error.downcast_ref::<ContextInitHintError>() {
                     ErrorHandler::handle_context_init_hint_errors(&global_flags, hint_error)
@@ -205,12 +206,9 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 }
 
                 let raw_outputs = raw_tool_outputs(&command.subcommand);
-                let _raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
+                let mut raw_output_guard = raw_outputs.map(|(raw_stdout, raw_stderr)| {
                     RawOutputReservation::new(raw_stdout, raw_stderr)
                 });
-                let _tracing_suppression = raw_outputs
-                    .is_some_and(|(_, raw_stderr)| raw_stderr)
-                    .then(TracingSuppression::new);
                 #[cfg(feature = "server-commands")]
                 let verbosity = if matches!(command.subcommand, GolemCliSubcommand::Server { .. }) {
                     Hooks::override_verbosity(command.global_flags.verbosity())
@@ -242,10 +240,15 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let follows_ssh = matches!(command.subcommand, GolemCliSubcommand::Ssh { .. });
 
                 let mut lazy_context = LazyContext::new(command.global_flags.clone(), hooks);
-                let result = Self::handle_subcommand(&mut lazy_context, command.subcommand)
-                    .await
-                    .map(|()| ExitCode::SUCCESS);
+                let result = Self::handle_subcommand(
+                    &mut lazy_context,
+                    command.subcommand,
+                    raw_output_guard.as_mut(),
+                )
+                .await
+                .map(|()| ExitCode::SUCCESS);
                 let succeeded = result.is_ok();
+                let _diagnostics = raw_outputs.map(|_| RawOutputDiagnostics::new());
 
                 let handled = match result {
                     Ok(result) => Ok(result),
@@ -266,6 +269,14 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         Ok(ExitCode::from(NOT_RUN_EXIT))
                     }
                     Ok(_) if follows_ssh && !succeeded => Ok(ExitCode::from(NOT_RUN_EXIT)),
+                    Err(error) if raw_outputs.is_some() => {
+                        log_anyhow_error(&error);
+                        Ok(ExitCode::from(
+                            error
+                                .downcast_ref::<PipedExitCode>()
+                                .map_or(1, |code| code.0),
+                        ))
+                    }
                     handled => handled,
                 }
             }
@@ -322,10 +333,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
         })
     }
 
-    fn handle_subcommand(
-        ctx: &mut LazyContext<Hooks>,
+    fn handle_subcommand<'a>(
+        ctx: &'a mut LazyContext<Hooks>,
         subcommand: GolemCliSubcommand,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
+        raw_output_guard: Option<&'a mut RawOutputReservation>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
         Box::pin(async move {
             match subcommand {
                 // App scoped root commands
@@ -514,7 +526,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     ctx.get_or_init()
                         .await?
                         .tool_handler()
-                        .handle_command(subcommand)
+                        .handle_command(subcommand, raw_output_guard)
                         .await
                 }
                 GolemCliSubcommand::Component { subcommand } => {
@@ -686,15 +698,14 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
 
 fn raw_tool_outputs(subcommand: &GolemCliSubcommand) -> Option<(bool, bool)> {
     let GolemCliSubcommand::Tool {
-        subcommand: ToolSubcommand::Invoke(args),
+        subcommand: ToolSubcommand::Invoke(_),
     } = subcommand
     else {
         return None;
     };
-    Some((
-        args.stdout && args.output.is_none(),
-        args.stderr && args.stderr_output.is_none(),
-    ))
+    // The command declaration is resolved after initialization. Reserve both process streams
+    // until then; the tool handler writes its result directly to the unclaimed stream.
+    Some((true, true))
 }
 
 #[cfg(feature = "server-commands")]
@@ -959,23 +970,8 @@ mod raw_tool_output_tests {
 
     #[test]
     fn raw_tool_fds_are_reserved_before_context_and_tracing_initialization() {
-        let command = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--stdout",
-            "--output",
-            "stdout.bin",
-            "--stderr",
-            "native",
-        ])
-        .unwrap();
-        assert_eq!(raw_tool_outputs(&command.subcommand), Some((false, true)));
-
-        let command = GolemCliCommand::try_parse_from([
-            "golem", "tool", "invoke", "--stdout", "--stderr", "native",
-        ])
-        .unwrap();
+        let command =
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native"]).unwrap();
         assert_eq!(raw_tool_outputs(&command.subcommand), Some((true, true)));
     }
 }

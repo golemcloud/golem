@@ -24,10 +24,15 @@ use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use golem_common::schema::FromSchema;
 use indoc::{formatdoc, indoc};
+use poem::listener::{Acceptor, Listener};
 use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, tag, test, timeout};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
@@ -4283,6 +4288,9 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
                 templates: rust
                 tools: [raw-output]
 
+            agents:
+              RawHost: {{}}
+
             tools:
               raw-output: {{}}
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
@@ -4292,14 +4300,47 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
     fs::write_str(
         ctx.cwd_path_join("src/counter_agent.rs"),
         indoc! { r#"
-            use golem_rust::agentic::OutputStream;
-            use golem_rust::{tool_definition, tool_implementation};
+            use golem_rust::agentic::{InputStream, OutputStream};
+            use golem_rust::tool::ProcessExitStatus;
+            use golem_rust::{agent_definition, agent_implementation, tool_definition, tool_implementation};
+
+            #[agent_definition(serial = true)]
+            pub trait RawHost {
+                fn new(name: String) -> Self;
+                fn name(&self) -> String;
+                fn hold(&self, seconds: u32);
+            }
+
+            struct RawHostImpl { name: String }
+
+            #[agent_implementation]
+            impl RawHost for RawHostImpl {
+                fn new(name: String) -> Self { Self { name } }
+                fn name(&self) -> String { self.name.clone() }
+                fn hold(&self, seconds: u32) {
+                    std::thread::sleep(std::time::Duration::from_secs(seconds as u64));
+                }
+            }
 
             #[tool_definition(version = "1.0.0")]
             pub trait RawOutput {
                 async fn emit(&self, stdout: OutputStream);
+                async fn copy(&self, stdin: InputStream, stdout: OutputStream) -> u32;
+                #[arg(diagnostics, channel = "stderr")]
+                async fn both(&self, stdout: OutputStream, diagnostics: OutputStream) -> String;
+                #[arg(diagnostics, channel = "stderr")]
+                async fn fail_after_output(&self, stdout: OutputStream, diagnostics: OutputStream);
+                async fn fail_after_stdout(&self, stdout: OutputStream);
+                #[arg(diagnostics, channel = "stderr")]
+                async fn optional_outputs(&self, stdout: Option<OutputStream>, diagnostics: Option<OutputStream>) -> String;
+                async fn optional_input(&self, stdin: Option<InputStream>) -> String;
+                #[arg(diagnostics, channel = "stderr")]
+                async fn diagnostics(&self, diagnostics: OutputStream) -> String;
+                fn status(&self, code: u8) -> ProcessExitStatus;
                 fn repeat(&self, text: String, count: u32) -> String;
                 fn length(&self, text: String) -> u32;
+                fn pause(&self, seconds: u32) -> String;
+                fn fail(&self) -> String;
                 async fn flood(&self, stdout: OutputStream);
                 #[arg(diagnostics, channel = "stderr")]
                 async fn flood_diagnostics(&self, diagnostics: OutputStream);
@@ -4313,12 +4354,72 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
                     stdout.write(vec![0, 0xff, b'R', b'A', b'W']).await.unwrap();
                 }
 
+                async fn copy(&self, mut stdin: InputStream, mut stdout: OutputStream) -> u32 {
+                    let mut count = 0;
+                    while let Some(chunk) = stdin.next().await {
+                        let chunk = chunk.unwrap();
+                        count += chunk.len() as u32;
+                        stdout.write(chunk).await.unwrap();
+                    }
+                    count
+                }
+
+                async fn both(&self, mut stdout: OutputStream, mut diagnostics: OutputStream) -> String {
+                    stdout.write(b"out".to_vec()).await.unwrap();
+                    diagnostics.write(b"err".to_vec()).await.unwrap();
+                    "must-not-be-printed".into()
+                }
+
+                async fn fail_after_output(&self, mut stdout: OutputStream, mut diagnostics: OutputStream) {
+                    stdout.write(b"before-failure-out".to_vec()).await.unwrap();
+                    diagnostics.write(b"before-failure-err".to_vec()).await.unwrap();
+                    panic!("failure after raw output");
+                }
+
+                async fn fail_after_stdout(&self, mut stdout: OutputStream) {
+                    stdout.write(b"before-failure-out".to_vec()).await.unwrap();
+                    panic!("failure after raw stdout");
+                }
+
+                async fn optional_outputs(&self, stdout: Option<OutputStream>, diagnostics: Option<OutputStream>) -> String {
+                    let result = format!("optional-outputs:{}:{}", stdout.is_some(), diagnostics.is_some());
+                    if let Some(mut stdout) = stdout {
+                        stdout.write(b"raw-out".to_vec()).await.unwrap();
+                    }
+                    if let Some(mut diagnostics) = diagnostics {
+                        diagnostics.write(b"raw-err".to_vec()).await.unwrap();
+                    }
+                    result
+                }
+
+                async fn optional_input(&self, stdin: Option<InputStream>) -> String {
+                    if stdin.is_some() { "attached-input" } else { "unattached-input" }.into()
+                }
+
+                async fn diagnostics(&self, mut diagnostics: OutputStream) -> String {
+                    diagnostics.write(b"diagnostic".to_vec()).await.unwrap();
+                    "typed-result".into()
+                }
+
+                fn status(&self, code: u8) -> ProcessExitStatus {
+                    ProcessExitStatus { exit_code: code }
+                }
+
                 fn repeat(&self, text: String, count: u32) -> String {
                     text.repeat(count as usize)
                 }
 
                 fn length(&self, text: String) -> u32 {
                     text.len() as u32
+                }
+
+                fn pause(&self, seconds: u32) -> String {
+                    std::thread::sleep(std::time::Duration::from_secs(seconds as u64));
+                    "resumed-original-invocation".into()
+                }
+
+                fn fail(&self) -> String {
+                    panic!("scalar tool failure");
                 }
 
                 async fn flood(&self, mut stdout: OutputStream) {
@@ -4348,22 +4449,293 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
 }
 
 #[test]
+#[timeout("10 minutes")]
+async fn remotely_cancelled_pending_tool_exits_130() {
+    let mut ctx = TestContext::new();
+    deploy_raw_output_tool(&mut ctx).await;
+    let actor = r#"RawHost("remote-cancel")"#;
+    let created = ctx.cli(["actor", "invoke", actor, "name"]).await;
+    assert!(created.success_or_dump());
+    let held = ctx
+        .cli(["actor", "invoke", actor, "hold", "60", "--trigger"])
+        .await;
+    assert!(held.success_or_dump());
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let waited = ctx.cli([
+        "tool",
+        "invoke",
+        "--actor",
+        actor,
+        "raw-output",
+        "length",
+        "cancel-me",
+    ]);
+    let cancel = async {
+        loop {
+            let listed = ctx
+                .cli([
+                    "--format",
+                    "json",
+                    "invocation",
+                    "list",
+                    "--agent",
+                    actor,
+                    "--kind",
+                    "tool",
+                ])
+                .await;
+            assert!(listed.success_or_dump());
+            let page = listed.stdout_json::<serde_json::Value>().pop().unwrap();
+            if let Some(pending) = page["invocations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|invocation| invocation["state"] == "pending")
+            {
+                let id = pending["invocationId"].as_str().unwrap().to_string();
+                let cancelled = ctx.cli(["invocation", "cancel", &id]).await;
+                assert!(cancelled.success_or_dump());
+                return id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pending hosted tool: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (output, id) = tokio::join!(waited, cancel);
+    let lookup = ctx
+        .cli(["--format", "json", "invocation", "get", &id])
+        .await;
+    assert_eq!(lookup.exit_code(), Some(130));
+    let found = lookup.stdout_json::<serde_json::Value>().pop().unwrap();
+    assert_eq!(found["summary"]["state"], "cancelled");
+    assert_eq!(output.exit_code(), Some(130), "{}", output.stderr_text());
+
+    let failed = ctx.cli(["tool", "invoke", "raw-output", "fail"]).await;
+    assert_eq!(failed.exit_code(), Some(1));
+}
+
+#[test]
+#[timeout("30s")]
+async fn tool_login_link_is_visible_before_oauth_completes() {
+    let ctx = TestContext::new();
+    let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+        .into_acceptor()
+        .await
+        .unwrap();
+    let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let handler = poem::endpoint::make({
+        let polls = polls.clone();
+        move |request: poem::Request| {
+            let polls = polls.clone();
+            async move {
+                match request.uri().path() {
+                    "/healthcheck" | "/version" => poem::Response::builder()
+                        .content_type("application/json")
+                        .body(serde_json::json!({"version":"1.6.0", "serverId":"https://id.example/golem"}).to_string()),
+                    "/v1/login/oauth2/web/authorize" => poem::Response::builder()
+                        .content_type("application/json")
+                        .body(serde_json::json!({"url":"https://login.example.test/visible-before-completion", "state": Uuid::new_v4()}).to_string()),
+                    "/v1/login/oauth2/web/poll" => {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        poem::Response::builder().status(poem::http::StatusCode::ACCEPTED)
+                            .content_type("application/json").body("{}")
+                    }
+                    _ => poem::Response::builder().status(poem::http::StatusCode::NOT_FOUND).finish(),
+                }
+            }
+        }
+    });
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(poem::Server::new_with_acceptor(acceptor).run(handler));
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+        manifestVersion: {manifest}
+        app: login-prompt
+        environments:
+          local:
+            server:
+              url: http://127.0.0.1:{port}
+              auth:
+                oauth2: true
+    "#, manifest = versions::sdk::MANIFEST },
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(&ctx.golem_cli_path)
+        .args([
+            "--config-dir",
+            ctx.config_dir.path().to_str().unwrap(),
+            "tool",
+            "invoke",
+            "raw-output",
+            "length",
+            "abc",
+        ])
+        .envs(&ctx.env)
+        .current_dir(ctx.cwd_path_join(""))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = stderr
+                .next_line()
+                .await
+                .unwrap()
+                .expect("login ended before showing its URL");
+            if line.contains("https://login.example.test/visible-before-completion") {
+                break;
+            }
+        }
+        while polls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("login URL must appear while OAuth remains pending");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "OAuth must still be pending"
+    );
+    child.start_kill().unwrap();
+    child.wait().await.unwrap();
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .await
+        .unwrap();
+    assert!(stdout.is_empty(), "login must not write to tool stdout");
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn standalone_invocation_management_interrupts_resumes_and_reads_the_same_execution() {
+    use serde_json::Value;
+    let mut ctx = TestContext::new();
+    deploy_raw_output_tool(&mut ctx).await;
+    let output = ctx
+        .cli([
+            "--format",
+            "json",
+            "tool",
+            "invoke",
+            "--trigger",
+            "raw-output",
+            "pause",
+            "30",
+        ])
+        .await;
+    assert!(output.success_or_dump());
+    let receipt = output.stdout_json::<Value>().pop().unwrap();
+    let id = receipt["response"]["invocationId"].as_str().unwrap();
+    let read = async || {
+        let output = ctx.cli(["--format", "json", "invocation", "get", id]).await;
+        assert!(output.success_or_dump());
+        output.stdout_json::<Value>().pop().unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let invocation = read().await;
+        if matches!(
+            invocation["summary"]["state"].as_str(),
+            Some("running" | "waiting")
+        ) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{invocation:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (action, expected_state) in [("interrupt", "interrupted"), ("resume", "completed")] {
+        let output = ctx
+            .cli(["--format", "json", "invocation", action, id])
+            .await;
+        assert!(output.success_or_dump());
+        let acknowledgement = output.stdout_json::<Value>().pop().unwrap();
+        assert_eq!(acknowledgement["$type"], "invocation.control");
+        assert_eq!(acknowledgement["invocationId"], id);
+        assert_eq!(acknowledgement["action"], action);
+        loop {
+            let invocation = read().await;
+            assert_eq!(invocation["summary"]["invocationId"], id);
+            if invocation["summary"]["state"] == expected_state {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{invocation:#}");
+            assert_ne!(invocation["summary"]["state"], "failed", "{invocation:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let completed = read().await;
+    assert!(
+        completed["result"]
+            .to_string()
+            .contains("resumed-original-invocation")
+    );
+    let mut cursor = None::<String>;
+    let mut started = 0;
+    let mut finished = 0;
+    loop {
+        let mut args = vec![
+            "--format",
+            "json",
+            "invocation",
+            "oplog",
+            id,
+            "--count",
+            "100",
+            "--show-claims",
+        ];
+        if let Some(cursor) = &cursor {
+            args.extend(["--cursor", cursor]);
+        }
+        let output = ctx.cli(args).await;
+        assert!(output.success_or_dump());
+        let page = output.stdout_json::<Value>().pop().unwrap();
+        assert_eq!(page["$type"], "agent.oplog-page");
+        for entry in page["entries"].as_array().unwrap() {
+            let entry: AgentOplogEntryView = serde_json::from_value(entry.clone()).unwrap();
+            match entry.entry {
+                AgentOplogEntryContent::Full(PublicOplogEntry::AgentInvocationStarted(_)) => {
+                    started += 1
+                }
+                AgentOplogEntryContent::Full(PublicOplogEntry::AgentInvocationFinished(_)) => {
+                    finished += 1
+                }
+                _ => {}
+            }
+        }
+        cursor = page["cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    assert_eq!(
+        (started, finished),
+        (1, 1),
+        "resume must not submit another invocation"
+    );
+    assert_eq!(read().await, completed);
+}
+
+#[test]
 #[timeout("15 minutes")]
 async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let mut ctx = TestContext::new();
 
     let failed = ctx
-        .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--",
-                "emit",
-            ],
-            &[],
-        )
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "emit"], &[])
         .await;
     assert!(!failed.success());
     assert!(failed.stdout().is_empty());
@@ -4372,18 +4744,45 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         "failure diagnostics must reach stderr"
     );
 
+    let failed = ctx
+        .cli_with_input(
+            [
+                "--local",
+                "--environment",
+                "missing",
+                cmd::TOOL,
+                cmd::INVOKE,
+                "raw-output",
+                "emit",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(failed.exit_code(), Some(1));
+    assert!(failed.stdout().is_empty());
+    assert!(failed.stderr_text().contains("Cannot use short"));
+
     deploy_raw_output_tool(&mut ctx).await;
 
-    let help = ctx
+    let failed = ctx
         .cli_with_input(
             [
                 cmd::TOOL,
                 cmd::INVOKE,
                 "raw-output",
-                "--",
-                "repeat",
-                "--help",
+                "status",
+                "not-a-number",
             ],
+            &[],
+        )
+        .await;
+    assert_eq!(failed.exit_code(), Some(1));
+    assert!(failed.stdout().is_empty());
+    assert!(!failed.stderr.is_empty());
+
+    let help = ctx
+        .cli_with_input(
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "repeat", "--help"],
             &[],
         )
         .await;
@@ -4399,7 +4798,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
                 "--idempotency-key",
                 "structured-cli-repeat",
                 "raw-output",
-                "--",
                 "repeat",
                 "a b",
                 "3",
@@ -4414,14 +4812,14 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     );
     assert!(String::from_utf8_lossy(repeated.stdout()).contains("a ba ba b"));
     let document: serde_json::Value = serde_json::from_slice(repeated.stdout()).unwrap();
-    let receipt = &document["response"];
-    assert!(receipt["agentId"].is_null());
+    let receipt = &document;
+    assert_eq!(receipt["target"]["kind"], "standalone");
     let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
     Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
     assert_ne!(invocation_id, "structured-cli-repeat");
     let public_id = receipt["invocationId"]
         .as_str()
-        .expect("scalar receipt invocation ID");
+        .expect("session receipt invocation ID");
     assert_eq!(public_id, format!("tool:raw-output.{invocation_id}"));
     let direct = ctx.cli(["invocation", "get", public_id]).await;
     assert!(direct.success_or_dump());
@@ -4434,7 +4832,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             cmd::INVOKE,
             "--trigger",
             "raw-output",
-            "--",
             "repeat",
             "triggered",
             "2",
@@ -4496,12 +4893,12 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             "--idempotency-key",
             "structured-cli-repeat",
             "raw-output",
-            "--",
             "length",
             "abcdef",
         ])
         .await;
     assert!(second.success_or_dump());
+    assert_eq!(second.stdout_text(), "6");
     let lookup = ctx
         .cli([
             "--format",
@@ -4527,7 +4924,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         std::collections::HashSet::from(["tool:raw-output/repeat", "tool:raw-output/length"])
     );
     let removed = ctx
-        .cli([cmd::TOOL, cmd::INVOKE, "raw-output", "--lookup"])
+        .cli([cmd::TOOL, cmd::INVOKE, "--lookup", "raw-output"])
         .await;
     assert!(!removed.success());
     assert!(
@@ -4539,17 +4936,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     );
 
     let output = ctx
-        .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--",
-                "emit",
-            ],
-            &[],
-        )
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "emit"], &[])
         .await;
     assert!(
         output.success(),
@@ -4558,35 +4945,155 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout(), &[0, 0xff, b'R', b'A', b'W']);
+    assert!(output.stderr.is_empty(), "a void result has no text report");
 
-    let output = ctx
+    let piped = ctx
         .cli_with_input(
-            [
-                cmd::TOOL,
-                cmd::INVOKE,
-                "raw-output",
-                "--stdout",
-                "--output",
-                "raw.bin",
-                "--",
-                "emit",
-            ],
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "copy"],
+            &[0, 255, b'p', b'i', b'p', b'e'],
+        )
+        .await;
+    assert!(piped.success(), "{}", piped.stderr_text());
+    assert_eq!(piped.stdout(), &[0, 255, b'p', b'i', b'p', b'e']);
+    assert_eq!(piped.stderr_text(), "6\n");
+
+    let both = ctx
+        .cli_with_input([cmd::TOOL, cmd::INVOKE, "raw-output", "both"], b"ignored")
+        .await;
+    assert!(both.success(), "{}", both.stderr_text());
+    assert_eq!(both.stdout(), b"out");
+    assert_eq!(both.stderr, b"err");
+
+    let failed = ctx
+        .cli_with_input(
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "fail-after-output"],
             &[],
         )
         .await;
+    assert_eq!(failed.exit_code(), Some(1));
+    assert_eq!(failed.stdout(), b"before-failure-out");
+    assert_eq!(failed.stderr, b"before-failure-err");
+
+    let failed = ctx
+        .cli_with_input(
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "fail-after-stdout"],
+            &[],
+        )
+        .await;
+    assert_eq!(failed.exit_code(), Some(1));
+    assert_eq!(failed.stdout(), b"before-failure-out");
     assert!(
-        output.success(),
-        "file-output invocation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !failed.stderr.is_empty(),
+        "the unclaimed stderr must show the failure"
     );
-    assert_eq!(
-        std::fs::read(ctx.cwd_path_join("raw.bin")).unwrap(),
-        [0, 0xff, b'R', b'A', b'W']
-    );
+
+    let diagnostics = ctx
+        .cli_with_input(
+            [cmd::TOOL, cmd::INVOKE, "raw-output", "diagnostics"],
+            b"ignored",
+        )
+        .await;
+    assert!(diagnostics.success(), "{}", diagnostics.stderr_text());
+    assert_eq!(diagnostics.stderr, b"diagnostic");
+    assert_eq!(diagnostics.stdout_text(), "\"typed-result\"\n");
+
+    for code in [0, 7, 130] {
+        let status = ctx
+            .cli_with_input(
+                [
+                    cmd::TOOL,
+                    cmd::INVOKE,
+                    "raw-output",
+                    "status",
+                    &code.to_string(),
+                ],
+                &[],
+            )
+            .await;
+        assert_eq!(status.exit_code(), Some(code), "{}", status.stderr_text());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&status.stdout_text()).unwrap(),
+            serde_json::json!({"exit_code": code})
+        );
+    }
+
+    let client = super::mcp_serve::mcp_client(&ctx, &[]).await;
+    for (command, expected) in [
+        ("optional-outputs", "optional-outputs:false:false"),
+        ("optional-input", "unattached-input"),
+    ] {
+        let result = super::mcp_serve::call(
+            &client,
+            "tool_invoke",
+            serde_json::json!({"tool_args": ["raw-output", command]}),
+        )
+        .await;
+        let document = super::mcp_serve::structured(&result);
+        assert_eq!(document["$type"], "tool.invoke");
+        assert_eq!(document["response"]["result"]["type"], "Success");
+        assert!(document.to_string().contains(expected), "{document}");
+    }
+    let refused = super::mcp_serve::call(
+        &client,
+        "tool_invoke",
+        serde_json::json!({"tool_args": ["raw-output", "both"]}),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
     assert!(
-        !output.stdout().is_empty(),
-        "file mode retains its report on stdout"
+        serde_json::to_string(&refused)
+            .unwrap()
+            .contains("declaration")
     );
+    let failure: serde_json::Value =
+        serde_json::from_str(&refused.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(failure["error"], "command-failed");
+    assert_eq!(failure["payload"]["output"][0]["$type"], "tool.invoke");
+
+    // The provider outlasts the REST inline-result window. MCP must poll the
+    // accepted invocation instead of returning an empty receipt or submitting again.
+    let slow = super::mcp_serve::call(
+        &client,
+        "tool_invoke",
+        serde_json::json!({"tool_args": ["raw-output", "pause", "3"]}),
+    )
+    .await;
+    let document = super::mcp_serve::structured(&slow);
+    assert_eq!(document["$type"], "tool.invoke");
+    assert_eq!(document["response"]["result"]["type"], "Success");
+    assert!(document.to_string().contains("resumed-original-invocation"));
+    let id = document["response"]["invocationId"].as_str().unwrap();
+    let lookup = ctx.cli(["--format", "json", "invocation", "get", id]).await;
+    assert!(lookup.success_or_dump());
+    let found = lookup.stdout_json::<serde_json::Value>().pop().unwrap();
+    assert_eq!(found["summary"]["invocationId"], id);
+    assert!(found.to_string().contains("resumed-original-invocation"));
+
+    let failed = super::mcp_serve::call(
+        &client,
+        "tool_invoke",
+        serde_json::json!({"tool_args": ["raw-output", "fail"]}),
+    )
+    .await;
+    assert_eq!(failed.is_error, Some(true));
+    let failure: serde_json::Value =
+        serde_json::from_str(&failed.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(failure["error"], "command-failed");
+    assert_eq!(failure["payload"]["output"][0]["$type"], "tool.invoke");
+    assert!(failure["payload"]["output"].to_string().contains("Failure"));
+
+    let result = super::mcp_serve::call(
+        &client,
+        "tool_invoke",
+        serde_json::json!({"tool_args": ["raw-output", "repeat", "protocol-alive", "2"]}),
+    )
+    .await;
+    assert!(
+        super::mcp_serve::structured(&result)
+            .to_string()
+            .contains("protocol-aliveprotocol-alive")
+    );
+    client.cancel().await.unwrap();
 }
 
 /// The reader of the raw stdout or the raw stderr of `tool invoke` takes the first bytes and
@@ -4599,29 +5106,20 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
     let mut ctx = TestContext::new();
     deploy_raw_output_tool(&mut ctx).await;
 
-    for (raw_stream, command, closed) in [
-        ("--stdout", "flood", ClosedStream::Stdout),
-        ("--stderr", "flood-diagnostics", ClosedStream::Stderr),
+    for (command, closed) in [
+        ("flood", ClosedStream::Stdout),
+        ("flood-diagnostics", ClosedStream::Stderr),
     ] {
         let output = tokio::time::timeout(
             Duration::from_secs(90),
             ctx.cli_closing_output(
-                [
-                    cmd::TOOL,
-                    cmd::INVOKE,
-                    "raw-output",
-                    raw_stream,
-                    "--",
-                    command,
-                ],
+                [cmd::TOOL, cmd::INVOKE, "raw-output", command],
                 closed,
                 CloseWhen::AfterBytes(16),
             ),
         )
         .await
-        .unwrap_or_else(|_| {
-            panic!("tool invoke {raw_stream} kept running after the reader had left")
-        });
+        .unwrap_or_else(|_| panic!("tool invoke {command} kept running after the reader had left"));
         let open_stream = match closed {
             ClosedStream::Stdout => output.stderr_text(),
             ClosedStream::Stderr => String::from_utf8_lossy(output.stdout()).into_owned(),
@@ -4629,7 +5127,7 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
         assert_eq!(
             output.exit_code(),
             Some(CLOSED_OUTPUT_EXIT),
-            "tool invoke {raw_stream} after the reader left did not end with the exit code of SIGPIPE: {open_stream}"
+            "tool invoke {command} after the reader left did not end with the exit code of SIGPIPE: {open_stream}"
         );
         assert!(!open_stream.contains("panicked"));
         assert!(!open_stream.contains("Broken pipe"));

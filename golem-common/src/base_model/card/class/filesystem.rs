@@ -17,7 +17,7 @@ use super::{
     PolymorphicPermissionPattern, ResourcePattern, VerbPattern,
 };
 use crate::base_model::card::parsing::CardParseError;
-use crate::model::card::owner::FilesystemOwnerPattern;
+use crate::model::card::owner::AgentOrToolOwnerPattern;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ pub struct FilesystemClass;
 
 impl PermissionClass for FilesystemClass {
     type Verb = FilesystemVerb;
-    type Owner = FilesystemOwnerPattern;
+    type Owner = AgentOrToolOwnerPattern;
     type Resource = FilesystemResourcePattern;
     const NAME: &'static str = "filesystem";
 

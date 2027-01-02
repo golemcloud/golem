@@ -285,6 +285,9 @@ impl From<WorkerServiceError> for ApiEndpointError {
             WorkerServiceError::TypeChecker(_) => {
                 Self::bad_request(api::error_code::TYPE_CHECKER_ERROR, error)
             }
+            WorkerServiceError::StandaloneInvocationRequired(_) => {
+                Self::bad_request(api::error_code::STANDALONE_INVOCATION_REQUIRED, error)
+            }
             WorkerServiceError::BadFileType(_) => {
                 Self::bad_request(api::error_code::BAD_FILE_TYPE, error)
             }

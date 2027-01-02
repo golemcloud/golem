@@ -472,10 +472,7 @@ async fn ssh_runs_commands_in_order_and_idles_without_holding_the_owner() {
             "invoke",
             "--agent",
             OWNER,
-            "--stdout",
-            "--stderr",
             "bash",
-            "--",
             "run",
             "--",
             "printf idle",
@@ -542,7 +539,7 @@ async fn ssh_is_plain_for_an_ai_agent() {
         let mut busy = runtime.spawn_blocking(move || {
             let script = format!("fixture checkpoint /ssh-plain-tools {address}");
             other.run(&[
-                "--yes", "tool", "invoke", "--agent", OWNER, "--stdout", "--stderr", "bash", "--",
+                "--yes", "tool", "invoke", "--agent", OWNER, "bash",
                 "run", "--", &script,
             ])
         });
@@ -875,7 +872,6 @@ async fn ssh_tools_start_in_the_directory_of_the_script() {
                 "--agent",
                 OWNER,
                 "git",
-                "--",
                 "init",
                 "ssh-cwd-direct",
             ],
@@ -1158,8 +1154,8 @@ mod interruption_tests {
             let mut busy = runtime.spawn_blocking(move || {
                 let script = format!("fixture checkpoint /ssh-stop-queued {address}");
                 cli.run(&[
-                    "--yes", "tool", "invoke", "--agent", QUEUED, "--stdout", "--stderr", "bash",
-                    "--", "run", "--", &script,
+                    "--yes", "tool", "invoke", "--agent", QUEUED, "bash",
+                    "run", "--", &script,
                 ])
             });
             let checkpoint = runtime.block_on(async {

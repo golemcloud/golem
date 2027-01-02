@@ -183,12 +183,16 @@ impl ResourcePattern for ToolResourcePattern {
 pub enum ToolVerb {
     Invoke,
     View,
+    Interrupt,
+    Resume,
 }
 impl VerbPattern for ToolVerb {
     fn parse_verb(verb: &str) -> Option<Self> {
         match verb {
             "invoke" => Some(Self::Invoke),
             "view" => Some(Self::View),
+            "interrupt" => Some(Self::Interrupt),
+            "resume" => Some(Self::Resume),
             _ => None,
         }
     }

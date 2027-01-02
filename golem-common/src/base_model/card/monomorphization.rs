@@ -422,14 +422,14 @@ trait MonomorphizeOwner<T> {
     fn monomorphize(&self, context: &AgentPermissionMonomorphizationContext) -> T;
 }
 
-impl MonomorphizeOwner<FilesystemOwnerPattern> for PolymorphicFilesystemOwnerPattern {
+impl MonomorphizeOwner<AgentOrToolOwnerPattern> for PolymorphicAgentOrToolOwnerPattern {
     fn monomorphize(
         &self,
         context: &AgentPermissionMonomorphizationContext,
-    ) -> FilesystemOwnerPattern {
+    ) -> AgentOrToolOwnerPattern {
         match self {
-            Self::Agent(owner) => FilesystemOwnerPattern::Agent(owner.monomorphize(context)),
-            Self::Tool(owner) => FilesystemOwnerPattern::Tool(owner.monomorphize(context)),
+            Self::Agent(owner) => AgentOrToolOwnerPattern::Agent(owner.monomorphize(context)),
+            Self::Tool(owner) => AgentOrToolOwnerPattern::Tool(owner.monomorphize(context)),
         }
     }
 }
@@ -821,7 +821,7 @@ mod tests {
             };
             assert_eq!(
                 filesystem.owner,
-                FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent {
+                AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::Agent {
                     account: context.account.clone(),
                     application: context.application.clone(),
                     environment: context.environment.clone(),

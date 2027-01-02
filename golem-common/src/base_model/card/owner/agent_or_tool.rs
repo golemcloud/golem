@@ -14,22 +14,22 @@
 
 use super::*;
 
-/// Filesystems of agents and tool declarations are separate owner domains.
+/// Agents and tool declarations are separate owner domains.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-pub enum FilesystemOwnerPattern {
+pub enum AgentOrToolOwnerPattern {
     Agent(AgentOwnerPattern),
     Tool(ToolOwnerPattern),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-pub enum PolymorphicFilesystemOwnerPattern {
+pub enum PolymorphicAgentOrToolOwnerPattern {
     Agent(PolymorphicAgentOwnerPattern),
     Tool(PolymorphicToolOwnerPattern),
 }
 
-impl FilesystemOwnerPattern {
+impl AgentOrToolOwnerPattern {
     pub fn parse(value: &str) -> Result<Self, String> {
         match parse_segments(value)?.len() {
             4 => ToolOwnerPattern::parse(value).map(Self::Tool),
@@ -52,8 +52,8 @@ impl FilesystemOwnerPattern {
     }
 }
 
-impl OwnerPattern for FilesystemOwnerPattern {
-    type Polymorphic = PolymorphicFilesystemOwnerPattern;
+impl OwnerPattern for AgentOrToolOwnerPattern {
+    type Polymorphic = PolymorphicAgentOrToolOwnerPattern;
 
     fn parse(value: &str) -> Result<Self, String> {
         Self::parse(value)
@@ -68,10 +68,10 @@ impl OwnerPattern for FilesystemOwnerPattern {
             _ => segments.len() == 4,
         };
         if declaration {
-            ToolOwnerPattern::parse_polymorphic(value).map(PolymorphicFilesystemOwnerPattern::Tool)
+            ToolOwnerPattern::parse_polymorphic(value).map(PolymorphicAgentOrToolOwnerPattern::Tool)
         } else {
             AgentOwnerPattern::parse_polymorphic(value)
-                .map(PolymorphicFilesystemOwnerPattern::Agent)
+                .map(PolymorphicAgentOrToolOwnerPattern::Agent)
         }
     }
 
@@ -84,38 +84,38 @@ impl OwnerPattern for FilesystemOwnerPattern {
     }
 }
 
-impl From<AgentOwnerPattern> for FilesystemOwnerPattern {
+impl From<AgentOwnerPattern> for AgentOrToolOwnerPattern {
     fn from(owner: AgentOwnerPattern) -> Self {
         Self::Agent(owner)
     }
 }
 
-impl From<ToolOwnerPattern> for FilesystemOwnerPattern {
+impl From<ToolOwnerPattern> for AgentOrToolOwnerPattern {
     fn from(owner: ToolOwnerPattern) -> Self {
         Self::Tool(owner)
     }
 }
 
-impl From<FilesystemOwnerPattern> for PolymorphicFilesystemOwnerPattern {
-    fn from(owner: FilesystemOwnerPattern) -> Self {
+impl From<AgentOrToolOwnerPattern> for PolymorphicAgentOrToolOwnerPattern {
+    fn from(owner: AgentOrToolOwnerPattern) -> Self {
         match owner {
-            FilesystemOwnerPattern::Agent(owner) => Self::Agent(owner.into()),
-            FilesystemOwnerPattern::Tool(owner) => Self::Tool(owner.into()),
+            AgentOrToolOwnerPattern::Agent(owner) => Self::Agent(owner.into()),
+            AgentOrToolOwnerPattern::Tool(owner) => Self::Tool(owner.into()),
         }
     }
 }
 
-impl From<PolymorphicAgentOwnerPattern> for PolymorphicFilesystemOwnerPattern {
+impl From<PolymorphicAgentOwnerPattern> for PolymorphicAgentOrToolOwnerPattern {
     fn from(owner: PolymorphicAgentOwnerPattern) -> Self {
         Self::Agent(owner)
     }
 }
 
-impl PolymorphicFilesystemOwnerPattern {
-    pub fn as_concrete(&self) -> Option<FilesystemOwnerPattern> {
+impl PolymorphicAgentOrToolOwnerPattern {
+    pub fn as_concrete(&self) -> Option<AgentOrToolOwnerPattern> {
         match self {
-            Self::Agent(owner) => owner.as_concrete().map(FilesystemOwnerPattern::Agent),
-            Self::Tool(owner) => owner.as_concrete().map(FilesystemOwnerPattern::Tool),
+            Self::Agent(owner) => owner.as_concrete().map(AgentOrToolOwnerPattern::Agent),
+            Self::Tool(owner) => owner.as_concrete().map(AgentOrToolOwnerPattern::Tool),
         }
     }
 }

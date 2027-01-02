@@ -146,7 +146,7 @@ trait EnvelopeOwner: Sized {
     fn envelope(&self) -> Self;
 }
 
-impl EnvelopeOwner for FilesystemOwnerPattern {
+impl EnvelopeOwner for AgentOrToolOwnerPattern {
     fn envelope(&self) -> Self {
         match self {
             Self::Agent(owner) => Self::Agent(owner.envelope()),
@@ -337,11 +337,14 @@ impl EnvelopeOwner for AccountOwnerPattern {
 fn uses_context_agent_owner(permission: &PolymorphicPermissionPattern) -> bool {
     (match permission {
         PolymorphicPermissionPattern::Filesystem(pattern) => match &pattern.owner {
-            PolymorphicFilesystemOwnerPattern::Agent(owner) => owner,
-            PolymorphicFilesystemOwnerPattern::Tool(_) => return false,
+            PolymorphicAgentOrToolOwnerPattern::Agent(owner) => owner,
+            PolymorphicAgentOrToolOwnerPattern::Tool(_) => return false,
+        },
+        PolymorphicPermissionPattern::Oplog(pattern) => match &pattern.owner {
+            PolymorphicAgentOrToolOwnerPattern::Agent(owner) => owner,
+            PolymorphicAgentOrToolOwnerPattern::Tool(_) => return false,
         },
         PolymorphicPermissionPattern::Env(pattern) => &pattern.owner,
-        PolymorphicPermissionPattern::Oplog(pattern) => &pattern.owner,
         PolymorphicPermissionPattern::Config(pattern) => &pattern.owner,
         PolymorphicPermissionPattern::Agent(pattern) => &pattern.owner,
         _ => return false,
@@ -376,10 +379,12 @@ fn widen_context_agent_owner(
 
     match permission {
         PermissionPattern::Filesystem(pattern) => {
-            pattern.owner = FilesystemOwnerPattern::Agent(owner_envelope)
+            pattern.owner = AgentOrToolOwnerPattern::Agent(owner_envelope)
         }
         PermissionPattern::Env(pattern) => widen!(pattern),
-        PermissionPattern::Oplog(pattern) => widen!(pattern),
+        PermissionPattern::Oplog(pattern) => {
+            pattern.owner = AgentOrToolOwnerPattern::Agent(owner_envelope)
+        }
         PermissionPattern::Config(pattern) => widen!(pattern),
         PermissionPattern::Agent(pattern) => widen!(pattern),
         _ => {}
@@ -574,7 +579,7 @@ mod tests {
         };
         assert!(matches!(
             &pattern.owner,
-            FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent {
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::Agent {
                 agent: AgentOwnerLeafPattern::AgentTypeWildcard(_),
                 ..
             })
@@ -675,7 +680,7 @@ mod tests {
         };
         assert!(matches!(
             pattern.owner,
-            FilesystemOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
         ));
 
         let runtime_target = parse_permission(&format!(
@@ -711,7 +716,7 @@ mod tests {
         };
         assert!(matches!(
             pattern.owner,
-            FilesystemOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
         ));
     }
 
@@ -743,7 +748,7 @@ mod tests {
         };
         assert!(matches!(
             &pattern.owner,
-            FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent { agent: AgentOwnerLeafPattern::Agent(agent), .. })
+            AgentOrToolOwnerPattern::Agent(AgentOwnerPattern::Agent { agent: AgentOwnerLeafPattern::Agent(agent), .. })
                 if *agent == runtime_owner
         ));
     }

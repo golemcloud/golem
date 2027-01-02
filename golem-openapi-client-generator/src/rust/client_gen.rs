@@ -129,7 +129,7 @@ struct Method {
     /// The success response is binary and declares response headers, so the method gives the
     /// headers with the bytes.
     result_headers: bool,
-    result_status_code: StatusCode,
+    result_status_codes: Vec<StatusCode>,
     errors: MethodErrors,
 }
 
@@ -578,12 +578,12 @@ fn method_result(
 
 fn method_errors(
     responses: &IndexMap<StatusCode, ReferenceOr<Response>>,
-    result_code: StatusCode,
+    result_codes: &[StatusCode],
     ref_cache: &mut RefCache,
 ) -> Result<MethodErrors> {
     let codes: Result<BTreeMap<StatusCode, DataType>> = responses
         .iter()
-        .filter(|(code, _)| *code != &result_code)
+        .filter(|(code, _)| !result_codes.contains(code))
         .map(|(code, resp)| response_type(resp, ref_cache).map(|t| (code.clone(), t)))
         .collect();
 
@@ -657,10 +657,21 @@ fn create_method(
     op: &PathOperation,
     params: &[Param],
     result_type: DataType,
-    result_headers: bool,
+    result_has_headers: bool,
     result_code: StatusCode,
     ref_cache: &mut RefCache,
 ) -> Result<Method> {
+    let mut result_status_codes = vec![result_code.clone()];
+    for (code, response) in &op.op.responses.responses {
+        if *code != result_code
+            && (is_success_code(code) || is_success_range(code))
+            && response_type(response, ref_cache)? == result_type
+            && result_headers(response, &result_type) == result_has_headers
+        {
+            result_status_codes.push(code.clone());
+        }
+    }
+    let errors = method_errors(&op.op.responses.responses, &result_status_codes, ref_cache)?;
     Ok(Method {
         name,
         path: op.path.clone(),
@@ -668,9 +679,9 @@ fn create_method(
         http_method: op.method.to_string(),
         params: params.to_vec(),
         result: result_type,
-        result_headers,
-        result_status_code: result_code.clone(),
-        errors: method_errors(&op.op.responses.responses, result_code, ref_cache)?,
+        result_headers: result_has_headers,
+        result_status_codes,
+        errors,
     })
 }
 
@@ -1764,12 +1775,21 @@ fn render_method_implementation(method: &Method, error_kind: &ErrorKind) -> Rust
         unit()
     };
 
-    let range_results = as_range(&method.result_status_code).is_some()
+    let range_results = method
+        .result_status_codes
+        .iter()
+        .any(|c| as_range(c).is_some())
         || method.errors.codes.keys().any(|c| as_range(c).is_some());
+    let success_pattern = method
+        .result_status_codes
+        .iter()
+        .map(|code| status_match(range_results, code))
+        .reduce(|pattern, code| pattern + " | " + code)
+        .expect("a method has a success status");
 
     #[rustfmt::skip]
     let success_result_case = unit() +
-        line(status_match(range_results, &method.result_status_code) +  " => {") +
+        line(success_pattern +  " => {") +
         indented(
             if method.result_headers {
                 line("let headers = response.headers().clone();") +
@@ -1780,20 +1800,24 @@ fn render_method_implementation(method: &Method, error_kind: &ErrorKind) -> Rust
         ) +
         line("}");
 
-    let error_cases = method
-        .errors
-        .codes
-        .iter()
-        .map(|(code, tpe)| error_case(range_results, code, tpe, &method.name, error_kind))
-        .reduce(|acc, e| acc + e)
-        .unwrap_or_else(unit);
+    let error_cases = |range| {
+        method
+            .errors
+            .codes
+            .iter()
+            .filter(|(code, _)| as_range(code).is_some() == range)
+            .map(|(code, tpe)| error_case(range_results, code, tpe, &method.name, error_kind))
+            .reduce(|acc, e| acc + e)
+            .unwrap_or_else(unit)
+    };
 
     #[rustfmt::skip]
     let process_result = unit() +
         if range_results { line("match (status, status / 100) {") } else { line("match status {") } +
         indented(
+            error_cases(false) +
             success_result_case +
-            error_cases +
+            error_cases(true) +
             line(unit() + "_ => Err(" + client_error() + "::unexpected(status, response.bytes().await?)),")
         ) +
         line("}");
@@ -1974,6 +1998,146 @@ pub fn client_gen(
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn matching_success_responses_share_the_result() {
+        let api: OpenAPI = serde_yaml::from_str(
+            r#"
+openapi: 3.0.0
+info: {title: Invocations, version: '1'}
+paths:
+  /invocations:
+    post:
+      operationId: invoke
+      responses:
+        '200':
+          description: Complete
+          content:
+            application/json: {schema: {type: string}}
+        '202':
+          description: Accepted
+          content:
+            application/json: {schema: {type: string}}
+        '203':
+          description: Different result
+          content:
+            application/json: {schema: {type: integer}}
+        '2XX':
+          description: Other successful result
+          content:
+            application/json: {schema: {type: string}}
+        '400':
+          description: Rejected with the same body type
+          content:
+            application/json: {schema: {type: string}}
+"#,
+        )
+        .unwrap();
+        let generated = client_gen(&api, None, &mut RefCache::new(), &[])
+            .unwrap()
+            .code;
+        let success = generated.find("(200, _) | (202, _) | (_, 2) =>").unwrap();
+        let explicit = generated.find("(203, _) =>").unwrap();
+        assert!(explicit < success, "{generated}");
+        assert!(!generated.contains("Error202"), "{generated}");
+        assert!(!generated.contains("Error2XX"), "{generated}");
+        assert!(generated.contains("Error203"), "{generated}");
+        assert!(generated.contains("Error400"), "{generated}");
+    }
+
+    #[test]
+    fn binary_success_responses_keep_the_header_return_mode() {
+        for headers in ["{}", "{x-id: {schema: {type: string}}}"] {
+            let api: OpenAPI = serde_yaml::from_str(&format!(
+                r#"
+openapi: 3.0.0
+info: {{title: Files, version: '1'}}
+paths:
+  /files:
+    get:
+      operationId: download
+      responses:
+        '200':
+          description: Complete
+          headers: {headers}
+          content:
+            application/octet-stream: {{schema: {{type: string, format: binary}}}}
+        '202':
+          description: Accepted with the same return mode
+          headers: {headers}
+          content:
+            application/octet-stream: {{schema: {{type: string, format: binary}}}}
+        '203':
+          description: Other return mode
+          headers: {other_headers}
+          content:
+            application/octet-stream: {{schema: {{type: string, format: binary}}}}
+"#,
+                other_headers = if headers == "{}" {
+                    "{x-id: {schema: {type: string}}}"
+                } else {
+                    "{}"
+                },
+            ))
+            .unwrap();
+            let generated = client_gen(&api, None, &mut RefCache::new(), &[])
+                .unwrap()
+                .code;
+            assert!(generated.contains("200 | 202 =>"), "{generated}");
+            assert!(!generated.contains("Error202"), "{generated}");
+            assert!(generated.contains("Error203"), "{generated}");
+            assert_eq!(
+                generated.contains("let headers = response.headers().clone();"),
+                headers != "{}"
+            );
+        }
+    }
+
+    #[test]
+    fn matching_success_responses_preserve_common_errors() {
+        let api: OpenAPI = serde_yaml::from_str(
+            r#"
+openapi: 3.0.0
+info: {title: Invocations, version: '1'}
+paths:
+  /invocations:
+    post:
+      operationId: invoke
+      responses:
+        '200':
+          description: Complete
+          content:
+            application/json: {schema: {type: string}}
+        '202':
+          description: Accepted
+          content:
+            application/json: {schema: {type: string}}
+        '400':
+          description: Invalid
+          content:
+            application/json: {schema: {type: integer}}
+    get:
+      operationId: get_invocation
+      responses:
+        '200':
+          description: Complete
+          content:
+            application/json: {schema: {type: string}}
+        '400':
+          description: Invalid
+          content:
+            application/json: {schema: {type: integer}}
+"#,
+        )
+        .unwrap();
+        let generated = client_gen(&api, None, &mut RefCache::new(), &[])
+            .unwrap()
+            .code;
+        assert!(generated.contains("pub enum OtherError"), "{generated}");
+        assert!(!generated.contains("InvokeError"), "{generated}");
+        assert!(!generated.contains("Error202"), "{generated}");
+        assert!(generated.contains("Error400"), "{generated}");
+    }
 
     #[test]
     fn operations_follow_request_body_content_order() {

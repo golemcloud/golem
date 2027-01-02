@@ -22,18 +22,20 @@ use crate::error::service::MapServiceError;
 use crate::error::{NonSuccessfulExit, PipedExitCode};
 use crate::log::log_error;
 use crate::model::agent::RawAgentId;
+use crate::model::agent::oplog::AgentOplogPageView;
 use crate::model::environment::EnvironmentResolveMode;
 use crate::model::invocation::{
-    InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
-    InvocationTraceView,
+    InvocationCancelView, InvocationControlAction, InvocationControlView, InvocationGetMatchesView,
+    InvocationGetView, InvocationListView, InvocationTraceView,
 };
 use crate::model::oplog_diff::InvocationDiffView;
 use crate::model::timeline::InvocationTimelineView;
 use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
-use golem_client::api::{InvocationCancelInvocationError, InvocationClient};
-use golem_client::model::{InvocationKind, InvocationState, InvocationSummary};
+use golem_client::api::InvocationClient;
+use golem_client::model::{InvocationKind, InvocationState};
+use golem_common::model::oplog::{OplogCursor, OplogInclude, PublicOplogPageEntry};
 use golem_common::model::{AgentId, OwnedInvocationId};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -75,6 +77,24 @@ impl InvocationCommandHandler {
             }
             InvocationSubcommand::Cancel { selector, r#await } => {
                 self.cmd_cancel(selector, r#await).await
+            }
+            InvocationSubcommand::Interrupt { invocation_id } => {
+                self.cmd_control(invocation_id, InvocationControlAction::Interrupt)
+                    .await
+            }
+            InvocationSubcommand::Resume { invocation_id } => {
+                self.cmd_control(invocation_id, InvocationControlAction::Resume)
+                    .await
+            }
+            InvocationSubcommand::Oplog {
+                invocation_id,
+                from,
+                count,
+                cursor,
+                show_claims,
+            } => {
+                self.cmd_oplog(invocation_id, from, count, cursor, show_claims)
+                    .await
             }
             InvocationSubcommand::Trace {
                 invocation_id,
@@ -198,13 +218,11 @@ impl InvocationCommandHandler {
     async fn cmd_cancel(&self, selector: InvocationSelector, wait: bool) -> anyhow::Result<()> {
         let (environment_id, invocation_id) = self.resolve(selector).await?;
         let clients = self.ctx.golem_clients().await?;
-        let mut summary = cancel_answer(
-            clients
-                .invocation
-                .cancel_invocation(&environment_id, &invocation_id)
-                .await,
-        )
-        .map_service_error()?;
+        let mut summary = clients
+            .invocation
+            .cancel_invocation(&environment_id, &invocation_id)
+            .await
+            .map_service_error()?;
         if wait {
             let mut delay = Duration::from_millis(100);
             // A recorded result can still turn into `background-failed` until the invocation's
@@ -231,6 +249,68 @@ impl InvocationCommandHandler {
             bail!(NonSuccessfulExit);
         }
         Ok(())
+    }
+
+    async fn cmd_control(
+        &self,
+        invocation_id: String,
+        action: InvocationControlAction,
+    ) -> anyhow::Result<()> {
+        let environment_id = self.resolve_id(&invocation_id).await?;
+        let clients = self.ctx.golem_clients().await?;
+        match action {
+            InvocationControlAction::Interrupt => clients
+                .invocation
+                .interrupt_tool_invocation(&environment_id, &invocation_id)
+                .await
+                .map_service_error()?,
+            InvocationControlAction::Resume => clients
+                .invocation
+                .resume_tool_invocation(&environment_id, &invocation_id)
+                .await
+                .map_service_error()?,
+        };
+        self.ctx.log_handler().log_output(InvocationControlView {
+            invocation_id,
+            action,
+        })
+    }
+
+    async fn cmd_oplog(
+        &self,
+        invocation_id: String,
+        from: Option<u64>,
+        count: Option<u64>,
+        cursor: Option<OplogCursor>,
+        show_claims: bool,
+    ) -> anyhow::Result<()> {
+        let environment_id = self.resolve_id(&invocation_id).await?;
+        let page = self
+            .ctx
+            .golem_clients()
+            .await?
+            .invocation
+            .get_tool_invocation_oplog(
+                &environment_id,
+                &invocation_id,
+                from,
+                count.unwrap_or(self.ctx.http_batch_size()),
+                cursor.as_ref(),
+                show_claims.then_some(&OplogInclude::Claims),
+            )
+            .await
+            .map_service_error()?;
+        self.ctx.log_handler().log_output(AgentOplogPageView {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| match entry {
+                    PublicOplogPageEntry::Included(entry) => entry.into(),
+                    PublicOplogPageEntry::Omitted(entry) => entry.into(),
+                })
+                .collect(),
+            cursor: page.next.map(|cursor| cursor.to_string()),
+        })
     }
 
     async fn cmd_timeline(
@@ -331,15 +411,8 @@ impl InvocationCommandHandler {
             command,
         } = selector;
         if let Some(invocation_id) = invocation_id {
-            invocation_id
-                .parse::<OwnedInvocationId>()
-                .map_err(|error| anyhow!(error))?;
-            let environment = self
-                .ctx
-                .environment_handler()
-                .resolve_environment(EnvironmentResolveMode::Any)
-                .await?;
-            return Ok((environment.environment_id.0, vec![invocation_id]));
+            let environment_id = self.resolve_id(&invocation_id).await?;
+            return Ok((environment_id, vec![invocation_id]));
         }
         let Some(idempotency_key) = idempotency_key else {
             bail!(
@@ -387,6 +460,18 @@ impl InvocationCommandHandler {
         ))
     }
 
+    async fn resolve_id(&self, invocation_id: &str) -> anyhow::Result<Uuid> {
+        invocation_id
+            .parse::<OwnedInvocationId>()
+            .map_err(|error| anyhow!(error))?;
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        Ok(environment.environment_id.0)
+    }
+
     /// The environment of an agent, and its agent ID.
     async fn resolve_agent(&self, agent: RawAgentId) -> anyhow::Result<(Uuid, AgentId)> {
         self.ctx.silence_app_context_init().await;
@@ -420,19 +505,6 @@ fn kind(kind: InvocationKindArg) -> InvocationKind {
     }
 }
 
-/// The invocation after a cancel. The API answers `202` when it recorded a cancel request for a
-/// started invocation, which the generated client reports as an error case.
-pub fn cancel_answer(
-    answer: Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>>,
-) -> Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>> {
-    match answer {
-        Err(golem_client::Error::Item(InvocationCancelInvocationError::Error202(summary))) => {
-            Ok(summary)
-        }
-        answer => answer,
-    }
-}
-
 /// Whether the invocation has ended: no later state follows.
 pub fn is_terminal(state: &InvocationState) -> bool {
     matches!(
@@ -442,53 +514,4 @@ pub fn is_terminal(state: &InvocationState) -> bool {
             | InvocationState::Failed
             | InvocationState::Cancelled
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cancel_answer;
-    use golem_client::api::InvocationCancelInvocationError;
-    use golem_client::model::{InvocationState, InvocationSummary};
-    use test_r::test;
-
-    fn summary(state: InvocationState, cancel_requested: bool) -> InvocationSummary {
-        InvocationSummary {
-            invocation_id: "agent.id".to_string(),
-            agent_id: uuid::Uuid::nil(),
-            environment_id: uuid::Uuid::nil(),
-            state,
-            kind: None,
-            operation: None,
-            accepted_at: None,
-            changed_at: jiff::Timestamp::UNIX_EPOCH,
-            cancel_requested,
-        }
-    }
-
-    #[test]
-    fn a_recorded_request_is_an_answer_and_an_error_stays_an_error() {
-        let requested = summary(InvocationState::Waiting, true);
-        assert_eq!(
-            cancel_answer(Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error202(requested.clone())
-            )))
-            .ok(),
-            Some(requested)
-        );
-        let terminal = summary(InvocationState::Cancelled, false);
-        assert_eq!(cancel_answer(Ok(terminal.clone())).ok(), Some(terminal));
-        let not_found = golem_client::model::ErrorBody {
-            code: "INVOCATION_NOT_FOUND".to_string(),
-            error: "not found".to_string(),
-            cause: None,
-        };
-        assert!(matches!(
-            cancel_answer(Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error404(not_found)
-            ))),
-            Err(golem_client::Error::Item(
-                InvocationCancelInvocationError::Error404(_)
-            ))
-        ));
-    }
 }

@@ -8,7 +8,7 @@ use golem_common::model::card::network_target::NetworkTargetError;
 use golem_common::model::card::network_target::lookup_target;
 pub use golem_common::model::card::network_target::{http_target, websocket_target};
 use golem_common::model::card::owner::{
-    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    AgentOrToolOwnerPattern, AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern,
     ToolOwnerPattern,
 };
 use golem_common::model::card::*;
@@ -139,7 +139,7 @@ impl CanonicalGuestPath {
 }
 
 pub fn filesystem_target(
-    owner: impl Into<FilesystemOwnerPattern>,
+    owner: impl Into<AgentOrToolOwnerPattern>,
     verb: FilesystemVerb,
     path: &CanonicalGuestPath,
 ) -> PermissionTarget {
@@ -263,7 +263,7 @@ pub fn oplog_target(
     }
     Ok(PermissionTarget::Oplog(ClassPermissionTarget {
         verb: Some(OplogVerb::Read),
-        owner,
+        owner: owner.into(),
         resource: OplogResourcePattern::range(start, end),
     }))
 }

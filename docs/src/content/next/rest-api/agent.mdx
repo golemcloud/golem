@@ -542,7 +542,7 @@ anything runs. The idempotency key comes from the `Idempotency-Key` header.
 
 Path|Method|Protected
 ---|---|---
-`/v1/runtime/envs/{environment_id}/invoke-tool`|POST|Yes
+`/v1/runtime/envs/{environment_id}/tools/{tool_name}/invocations`|POST|Yes
 
 Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
 require an attached invocation session rather than this scalar endpoint.
@@ -551,7 +551,6 @@ require an attached invocation session rather than this scalar endpoint.
 ```json copy
 {
   "agentId": "bc309ecf-5f66-4057-93c5-6611cc9cb7b2",
-  "toolName": "string",
   "commandPath": [
     "string"
   ],

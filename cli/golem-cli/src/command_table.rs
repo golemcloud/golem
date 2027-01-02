@@ -761,6 +761,54 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    CommandRow {
+        path: &["invocation", "interrupt"],
+        modes: &[only(
+            "interrupt",
+            ManagementControl,
+            C::InterruptToolInvocation,
+            BY_ID,
+        )],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
+    CommandRow {
+        path: &["invocation", "resume"],
+        modes: &[only(
+            "resume",
+            ManagementControl,
+            C::ResumeToolInvocation,
+            BY_ID,
+        )],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
+    CommandRow {
+        path: &["invocation", "oplog"],
+        modes: &[only(
+            "read",
+            ManagementRead,
+            C::ReadToolInvocationOplog,
+            BY_ID,
+        )],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[("count", 100)],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The operation reads the oplog of the agent that owns the invocation. Each step of the
     // walk below it is a read of its own, in the oplog of one agent of the tree: an agent whose
     // oplog the reader may not read shows as opaque instead of failing the command.
@@ -822,11 +870,9 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // `--stdin` reads a host file, or the process's stdin when its value is
-    // `-`; the raw output flags write to stdout or to host files. The help
-    // modes apply when the tool's argument parser answers
-    // the tool's arguments with its help. A standalone tool invocation is
-    // read and cancelled with `golem invocation`.
+    // The help modes apply when the tool's argument parser answers the tool's
+    // arguments with its help. A standalone tool invocation is read and
+    // cancelled with `golem invocation`.
     CommandRow {
         path: &["tool", "invoke"],
         modes: &[
@@ -864,11 +910,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             ),
         ],
         interactive: false,
-        cli_only_args: &["stdin", "stdout", "output", "stderr", "stderr_output"],
+        cli_only_args: &[],
         cli_only_output_types: &[],
         fixed_args: &[],
         capped_args: &[],
-        stdin_marker_args: &["stdin"],
+        stdin_marker_args: &[],
         destructive: false,
     },
 ];
@@ -887,6 +933,9 @@ mod test {
         &["invocation", "get"],
         &["invocation", "list"],
         &["invocation", "cancel"],
+        &["invocation", "interrupt"],
+        &["invocation", "resume"],
+        &["invocation", "oplog"],
         &["invocation", "trace"],
         &["invocation", "timeline"],
         &["invocation", "diff"],

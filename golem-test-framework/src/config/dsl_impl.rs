@@ -1222,9 +1222,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             Ok(invocation) => Ok(invocation.state
                 == golem_client::model::InvocationState::Cancelled
                 || invocation.cancel_requested),
-            Err(golem_client::Error::Item(
-                golem_client::api::InvocationCancelInvocationError::Error202(_),
-            )) => Ok(true),
             Err(error) => Err(error.into()),
         }
     }

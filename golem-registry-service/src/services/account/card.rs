@@ -398,7 +398,13 @@ fn add_account_grants(
         }),
         PermissionPattern::Oplog(ClassPermissionPattern {
             verb: None,
-            owner: agent_owner,
+            owner: agent_owner.into(),
+            recipient: RecipientPattern::Any,
+            resource: OplogResourcePattern::Any,
+        }),
+        PermissionPattern::Oplog(ClassPermissionPattern {
+            verb: None,
+            owner: tool_owner.clone().into(),
             recipient: RecipientPattern::Any,
             resource: OplogResourcePattern::Any,
         }),
@@ -464,27 +470,33 @@ mod tests {
     }
 
     #[test]
-    fn account_root_card_delegates_the_filesystems_of_own_tool_declarations() {
+    fn account_root_card_delegates_management_of_own_tool_declarations() {
         let delegation = DelegationSurface::from_cards(&[root_card(
             &AccountEmail::new("tool-owner@example.com"),
             &[],
         )]);
-        let own_declaration =
-            parse_permission("filesystem(tool-owner@example.com/shop/prod/bash) @ * : read : /**")
+        for (class, verb, resource) in [
+            ("filesystem", "read", "/**"),
+            ("tool", "interrupt", "*"),
+            ("tool", "resume", "*"),
+            ("oplog", "read", "start=7:end=11"),
+        ] {
+            for (account, allowed) in [
+                ("tool-owner@example.com", true),
+                ("other@example.com", false),
+            ] {
+                let permission = parse_permission(&format!(
+                    "{class}({account}/shop/prod/bash) @ * : {verb} : {resource}"
+                ))
                 .unwrap();
-        assert!(
-            delegation
-                .validate_attenuation(&[own_declaration], &[], &[], &[])
-                .is_ok()
-        );
-        let other_declaration =
-            parse_permission("filesystem(other@example.com/shop/prod/bash) @ * : read : /**")
-                .unwrap();
-        assert!(
-            delegation
-                .validate_attenuation(&[other_declaration], &[], &[], &[])
-                .is_err()
-        );
+                assert_eq!(
+                    delegation
+                        .validate_attenuation(&[permission], &[], &[], &[])
+                        .is_ok(),
+                    allowed
+                );
+            }
+        }
     }
 
     fn root_card(account_email: &AccountEmail, roles: &[AccountRole]) -> Card {

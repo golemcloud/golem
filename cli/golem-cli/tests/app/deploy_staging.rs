@@ -659,7 +659,8 @@ async fn installed_package_has_no_http_route_until_declared() -> anyhow::Result<
 async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::Result<()> {
     use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
     use golem_client::{Context, Security};
-    use golem_common::schema::ExternalTypedSchemaValue;
+    use golem_common::model::invocation_session_public::PublicTypedValue;
+    use golem_common::schema::TypedSchemaValue;
     use golem_schema::render::json_value::to_json_value;
     use serde_json::{Value, json};
 
@@ -900,7 +901,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     cmd::TOOL,
                     cmd::INVOKE,
                     "echo-tool",
-                    "--",
                     "echo",
                     "Hello from a tool",
                 ],
@@ -913,10 +913,12 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
             String::from_utf8_lossy(&invocation.stderr)
         );
         let response: serde_json::Value = serde_json::from_slice(invocation.stdout())?;
-        let result = &response["response"]["result"];
-        assert_eq!(result["type"], "Success", "{response:#}");
-        let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone())?;
-        let typed = typed.as_inner();
+        let result = &response["result"];
+        assert_eq!(result["kind"], "toolsuccess", "{response:#}");
+        let typed = TypedSchemaValue::try_from(serde_json::from_value::<PublicTypedValue>(
+            result["result"].clone(),
+        )?)
+        .map_err(anyhow::Error::msg)?;
         let result = to_json_value(typed.graph(), &typed.graph().root, typed.value())?;
         assert_eq!(result, "Hello from a tool");
         if source.is_some() {
@@ -960,7 +962,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     cmd::TOOL,
                     cmd::INVOKE,
                     selected,
-                    "--",
                     "echo",
                     "selection",
                 ],
@@ -973,10 +974,12 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
             String::from_utf8_lossy(&invocation.stderr)
         );
         let response: Value = serde_json::from_slice(invocation.stdout())?;
-        let result = &response["response"]["result"];
-        assert_eq!(result["type"], "Success", "{response:#}");
-        let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone())?;
-        let typed = typed.as_inner();
+        let result = &response["result"];
+        assert_eq!(result["kind"], "toolsuccess", "{response:#}");
+        let typed = TypedSchemaValue::try_from(serde_json::from_value::<PublicTypedValue>(
+            result["result"].clone(),
+        )?)
+        .map_err(anyhow::Error::msg)?;
         assert_eq!(
             to_json_value(typed.graph(), &typed.graph().root, typed.value())?,
             expected
@@ -989,7 +992,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     cmd::TOOL,
                     cmd::INVOKE,
                     excluded,
-                    "--",
                     "echo",
                     "selection",
                 ],
@@ -1030,7 +1032,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                 cmd::TOOL,
                 cmd::INVOKE,
                 tool,
-                "--",
                 "echo",
                 "alias",
             ],
@@ -1045,10 +1046,12 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
             String::from_utf8_lossy(&invocation.stderr)
         );
         let response: Value = serde_json::from_slice(invocation.stdout())?;
-        let result = &response["response"]["result"];
-        assert_eq!(result["type"], "Success", "{response:#}");
-        let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone())?;
-        let typed = typed.as_inner();
+        let result = &response["result"];
+        assert_eq!(result["kind"], "toolsuccess", "{response:#}");
+        let typed = TypedSchemaValue::try_from(serde_json::from_value::<PublicTypedValue>(
+            result["result"].clone(),
+        )?)
+        .map_err(anyhow::Error::msg)?;
         assert_eq!(
             to_json_value(typed.graph(), &typed.graph().root, typed.value())?,
             expected
@@ -1098,7 +1101,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                 cmd::TOOL,
                 cmd::INVOKE,
                 "echo-tool",
-                "--",
                 "echo",
                 "development package",
             ],
@@ -1111,10 +1113,12 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
         String::from_utf8_lossy(&invocation.stderr)
     );
     let response: Value = serde_json::from_slice(invocation.stdout())?;
-    let result = &response["response"]["result"];
-    assert_eq!(result["type"], "Success", "{response:#}");
-    let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone())?;
-    let typed = typed.as_inner();
+    let result = &response["result"];
+    assert_eq!(result["kind"], "toolsuccess", "{response:#}");
+    let typed = TypedSchemaValue::try_from(serde_json::from_value::<PublicTypedValue>(
+        result["result"].clone(),
+    )?)
+    .map_err(anyhow::Error::msg)?;
     assert_eq!(
         to_json_value(typed.graph(), &typed.graph().root, typed.value())?,
         "development package"

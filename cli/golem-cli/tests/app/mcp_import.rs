@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use test_r::{test, timeout};
 
 #[test]
@@ -108,9 +109,6 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
                 "invoke",
                 "--idempotency-key",
                 "fresh-mcp-smoke",
-                "--stdout",
-                "--output",
-                "mcp-stdout.txt",
                 "legacy-ping",
             ],
             &[],
@@ -123,11 +121,8 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
         output.stdout_text(),
         output.stderr_text()
     );
-    let document: Value = serde_json::from_slice(output.stdout()).unwrap();
-    assert_eq!(
-        std::fs::read(ctx.cwd_path_join("mcp-stdout.txt")).unwrap(),
-        b"standalone-mcp-result"
-    );
+    let document: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(output.stdout(), b"standalone-mcp-result");
     assert_eq!(document["$type"], "tool.invoke-session");
     assert_eq!(document["target"]["kind"], "standalone");
     let invocation: golem_common::model::OwnedInvocationId =
@@ -254,7 +249,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
                 "--idempotency-key",
                 "standalone-read-control",
                 "native-conformance",
-                "--",
                 "structured",
                 "host-asymmetric",
                 "17",
@@ -270,8 +264,8 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         output.stderr_text()
     );
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
-    let receipt = &document["response"];
-    assert!(receipt["agentId"].is_null(), "{receipt}");
+    let receipt = &document;
+    assert_eq!(receipt["target"]["kind"], "standalone", "{receipt}");
     let public_id = receipt["invocationId"].as_str().unwrap();
     let invocation: golem_common::model::OwnedInvocationId = public_id.parse().unwrap();
     assert!(matches!(
@@ -284,7 +278,18 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert!(public_found.success_or_dump());
     let public_found = public_found.stdout_json::<Value>().pop().unwrap();
     assert_eq!(public_found["summary"]["invocationId"], public_id);
-    assert_eq!(public_found["result"]["result"], receipt["result"]);
+    let golem_common::model::invocation_session_public::PublicInvocationResult::ToolSuccess {
+        result: Some(result),
+    } = serde_json::from_value(receipt["result"].clone()).unwrap()
+    else {
+        panic!("expected a successful tool result: {receipt}");
+    };
+    let typed = golem_common::schema::TypedSchemaValue::try_from(result).unwrap();
+    let typed: golem_common::schema::ExternalTypedSchemaValue = typed.try_into().unwrap();
+    assert_eq!(
+        public_found["result"]["result"]["result"],
+        serde_json::to_value(typed).unwrap()
+    );
     assert!(
         public_found.to_string().contains("host-asymmetric"),
         "{public_found}"
@@ -352,13 +357,12 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     .unwrap();
     let response = client
         .post(format!(
-            "{}/v1/runtime/envs/{environment}/invoke-tool",
+            "{}/v1/runtime/envs/{environment}/tools/native-conformance/invocations",
             ctx.worker_service_url()
         ))
         .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
         .header("Idempotency-Key", "rest-host-restart")
         .json(&json!({
-            "toolName": "native-conformance",
             "commandPath": ["structured"],
             "input": input,
             "mode": "await"
@@ -367,12 +371,21 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         .await
         .unwrap();
     assert!(response.status().is_success(), "{response:?}");
+    let status = response.status().as_u16();
     let invocation_id = response.headers()["Golem-Invocation-Id"]
         .to_str()
         .unwrap()
         .to_string();
     assert_eq!(response.headers()["Golem-Environment-Id"], environment);
     let invoked: Value = response.json().await.unwrap();
+    assert_eq!(
+        status,
+        if invoked["result"].is_null() {
+            202
+        } else {
+            200
+        }
+    );
     assert_eq!(invoked["invocationId"], invocation_id);
     assert!(invoked["agentId"].is_null(), "{invoked}");
     let rest_invocation: golem_common::model::OwnedInvocationId = invocation_id.parse().unwrap();
@@ -380,20 +393,32 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert_ne!(rest_invocation, invocation);
 
     let get_path = format!("/v1/runtime/envs/{environment}/invocations/{invocation_id}");
-    let before: Value = client
-        .get(format!("{}{get_path}", ctx.worker_service_url()))
-        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let before = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let found: Value = client
+                .get(format!("{}{get_path}", ctx.worker_service_url()))
+                .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if found["summary"]["state"] == "completed" {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the accepted tool invocation did not complete");
     assert_eq!(before["summary"]["invocationId"], invocation_id);
     assert_eq!(before["summary"]["state"], "completed");
-    assert_eq!(before["result"]["result"], invoked["result"]);
+    if !invoked["result"].is_null() {
+        assert_eq!(before["result"]["result"], invoked["result"]);
+    }
     assert!(before.to_string().contains("rest-host-asymmetric"));
 
     // The single server process contains the worker service and the executor. Retain its

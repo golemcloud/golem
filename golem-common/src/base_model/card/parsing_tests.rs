@@ -338,7 +338,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "oplog(acme/shop/prod/cart-svc/00000007-0000-8000-8000-000000000002) @ acme/shop/prod/cart-svc/CartAgent(\"42\") : read : *",
             PermissionPattern::Oplog(ClassPermissionPattern::<OplogClass> {
                 verb: Some(OplogVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart-svc", agent_leaf(2)),
+                owner: agent_owner("acme", "shop", "prod", "cart-svc", agent_leaf(2)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart-svc", "CartAgent(\"42\")"),
                 resource: OplogResourcePattern::Any,
             }),
@@ -348,7 +348,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "oplog(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/agent : read : start=1000:end=2000",
             PermissionPattern::Oplog(ClassPermissionPattern::<OplogClass> {
                 verb: Some(OplogVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)),
+                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart", "agent"),
                 resource: OplogResourcePattern::Range {
                     start: Some(1000),

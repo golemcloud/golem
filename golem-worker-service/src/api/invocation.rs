@@ -19,14 +19,16 @@ use crate::service::worker::{InvocationListQuery, WorkerService};
 use golem_common::base_model::api;
 use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::oplog::OplogInclude;
+use golem_common::model::oplog::{OplogCursor, OplogInclude, OplogIndex, PublicOplogPageEntry};
 use golem_common::model::poem::datetime::OpenApiTimestamp;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_service_base::api_tags::ApiTags;
+use golem_service_base::model::GetOplogResponse;
 use golem_service_base::model::auth::GolemSecurityScheme;
 use golem_service_base::model::auth::surface::Surface;
+use golem_service_base::poem::SerdeJson;
 use golem_service_support::recorded_http_api_request;
 use poem_openapi::param::{Header, Path, Query};
 use poem_openapi::payload::Json;
@@ -202,6 +204,109 @@ impl InvocationApi {
             .await
             .map(Json)
             .map_err(Into::into);
+        record.result(response)
+    }
+
+    /// Interrupt a standalone tool invocation
+    ///
+    /// Requires an explicit tool interrupt grant. Hosted and ordinary actor invocations use
+    /// actor management instead. Interruption preserves the accepted invocation for resume.
+    #[oai(
+        path = "/:environment_id/invocations/:invocation_id/interrupt",
+        method = "post",
+        operation_id = "interrupt_tool_invocation"
+    )]
+    async fn interrupt_tool_invocation(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        invocation_id: Path<String>,
+        token: GolemSecurityScheme,
+    ) -> Result<()> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let id = parse_invocation_id(&invocation_id.0)?;
+        let record = recorded_http_api_request!("interrupt_tool_invocation", environment_id = %environment_id.0, invocation_id = %id);
+        let response = self
+            .worker_service
+            .interrupt_tool_invocation(environment_id.0, &id, auth, Surface::Rest)
+            .instrument(record.span.clone())
+            .await
+            .map_err(Into::into);
+        record.result(response)
+    }
+
+    /// Resume a standalone tool invocation
+    ///
+    /// Requires an explicit tool resume grant. Resumes the accepted invocation without
+    /// submitting another invocation or changing its identity.
+    #[oai(
+        path = "/:environment_id/invocations/:invocation_id/resume",
+        method = "post",
+        operation_id = "resume_tool_invocation"
+    )]
+    async fn resume_tool_invocation(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        invocation_id: Path<String>,
+        token: GolemSecurityScheme,
+    ) -> Result<()> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let id = parse_invocation_id(&invocation_id.0)?;
+        let record = recorded_http_api_request!("resume_tool_invocation", environment_id = %environment_id.0, invocation_id = %id);
+        let response = self
+            .worker_service
+            .resume_tool_invocation(environment_id.0, &id, auth, Surface::Rest)
+            .instrument(record.span.clone())
+            .await
+            .map_err(Into::into);
+        record.result(response)
+    }
+
+    /// Read the oplog of a standalone tool invocation
+    ///
+    /// Requires a tool-owned oplog read grant covering this page. With no start or cursor,
+    /// reads from the retained start. Reading the invocation result grants no oplog access.
+    #[oai(
+        path = "/:environment_id/invocations/:invocation_id/oplog",
+        method = "get",
+        operation_id = "get_tool_invocation_oplog"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    async fn get_tool_invocation_oplog(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        invocation_id: Path<String>,
+        from: Query<Option<u64>>,
+        count: Query<u64>,
+        cursor: Query<Option<OplogCursor>>,
+        include: Query<Option<OplogInclude>>,
+        token: GolemSecurityScheme,
+    ) -> Result<SerdeJson<GetOplogResponse>> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let id = parse_invocation_id(&invocation_id.0)?;
+        let record = recorded_http_api_request!("get_tool_invocation_oplog", environment_id = %environment_id.0, invocation_id = %id);
+        let response = async {
+            let mut response = self
+                .worker_service
+                .get_tool_invocation_oplog(
+                    environment_id.0,
+                    &id,
+                    from.0.map(OplogIndex::from_u64),
+                    cursor.0,
+                    count.0,
+                    ClaimVisibility::from_include(include.0),
+                    auth,
+                    Surface::Rest,
+                )
+                .await?;
+            for entry in &mut response.entries {
+                if let PublicOplogPageEntry::Included(entry) = entry {
+                    entry.entry.redact_host_managed_values_for_external();
+                }
+            }
+            Ok(SerdeJson(response))
+        }
+        .instrument(record.span.clone())
+        .await;
         record.result(response)
     }
 

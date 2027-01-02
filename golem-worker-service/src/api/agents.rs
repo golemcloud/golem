@@ -429,17 +429,19 @@ impl AgentsApi {
     /// Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
     /// require an attached invocation session rather than this scalar endpoint.
     #[oai(
-        path = "/:environment_id/invoke-tool",
+        path = "/:environment_id/tools/:tool_name/invocations",
         method = "post",
         operation_id = "invoke_tool"
     )]
     async fn invoke_tool(
         &self,
         environment_id: Path<EnvironmentId>,
-        request: Json<NativeToolInvocationRequest>,
+        tool_name: Path<String>,
+        mut request: Json<NativeToolInvocationRequest>,
         #[oai(name = "Idempotency-Key")] idempotency_key: Header<Option<IdempotencyKey>>,
         token: GolemSecurityScheme,
     ) -> Result<InvokeToolResponse> {
+        request.tool_name = tool_name.0;
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let record = recorded_http_api_request!(
             "invoke_tool",
@@ -460,11 +462,13 @@ impl AgentsApi {
             .await
             .map_err(Into::into);
         record.result(response).map(|result| {
-            let (invocation_id, environment_id) = (
-                Some(result.invocation_id.clone()),
-                Some(environment_id.0.to_string()),
-            );
-            InvokeToolResponse::Ok(Json(result), invocation_id, environment_id)
+            let (invocation_id, environment_id) =
+                (result.invocation_id.clone(), environment_id.0.to_string());
+            if result.result.is_some() {
+                InvokeToolResponse::Ok(Json(result), invocation_id, environment_id)
+            } else {
+                InvokeToolResponse::Accepted(Json(result), invocation_id, environment_id)
+            }
         })
     }
 
@@ -613,13 +617,20 @@ pub enum InvokeAgentResponse {
 pub enum InvokeToolResponse {
     /// An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
     /// paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-    /// resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+    /// resolves. Both hosted and standalone tool invocations can be
     /// read through the invocation endpoints.
     #[oai(status = 200)]
     Ok(
         Json<NativeToolInvocationResponse>,
-        #[oai(header = "Golem-Invocation-Id")] Option<String>,
-        #[oai(header = "Golem-Environment-Id")] Option<String>,
+        #[oai(header = "Golem-Invocation-Id")] String,
+        #[oai(header = "Golem-Environment-Id")] String,
+    ),
+    /// The invocation was accepted and continues without this request waiting for its result.
+    #[oai(status = 202)]
+    Accepted(
+        Json<NativeToolInvocationResponse>,
+        #[oai(header = "Golem-Invocation-Id")] String,
+        #[oai(header = "Golem-Environment-Id")] String,
     ),
 }
 
@@ -666,6 +677,9 @@ pub struct AgentInvocationResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeToolInvocationRequest {
     pub agent_id: Option<AgentId>,
+    /// The endpoint supplies the declaration name from its path.
+    #[oai(skip)]
+    #[serde(skip)]
     pub tool_name: String,
     pub command_path: Vec<String>,
     pub input: Option<ExternalTypedSchemaValue>,
@@ -804,6 +818,20 @@ mod tests {
             let decoded: NativeToolResult = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(decoded.to_json(), Some(wire.clone()));
             assert!(NativeToolResult::parse_from_json(Some(wire)).is_ok());
+        }
+    }
+
+    #[test]
+    fn tool_invocation_body_rejects_path_identity_and_idempotency_key() {
+        use super::NativeToolInvocationRequest;
+
+        let body = json!({"commandPath": ["run"], "mode": "await"});
+        assert!(NativeToolInvocationRequest::parse_from_json(Some(body.clone())).is_ok());
+        for field in ["toolName", "idempotencyKey"] {
+            let mut invalid = body.clone();
+            invalid[field] = json!("body-value");
+            assert!(NativeToolInvocationRequest::parse_from_json(Some(invalid.clone())).is_err());
+            assert!(serde_json::from_value::<NativeToolInvocationRequest>(invalid).is_err());
         }
     }
 

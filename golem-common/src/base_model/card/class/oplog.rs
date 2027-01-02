@@ -17,7 +17,7 @@ use super::{
     PolymorphicPermissionPattern, ResourcePattern, VerbPattern, range_subsumes,
 };
 use crate::base_model::card::parsing::CardParseError;
-use crate::model::card::owner::AgentOwnerPattern;
+use crate::model::card::owner::AgentOrToolOwnerPattern;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,7 +102,7 @@ pub struct OplogClass;
 
 impl PermissionClass for OplogClass {
     type Verb = OplogVerb;
-    type Owner = AgentOwnerPattern;
+    type Owner = AgentOrToolOwnerPattern;
     type Resource = OplogResourcePattern;
     const NAME: &'static str = "oplog";
 

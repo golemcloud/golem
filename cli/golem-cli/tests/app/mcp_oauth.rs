@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use test_r::{test, timeout};
 use url::Url;
 
@@ -671,13 +672,12 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
         .unwrap();
         let response = reqwest::Client::new()
             .post(format!(
-                "{}/v1/runtime/envs/{environment}/invoke-tool",
+                "{}/v1/runtime/envs/{environment}/tools/legacy-lookup/invocations",
                 ctx.worker_service_url()
             ))
             .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
             .header("Idempotency-Key", &refresh_key)
             .json(&json!({
-                "toolName": "legacy-lookup",
                 "commandPath": [],
                 "input": input,
                 "mode": "await"
@@ -686,9 +686,55 @@ async fn rust_mcp_oauth_consent_invokes_over_tls_and_replays_offline() {
             .await
             .unwrap();
         let status = response.status();
+        let invocation_id = response.headers()["Golem-Invocation-Id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            response.headers()["Golem-Environment-Id"],
+            environment.to_string()
+        );
         let body = response.text().await.unwrap();
         assert!(status.is_success(), "{body}");
-        let document: Value = serde_json::from_str(&body).unwrap();
+        let receipt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(receipt["invocationId"], invocation_id);
+        assert_eq!(
+            status.as_u16(),
+            if receipt["result"].is_null() {
+                202
+            } else {
+                200
+            }
+        );
+        let completed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let found: Value = reqwest::Client::new()
+                    .get(format!(
+                        "{}/v1/runtime/envs/{environment}/invocations/{invocation_id}",
+                        ctx.worker_service_url()
+                    ))
+                    .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if found["summary"]["state"] == "completed" {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the accepted OAuth tool invocation did not complete");
+        assert_eq!(completed["summary"]["invocationId"], invocation_id);
+        let document = &completed["result"];
+        if !receipt["result"].is_null() {
+            assert_eq!(document["result"], receipt["result"]);
+        }
         let mut calls = calls.lock().unwrap();
         calls.expire_during_discovery = false;
         assert!(calls.discovery_exchanges.len() > discoveries);
