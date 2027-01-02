@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/tool-core"
 
 import {
@@ -224,6 +224,7 @@ pub(all) struct CommandBodyDef {
   stdout : @common.StreamSpec?
   stderr : @common.StreamSpec?
   result : ResultSpecDef?
+  resource_read : @common.ResourceReadSpec?
   errors : Array[ErrorCaseDef]
   annotations : @common.CommandAnnotations?
   prompt_hint : String?
@@ -404,6 +405,10 @@ pub(all) struct WireToolType {
 
 // Type aliases
 pub using @caller {type InvocationContext}
+
+pub using @common {type ResourcePayload}
+
+pub using @common {type ResourceReadSpec}
 
 // Traits
 #alias(FunctionErrorSchema)

@@ -28,7 +28,9 @@ use crate::tool::helpers::{
     SeenKeys, StreamKind, expr_str_array, fresh_internal_ident, normalize_sdk_paths_in_item_trait,
     resolve_generated_sdk_paths, stream_type, to_kebab_case,
 };
-use crate::tool::ir::{ArgIr, ArgPlacement, CommandIr, OutputChannelIr, ParamIr, ToolDefinitionIr};
+use crate::tool::ir::{
+    ArgIr, ArgPlacement, CommandIr, OutputChannelIr, ParamIr, ResourceReadIr, ToolDefinitionIr,
+};
 use crate::tool::result::parse_result;
 use proc_macro::TokenStream;
 use proc_macro2::Span;
@@ -41,7 +43,7 @@ use syn::{
     TraitItem, Type,
 };
 
-const HELPER_ATTRS: [&str; 7] = [
+const HELPER_ATTRS: [&str; 8] = [
     "arg",
     "command",
     "constraint",
@@ -49,6 +51,7 @@ const HELPER_ATTRS: [&str; 7] = [
     "example",
     "endpoint",
     "prompt",
+    "resource",
 ];
 
 pub fn tool_definition_impl(
@@ -970,11 +973,20 @@ fn build_command_ir(method: &syn::TraitItemFn) -> Result<CommandIr, Error> {
     let mut result = None;
     let mut http = None;
     let mut prompt_hint = None;
+    let mut resource_read = None;
 
     for attr in &method.attrs {
         let path = attr.path();
         if path.is_ident("command") {
             parse_command_into(attr, &mut command_attr, &mut command_seen)?;
+        } else if path.is_ident("resource") {
+            if resource_read.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate #[resource(...)] attribute",
+                ));
+            }
+            resource_read = Some(parse_resource(attr)?);
         } else if path.is_ident("prompt") {
             if prompt_hint.is_some() {
                 return Err(Error::new_spanned(
@@ -1014,11 +1026,18 @@ fn build_command_ir(method: &syn::TraitItemFn) -> Result<CommandIr, Error> {
             "#[prompt(...)] is not valid on a subtree group method",
         ));
     }
+    if command_attr.subtree.is_some() && resource_read.is_some() {
+        return Err(Error::new_spanned(
+            method,
+            "#[resource(...)] is not valid on a subtree group method",
+        ));
+    }
 
     Ok(CommandIr {
         method_ident: method.sig.ident.clone(),
         doc: parse_doc_full(&method.attrs)?,
         prompt_hint,
+        resource_read,
         aliases: command_attr.aliases,
         name_override: command_attr.name_override,
         annotations: command_attr.annotations,
@@ -1030,6 +1049,31 @@ fn build_command_ir(method: &syn::TraitItemFn) -> Result<CommandIr, Error> {
         args,
         constraints,
         result,
+    })
+}
+
+fn parse_resource(attr: &Attribute) -> Result<ResourceReadIr, Error> {
+    let mut payload = None;
+    let mut not_found = None;
+    let mut seen = SeenKeys::default();
+    attr.parse_nested_meta(|meta| {
+        let key = meta
+            .path
+            .get_ident()
+            .ok_or_else(|| meta.error("expected a resource key"))?;
+        seen.insert(key)?;
+        let value = meta.value()?.parse::<syn::LitStr>()?.value();
+        match key.to_string().as_str() {
+            "payload" => payload = Some(value),
+            "not_found" => not_found = Some(value),
+            _ => return Err(meta.error("expected `payload` or `not_found` in #[resource(...)]")),
+        }
+        Ok(())
+    })?;
+    Ok(ResourceReadIr {
+        payload: payload
+            .ok_or_else(|| Error::new_spanned(attr, "#[resource(...)] requires `payload`"))?,
+        not_found,
     })
 }
 
@@ -1095,6 +1139,12 @@ fn reject_misplaced_method_helper_attrs(item_trait: &ItemTrait) -> Result<(), Er
     fn reject_method_only(attrs: &[Attribute]) -> Result<(), Error> {
         const METHOD_ONLY: [&str; 4] = ["arg", "command", "constraint", "result"];
         for attr in attrs {
+            if attr.path().is_ident("resource") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "#[resource] may only be used on tool methods",
+                ));
+            }
             if attr.path().is_ident("prompt") {
                 return Err(Error::new_spanned(
                     attr,
@@ -1605,6 +1655,85 @@ mod tests {
         "#)
         .unwrap_err();
         assert!(err.to_string().contains("example"));
+    }
+
+    #[test]
+    fn resource_preserves_payload_error_and_absence_and_is_stripped() {
+        let mut item: ItemTrait = syn::parse_quote! {
+            trait T {
+                #[resource(payload = "stdout", not_found = "report-missing")]
+                fn report(&self);
+                #[resource(payload = "result")]
+                fn structured(&self) -> String;
+                fn absent(&self);
+            }
+        };
+        let def = build_tool_definition_ir(&item, None).unwrap();
+        assert_eq!(
+            def.commands[0].resource_read,
+            Some(ResourceReadIr {
+                payload: "stdout".to_string(),
+                not_found: Some("report-missing".to_string()),
+            })
+        );
+        assert_eq!(
+            def.commands[1].resource_read,
+            Some(ResourceReadIr {
+                payload: "result".to_string(),
+                not_found: None,
+            })
+        );
+        assert_eq!(def.commands[2].resource_read, None);
+        strip_helper_attrs(&mut item);
+        assert!(!item.to_token_stream().to_string().contains("resource"));
+    }
+
+    #[test]
+    fn malformed_or_duplicate_resource_is_error() {
+        for attrs in [
+            "#[resource]",
+            "#[resource()]",
+            "#[resource = \"stdout\"]",
+            "#[resource(payload = 42)]",
+            "#[resource(payload)]",
+            "#[resource(not_found = \"missing\")]",
+            "#[resource(payload = \"stdout\", unknown = \"value\")]",
+            "#[resource(payload = \"stdout\", payload = \"result\")]",
+            "#[resource(payload = \"stdout\", not_found = \"a\", not_found = \"b\")]",
+            "#[resource(payload = \"stdout\")] #[resource(payload = \"result\")]",
+        ] {
+            assert!(
+                ir(&format!("trait T {{ {attrs} fn run(&self); }}")).is_err(),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn misplaced_resource_is_error() {
+        for src in [
+            r#"#[resource(payload = "result")] trait T { fn run(&self); }"#,
+            r#"trait T { #[resource(payload = "result")] type State; }"#,
+            r#"trait T { #[resource(payload = "result")] const VALUE: u32; }"#,
+            r#"trait T { #[resource(payload = "result")] items!(); }"#,
+            r#"trait T { fn run(#[resource(payload = "result")] &self); }"#,
+            r#"trait T { fn run(&self, #[resource(payload = "result")] value: String); }"#,
+        ] {
+            assert!(
+                ir(src)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("may only be used on tool methods"),
+                "{src}"
+            );
+        }
+        let error = ir(r#"trait T {
+            #[command(subtree = Child)]
+            #[resource(payload = "result")]
+            fn child(&self) -> ChildHandle;
+        }"#)
+        .unwrap_err();
+        assert!(error.to_string().contains("subtree group method"));
     }
 
     #[test]

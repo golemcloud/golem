@@ -58,6 +58,8 @@ package object function {
     RawToolUnderlying as RawFunctionUnderlying,
     Repetition,
     ResultBuild,
+    ResourcePayload,
+    ResourceReadSpec,
     RpcError,
     StreamSpec,
     StreamWriteError,

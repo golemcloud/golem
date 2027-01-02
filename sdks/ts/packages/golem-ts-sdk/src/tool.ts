@@ -1588,6 +1588,21 @@ export class CommandBuilder<
     return this.next({ ...this.node, aliases: [...this.node.aliases, ...aliases] });
   }
 
+  /** Declare an existing result or output stream as the resource-read payload. */
+  resource(spec: {
+    readonly payload: 'result' | 'stdout' | 'stderr';
+    readonly notFound?: string;
+  }): CommandBuilder<Name, Globals, Body, Children, Root> {
+    return this.next({
+      ...this.node,
+      resourceRead: {
+        payload:
+          spec.payload === 'result' ? { tag: 'result' } : { tag: 'stream', val: spec.payload },
+        notFound: spec.notFound,
+      },
+    });
+  }
+
   annotations(
     annotations: CommandAnnotationsOptions,
   ): CommandBuilder<Name, Globals, Body, Children, Root> {
@@ -1874,6 +1889,12 @@ export class CommandBuilder<
   }
 
   private finalizeNode(): ExtendedCommandNode {
+    if (this.node.resourceRead && !this.node.body) {
+      toolBuildError(
+        'invalid-metadata-value',
+        `command "${this.name}" declares resource-read but has no body`,
+      );
+    }
     if (this.commandAnnotations && !this.node.body) {
       toolBuildError(
         'invalid-metadata-value',
@@ -1881,7 +1902,14 @@ export class CommandBuilder<
       );
     }
     return this.node.body
-      ? { ...this.node, body: { ...this.node.body, annotations: this.commandAnnotations } }
+      ? {
+          ...this.node,
+          body: {
+            ...this.node.body,
+            annotations: this.commandAnnotations,
+            resourceRead: this.node.resourceRead,
+          },
+        }
       : this.node;
   }
 

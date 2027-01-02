@@ -1,4 +1,7 @@
 ///|
+pub using @toolCommon {type ResourcePayload, type ResourceReadSpec}
+
+///|
 pub using @toolCore {
   type InvocationContext,
   type NoToolError,

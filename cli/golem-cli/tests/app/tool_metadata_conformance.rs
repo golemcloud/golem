@@ -273,6 +273,10 @@ fn command_json(index: usize, tool: &Tool, names: &BTreeMap<String, String>) -> 
         "stdin": body.stdin,
         "stdout": body.stdout,
         "stderr": body.stderr,
+        "resourceRead": body.resource_read.as_ref().map(|selection| json!({
+            "payload": selection.payload,
+            "notFound": selection.not_found,
+        })),
         "result": body.result.as_ref().map(|value| json!({
             "type": schema_type_json(&value.type_, names),
             "formatters": value.formatters,

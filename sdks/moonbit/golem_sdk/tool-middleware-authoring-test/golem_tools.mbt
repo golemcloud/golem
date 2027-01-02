@@ -174,6 +174,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
             stdout: None,
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -228,6 +229,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -282,6 +284,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -313,6 +316,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
             }),
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -344,6 +348,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
             }),
             stderr: None,
             result: None,
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -402,6 +407,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -449,6 +455,7 @@ fn __golem_tool_def_raw_Presented() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: match RunError::error_cases() {
               Ok(__golem_errors) => __golem_errors
               Err(__golem_error) => raise __golem_error
@@ -1277,6 +1284,7 @@ fn __golem_tool_def_raw_Nested() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1514,6 +1522,7 @@ fn __golem_tool_def_raw_Storage() -> @tool.ToolDef {
               ],
               default_formatter: "default",
             }),
+            resource_read: None,
             errors: [],
             annotations: Some({
               read_only: false,
@@ -1721,6 +1730,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
           stdout: None,
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1777,6 +1787,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1833,6 +1844,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1864,6 +1876,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
           }),
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1895,6 +1908,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
           }),
           stderr: None,
           result: None,
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -1955,6 +1969,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2003,6 +2018,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [
             {
               name: "broken",
@@ -2096,6 +2112,7 @@ fn __golem_tool_wire_Presented() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,
@@ -2185,6 +2202,7 @@ fn __golem_tool_wire_Storage() -> @toolCommon.Tool {
             ],
             default_formatter: "default",
           }),
+          resource_read: None,
           errors: [],
           annotations: Some({
             read_only: false,

@@ -24,7 +24,7 @@ use std::fmt::Display;
 
 pub use golem_schema::schema::tool::{
     BoolFlagShape, CommandHttp, DuplicateKeyPolicy, ErrorKind, FlagShape, Quantifier, Repetition,
-    ToolHttpEndpoint, ToolHttpMount, ToolHttpPrefix,
+    ResourcePayload, ResourceReadSpec, ToolHttpEndpoint, ToolHttpMount, ToolHttpPrefix,
 };
 
 mod schema_graph;
@@ -182,6 +182,7 @@ pub struct ExtendedCommandBody<S: ToolSchemaRepr = SchemaGraph> {
     pub errors: Vec<ExtendedErrorCase<S>>,
     pub annotations: Option<CommandAnnotations>,
     pub prompt_hint: Option<String>,
+    pub resource_read: Option<ResourceReadSpec>,
     /// The body's positional-eligible parameters, in declaration order, used to
     /// finalize the tail positional after inherited-global de-projection (see
     /// [`graft::reinfer_body_tail`]). The final surface of a `Vec<T>` candidate (tail
@@ -435,6 +436,7 @@ pub struct ExtendedForbidsC<S: ToolSchemaRepr = SchemaGraph> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolBuildError {
+    InvalidResourceRead(String),
     InvalidHttpDeclaration {
         command: String,
         input: Option<String>,
@@ -504,6 +506,9 @@ pub enum ToolBuildError {
 impl Display for ToolBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ToolBuildError::InvalidResourceRead(detail) => {
+                write!(f, "invalid resource declaration: {detail}")
+            }
             ToolBuildError::EmptyCommandTree => write!(f, "the command tree is empty"),
             ToolBuildError::CommandIndexOutOfBounds { index, len } => write!(
                 f,

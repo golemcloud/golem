@@ -81,6 +81,7 @@ fn tool_metadata_roundtrip_preserves_prompt_environment_and_cache_annotations() 
                 cache_ttl_nanos,
             }),
             prompt_hint: prompt_hint.map(str::to_string),
+            resource_read: None,
         });
         assert_eq!(validation::validate_tool(&tool), Ok(()));
         let wire = wire::Tool::try_from(&tool).unwrap();

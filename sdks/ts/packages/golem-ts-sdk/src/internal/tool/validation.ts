@@ -229,6 +229,29 @@ function validateBody(
   }
 
   const errorNames = new Set<string>();
+  const resource = body.resourceRead;
+  if (resource) {
+    const payload = resource.payload;
+    if (
+      payload.tag === 'result'
+        ? !body.result
+        : (payload.val !== 'stdout' && payload.val !== 'stderr') || !body[payload.val]
+    ) {
+      toolBuildError(
+        'invalid-metadata-value',
+        `command "${commandPath.join(' ')}" resource-read payload references an undeclared result or output stream`,
+      );
+    }
+    if (
+      resource.notFound !== undefined &&
+      !body.errors.some((error) => error.name === resource.notFound)
+    ) {
+      toolBuildError(
+        'invalid-metadata-value',
+        `command "${commandPath.join(' ')}" resource-read notFound references undeclared error "${resource.notFound}"`,
+      );
+    }
+  }
   body.errors.forEach((errorCase) => {
     checkIdentifier('error-case name', errorCase.name);
     insertName(errorNames, errorCase.name);

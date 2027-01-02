@@ -239,6 +239,20 @@ object ToolValidation {
   }
 
   private def checkBody(body: ExtendedCommandBody, inScope: List[ExtendedGlobals]): Unit = {
+    body.resourceRead.foreach { spec =>
+      spec.payload match {
+        case ResourcePayload.Result if body.result.isEmpty =>
+          fail(ToolBuildError.InvalidResourceRead("result payload requires a structured result"))
+        case ResourcePayload.Stream(name)
+            if !(name == "stdout" && body.stdout.isDefined) && !(name == "stderr" && body.stderr.isDefined) =>
+          fail(ToolBuildError.InvalidResourceRead(s"unknown output stream: $name"))
+        case _ => ()
+      }
+      spec.notFound.foreach { name =>
+        if (body.errors.count(_.name == name) != 1)
+          fail(ToolBuildError.InvalidResourceRead(s"canonical error case must resolve once: $name"))
+      }
+    }
     // In-scope global tokens (for uniqueness) and resolution scope (for refs).
     val names  = mutable.Set.empty[String]
     val shorts = mutable.Set.empty[Char]

@@ -60,6 +60,7 @@ fn tool(input: SchemaType, result: SchemaType, error_name: &str) -> Tool {
                 subcommands: vec![],
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "request".into(),

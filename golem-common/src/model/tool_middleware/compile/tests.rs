@@ -64,6 +64,7 @@ fn tool(name: &str, error: ErrorCase, schema: SchemaGraph) -> Tool {
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals::default(),
                     options: Vec::new(),
                     flags: Vec::new(),
@@ -116,6 +117,7 @@ fn command(name: &str, errors: Vec<ErrorCase>) -> CommandNode {
         subcommands: Vec::new(),
         body: Some(CommandBody {
             prompt_hint: None,
+            resource_read: None,
             positionals: Positionals::default(),
             options: Vec::new(),
             flags: Vec::new(),

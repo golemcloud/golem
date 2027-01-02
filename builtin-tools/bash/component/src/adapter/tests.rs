@@ -124,6 +124,7 @@ fn fixture() -> Tool {
                 subcommands: vec![],
                 body: Some(CommandBody {
                     prompt_hint: None,
+                    resource_read: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "value".into(),

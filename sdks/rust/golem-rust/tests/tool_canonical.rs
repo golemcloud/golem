@@ -49,6 +49,81 @@ test_r::enable!();
 #[cfg(feature = "export_golem_agentic")]
 #[test_r::sequential]
 mod canonical {
+    #[derive(golem_rust_macro::ToolError)]
+    enum ReportError {
+        #[tool_error(kind = "runtime-error", exit_code = 1)]
+        ReportMissing,
+    }
+
+    #[allow(dead_code)]
+    #[golem_rust::tool_definition]
+    trait ResourceReads {
+        #[resource(payload = "stdout", not_found = "report-missing")]
+        fn report(&self, stdout: golem_rust::agentic::OutputStream) -> Result<String, ReportError>;
+        #[resource(payload = "result")]
+        fn structured(&self) -> String;
+        fn absent(&self) -> String;
+    }
+
+    #[test_r::test]
+    #[test_r::never_capture]
+    fn resource_reads_survive_wire_dynamic_and_prepared_descriptors() {
+        use golem_rust::agentic::{ExtendedToolType, ToolBuildCtx, WireToolSchema};
+        use golem_rust::schema::tool::wit::decode_tool;
+        use golem_rust::schema::tool::{ResourcePayload, ResourceReadSpec};
+
+        let arena = WireToolSchema::default();
+        let wire = __golem_wire_tool_descriptor_for_ResourceReads(&mut ToolBuildCtx::new(), &arena)
+            .unwrap()
+            .into_wire(arena)
+            .unwrap();
+        let dynamic = __golem_tool_descriptor_for_ResourceReads(&mut ToolBuildCtx::new())
+            .unwrap()
+            .try_to_native_tool()
+            .unwrap();
+        let reconstructed = ExtendedToolType::from(dynamic.clone())
+            .try_to_native_tool()
+            .unwrap();
+        let prepared = __golem_prepared_tool_descriptor_for_ResourceReads().unwrap();
+        for tool in [
+            decode_tool(wire).unwrap(),
+            dynamic,
+            reconstructed,
+            decode_tool(prepared.wire()).unwrap(),
+        ] {
+            for (name, expected) in [
+                (
+                    "report",
+                    Some(ResourceReadSpec {
+                        payload: ResourcePayload::Stream("stdout".to_string()),
+                        not_found: Some("report-missing".to_string()),
+                    }),
+                ),
+                (
+                    "structured",
+                    Some(ResourceReadSpec {
+                        payload: ResourcePayload::Result,
+                        not_found: None,
+                    }),
+                ),
+                ("absent", None),
+            ] {
+                let body = tool
+                    .commands
+                    .nodes
+                    .iter()
+                    .find(|node| node.name == name)
+                    .unwrap()
+                    .body
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(body.resource_read, expected);
+                assert!(body.result.is_some());
+                assert!(body.annotations.is_none());
+            }
+        }
+    }
+
     #[allow(dead_code)]
     #[golem_rust::tool_definition]
     trait PromptHints {

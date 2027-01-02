@@ -32,6 +32,7 @@ type UniversalMiddleware[P any] = tool.UniversalMiddleware[P]
 type UniversalMiddlewareContext[P any] = tool.UniversalMiddlewareContext[P]
 type Metadata = tool.Metadata
 type CommandSpec = tool.CommandSpec
+type ResourceReadSpec = tool.ResourceReadSpec
 type GlobalsSpec = tool.GlobalsSpec
 type OutputSpec = tool.OutputSpec
 type PositionalArg[T any] = tool.PositionalArg[T]

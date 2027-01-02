@@ -775,6 +775,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     aliases: List[String],
     doc: Doc,
     promptHint: Option[String],
+    resourceRead: Option[ResourceReadSpec],
     annotations: Option[CommandAnnotations],
     params: List[ParamIR],
     constraints: List[ExtendedConstraint],
@@ -1026,6 +1027,22 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
         sym.pos.getOrElse(Position.ofMacroExpansion)
       )
 
+    val resourceAnns = annotationsOf(sym, "golem.runtime.annotations.resource")
+    if (resourceAnns.size > 1) report.errorAndAbort("a command may have at most one @resource", pos)
+    val resourceRead = resourceAnns.headOption.map { ann =>
+      if (subtreeTrait.isDefined)
+        report.errorAndAbort("@resource is only allowed on callable command bodies, not grouping methods", pos)
+      val values  = annotationValues(ann, List("payload", "notFound"))
+      val payload = values
+        .get("payload")
+        .map(constString(_, "payload", ann.pos))
+        .getOrElse(report.errorAndAbort("@resource requires payload", pos))
+      if (payload.isEmpty) report.errorAndAbort("@resource payload must not be empty", pos)
+      val notFound = values.get("notFound").map(constString(_, "notFound", ann.pos))
+      if (notFound.contains("")) report.errorAndAbort("@resource notFound must not be empty", pos)
+      ResourceReadSpec(if (payload == "result") ResourcePayload.Result else ResourcePayload.Stream(payload), notFound)
+    }
+
     val isRoot      = kebabCase(sym.name) == toolName
     val commandName = if (isRoot) toolName else nameOverride.getOrElse(kebabCase(sym.name))
 
@@ -1037,6 +1054,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
       aliases = aliases,
       doc = docOf(sym),
       promptHint = promptHint,
+      resourceRead = resourceRead,
       annotations = annotations,
       params = paramsWithArgs,
       constraints = constraints,

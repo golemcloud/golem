@@ -1,4 +1,7 @@
 ///|
+pub using @toolCommon {type ResourcePayload, type ResourceReadSpec}
+
+///|
 #derive(Eq, Debug)
 pub suberror ToolBuildError {
   EmptyCommandTree
@@ -57,6 +60,7 @@ pub(all) struct CommandBodyDef {
   stdout : @toolCommon.StreamSpec?
   stderr : @toolCommon.StreamSpec?
   result : ResultSpecDef?
+  resource_read : @toolCommon.ResourceReadSpec?
   errors : Array[ErrorCaseDef]
   annotations : @toolCommon.CommandAnnotations?
   prompt_hint : String?
@@ -381,6 +385,38 @@ fn CommandBodyDef::to_command_body(
   for error in self.errors {
     errors.push(error.to_error_case(encoder))
   }
+  if self.resource_read is Some(resource) {
+    match resource.payload {
+      @toolCommon.Result =>
+        if self.result is None {
+          raise InvalidCommandTree(
+            "Resource payload 'result' requires a structured result",
+          )
+        }
+      @toolCommon.Stream("stdout") =>
+        if self.stdout is None {
+          raise InvalidCommandTree(
+            "Resource payload 'stdout' requires a declared stdout",
+          )
+        }
+      @toolCommon.Stream("stderr") =>
+        if self.stderr is None {
+          raise InvalidCommandTree(
+            "Resource payload 'stderr' requires a declared stderr",
+          )
+        }
+      @toolCommon.Stream(name) =>
+        raise InvalidCommandTree(
+          "Unknown resource payload stream '" + name + "'",
+        )
+    }
+    if resource.not_found is Some(name) &&
+      self.errors.filter(e => e.name == name).length() != 1 {
+      raise InvalidCommandTree(
+        "Resource not_found must name one declared error '" + name + "'",
+      )
+    }
+  }
   {
     positionals: self.positionals.to_positionals(encoder),
     options,
@@ -400,6 +436,7 @@ fn CommandBodyDef::to_command_body(
       None => None
     },
     errors,
+    resource_read: self.resource_read,
     annotations: self.annotations,
     prompt_hint: self.prompt_hint,
   }

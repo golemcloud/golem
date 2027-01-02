@@ -353,6 +353,7 @@ mod fixture {
             default = "json",
             doc = "Artifact report"
         )]
+        #[resource(payload = "stdout", not_found = "render-failed")]
         #[allow(clippy::too_many_arguments)]
         fn render(
             &self,
@@ -393,6 +394,7 @@ mod fixture {
             default = "json",
             doc = "Current status"
         )]
+        #[resource(payload = "result")]
         fn status(
             &self,
             region: Region,
@@ -646,6 +648,13 @@ mod fixture {
             "annotations": body.annotations.as_ref().map(|x| json!({
                 "readOnly": x.read_only, "destructive": x.destructive, "idempotent": x.idempotent, "openWorld": x.open_world,
                 "cacheTtlNanos": x.cache_ttl_nanos,
+            })),
+            "resourceRead": body.resource_read.as_ref().map(|x| json!({
+                "payload": match &x.payload {
+                    golem_rust::schema::tool::ResourcePayload::Result => json!({ "kind": "result" }),
+                    golem_rust::schema::tool::ResourcePayload::Stream(name) => json!({ "kind": "stream", "value": name }),
+                },
+                "notFound": x.not_found,
             })),
         }));
         json!({

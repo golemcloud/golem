@@ -299,7 +299,8 @@ mod tests {
     use crate::model::json::NormalizedJsonValue;
     use crate::model::tool::ToolBindingInput;
     use crate::schema::SchemaGraph;
-    use crate::schema::tool::{CommandTree, Tool};
+    use crate::schema::tool::test_support::{empty_body, root};
+    use crate::schema::tool::{CommandTree, ResourcePayload, ResourceReadSpec, Tool};
     use std::collections::BTreeMap;
     use test_r::test;
 
@@ -510,6 +511,90 @@ mod tests {
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
                 if diff.definition_changed
         ));
+    }
+
+    #[test]
+    fn resource_read_metadata_changes_component_hash_and_definition_diff() {
+        use crate::schema::tool::{Doc, ErrorCase, ErrorKind, Formatter, ResultSpec, StreamSpec};
+        let mut current_config = tool_config(None);
+        let mut command = root("grep");
+        let mut body = empty_body();
+        let stream = StreamSpec {
+            doc: Doc::default(),
+            mime: vec!["text/plain".into()],
+            required: false,
+        };
+        body.stdout = Some(stream.clone());
+        body.stderr = Some(stream);
+        body.result = Some(ResultSpec {
+            type_: crate::schema::SchemaType::u32(),
+            doc: Doc::default(),
+            formatters: vec![Formatter {
+                name: "json".into(),
+                doc: Doc::default(),
+            }],
+            default_formatter: "json".into(),
+        });
+        body.errors = ["missing", "not-found"]
+            .into_iter()
+            .map(|name| ErrorCase {
+                name: name.into(),
+                doc: Doc::default(),
+                kind: ErrorKind::RuntimeError,
+                exit_code: 1,
+                payload: None,
+            })
+            .collect();
+        command.body = Some(body);
+        current_config.definition.commands.nodes.push(command);
+        let mut current = component(current_config.clone());
+
+        for resource_read in [
+            ResourceReadSpec {
+                payload: ResourcePayload::Result,
+                not_found: None,
+            },
+            ResourceReadSpec {
+                payload: ResourcePayload::Stream("stdout".to_string()),
+                not_found: None,
+            },
+            ResourceReadSpec {
+                payload: ResourcePayload::Stream("stderr".to_string()),
+                not_found: None,
+            },
+            ResourceReadSpec {
+                payload: ResourcePayload::Result,
+                not_found: None,
+            },
+            ResourceReadSpec {
+                payload: ResourcePayload::Result,
+                not_found: Some("missing".to_string()),
+            },
+            ResourceReadSpec {
+                payload: ResourcePayload::Result,
+                not_found: Some("not-found".to_string()),
+            },
+        ] {
+            let mut new_config = current_config.clone();
+            new_config.definition.commands.nodes[0]
+                .body
+                .as_mut()
+                .unwrap()
+                .resource_read = Some(resource_read);
+            crate::schema::tool::validation::validate_tool(&new_config.definition).unwrap();
+            let new = component(new_config);
+
+            assert_ne!(current.hash().unwrap(), new.hash().unwrap());
+            let diff = new.diff_with_current(&current).unwrap().unwrap();
+            assert!(!diff.wasm_changed);
+            assert!(matches!(
+                diff.tool_deployment_config_changes.get("grep"),
+                Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
+                    if diff.definition_changed
+            ));
+
+            current = new;
+        }
     }
 
     #[test]

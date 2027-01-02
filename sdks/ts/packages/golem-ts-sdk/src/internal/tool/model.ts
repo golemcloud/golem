@@ -24,6 +24,7 @@ import type {
   Quantifier,
   Repetition,
   StreamSpec,
+  ResourceReadSpec,
 } from 'golem:tool/common@0.1.0';
 import {
   field,
@@ -90,6 +91,7 @@ export interface SubtreeForward {
 
 export interface ExtendedCommandNode {
   readonly name: string;
+  readonly resourceRead?: ResourceReadSpec;
   readonly http?: CommandHttp;
   readonly aliases: readonly string[];
   readonly doc: Doc;
@@ -107,6 +109,7 @@ export interface ExtendedGlobals {
 
 export interface ExtendedCommandBody {
   readonly promptHint?: string;
+  readonly resourceRead?: ResourceReadSpec;
   readonly positionals: ExtendedPositionals;
   readonly options: readonly ExtendedOptionSpec[];
   readonly flags: readonly FlagSpec[];

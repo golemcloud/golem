@@ -1073,6 +1073,7 @@ mod tests {
                 errors: vec![],
                 annotations: None,
                 prompt_hint: None,
+                resource_read: None,
             });
             let generator =
                 GoToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();

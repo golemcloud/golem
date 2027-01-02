@@ -68,7 +68,8 @@ final case class WitCommandBody(
   result: Option[WitResultSpec],
   errors: List[WitErrorCase],
   annotations: Option[CommandAnnotations],
-  promptHint: Option[String] = None
+  promptHint: Option[String] = None,
+  resourceRead: Option[ResourceReadSpec] = None
 )
 
 final case class WitPositionals(
@@ -210,5 +211,5 @@ object WitToolError {
   final case class ConstraintViolation(message: String)   extends WitToolError
   final case class InvalidResult(message: String)         extends WitToolError
   final case class CustomError(error: WitCustomToolError) extends WitToolError
-  case object Cancelled                                 extends WitToolError
+  case object Cancelled                                   extends WitToolError
 }

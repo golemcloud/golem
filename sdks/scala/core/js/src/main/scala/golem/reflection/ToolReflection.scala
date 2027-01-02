@@ -310,6 +310,7 @@ final class ToolCommand private[reflection] (
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
   val promptHint: Option[String]                = body.flatMap(_.promptHint)
+  val resourceRead: Option[ResourceReadSpec]    = body.flatMap(_.resourceRead)
   val result: Option[SchemaRef]                 = body.flatMap(_.result).map(spec => tool.resultSchema(spec.tpe))
   val errors: List[(String, Option[SchemaRef])] =
     body.toList.flatMap(_.errors).map(error => error.name -> error.payload.map(tool.resultSchema))

@@ -2,6 +2,646 @@
 
 ///|
 ///
+pub(all) struct ResourcesClient {
+  client : @tool.ToolClient
+}
+
+///|
+///
+pub fn ResourcesClient::new() -> ResourcesClient {
+  { client: @tool.ToolClient::new("resources"), }
+}
+
+///|
+///
+pub fn ResourcesClient::new_for(name : String) -> ResourcesClient {
+  { client: @tool.ToolClient::new(name), }
+}
+
+///|
+///
+pub fn ResourcesClient::drop(self : ResourcesClient) -> Unit {
+  self.client.drop()
+}
+
+///|
+///
+pub fn ResourcesClient::get_ordinary_invocation(
+  _self : ResourcesClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn ResourcesClient::trigger_ordinary(
+  self : ResourcesClient,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["ordinary"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::schedule_ordinary(
+  self : ResourcesClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["ordinary"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::ordinary(
+  self : ResourcesClient,
+) -> Result[String, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.invoke_and_await_wire(["ordinary"], __golem_input, None, fn(
+      _,
+      _,
+    ) {
+      None
+    }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
+  }
+}
+
+///|
+///
+pub fn ResourcesClient::get_download_invocation(
+  _self : ResourcesClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]] {
+  @tool.get_invocation(
+    id,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::trigger_download(
+  self : ResourcesClient,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["download"],
+    __golem_input,
+    None,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::schedule_download(
+  self : ResourcesClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["download"],
+    __golem_input,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::download(
+  self : ResourcesClient,
+) -> Result[
+  @tool.TypedToolInvocation[String, ResourceError],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.start(["download"], __golem_input, None, true, false, fn(
+      __golem_name,
+      __golem_value,
+    ) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_invocation) =>
+      @tool.typed_invocation(
+        __golem_invocation, true, false, @tool.decode_wire_result_value,
+      )
+  }
+}
+
+///|
+///
+pub fn ResourcesClient::get_structured_invocation(
+  _self : ResourcesClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]] {
+  @tool.get_invocation(
+    id,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::trigger_structured(
+  self : ResourcesClient,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["structured"],
+    __golem_input,
+    None,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::schedule_structured(
+  self : ResourcesClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["structured"],
+    __golem_input,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::structured(
+  self : ResourcesClient,
+) -> Result[
+  @tool.TypedToolInvocation[String, ResourceError],
+  @tool.ToolError[ResourceError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.start(["structured"], __golem_input, None, true, false, fn(
+      __golem_name,
+      __golem_value,
+    ) {
+      match __golem_name {
+        "report-missing" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(ReportMissing))
+        }
+        "unavailable" => {
+          let __golem_payload : Unit = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Unavailable))
+        }
+        _ => None
+      }
+    }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_invocation) =>
+      @tool.typed_invocation(
+        __golem_invocation, true, false, @tool.decode_wire_result_value,
+      )
+  }
+}
+
+///|
+///
+pub fn ResourcesClient::get_status_invocation(
+  _self : ResourcesClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn ResourcesClient::trigger_status(
+  self : ResourcesClient,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["status"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::schedule_status(
+  self : ResourcesClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["status"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn ResourcesClient::status(
+  self : ResourcesClient,
+) -> Result[String, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.invoke_and_await_wire(["status"], __golem_input, None, fn(
+      _,
+      _,
+    ) {
+      None
+    }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
+  }
+}
+
+///|
+///
 pub(all) struct ReportClient {
   client : @tool.ToolClient
 }

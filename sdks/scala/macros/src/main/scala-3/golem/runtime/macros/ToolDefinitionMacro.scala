@@ -223,7 +223,8 @@ private[macros] class ToolDefinitionAssembler(val core: ToolMacroCore) {
           errors = $errorsExpr,
           annotations = ${ Expr(m.annotations) },
           positionalPlan = ${ Expr.ofList(c.plan.map(planExpr(_, m))) },
-          promptHint = ${ Expr(m.promptHint) }
+          promptHint = ${ Expr(m.promptHint) },
+          resourceRead = ${ Expr(m.resourceRead) }
         )
       )
     }

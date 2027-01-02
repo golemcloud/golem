@@ -24,6 +24,8 @@ pub using @core {
   type RepeatableListShapeDef,
   type RepeatableMapShapeDef,
   type ResultSpecDef,
+  type ResourcePayload,
+  type ResourceReadSpec,
   type TailPositionalDef,
   type ToolDef,
   type ToolLiteral,

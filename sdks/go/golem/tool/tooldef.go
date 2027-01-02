@@ -349,6 +349,35 @@ func declareBody[A any, O any](n *toolNode, spec func(*A, *CommandSpec), outputs
 	if outputs && s.settings.stdout == nil && s.settings.stderr == nil {
 		s.state.fail("an OutputCommand declares no output; declare one with Stdout or Stderr, or use Command")
 	}
+	if resource := s.settings.resourceRead; resource != nil {
+		switch resource.Payload {
+		case "result":
+			if reflect.TypeFor[O]() == reflect.TypeFor[golem.Unit]() {
+				s.state.fail("Resource payload result requires a declared result")
+			}
+		case "stdout":
+			if s.settings.stdout == nil {
+				s.state.fail("Resource payload stdout requires a declared stdout")
+			}
+		case "stderr":
+			if s.settings.stderr == nil {
+				s.state.fail("Resource payload stderr requires a declared stderr")
+			}
+		default:
+			s.state.fail("Resource payload %q must be result, stdout or stderr", resource.Payload)
+		}
+		if resource.NotFound != "" {
+			matches := 0
+			for _, info := range s.settings.raises {
+				if info.name == resource.NotFound {
+					matches++
+				}
+			}
+			if matches != 1 {
+				s.state.fail("Resource not-found %q must name a declared error exactly once", resource.NotFound)
+			}
+		}
+	}
 	ce := &commandEntry{
 		node: n, argsType: reflect.TypeFor[A](), outType: reflect.TypeFor[O](), outputs: outputs, spec: s,
 	}
@@ -971,14 +1000,15 @@ func flagSpecOf(a boundArg) toolCommon.FlagSpec {
 
 func (d *definitions) buildCommandBody(g *engine.GraphBuilder, ce *commandEntry, l *commandLayout) toolCommon.CommandBody {
 	body := toolCommon.CommandBody{
-		PromptHint:  witTypes.None[string](),
-		Positionals: toolCommon.Positionals{Tail: witTypes.None[toolCommon.TailPositional]()},
-		Constraints: l.constraints,
-		Stdin:       witTypes.None[toolCommon.StreamSpec](),
-		Stdout:      witTypes.None[toolCommon.StreamSpec](),
-		Stderr:      witTypes.None[toolCommon.StreamSpec](),
-		Result:      witTypes.None[toolCommon.ResultSpec](),
-		Annotations: witTypes.None[toolCommon.CommandAnnotations](),
+		PromptHint:   witTypes.None[string](),
+		ResourceRead: witTypes.None[toolCommon.ResourceReadSpec](),
+		Positionals:  toolCommon.Positionals{Tail: witTypes.None[toolCommon.TailPositional]()},
+		Constraints:  l.constraints,
+		Stdin:        witTypes.None[toolCommon.StreamSpec](),
+		Stdout:       witTypes.None[toolCommon.StreamSpec](),
+		Stderr:       witTypes.None[toolCommon.StreamSpec](),
+		Result:       witTypes.None[toolCommon.ResultSpec](),
+		Annotations:  witTypes.None[toolCommon.CommandAnnotations](),
 	}
 	for _, a := range l.fields {
 		if a.global {
@@ -1022,6 +1052,15 @@ func (d *definitions) buildCommandBody(g *engine.GraphBuilder, ce *commandEntry,
 	st := ce.spec.settings
 	if st.promptHint != nil {
 		body.PromptHint = witTypes.Some(*st.promptHint)
+	}
+	if resource := st.resourceRead; resource != nil {
+		payload := toolCommon.MakeResourcePayloadResult()
+		if resource.Payload != "result" {
+			payload = toolCommon.MakeResourcePayloadStream(resource.Payload)
+		}
+		body.ResourceRead = witTypes.Some(toolCommon.ResourceReadSpec{
+			Payload: payload, NotFound: someIfSet(resource.NotFound),
+		})
 	}
 	if l.stdin != nil {
 		body.Stdin = witTypes.Some(toolCommon.StreamSpec{

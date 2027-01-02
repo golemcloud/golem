@@ -244,39 +244,78 @@ describe('tool invocation handles and native calls', () => {
     expect(onError).toHaveBeenNthCalledWith(2, denied);
   });
 
-  it.each<InvocationOwner>([
-    { tag: 'agent', val: { uuid } },
-    { tag: 'tool', val: 'nested-tool-name' },
-  ])('uses a host-issued $tag owner for trigger, schedule and reconstruction', async (owner) => {
-    const raw = {
-      id: () => ({ owner, id: uuid }),
-      status: vi.fn(async () => 'completed' as const),
-      await_: async () => ({ tag: 'tool', val: text('done').value }),
-      cancel: vi.fn(async () => false),
-      [Symbol.dispose]: vi.fn(),
-    };
-    const trigger = vi.fn(async () => raw);
-    const schedule = vi.fn(async () => raw);
-    vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return { trigger, schedule } as never;
-    });
-    vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
-    const method = client(toolDefinition('probe').body((body) => body.returns(z.string()))).probe;
-    const handle = await method.trigger({});
-    expect(handle.id.toWit()).toEqual({ owner, id: uuid });
-    const parsed = InvocationId.parse(handle.id.toString());
-    expect(parsed.toWit()).toEqual({ owner, id: uuid });
-    await expect(handle.awaitResult()).resolves.toBe('done');
-    await expect(handle.status()).resolves.toBe('completed');
-    await expect(handle.cancel()).resolves.toBe(false);
-    const at = { seconds: 10n, nanoseconds: 20 };
-    await expect((await method.schedule(at, {})).awaitResult()).resolves.toBe('done');
-    expect(schedule).toHaveBeenCalledWith(at, [], expect.anything());
-    await expect(method.getInvocation(parsed).awaitResult()).resolves.toBe('done');
-    expect(HostInvocation.get).toHaveBeenCalledWith({ owner, id: uuid });
-    handle[Symbol.dispose]();
-    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
-  });
+  it.each<{ owner: InvocationOwner; resourceRead: boolean }>([
+    { owner: { tag: 'agent', val: { uuid } }, resourceRead: false },
+    { owner: { tag: 'tool', val: 'nested-tool-name' }, resourceRead: false },
+    { owner: { tag: 'agent', val: { uuid } }, resourceRead: true },
+    { owner: { tag: 'tool', val: 'nested-tool-name' }, resourceRead: true },
+  ])(
+    'uses a host-issued $owner.tag owner with resource-read $resourceRead',
+    async ({ owner, resourceRead }) => {
+      const raw = {
+        id: () => ({ owner, id: uuid }),
+        status: vi.fn(async () => 'completed' as const),
+        await_: async () => ({ tag: 'tool', val: text('done').value }),
+        cancel: vi.fn(async () => false),
+        [Symbol.dispose]: vi.fn(),
+      };
+      const trigger = vi.fn(async () => raw);
+      const schedule = vi.fn(async () => raw);
+      vi.mocked(ToolRpc).mockImplementationOnce(function () {
+        return { trigger, schedule } as never;
+      });
+      vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
+      const definition = toolDefinition('probe').body((body) => body.returns(z.string()));
+      const method = client(
+        resourceRead ? definition.resource({ payload: 'result' }) : definition,
+      ).probe;
+      const handle = await method.trigger({});
+      expect(handle.id.toWit()).toEqual({ owner, id: uuid });
+      const parsed = InvocationId.parse(handle.id.toString());
+      expect(parsed.toWit()).toEqual({ owner, id: uuid });
+      await expect(handle.awaitResult()).resolves.toBe('done');
+      await expect(handle.status()).resolves.toBe('completed');
+      await expect(handle.cancel()).resolves.toBe(false);
+      const at = { seconds: 10n, nanoseconds: 20 };
+      await expect((await method.schedule(at, {})).awaitResult()).resolves.toBe('done');
+      expect(schedule).toHaveBeenCalledWith(at, [], expect.anything());
+      await expect(method.getInvocation(parsed).awaitResult()).resolves.toBe('done');
+      expect(HostInvocation.get).toHaveBeenCalledWith({ owner, id: uuid });
+      handle[Symbol.dispose]();
+      expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(['failed', 'missing'])(
+    'keeps declared errors unchanged when resource-read notFound is %s',
+    async (notFound) => {
+      const raw = {
+        id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+        await_: async (): Promise<InvocationOutput> => {
+          throw {
+            tag: 'remote-tool-error',
+            val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
+          };
+        },
+      };
+      vi.mocked(ToolRpc).mockImplementationOnce(function () {
+        return { trigger: async () => raw } as never;
+      });
+      const method = client(
+        toolDefinition('probe')
+          .resource({ payload: 'result', notFound })
+          .body((body) =>
+            body
+              .returns(z.string())
+              .error('missing', { kind: 'runtime', exitCode: 2 })
+              .error('failed', { kind: 'runtime', exitCode: 1, payload: z.string() }),
+          ),
+      ).probe;
+      await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
+        cause: { tag: 'tool', error: { name: 'failed', payload: 'declared' } },
+      });
+    },
+  );
 
   const accepted = (output: InvocationOutput) => ({
     trigger: async () => ({

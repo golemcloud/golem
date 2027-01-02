@@ -119,6 +119,25 @@ declare module 'golem:tool/common@0.1.0' {
     val: ToolHttpPrefix
   };
   /**
+   * Selects an existing output; it does not add a result channel.
+   */
+  export type ResourcePayload =
+  {
+    tag: 'result'
+  } |
+  {
+    tag: 'stream'
+    val: string
+  };
+  /**
+   * Static references interpreted by resource-serving surfaces.
+   * This declaration alone does not export a resource.
+   */
+  export type ResourceReadSpec = {
+    payload: ResourcePayload;
+    notFound?: string;
+  };
+  /**
    * Behavioral hints surfaced to MCP and other LLM-facing
    * surfaces. The four flags follow the MCP convention. When absent
    * the surface treats them as untrusted defaults
@@ -409,6 +428,7 @@ declare module 'golem:tool/common@0.1.0' {
     errors: ErrorCase[];
     annotations?: CommandAnnotations;
     promptHint?: string;
+    resourceRead?: ResourceReadSpec;
   };
   /**
    * A command may dispatch to subcommands, run its own body, or both.

@@ -150,7 +150,8 @@ final case class BodyBuild(
   errors: List[ErrorCaseBuild] = Nil,
   annotations: Option[CommandAnnotations] = None,
   positionalPlan: List[PositionalPlanBuild] = Nil,
-  promptHint: Option[String] = None
+  promptHint: Option[String] = None,
+  resourceRead: Option[ResourceReadSpec] = None
 )
 
 final case class CommandBuild(
@@ -326,7 +327,8 @@ object ToolDescriptorBuilder {
       errors = build.errors.map(e => ExtendedErrorCase(e.name, e.doc, e.kind, e.exitCode, e.payload)),
       annotations = build.annotations,
       positionalPlan = build.positionalPlan.map(resolvePlan),
-      promptHint = build.promptHint
+      promptHint = build.promptHint,
+      resourceRead = build.resourceRead
     )
 
   private def resolvePlan(build: PositionalPlanBuild): PositionalCandidate =

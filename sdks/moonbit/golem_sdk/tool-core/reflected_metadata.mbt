@@ -131,6 +131,7 @@ pub fn ToolDef::from_wire(
             payload: e.payload.map(graph),
           }),
           annotations: body.annotations,
+          resource_read: body.resource_read,
           prompt_hint: body.prompt_hint,
         }),
       }),

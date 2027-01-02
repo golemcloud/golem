@@ -52,6 +52,8 @@ pub struct CommandIr {
     pub doc: DocIr,
     /// Optional `#[prompt("...")]` hint for this command body only.
     pub prompt_hint: Option<String>,
+    /// Optional resource read projection for this command body.
+    pub resource_read: Option<ResourceReadIr>,
     /// `#[command(aliases = [...])]`.
     pub aliases: Vec<String>,
     /// `#[command(name = "...")]` override for the command name.
@@ -77,6 +79,13 @@ pub struct CommandIr {
     pub constraints: Vec<ConstraintIr>,
     /// `#[result(...)]`, if present.
     pub result: Option<ResultIr>,
+}
+
+/// `#[resource(payload = "...", not_found = "...")]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceReadIr {
+    pub payload: String,
+    pub not_found: Option<String>,
 }
 
 /// A typed method parameter.

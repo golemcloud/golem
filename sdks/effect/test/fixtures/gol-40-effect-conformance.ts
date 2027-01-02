@@ -18,7 +18,7 @@ import {
   schemaValueToWit,
 } from "../../src/internal/schema-model/wit.js"
 import { compile, type CompiledWitCodec } from "../../src/WitCodec.js"
-import { Uint64 } from "../../src/WitTypes.js"
+import { Uint32, Uint64 } from "../../src/WitTypes.js"
 import { withCaller } from "../mocks/golem-agent-invocation-context.js"
 
 const Request = Schema.Struct({
@@ -35,36 +35,42 @@ const ValidationFailure = Schema.Struct({
   reason: Schema.String,
   retryable: Schema.Boolean,
 })
+const RenderFailure = Schema.Struct({ stage: Schema.String, code: Uint32 })
 
 export const artifactDefinition = toolDefinition("artifact").command(
   "render",
   (render) =>
     render
       .command("execute", (execute) =>
-        execute.body((body) =>
-          body
-            .option("region", Schema.String, { default: "eu-west-1" })
-            .flag("trace")
-            .option("profile", Schema.String, { default: "release" })
-            .positional("request", Request)
-            .tail("inputs", Schema.String, { min: 1, max: 3 })
-            .option("format", Schema.String, { default: "json" })
-            .input()
-            .output({ required: true })
-            .stderr()
-            .returns(Report)
-            .error("invalid-request", ValidationFailure),
-        ),
+        execute
+          .resource({ payload: "stdout", notFound: "render-failed" })
+          .body((body) =>
+            body
+              .option("region", Schema.String, { default: "eu-west-1" })
+              .flag("trace")
+              .option("profile", Schema.String, { default: "release" })
+              .positional("request", Request)
+              .tail("inputs", Schema.String, { min: 1, max: 3 })
+              .option("format", Schema.String, { default: "json" })
+              .input()
+              .output({ required: true })
+              .stderr()
+              .returns(Report)
+              .error("invalid-request", ValidationFailure)
+              .error("render-failed", RenderFailure),
+          ),
       )
       .command("status", (status) =>
-        status.body((body) =>
-          body
-            .option("region", Schema.String, { default: "eu-west-1" })
-            .flag("trace")
-            .option("profile", Schema.String, { default: "release" })
-            .positional("artifact-id", Uint64)
-            .returns(Schema.String),
-        ),
+        status
+          .resource({ payload: "result" })
+          .body((body) =>
+            body
+              .option("region", Schema.String, { default: "eu-west-1" })
+              .flag("trace")
+              .option("profile", Schema.String, { default: "release" })
+              .positional("artifact-id", Uint64)
+              .returns(Schema.String),
+          ),
       ),
   { aliases: ["build"] },
 )
@@ -107,6 +113,8 @@ export const installArtifactProvider = (observations: ProviderObservation[]) =>
                 retryable: false,
               }),
             )
+          if (input.request.source === "missing")
+            return yield* Effect.fail(err("render-failed", { stage: "lookup", code: 404 }))
           return {
             artifactId: 18446744073709551614n,
             digest: "deadbeef",
@@ -223,6 +231,7 @@ const statusCodec = compiledDefinition.bodies.get("render/status")!.input
 const reportCodec = Effect.runSync(compile(Report))
 const statusResultCodec = Effect.runSync(compile(Schema.String))
 const failureCodec = Effect.runSync(compile(ValidationFailure))
+const renderFailureCodec = Effect.runSync(compile(RenderFailure))
 
 const bridgeValue = async (codec: CompiledWitCodec<any>, value: unknown) => ({
   graph: schemaGraphFromWit(codec.schemaGraph),
@@ -239,7 +248,10 @@ export class GeneratedArtifactClient {
   execute(input: Schema.Schema.Type<typeof _executeInput>, stdin: Stream.Stream<Uint8Array>) {
     const runtime = this.runtime
     return Effect.gen(function* () {
-      const started = yield* runtime.start<{ name: "invalid-request"; value: unknown }>(
+      const started = yield* runtime.start<{
+        name: "invalid-request" | "render-failed"
+        value: unknown
+      }>(
         ["render", "execute"],
         yield* Effect.promise(() => bridgeValue(executeCodec, input)),
         stdin,
@@ -261,8 +273,11 @@ export class GeneratedArtifactClient {
           try {
             return Effect.fail(
               BridgeTool.splitToolRpcError(error.error, (name, payload) => ({
-                name: name as "invalid-request",
-                value: Effect.runSync(failureCodec.decode(schemaValueToWit(payload.value))),
+                name: name as "invalid-request" | "render-failed",
+                value:
+                  name === "render-failed"
+                    ? Effect.runSync(renderFailureCodec.decode(schemaValueToWit(payload.value)))
+                    : Effect.runSync(failureCodec.decode(schemaValueToWit(payload.value))),
               })),
             )
           } catch (decodeError) {
@@ -275,7 +290,7 @@ export class GeneratedArtifactClient {
         started.stderr,
         result as Effect.Effect<
           unknown,
-          BridgeTool.ToolRuntimeError<{ name: "invalid-request"; value: unknown }>
+          BridgeTool.ToolRuntimeError<{ name: "invalid-request" | "render-failed"; value: unknown }>
         >,
         started.cancel,
       )

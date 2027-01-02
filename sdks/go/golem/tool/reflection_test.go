@@ -100,6 +100,30 @@ func TestToolSnapshotWalksTheCommandTree(t *testing.T) {
 	}
 }
 
+func TestReflectedResourceRead(t *testing.T) {
+	r := reflection.ToolOf(tool.ResourceMetadata(t))
+	for _, name := range []string{"result", "stdout", "stderr", "ordinary", "namespace"} {
+		cmd, found := r.Command([]string{name})
+		if !found {
+			t.Fatalf("missing command %s", name)
+		}
+		got, declared := cmd.ResourceRead()
+		want := name != "ordinary" && name != "namespace"
+		if declared != want {
+			t.Fatalf("%s resource presence = %v", name, declared)
+		}
+		if want && got != (tool.ResourceReadSpec{Payload: name, NotFound: "not-found"}) {
+			t.Errorf("%s resource = %+v", name, got)
+		}
+		if want && (cmd.Output().IsNone() || len(cmd.Errors()) != 2) {
+			t.Errorf("%s lost its ordinary output or errors", name)
+		}
+	}
+	if _, declared := r.Root().ResourceRead(); declared {
+		t.Fatal("a child resource declaration leaked onto its parent")
+	}
+}
+
 // TestToolInputIsTheCanonicalRecord — positionals, options and flags all
 // become fields of the single record an invocation carries.
 func TestToolInputIsTheCanonicalRecord(t *testing.T) {

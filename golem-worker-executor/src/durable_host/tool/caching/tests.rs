@@ -67,6 +67,7 @@ fn annotated(read_only: bool, idempotent: bool, ttl: Option<Duration>) -> Tool {
                         cache_ttl_nanos: ttl.map(|ttl| ttl.as_nanos() as u64),
                     }),
                     prompt_hint: None,
+                    resource_read: None,
                 }),
             }],
         },

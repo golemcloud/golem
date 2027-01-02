@@ -180,6 +180,24 @@ func (c Command) PromptHint() (string, bool) {
 	return c.node().Body.Some().PromptHint.Some(), true
 }
 
+// ResourceRead returns the command's static resource read declaration, if any.
+// It describes existing outputs and errors; ordinary calls remain unchanged.
+func (c Command) ResourceRead() (tool.ResourceReadSpec, bool) {
+	if !c.Callable() || c.node().Body.Some().ResourceRead.IsNone() {
+		return tool.ResourceReadSpec{}, false
+	}
+	r := c.node().Body.Some().ResourceRead.Some()
+	payload := "result"
+	switch r.Payload.Tag() {
+	case toolCommon.ResourcePayloadResult:
+	case toolCommon.ResourcePayloadStream:
+		payload = r.Payload.Stream()
+	default:
+		panic("golem: unknown resource payload")
+	}
+	return tool.ResourceReadSpec{Payload: payload, NotFound: r.NotFound.SomeOr("")}, true
+}
+
 // EnvVar returns the environment variable that supplies the option or flag
 // with the given long name in the command's input, including one inherited
 // from a parent's globals, if it declares one. The body's own argument takes

@@ -200,6 +200,26 @@ object ToolReflectionSpec extends ZIOSpecDefault {
   }
 
   def spec = suite("ToolReflectionSpec")(
+    test("resource selections round trip through JS codecs and reflection") {
+      val selections = List(
+        None,
+        Some(ResourceReadSpec(ResourcePayload.Result)),
+        Some(ResourceReadSpec(ResourcePayload.Stream("stdout"), Some("report-missing")))
+      )
+      assertTrue(selections.forall { selection =>
+        val original   = sample().definition
+        val node       = original.commands.nodes(1)
+        val definition = original.copy(commands =
+          original.commands.copy(nodes =
+            original.commands.nodes.updated(1, node.copy(body = node.body.map(_.copy(resourceRead = selection))))
+          )
+        )
+        val decoded   = ToolWireInterop.toolFromJs(ToolWireInterop.toolToJs(definition))
+        val reflected = new ToolType("sample", decoded, sample().implementedBy)
+        decoded == definition && reflected.command(List("run")).toOption.get.resourceRead == selection &&
+        ToolReflection.fromWire(decoded).commands(1).body.get.resourceRead == selection
+      })
+    },
     test("nested prompt hints preserve absent, empty and exact text through JS codecs and reflection") {
       val hints     = List(None, Some(""), Some("  use this command\nwith care  "))
       val preserved = hints.forall { hint =>

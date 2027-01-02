@@ -35,6 +35,7 @@ pub fn root(name: &str) -> CommandNode {
 pub fn empty_body() -> CommandBody {
     CommandBody {
         prompt_hint: None,
+        resource_read: None,
         positionals: Positionals::default(),
         options: Vec::new(),
         flags: Vec::new(),

@@ -184,6 +184,7 @@ var Render = render.OutputBody[RenderArgs, ArtifactReport](func(a *RenderArgs, s
 	s.Formatter("table", "Tabular report")
 	s.DefaultFormatter("json")
 	s.Raises(ErrInvalidRequest, ErrRenderFailed)
+	s.Resource(tool.ResourceReadSpec{Payload: "stdout", NotFound: "render-failed"})
 	s.Idempotent()
 })
 
@@ -204,6 +205,7 @@ var Status = render.Command[StatusArgs, RenderStatus]("status", func(a *StatusAr
 	s.ResultDoc("Current status")
 	s.Formatter("json", "JSON status")
 	s.DefaultFormatter("json")
+	s.Resource(tool.ResourceReadSpec{Payload: "result"})
 	s.ReadOnly(golem.CacheFor(30 * time.Second))
 	s.Idempotent()
 })

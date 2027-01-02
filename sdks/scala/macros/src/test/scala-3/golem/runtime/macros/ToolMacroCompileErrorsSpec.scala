@@ -43,6 +43,36 @@ object ToolMacroCompileErrorsSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolMacroCompileErrorsSpec")(
+      test("resource annotations reject empty payloads and missing output references") {
+        val empty = errorsOf(prelude + """
+          @toolDefinition trait Empty {
+            @resource(payload = "") def run(): String
+          }
+          ToolDefinitionMacro.metadata[Empty]
+          """)
+        val missing = errorsOf(prelude + """
+          @toolDefinition trait Missing {
+            @resource(payload = "stdout") def run(): String
+          }
+          ToolDefinitionMacro.metadata[Missing]
+          class Impl extends Missing { def run(): String = "report" }
+          golem.runtime.macros.WireToolMacro.handle[Missing, Impl]
+          """)
+        assertTrue(
+          empty.exists(_.contains("@resource payload must not be empty")),
+          missing.exists(_.contains("unknown output stream: stdout"))
+        )
+      },
+      test("grouping methods cannot carry resource declarations") {
+        val errors = errorsOf(prelude + """
+          @toolDefinition trait Child { def run(): Unit }
+          @toolDefinition trait Parent {
+            @resource(payload = "stdout") def child(): Child
+          }
+          ToolDefinitionMacro.metadata[Parent]
+          """)
+        assertTrue(errors.exists(_.contains("@resource is only allowed on callable command bodies")))
+      },
       test("grouping methods cannot carry prompt hints") {
         val errors = errorsOf(prelude + """
           @toolDefinition trait Child { def run(): Unit }

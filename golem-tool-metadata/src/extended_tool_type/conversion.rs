@@ -288,6 +288,7 @@ fn native_command_body(body: &ExtendedCommandBody) -> Result<native::CommandBody
                 cache_ttl_nanos: annotations.cache_ttl_nanos,
             }),
         prompt_hint: body.prompt_hint.clone(),
+        resource_read: body.resource_read.clone(),
     })
 }
 

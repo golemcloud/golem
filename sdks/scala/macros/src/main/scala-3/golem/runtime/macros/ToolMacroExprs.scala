@@ -117,6 +117,18 @@ private[macros] object ToolMacroExprs {
       '{ Formatter(${ Expr(f.name) }, ${ Expr(f.doc) }) }
   }
 
+  given ToExpr[ResourcePayload] with {
+    def apply(payload: ResourcePayload)(using Quotes): Expr[ResourcePayload] = payload match {
+      case ResourcePayload.Result       => '{ ResourcePayload.Result }
+      case ResourcePayload.Stream(name) => '{ ResourcePayload.Stream(${ Expr(name) }) }
+    }
+  }
+
+  given ToExpr[ResourceReadSpec] with {
+    def apply(spec: ResourceReadSpec)(using Quotes): Expr[ResourceReadSpec] =
+      '{ ResourceReadSpec(${ Expr(spec.payload) }, ${ Expr(spec.notFound) }) }
+  }
+
   given ToExpr[CommandAnnotations] with {
     def apply(a: CommandAnnotations)(using Quotes): Expr[CommandAnnotations] =
       '{

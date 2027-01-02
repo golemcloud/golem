@@ -97,6 +97,9 @@ object ToolBuildError {
   final case class UnresolvedDefaultFormatter(name: String) extends ToolBuildError {
     def message: String = s"default-formatter is not declared: $name"
   }
+  final case class InvalidResourceRead(detail: String) extends ToolBuildError {
+    def message: String = s"invalid resource-read: $detail"
+  }
   final case class VerbatimWithoutSeparator(name: String) extends ToolBuildError {
     def message: String = s"verbatim tail positional has no separator: $name"
   }

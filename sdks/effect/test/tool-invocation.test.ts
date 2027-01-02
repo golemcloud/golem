@@ -204,43 +204,49 @@ describe("accepted tool invocations", () => {
     },
   )
 
-  it.each<Core.InvocationOwner>([
-    { tag: "agent", val: { uuid } },
-    { tag: "tool", val: "nested-tool-name" },
-  ])("retains a host-issued $tag owner and reconstructs its handle", async (owner) => {
-    const raw = {
-      id: () => ({ owner, id: uuid }),
-      status: async () => "completed",
-      await_: async () => ({ tag: "tool", val: payload.value }),
-      cancel: async () => false,
-      [Symbol.dispose]: vi.fn(),
-    }
-    const trigger = vi.fn(async () => raw)
-    const schedule = vi.fn(async () => raw)
-    const getInvocation = vi.fn(() => raw)
-    const host = ToolClient.of({ rpc: () => ({ trigger, schedule }), getInvocation } as never)
-    const method = client(toolDefinition("probe").body((body) => body.returns(Schema.String)))
-    const at = { seconds: 10n, nanoseconds: 20 }
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const handle = yield* method.trigger({})
-          const parsed = yield* InvocationId.parse(InvocationId.format(handle.id))
-          expect(parsed).toEqual(handle.id)
-          expect(yield* handle.awaitResult).toBe("done")
-          expect(yield* handle.status).toBe("completed")
-          expect(yield* handle.cancel).toBe(false)
-          const scheduled = yield* method.schedule(at, {})
-          expect(yield* scheduled.awaitResult).toBe("done")
-          expect(schedule).toHaveBeenCalledWith(at, [], expect.anything())
-          const rebuilt = yield* method.getInvocation(parsed)
-          expect(yield* rebuilt.awaitResult).toBe("done")
-          expect(getInvocation).toHaveBeenCalledWith({ owner, id: uuid })
-        }),
-      ).pipe(Effect.provideService(ToolClient, host)),
-    )
-    expect(raw[Symbol.dispose]).toHaveBeenCalledTimes(3)
-  })
+  it.each<{ owner: Core.InvocationOwner; resourceRead: boolean }>([
+    { owner: { tag: "agent", val: { uuid } }, resourceRead: false },
+    { owner: { tag: "tool", val: "nested-tool-name" }, resourceRead: false },
+    { owner: { tag: "agent", val: { uuid } }, resourceRead: true },
+    { owner: { tag: "tool", val: "nested-tool-name" }, resourceRead: true },
+  ])(
+    "retains a host-issued $owner.tag owner with resource-read $resourceRead",
+    async ({ owner, resourceRead }) => {
+      const raw = {
+        id: () => ({ owner, id: uuid }),
+        status: async () => "completed",
+        await_: async () => ({ tag: "tool", val: payload.value }),
+        cancel: async () => false,
+        [Symbol.dispose]: vi.fn(),
+      }
+      const trigger = vi.fn(async () => raw)
+      const schedule = vi.fn(async () => raw)
+      const getInvocation = vi.fn(() => raw)
+      const host = ToolClient.of({ rpc: () => ({ trigger, schedule }), getInvocation } as never)
+      const definition = toolDefinition("probe").body((body) => body.returns(Schema.String))
+      const method = client(resourceRead ? definition.resource({ payload: "result" }) : definition)
+      const at = { seconds: 10n, nanoseconds: 20 }
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* method.trigger({})
+            const parsed = yield* InvocationId.parse(InvocationId.format(handle.id))
+            expect(parsed).toEqual(handle.id)
+            expect(yield* handle.awaitResult).toBe("done")
+            expect(yield* handle.status).toBe("completed")
+            expect(yield* handle.cancel).toBe(false)
+            const scheduled = yield* method.schedule(at, {})
+            expect(yield* scheduled.awaitResult).toBe("done")
+            expect(schedule).toHaveBeenCalledWith(at, [], expect.anything())
+            const rebuilt = yield* method.getInvocation(parsed)
+            expect(yield* rebuilt.awaitResult).toBe("done")
+            expect(getInvocation).toHaveBeenCalledWith({ owner, id: uuid })
+          }),
+        ).pipe(Effect.provideService(ToolClient, host)),
+      )
+      expect(raw[Symbol.dispose]).toHaveBeenCalledTimes(3)
+    },
+  )
 
   it.each([
     { name: "a missing value", output: { tag: "tool", val: undefined }, returns: true },
@@ -274,6 +280,46 @@ describe("accepted tool invocations", () => {
         : { _tag: "ToolClientError", phase: "result" },
     )
   })
+
+  it.each(["failed", "missing"])(
+    "keeps declared errors unchanged when resource-read notFound is %s",
+    async (notFound) => {
+      const raw = {
+        id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
+        await_: async (): Promise<Core.InvocationOutput> => {
+          throw {
+            tag: "remote-tool-error",
+            val: {
+              tag: "custom-error",
+              val: { name: "failed", payload },
+            },
+          }
+        },
+        [Symbol.dispose]: vi.fn(),
+      }
+      const host = ToolClient.of({ rpc: () => ({ trigger: async () => raw }) } as never)
+      const method = client(
+        toolDefinition("probe")
+          .resource({ payload: "result", notFound })
+          .body((body) =>
+            body
+              .returns(Schema.String)
+              .error("missing", Schema.String)
+              .error("failed", Schema.String),
+          ),
+      )
+      const failure = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* method.trigger({})
+            return yield* Effect.flip(handle.awaitResult)
+          }),
+        ).pipe(Effect.provideService(ToolClient, host)),
+      )
+      expect(failure).toEqual({ _tag: "ToolFailure", name: "failed", value: "done" })
+      expect(raw[Symbol.dispose]).toHaveBeenCalledOnce()
+    },
+  )
 
   it.each(["tool", "agent"])(
     "disposes an %s output that a generated client rejects",

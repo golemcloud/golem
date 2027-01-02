@@ -736,15 +736,27 @@ describe('component exports', () => {
         doc,
       })),
     ).toEqual(expectedRender.body.errors.map(({ payload: _payload, ...error }) => error));
-    for (const [actual, expected] of [
-      [render, expectedRender],
-      [statusNode, expectedStatus],
+    for (const [body, expectedBody] of [
+      [render.body, expectedRender.body],
+      [statusNode.body, expectedStatus.body],
     ]) {
-      const { cacheTtlNanos, ...annotations } = expected.body.annotations;
-      expect(actual.body.annotations).toEqual({
+      const { cacheTtlNanos, ...annotations } = expectedBody.annotations;
+      expect(body.annotations).toEqual({
         ...annotations,
         cacheTtlNanos: cacheTtlNanos === null ? undefined : BigInt(cacheTtlNanos),
       });
+      const resource = body.resourceRead;
+      expect(
+        resource
+          ? {
+              payload:
+                resource.payload.tag === 'result'
+                  ? { kind: 'result' }
+                  : { kind: 'stream', value: resource.payload.val },
+              notFound: resource.notFound ?? null,
+            }
+          : null,
+      ).toEqual(expectedBody.resourceRead);
     }
 
     const schemaTag = (index) => metadata.schema.typeNodes[index].body.tag;

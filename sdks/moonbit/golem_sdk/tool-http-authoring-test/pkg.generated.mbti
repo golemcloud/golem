@@ -1,10 +1,11 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "golemcloud/golem_sdk/tool-http-authoring-test"
 
 import {
   "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
   "golemcloud/golem_sdk/rpc",
   "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
   "golemcloud/golem_sdk/tool",
   "golemcloud/golem_sdk/tool-core",
 }
@@ -85,6 +86,38 @@ pub async fn ReportClient::schedule_status(Self, @system-clock.Instant, String) 
 pub async fn ReportClient::status(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
 pub async fn ReportClient::trigger_generate(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 pub async fn ReportClient::trigger_status(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+type ResourceError
+pub impl @tool-core.ToolErrorSchema for ResourceError
+
+type Resources
+pub fn Resources::download(@tool.ProviderOutput) -> Result[String, ResourceError]
+pub fn Resources::ordinary() -> String
+pub fn Resources::status() -> String
+pub fn Resources::structured(@tool.ProviderOutput) -> Result[String, ResourceError]
+
+pub(all) struct ResourcesClient {
+  client : @tool.ToolClient
+}
+pub async fn ResourcesClient::download(Self) -> Result[@tool.TypedToolInvocation[String, ResourceError], @tool.ToolError[ResourceError]]
+pub fn ResourcesClient::drop(Self) -> Unit
+pub fn ResourcesClient::get_download_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]]
+pub fn ResourcesClient::get_ordinary_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn ResourcesClient::get_status_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn ResourcesClient::get_structured_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]]
+pub fn ResourcesClient::new() -> Self
+pub fn ResourcesClient::new_for(String) -> Self
+pub async fn ResourcesClient::ordinary(Self) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::schedule_download(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]], @tool.ToolError[ResourceError]]
+pub async fn ResourcesClient::schedule_ordinary(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::schedule_status(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::schedule_structured(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]], @tool.ToolError[ResourceError]]
+pub async fn ResourcesClient::status(Self) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::structured(Self) -> Result[@tool.TypedToolInvocation[String, ResourceError], @tool.ToolError[ResourceError]]
+pub async fn ResourcesClient::trigger_download(Self) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]], @tool.ToolError[ResourceError]]
+pub async fn ResourcesClient::trigger_ordinary(Self) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::trigger_status(Self) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn ResourcesClient::trigger_structured(Self) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[ResourceError]]], @tool.ToolError[ResourceError]]
 
 type Retained
 pub fn Retained::administration() -> Unit

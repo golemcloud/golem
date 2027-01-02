@@ -1048,6 +1048,24 @@ fn build_command_node(
     let annotations = build_annotations(cmd.annotations.as_ref());
     let positional_plan = build_positional_plan(cmd, &body_option_decls, repr)?;
     let prompt_hint = opt_str(cmd.prompt_hint.as_ref());
+    let resource_read = match &cmd.resource_read {
+        Some(resource) => {
+            let payload = if resource.payload == "result" {
+                quote! { golem_rust::schema::tool::ResourcePayload::Result }
+            } else {
+                let name = &resource.payload;
+                quote! { golem_rust::schema::tool::ResourcePayload::Stream(#name.to_string()) }
+            };
+            let not_found = opt_str(resource.not_found.as_ref());
+            quote! {
+                ::std::option::Option::Some(golem_rust::schema::tool::ResourceReadSpec {
+                    payload: #payload,
+                    not_found: #not_found,
+                })
+            }
+        }
+        None => quote! { ::std::option::Option::None },
+    };
 
     let tail_tokens = match tail {
         Some(t) => quote! { ::std::option::Option::Some(#t) },
@@ -1069,6 +1087,7 @@ fn build_command_node(
     let body = quote! {
         golem_rust::agentic::ExtendedCommandBody {
             prompt_hint: #prompt_hint,
+            resource_read: #resource_read,
             positionals: golem_rust::agentic::ExtendedPositionals {
                 fixed: ::std::vec![ #(#fixed),* ],
                 tail: #tail_tokens,
