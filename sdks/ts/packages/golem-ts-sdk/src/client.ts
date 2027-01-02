@@ -19,6 +19,7 @@
 // symmetric by construction. Reuses the host `WasmRpc` resource (no decorator
 // `Type.Type`/metadata).
 
+import { decodeOwnedResult } from './tool';
 import { getAgentTypeByAgentId, type Datetime } from 'golem:agent/host@2.0.0';
 import type { InvocationMetadata } from './invocationId';
 import {
@@ -544,7 +545,7 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
           signal,
           scopeCard,
         );
-        const value = decodeWire(invocation.value);
+        const value = await decodeOwnedResult(invocation.value, decodeWire);
         return mode === 'ephemeral' ? { metadata: invocation.metadata, value } : value;
       }
       const invocation = await remote.invokeAndAwaitWithMetadata(
@@ -553,7 +554,9 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
         signal,
         scopeCard,
       );
-      const value = decodeOutput(method, invocation.value);
+      const value = await decodeOwnedResult(invocation.value, (value) =>
+        decodeOutput(method, value),
+      );
       return mode === 'ephemeral' ? { metadata: invocation.metadata, value } : value;
     };
     const methodFn =

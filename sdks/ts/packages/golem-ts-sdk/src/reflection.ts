@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { decodeOwnedResult } from './tool';
 import {
   getAllAgentTypes as hostGetAllAgentTypes,
   getAgentType as hostGetAgentType,
@@ -394,8 +395,9 @@ export class ReflectedAgentMethod {
     try {
       return {
         metadata: result.metadata,
-        value:
-          result.value === undefined ? undefined : this.definition.output?.unpackJson(result.value),
+        value: await decodeOwnedResult(result.value, (value) =>
+          value === undefined ? undefined : this.definition.output?.unpackJson(value),
+        ),
       };
     } catch (error) {
       throw new RemoteOutputError(
@@ -417,7 +419,7 @@ export class ReflectedAgentMethod {
       signal,
       scopeCard === null ? undefined : (scopeCard ?? this.defaultScopeCard),
     );
-    this.checkOutput(result.value);
+    await decodeOwnedResult(result.value, (value) => this.checkOutput(value));
     return result;
   }
 

@@ -464,6 +464,7 @@ export function setResponse(value) {{ response = value; }}
 export const bridge = {{
   assertJsonValue, parseJsonValue, stringifyJsonValue,
   withCapabilityAdoptionTransaction: (body) => body(),
+  decodeOwnedResult: (result, decode) => decode(result),
   upsertRemoteAgent: () => ({{
     invokeAndAwait: async (_method, input) => response ?? input.fields[0],
   }}),
@@ -493,6 +494,87 @@ for (const response of [{ tag: 'string', value: '{}' }, { tag: 'json', value: '{
             );
         }
     }
+}
+
+#[test]
+fn guest_clients_release_the_streams_of_a_refused_result_once() {
+    let dir = TempDir::new().unwrap();
+    let dir = Utf8Path::from_path(dir.path()).unwrap();
+    generate_and_compile_with_mode(
+        agent(
+            "RefusedAgent",
+            "typescript",
+            vec![],
+            vec![
+                method(
+                    "items",
+                    vec![],
+                    Some(SchemaType::record(vec![
+                        named_field("items", SchemaType::stream(Some(SchemaType::string()))),
+                        named_field("details", SchemaType::json()),
+                    ])),
+                ),
+                method("clear", vec![], None),
+            ],
+            vec![],
+            AgentMode::Durable,
+        ),
+        dir,
+        TypeScriptBridgeMode::GuestWasmRpc,
+    );
+    let package = dir.join("refused-agent-guest-client");
+    let client = package.join("refused-agent-guest-client.js");
+    let source = std::fs::read_to_string(&client).unwrap();
+    std::fs::write(
+        &client,
+        source.replace("@golemcloud/golem-ts-sdk", "./guest-runtime.mjs"),
+    )
+    .unwrap();
+    let stream_scope = std::fs::canonicalize(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../sdks/ts/packages/golem-ts-sdk/dist/runtime/internal/schema-model/streamScope.mjs"
+    ))
+    .unwrap();
+    std::fs::write(
+        package.join("guest-runtime.mjs"),
+        format!(
+            r#"import {{ ownSchemaValueStreams, withNativeStreamScope }} from {};
+export let closes = 0;
+const response = () => ({{ tag: 'record', fields: [
+  {{ tag: 'stream', handle: {{ close: () => {{ closes += 1; }} }} }},
+  {{ tag: 'string', value: 'not JSON' }},
+] }});
+export const bridge = {{
+  ownSchemaValueStreams, withNativeStreamScope,
+  withCapabilityAdoptionTransaction: (body) => body(),
+  throwIfAborted: () => {{}},
+  v: {{ record: (fields) => ({{ tag: 'record', fields }}) }},
+  agentStreamFromHandle: (handle) => handle,
+  parseJsonValue: JSON.parse,
+  decodeOwnedResult: async (result, decode) => {{
+    try {{ return await decode(result); }}
+    catch (error) {{ result.fields[0].handle.close(); throw error; }}
+  }},
+  upsertRemoteAgent: () => ({{ invokeAndAwait: async () => response() }}),
+}};
+"#,
+            serde_json::to_string(&stream_scope).unwrap(),
+        ),
+    )
+    .unwrap();
+    run_node_script(
+        &package,
+        "refused-results.mjs",
+        r#"import assert from 'node:assert/strict';
+import { RefusedAgent } from './refused-agent-guest-client.js';
+import * as runtime from './guest-runtime.mjs';
+const client = await RefusedAgent.upsert();
+await assert.rejects(client.items(), /Expected a JSON schema value/);
+assert.equal(runtime.closes, 1);
+await assert.rejects(client.clear(), /unexpected result value/);
+assert.equal(runtime.closes, 2);
+"#,
+    );
 }
 
 fn uuid_agent() -> AgentTypeSchema {

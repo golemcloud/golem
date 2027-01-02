@@ -2573,11 +2573,13 @@ export function withWireValueOwnership<T>(
   );
 }
 
-/** @internal Own wire endpoints through final validation and conversion. */
-export function withWireTreeOwnership<T>(
-  tree: WireSchemaValueTree,
-  decode: (lift: () => SchemaValue) => T,
-): T | Promise<never> {
+type WireTreeRejection = (error: unknown, lifted?: SchemaValue) => never | Promise<never>;
+
+/**
+ * @internal Records the resources of a wire tree before a decoder moves them. The returned function
+ * releases them and fails with its error.
+ */
+export function wireTreeRejection(tree: WireSchemaValueTree): WireTreeRejection {
   const resources = new Map<object, Array<{ tag: string; val: unknown }>>();
   const streams = new Set<SchemaValueStream>();
   const nodes = tree?.valueNodes;
@@ -2595,8 +2597,7 @@ export function withWireTreeOwnership<T>(
       if (node.tag === 'stream-value') streams.add(node.val);
     }
   }
-  let lifted: SchemaValue | undefined;
-  const reject = (error: unknown): never | Promise<never> => {
+  return (error, lifted) => {
     if (isDecodedToolError(error)) throw error;
     if (lifted !== undefined) relinquishSchemaValueCapabilities(lifted);
     const dispose = (): never => {
@@ -2634,6 +2635,44 @@ export function withWireTreeOwnership<T>(
       return dispose();
     })();
   };
+}
+
+const resultRejections = new WeakMap<object, WireTreeRejection>();
+
+/** @internal Lets {@link decodeOwnedResult} release the resources of a lifted result. */
+export function retainResultRejection(result: object, rejection: WireTreeRejection): void {
+  resultRejections.set(result, rejection);
+}
+
+/**
+ * @internal Decodes the awaited result of a remote agent. When `decode` refuses the result, releases
+ * the resources that the host returned in it.
+ */
+export function decodeOwnedResult<Value extends SchemaValue | WireSchemaValueTree, T>(
+  result: Value | undefined,
+  decode: (result: Value | undefined) => T,
+): T | Promise<never> {
+  const reject = (error: unknown): never | Promise<never> => {
+    const rejection = result && resultRejections.get(result);
+    if (!rejection) throw error;
+    return rejection(error, 'tag' in result ? result : undefined);
+  };
+  try {
+    const value = decode(result);
+    return value instanceof Promise ? (value.catch(reject) as T) : value;
+  } catch (error) {
+    return reject(error);
+  }
+}
+
+/** @internal Own wire endpoints through final validation and conversion. */
+export function withWireTreeOwnership<T>(
+  tree: WireSchemaValueTree,
+  decode: (lift: () => SchemaValue) => T,
+): T | Promise<never> {
+  const rejection = wireTreeRejection(tree);
+  let lifted: SchemaValue | undefined;
+  const reject = (error: unknown) => rejection(error, lifted);
   try {
     const value = decode(() => (lifted = schemaValueFromWit(tree)));
     return value instanceof Promise ? (value.catch(reject) as T) : value;

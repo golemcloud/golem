@@ -1,5 +1,6 @@
 /** Effect-native runtime agent reflection and schema-checked clients. @since 1.6.0 */
 export * from "./ToolReflection.js"
+import { discardRejectedPayload } from "./internal/tool/discardRejectedPayload.js"
 import { Effect, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
@@ -512,7 +513,7 @@ const reflectedClient = (type: AgentType, rpc: RpcConnection): ReflectedAgentCli
             reason: `${name}: live streams require invoke-and-await`,
           })
         : Effect.void
-      const checkOutput = (
+      const validateOutput = (
         value: CoreTypes.SchemaValueTree | undefined,
       ): Effect.Effect<CoreTypes.SchemaValueTree | undefined, RemoteOutputError> => {
         if (definition.output === undefined)
@@ -530,10 +531,15 @@ const reflectedClient = (type: AgentType, rpc: RpcConnection): ReflectedAgentCli
               ),
             )
       }
+      const checkOutput = (value: CoreTypes.SchemaValueTree | undefined) =>
+        discardRejectedPayload(value, validateOutput(value))
       const unpackOutput = (value: CoreTypes.SchemaValueTree | undefined) =>
         value === undefined
           ? Effect.succeed(undefined)
-          : Effect.try({ try: () => definition.output!.unpackJson(value), catch: schemaError })
+          : discardRejectedPayload(
+              value,
+              Effect.try({ try: () => definition.output!.unpackJson(value), catch: schemaError }),
+            )
       const checkedHandle = (
         invocation: Invocation<CoreTypes.SchemaValueTree | undefined>,
       ): ReflectedHandle<CoreTypes.SchemaValueTree> => mapInvocation(invocation, checkOutput)
@@ -554,13 +560,10 @@ const reflectedClient = (type: AgentType, rpc: RpcConnection): ReflectedAgentCli
             Effect.flatMap((result) =>
               result.value === undefined
                 ? Effect.succeed({ metadata: result.metadata })
-                : Effect.try({
-                    try: () => ({
-                      metadata: result.metadata,
-                      value: definition.output!.unpackJson(result.value!),
-                    }),
-                    catch: schemaError,
-                  }),
+                : Effect.map(unpackOutput(result.value), (value) => ({
+                    metadata: result.metadata,
+                    value: value!,
+                  })),
             ),
           ),
         triggerValue: (input: CoreTypes.SchemaValueTree) =>

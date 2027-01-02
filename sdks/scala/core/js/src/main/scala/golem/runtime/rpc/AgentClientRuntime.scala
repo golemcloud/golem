@@ -19,6 +19,7 @@ package golem.runtime.rpc
 import golem.host.PermissionsApi.ScopeCard
 import golem.host.js.schema.JsSchemaValueTree
 import golem.host.SchemaWireInterop
+import golem.runtime.autowire.SchemaPayload
 import golem.runtime.{AgentMethod, AgentType, OutputCodec, OutputMetadata}
 import golem.runtime.{WireAgentClientType, WireClientMethod}
 import golem.schema.wire.{ConcreteCodec, WitSchemaValueTree}
@@ -224,7 +225,10 @@ object AgentClientRuntime {
   private def decodeWire[A](codec: Option[ConcreteCodec[A]], value: Option[JsSchemaValueTree]): A =
     codec match {
       case None =>
-        if (value.nonEmpty) throw new IllegalArgumentException("agent result unexpectedly contained a value")
+        if (value.nonEmpty) {
+          SchemaPayload.discardResult(value)
+          throw new IllegalArgumentException("agent result unexpectedly contained a value")
+        }
         ().asInstanceOf[A]
       case Some(concrete) =>
         concrete.decode(
@@ -314,14 +318,14 @@ object AgentClientRuntime {
 
   private def decodeOutputAsync[Out](outputCodec: OutputCodec[Out], result: Option[JsSchemaValueTree]): Future[Out] =
     outputCodec.metadata match {
-      case OutputMetadata.Unit      => Future.successful(().asInstanceOf[Out])
+      case OutputMetadata.Unit =>
+        SchemaPayload.discardResult(result)
+        Future.successful(().asInstanceOf[Out])
       case OutputMetadata.Single(_) =>
-        Future.fromTry(
-          scala.util.Try(
-            SchemaRpcCodec
-              .decodeSingleResult[Out](result)(outputCodec.from.get)
-              .fold(err => throw js.JavaScriptException(err), identity)
-          )
+        SchemaPayload.decodeResultAsync(
+          SchemaRpcCodec
+            .decodeSingleResult[Out](result)(outputCodec.from.get)
+            .fold(err => throw js.JavaScriptException(err), identity)
         )
     }
 
@@ -422,7 +426,10 @@ object AgentClientRuntime {
         case Left(error)   => Future.failed(new IllegalArgumentException(error))
         case Right(params) =>
           attempt(call(params)).map(_.mapResult { result =>
-            decodeOutput(method.outputCodec, result).fold(error => throw new IllegalArgumentException(error), identity)
+            SchemaPayload.decodeResult(
+              decodeOutput(method.outputCodec, result)
+                .fold(error => throw new IllegalArgumentException(error), identity)
+            )
           })
       }
     }

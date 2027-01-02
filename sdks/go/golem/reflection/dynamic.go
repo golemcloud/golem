@@ -144,9 +144,11 @@ func readDynamicResult(method string, res witTypes.Option[types.SchemaValueTree]
 	if !has {
 		return golem.None[core.SchemaValue](), nil
 	}
-	value, err := witschema.ValueToCore(result)
-	if err != nil {
-		return golem.None[core.SchemaValue](), fmt.Errorf("golem: %s returned an unreadable result: %w", method, err)
-	}
-	return golem.Some(value), nil
+	return witschema.DecodeOwned(result, func() (golem.Option[core.SchemaValue], error) {
+		value, err := witschema.ValueToCore(result)
+		if err != nil {
+			return golem.None[core.SchemaValue](), fmt.Errorf("golem: %s returned an unreadable result: %w", method, err)
+		}
+		return golem.Some(value), nil
+	})
 }

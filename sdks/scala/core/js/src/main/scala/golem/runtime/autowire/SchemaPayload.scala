@@ -139,6 +139,30 @@ object SchemaPayload {
     }
   }
 
+  /**
+   * Like [[decodeResultAsync]] for a synchronous decoder. A failure closes the
+   * streams in the background.
+   */
+  private[golem] def decodeResult[A](decode: => A): A = {
+    val ownership = new AgentStreamOwnership
+    try {
+      val result = AgentStreamOwnership.capture(ownership)(decode)
+      ownership.handoff()
+      result
+    } catch {
+      case NonFatal(error) => ownership.close(); throw error
+    }
+  }
+
+  /** Releases the resources of a result that no caller receives. */
+  private[golem] def discardResult(result: Option[JsSchemaValueTree]): Unit =
+    result.foreach { tree =>
+      AgentStreamOwnership.cleanup {
+        SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(tree)))
+        Future.successful(())
+      }
+    }
+
   private[autowire] def withDecodedInput[A, B](tree: JsSchemaValueTree)(
     use: Either[FromSchemaError, A] => Future[B]
   )(implicit ev: FromSchema[A]): Future[B] = {

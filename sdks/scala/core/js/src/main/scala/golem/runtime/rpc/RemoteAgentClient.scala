@@ -21,6 +21,7 @@ import golem.concurrent.GolemExecutionContext
 import golem.host.js.JsAgentId
 import golem.host.PermissionsApi.ScopeCard
 import golem.host.js.schema.JsSchemaValueTree
+import golem.runtime.autowire.SchemaPayload
 import golem.runtime.rpc.host.WasmRpcApi
 import golem.runtime.rpc.host.WasmRpcApi.WasmRpcClient
 
@@ -65,7 +66,9 @@ final case class RemoteAgentClient(
   def trigger[Out](functionName: String, input: JsSchemaValueTree)(
     decode: Option[JsSchemaValueTree] => Out
   ): Future[Invocation[Out]] =
-    rpc.trigger(functionName, input).map(_.mapResult(decode))(GolemExecutionContext.global)
+    rpc
+      .trigger(functionName, input)
+      .map(_.mapResult(result => SchemaPayload.decodeResult(decode(result))))(GolemExecutionContext.global)
 
   /**
    * Schedules the method for `datetime`, and returns its handle once the target
@@ -75,7 +78,9 @@ final case class RemoteAgentClient(
   def schedule[Out](datetime: Datetime, functionName: String, input: JsSchemaValueTree)(
     decode: Option[JsSchemaValueTree] => Out
   ): Future[Invocation[Out]] =
-    rpc.schedule(datetime, functionName, input).map(_.mapResult(decode))(GolemExecutionContext.global)
+    rpc
+      .schedule(datetime, functionName, input)
+      .map(_.mapResult(result => SchemaPayload.decodeResult(decode(result))))(GolemExecutionContext.global)
 }
 
 object RemoteAgentClient {

@@ -12,12 +12,10 @@ package golem.runtime.rpc
 
 import golem.InvocationId
 import golem.concurrent.GolemExecutionContext
-import golem.host.SchemaWireInterop
 import golem.host.js.schema.JsSchemaValueTree
 import golem.runtime.autowire.SchemaPayload
 import golem.runtime.rpc.host.WasmRpcApi
-import golem.schema.{AgentStreamOwnership, FromSchema, SchemaValue}
-import golem.schema.wire.SchemaWire
+import golem.schema.{FromSchema, SchemaValue}
 
 import scala.concurrent.Future
 import scala.scalajs.js
@@ -184,12 +182,7 @@ object Invocation {
   ): js.UndefOr[JsSchemaValueTree] = {
     val result = output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]]
     if (output.tag != tag) {
-      result.foreach { value =>
-        AgentStreamOwnership.cleanup {
-          SchemaWire.releaseOwned(SchemaWire.schemaValueFromWit(SchemaWireInterop.valueTreeFromJs(value)))
-          Future.successful(())
-        }
-      }
+      SchemaPayload.discardResult(result.toOption)
       throw AgentRpcException(AgentRpcError.Protocol(s"expected $expected invocation output, got ${output.tag}"))
     }
     result
@@ -229,7 +222,7 @@ object Invocation {
   }
 
   private def decodeWith[Out](decoder: FromSchema[Out]): Option[JsSchemaValueTree] => Future[Out] = { result =>
-    val decoded =
+    def decoded =
       try
         result match {
           case Some(tree) => SchemaPayload.decode[Out](tree)(decoder).left.map(_.message)
@@ -240,6 +233,6 @@ object Invocation {
               .map(_ => "Expected a return value for a non-unit method output, got none")
         }
       catch { case NonFatal(error) => Left(String.valueOf(error.getMessage)) }
-    decoded.fold(error => Future.failed(new IllegalArgumentException(error)), Future.successful)
+    SchemaPayload.decodeResultAsync(decoded.fold(error => throw new IllegalArgumentException(error), identity))
   }
 }

@@ -30,6 +30,7 @@ import (
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	clock "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_clocks_0_3_0_system_clock"
 	witAsync "github.com/golemcloud/golem/sdks/go/golem/internal/witasync"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
 	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
@@ -269,14 +270,15 @@ func (m MethodDef[Id, In, Out]) encodeInput(b *engine.ValBuilder, target string,
 
 // decodeOutput decodes a remote result through the LOCAL descriptor's Out codec.
 // That codec checks every node tag, so a remote returning the wrong shape yields
-// an error rather than a panic. The permission cards in the result that the
-// decode does not keep go back to the host.
+// an error rather than a panic. The capabilities of a result it refuses, and the
+// permission cards that a successful decode does not keep, go back to the host.
 func decodeOutput[Out any](target, method string, out witTypes.Option[types.SchemaValueTree]) (Out, error) {
 	var zero Out
 	outType := reflect.TypeFor[Out]()
 	if outType == reflect.TypeFor[Unit]() {
 		if out.IsSome() {
 			engine.ReleaseCardsIn(out.Some().ValueNodes, releaseCard)
+			witschema.ReleaseTree(out.Some())
 		}
 		return zero, nil
 	}
@@ -287,17 +289,19 @@ func decodeOutput[Out any](target, method string, out witTypes.Option[types.Sche
 		}
 	}
 	tree := out.Some()
-	dst := reflect.New(outType).Elem()
-	dec := engine.Decoder{Nodes: tree.ValueNodes}
-	if err := defs.Compile(outType).Decode(&dec, dst, tree.Root); err != nil {
-		dec.ReleaseCards(releaseCard)
-		return zero, &RemoteCallError{
-			Target: target, Method: method, Kind: RemoteProtocolError,
-			Message: "remote returned an undecodable value: " + err.Error(),
+	return witschema.DecodeOwned(tree, func() (Out, error) {
+		dst := reflect.New(outType).Elem()
+		dec := engine.Decoder{Nodes: tree.ValueNodes}
+		if err := defs.Compile(outType).Decode(&dec, dst, tree.Root); err != nil {
+			dec.ReleaseCards(releaseCard)
+			return zero, &RemoteCallError{
+				Target: target, Method: method, Kind: RemoteProtocolError,
+				Message: "remote returned an undecodable value: " + err.Error(),
+			}
 		}
-	}
-	dec.ReleaseRest(releaseCard)
-	return dst.Interface().(Out), nil
+		dec.ReleaseRest(releaseCard)
+		return dst.Interface().(Out), nil
+	})
 }
 
 // ---------------------------------------------------------------------------

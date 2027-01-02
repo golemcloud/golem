@@ -377,10 +377,7 @@ final class ReflectedAgentMethod private[reflection] (val definition: AgentMetho
           invocation.value match {
             case None         => Right(InvocationOutput(invocation.metadata, None))
             case Some(result) =>
-              definition.output
-                .toRight(GolemReflectError.SchemaDecode("unit method returned a value"))
-                .flatMap(_.unpackJson(result).left.map(error => GolemReflectError.SchemaDecode(error.message)))
-                .map(json => InvocationOutput(invocation.metadata, Some(json)))
+              unpackOutput(result).map(json => InvocationOutput(invocation.metadata, Some(json)))
           }
         })
     }
@@ -450,12 +447,16 @@ final class ReflectedAgentMethod private[reflection] (val definition: AgentMetho
     validateOutput(definition, value).fold(error => throw new IllegalArgumentException(error.message), identity)
 
   private def jsonInvocation(invocation: Invocation[Option[SchemaValue]]): Invocation[Option[Json]] =
-    invocation.mapResult(_.map { value =>
+    invocation.mapResult(
+      _.map(unpackOutput(_).fold(error => throw new IllegalArgumentException(error.message), identity))
+    )
+
+  private def unpackOutput(value: SchemaValue): Either[GolemReflectError, Json] =
+    decodeOwned(Some(value)) {
       definition.output
         .toRight(GolemReflectError.SchemaDecode("unit method returned a value"))
         .flatMap(_.unpackJson(value).left.map(error => GolemReflectError.SchemaDecode(error.message)))
-        .fold(error => throw new IllegalArgumentException(error.message), identity)
-    })
+    }
 
   private def rejectNonAwaitedStreams(operation: String): Either[GolemReflectError, Unit] =
     Either.cond(
@@ -715,12 +716,30 @@ private[reflection] object ReflectionInternals {
     definition: AgentMethod,
     output: Option[SchemaValue]
   ): Either[GolemReflectError, Option[SchemaValue]] =
-    (definition.output, output) match {
-      case (None, None)                => Right(output)
-      case (Some(schema), Some(value)) => validate(schema, value).map(_ => output)
-      case (None, Some(_))             => Left(GolemReflectError.SchemaDecode("unit method returned a value"))
-      case (Some(_), None)             => Left(GolemReflectError.SchemaDecode("single-output method returned no value"))
+    decodeOwned(output) {
+      (definition.output, output) match {
+        case (None, None)                => Right(output)
+        case (Some(schema), Some(value)) => validate(schema, value).map(_ => output)
+        case (None, Some(_))             => Left(GolemReflectError.SchemaDecode("unit method returned a value"))
+        case (Some(_), None)             => Left(GolemReflectError.SchemaDecode("single-output method returned no value"))
+      }
     }
+
+  /** Releases the resources of `value` when `decode` refuses it. */
+  def decodeOwned[A](value: Option[SchemaValue])(
+    decode: => Either[GolemReflectError, A]
+  ): Either[GolemReflectError, A] = {
+    val ownership       = new AgentStreamOwnership
+    def release(): Unit = {
+      AgentStreamOwnership.cleanup { value.foreach(SchemaWire.releaseOwned(_)); Future.successful(()) }
+      ownership.close()
+    }
+    try {
+      val result = AgentStreamOwnership.capture(ownership)(decode)
+      if (result.isRight) ownership.handoff() else release()
+      result
+    } catch { case NonFatal(error) => release(); throw error }
+  }
 
   def encode(value: SchemaValue): Either[GolemReflectError, JsSchemaValueTree] =
     try Right(SchemaWireInterop.valueTreeToJs(SchemaWire.schemaValueToWit(value)))

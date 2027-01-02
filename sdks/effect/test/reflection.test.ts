@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Fiber, Layer, Result } from "effect"
+import { vi } from "vitest"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -457,6 +458,22 @@ describe("reflection", () => {
               _tag: "Failure",
               failure: { _tag: "RemoteOutputError" },
             })
+            const secret = { [Symbol.dispose]: vi.fn() }
+            output = { root: 0, valueNodes: [{ tag: "secret-value", val: secret as never }] }
+            expect(
+              Result.isFailure(
+                yield* Effect.result(method.invoke({ node: { label: "first", next: null } })),
+              ),
+            ).toBe(true)
+            expect(secret[Symbol.dispose]).toHaveBeenCalledOnce()
+            const later = { [Symbol.dispose]: vi.fn() }
+            output = { root: 0, valueNodes: [{ tag: "secret-value", val: later as never }] }
+            const refused = yield* method.trigger({ node: { label: "first", next: null } }).pipe(
+              Effect.flatMap((invocation) => Effect.result(invocation.awaitResult)),
+              Effect.scoped,
+            )
+            expect(Result.isFailure(refused)).toBe(true)
+            expect(later[Symbol.dispose]).toHaveBeenCalledOnce()
             output = { root: 0, valueNodes: [{ tag: "string-value", val: "later" }] }
             const triggered = yield* method.trigger({ node: { label: "first", next: null } })
             expect(yield* triggered.awaitResult).toBe("later")
