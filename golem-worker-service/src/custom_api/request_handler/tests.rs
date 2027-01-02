@@ -1983,7 +1983,7 @@ fn durable_stream_routes() -> CompiledRoutes {
             route(
                 route_id_offset + 8,
                 HttpMethod::Method(golem_schema::http::HttpMethod::Delete(Default::default())),
-                fork_slot_path,
+                fork_slot_path.clone(),
                 RequestBodySchema::Unused,
                 behaviour.clone(),
             ),
@@ -2023,6 +2023,13 @@ fn durable_stream_routes() -> CompiledRoutes {
                 route_id_offset + 13,
                 HttpMethod::Method(golem_schema::http::HttpMethod::Head(Default::default())),
                 slot_path,
+                RequestBodySchema::Unused,
+                behaviour.clone(),
+            ),
+            route(
+                route_id_offset + 15,
+                HttpMethod::Method(golem_schema::http::HttpMethod::Post(Default::default())),
+                fork_slot_path,
                 RequestBodySchema::Unused,
                 behaviour.clone(),
             ),
@@ -2509,19 +2516,21 @@ async fn valid_lazy_append_creates_once_and_preserves_body() {
 
     let (handler, harness) = request_handler_and_harness();
     let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let invocation_key = Some(uuid::Uuid::new_v4().into());
     harness
         .native_sessions
         .lock()
         .unwrap()
         .public_session_creation = Some(CreateStreamSessionSuccess {
         session: session.clone(),
-        invocation_key: Some(uuid::Uuid::new_v4().into()),
+        invocation_key,
         ..Default::default()
     });
     harness.script_durable_stream_reads(vec![
         None,
         None,
         Some(ReadStreamSlotSuccess {
+            invocation_key,
             writable: true,
             element_schema: Some(SchemaGraph::anonymous(SchemaType::u8()).into()),
             ..Default::default()
@@ -3708,6 +3717,175 @@ fn resolved_session(
 }
 
 #[test]
+async fn fork_headers_are_rejected_outside_fork_put() {
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    for path in [
+        format!("/writable/invocations/{session}/streams/requests"),
+        format!("/writable/forks/branch/invocations/{session}/streams/requests"),
+    ] {
+        for method in [
+            http::Method::GET,
+            http::Method::POST,
+            http::Method::DELETE,
+            http::Method::PUT,
+        ] {
+            if method == http::Method::PUT && path.contains("/forks/") {
+                continue;
+            }
+            for header in [
+                "stream-forked-from",
+                "stream-fork-offset",
+                "stream-fork-sub-offset",
+            ] {
+                let (handler, harness) = request_handler_and_harness();
+                let response = handler
+                    .handle_request(
+                        durable_stream_request(method.clone(), &path)
+                            .header(header, "value")
+                            .finish(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {path} {header}"
+                );
+                assert!(
+                    harness
+                        .durable_stream_read_requests
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+                assert!(harness.native_sessions.lock().unwrap().appends.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+async fn lazy_creation_and_later_appends_require_their_own_authority() {
+    use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    use golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess;
+    use golem_common::model::authority::CatalogOperation;
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let path = format!("/writable/invocations/{session}/streams/requests");
+    let (unknown_handler, unknown_harness) = request_handler_and_harness();
+    unknown_harness.script_durable_stream_reads(vec![None]);
+    // An unknown fork cannot be lazily created. Its POST uses the same CORS contract.
+    let unknown_path = format!("/writable/forks/missing/invocations/{session}/streams/requests");
+    let unknown = answer(
+        unknown_handler
+            .handle_request(durable_stream_request(http::Method::POST, &unknown_path).finish())
+            .await
+            .unwrap(),
+    )
+    .await;
+    for method in [http::Method::PUT, http::Method::POST] {
+        let expected = if method == http::Method::PUT {
+            unknown_harness.script_durable_stream_reads(vec![None]);
+            answer(
+                unknown_handler
+                    .handle_request(durable_stream_request(http::Method::HEAD, &path).finish())
+                    .await
+                    .unwrap(),
+            )
+            .await
+        } else {
+            unknown.clone()
+        };
+        let (handler, harness, denier, _) = denying_request_handler();
+        harness.script_durable_stream_reads(vec![None, None]);
+        let response = handler
+            .handle_request(
+                durable_stream_request(method.clone(), &path)
+                    .content_type("application/vnd.golem.fragment")
+                    .body(if method == http::Method::POST {
+                        "input"
+                    } else {
+                        ""
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answer(response).await,
+            expected,
+            "{method} denial must look unknown"
+        );
+        assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+        assert!(harness.native_sessions.lock().unwrap().appends.is_empty());
+        assert_eq!(
+            denier.requests.lock().unwrap()[0].operation.name(),
+            CatalogOperation::InvokeAgent
+        );
+    }
+
+    let denier = Arc::new(RecordingDenier {
+        granted: std::sync::Mutex::new(vec![
+            golem_common::model::authority::AgentVerb::Invoke.into(),
+        ]),
+        ..Default::default()
+    });
+    let (handler, harness) = request_handler_and_harness_with(Arc::new(
+        crate::custom_api::route_authority::RouteAuthority::new(
+            denier.clone(),
+            audit_into(TestAuditSink::keeping()),
+        ),
+    ));
+    let mut ready = resolved_session(Some(uuid::Uuid::from_u128(17)));
+    ready.content_type = "application/vnd.golem.fragment".into();
+    ready.element_schema = Some(SchemaGraph::anonymous(SchemaType::u8()).into());
+    harness
+        .durable_stream_creations
+        .lock()
+        .unwrap()
+        .push_back(CreateStreamSessionSuccess {
+            invocation_key: ready.invocation_key,
+            session,
+            ..Default::default()
+        });
+    harness.script_durable_stream_reads(vec![None, None, Some(ready.clone())]);
+    let creating = handler
+        .handle_request(
+            durable_stream_request(http::Method::POST, &path)
+                .content_type("application/vnd.golem.fragment")
+                .body("first"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(creating.status(), StatusCode::NO_CONTENT);
+    assert_eq!(harness.native_sessions.lock().unwrap().appends.len(), 1);
+    assert_eq!(
+        denier.requests.lock().unwrap().len(),
+        1,
+        "starting input needs no send"
+    );
+
+    harness.script_durable_stream_reads(vec![Some(ready)]);
+    let later = handler
+        .handle_request(
+            durable_stream_request(http::Method::POST, &path)
+                .content_type("application/vnd.golem.fragment")
+                .body("later"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer(later).await, unknown);
+    assert_eq!(
+        harness.native_sessions.lock().unwrap().appends.len(),
+        1,
+        "denied input must not append"
+    );
+    assert_eq!(
+        denier.requests.lock().unwrap()[1].operation.name(),
+        CatalogOperation::AppendStream
+    );
+}
+
+#[test]
 async fn a_denied_durable_stream_request_answers_as_a_never_created_session() {
     use golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission;
     let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
@@ -3956,6 +4134,86 @@ async fn each_durable_stream_request_decides_its_own_operation_and_target() {
         );
     }
     assert!(harness.native_sessions.lock().unwrap().starts.is_empty());
+}
+
+#[test]
+async fn a_lazy_append_stays_with_the_agent_incarnation_that_allowed_its_start() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess;
+
+    let (handler, harness) = request_handler_and_harness();
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let base = format!("/writable/invocations/{session}");
+    let invocation_key = Some(uuid::Uuid::from_u128(0x1a).into());
+    harness
+        .durable_stream_creations
+        .lock()
+        .unwrap()
+        .push_back(CreateStreamSessionSuccess {
+            invocation_key,
+            ..Default::default()
+        });
+    let created = handler
+        .handle_request(
+            durable_stream_request(http::Method::PUT, &base)
+                .content_type("application/json")
+                .body("{}"),
+        )
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+    let agent_id = *harness.metadata_reads.lock().unwrap().last().unwrap();
+    let key = golem_common::model::agent::AgentKey::new(
+        AgentTypeName("oracle-agent".into()),
+        golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![])),
+            golem_common::schema::SchemaValue::Record { fields: vec![] },
+        ),
+    )
+    .unwrap();
+    let keyed = harness.add_keyed_agent(&key);
+    let mut metadata = harness.metadata.lock().unwrap().remove(&keyed).unwrap();
+    metadata.agent_id = agent_id;
+    let fingerprint = metadata.fingerprint;
+    harness.metadata.lock().unwrap().insert(agent_id, metadata);
+
+    for (ready_fingerprint, ready_invocation, expected_status) in [
+        (fingerprint.0, invocation_key, StatusCode::NO_CONTENT),
+        (
+            uuid::Uuid::from_u128(0xf2),
+            invocation_key,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            fingerprint.0,
+            Some(uuid::Uuid::from_u128(0x1b).into()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let mut ready = resolved_session(Some(uuid::Uuid::from_u128(17)));
+        ready.invocation_key = ready_invocation;
+        ready.agent_fingerprint = Some(ready_fingerprint.into());
+        ready.content_type = "application/vnd.golem.fragment".into();
+        ready.element_schema = Some(SchemaGraph::anonymous(SchemaType::u8()).into());
+        harness
+            .durable_stream_creations
+            .lock()
+            .unwrap()
+            .push_back(CreateStreamSessionSuccess {
+                invocation_key,
+                ..Default::default()
+            });
+        harness.script_durable_stream_reads(vec![None, None, Some(ready)]);
+        let response = handler
+            .handle_request(
+                durable_stream_request(http::Method::POST, &format!("{base}/streams/requests"))
+                    .content_type("application/vnd.golem.fragment")
+                    .body("input"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(harness.native_sessions.lock().unwrap().appends.len(), 1);
+    }
 }
 
 #[test]
@@ -4599,7 +4857,9 @@ async fn an_append_that_loses_the_creation_race_refuses_an_expiry_policy() {
         (false, StatusCode::NO_CONTENT, 1),
     ] {
         let (handler, harness) = request_handler_and_harness();
-        harness.script_durable_stream_reads(append.reads.clone());
+        let mut reads = append.reads.clone();
+        reads.insert(reads.len() - 1, Some(resolved_session(None)));
+        harness.script_durable_stream_reads(reads);
         harness.durable_stream_creations.lock().unwrap().push_back(
             golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess {
                 invocation_key: Some(uuid::Uuid::from_u128(0x1a).into()),
@@ -4625,6 +4885,68 @@ async fn an_append_that_loses_the_creation_race_refuses_an_expiry_policy() {
             harness.native_sessions.lock().unwrap().appends.len(),
             appends
         );
+    }
+}
+
+#[test]
+async fn an_append_that_finds_a_competing_session_requires_send_before_its_response() {
+    use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    use golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess;
+    use golem_common::model::authority::{AgentVerb, CatalogOperation, InvocationVerb};
+
+    let session = golem_common::model::invocation_session_public::new_durable_stream_session_id();
+    let path = format!("/writable/invocations/{session}/streams/requests");
+    for found_before_create in [true, false] {
+        for expiry in [true, false] {
+            let denier = Arc::new(RecordingDenier {
+                granted: std::sync::Mutex::new(vec![
+                    AgentVerb::Invoke.into(),
+                    InvocationVerb::Cancel.into(),
+                ]),
+                ..Default::default()
+            });
+            let (handler, harness) = request_handler_and_harness_with(Arc::new(
+                crate::custom_api::route_authority::RouteAuthority::new(
+                    denier.clone(),
+                    audit_into(TestAuditSink::keeping()),
+                ),
+            ));
+            let mut reads = vec![None];
+            if !found_before_create {
+                reads.push(None);
+                harness.durable_stream_creations.lock().unwrap().push_back(
+                    CreateStreamSessionSuccess {
+                        invocation_key: resolved_session(None).invocation_key,
+                        replayed: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            reads.push(Some(resolved_session(None)));
+            harness.script_durable_stream_reads(reads);
+            let mut request = durable_stream_request(http::Method::POST, &path)
+                .content_type("application/vnd.golem.fragment");
+            if expiry {
+                request = request.header("stream-ttl", "60");
+            }
+
+            let response = handler.handle_request(request.body("input")).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key("golem-invocation-id"));
+            assert!(harness.native_sessions.lock().unwrap().appends.is_empty());
+            assert_eq!(
+                denier
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .operation
+                    .name(),
+                CatalogOperation::SendInvocationInput,
+            );
+        }
     }
 }
 

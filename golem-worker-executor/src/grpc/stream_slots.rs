@@ -98,8 +98,8 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
             Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
                 worker::StreamSlotReadAdmission::Head
             }
-            Ok(proto::StreamSlotReadAdmission::WaitReady) if request.invocation_key.is_none() => {
-                worker::StreamSlotReadAdmission::WaitReady
+            Ok(proto::StreamSlotReadAdmission::WaitReady) => {
+                worker::StreamSlotReadAdmission::WaitReady(request.invocation_key.map(Into::into))
             }
             Ok(proto::StreamSlotReadAdmission::Continuation) => {
                 worker::StreamSlotReadAdmission::Continuation(
@@ -234,6 +234,13 @@ impl From<proto::AppendToStreamSlotRequest> for worker::AppendToStreamSlotReques
                 }
             }),
             close: request.close,
+            stream_sequence: request.stream_sequence,
+            expected_invocation_key: request
+                .expected_invocation_key
+                .map(|key| golem_common::model::InvocationId(key.into())),
+            expected_agent_fingerprint: request
+                .expected_agent_fingerprint
+                .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into())),
             producer: request.producer.map(|producer| worker::StreamSlotProducer {
                 id: producer.id,
                 epoch: producer.epoch,
@@ -268,6 +275,9 @@ impl From<worker::AppendToStreamSlotResult> for proto::AppendToStreamSlotRespons
                     Outcome::SequenceGap(proto::AppendSequenceGap { expected, received })
                 }
                 worker::AppendStreamSlotOutcome::Closed => Outcome::Closed(Empty {}),
+                worker::AppendStreamSlotOutcome::StreamSequenceConflict => {
+                    Outcome::StreamSequenceConflict(Empty {})
+                }
                 worker::AppendStreamSlotOutcome::NotFound => Outcome::NotFound(Empty {}),
                 worker::AppendStreamSlotOutcome::Gone => Outcome::Gone(Empty {}),
                 worker::AppendStreamSlotOutcome::ReadOnly => Outcome::ReadOnly(Empty {}),
@@ -621,6 +631,19 @@ mod tests {
             })
             .is_err()
         );
+
+        for invocation_key in [None, Some(key)] {
+            assert!(matches!(
+                worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
+                    admission: proto::StreamSlotReadAdmission::WaitReady as i32,
+                    invocation_key: invocation_key.map(|key| key.0.into()),
+                    ..request.clone()
+                })
+                .unwrap()
+                .admission,
+                worker::StreamSlotReadAdmission::WaitReady(pin) if pin == invocation_key
+            ));
+        }
 
         // An invocation read names its invocation and carries no session and no route scope.
         let invocation_read = proto::ReadStreamSlotRequest {

@@ -69,6 +69,20 @@ impl DurableStreamsHandler {
         if metadata.is_none() && !(allow_create && declared_slot.writable()) {
             return Ok(response(StatusCode::NOT_FOUND));
         }
+        if let Some(metadata) = &metadata
+            && let Some(denied) = self
+                .decide_append(request, route, behaviour, agent_id, metadata)
+                .await?
+        {
+            return Ok(denied);
+        }
+        let authorized_target = metadata.as_ref().map(|metadata| {
+            (
+                metadata.agent_fingerprint,
+                metadata.invocation_key,
+                metadata.stream_id,
+            )
+        });
         if metadata.as_ref().is_some_and(|m| m.tombstoned) {
             return Ok(response(StatusCode::GONE));
         }
@@ -76,6 +90,16 @@ impl DurableStreamsHandler {
         if metadata.is_some() && expiry_policy.is_some() {
             return Ok(response(StatusCode::BAD_REQUEST));
         }
+        let stream_sequence = match stream_sequence_header(request.headers()) {
+            Ok(sequence) => sequence,
+            Err(message) => {
+                return Ok(problem(
+                    StatusCode::BAD_REQUEST,
+                    "$headers.stream-seq",
+                    message,
+                ));
+            }
+        };
         // A missing session must not be created by an invalid append. Existing sessions keep
         // their readiness and read-only response precedence.
         let prepared = if metadata.is_none() {
@@ -89,23 +113,24 @@ impl DurableStreamsHandler {
         } else {
             None
         };
+        let mut starting_input = false;
+        let mut invocation_key = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.invocation_key);
+        let mut expected_fingerprint = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.agent_fingerprint);
         let _waiting = if metadata.as_ref().is_none_or(|metadata| metadata.queued) {
             let permit = match self.limiter.try_acquire_reader(&route_key, None) {
                 Ok(permit) => permit,
                 Err(rejection) => return Ok(rejection_response(rejection)),
             };
             if metadata.is_none() {
-                if self
+                let mut existing = self
                     .read_slot(route, agent_id, session, "", Vec::new(), 0, 0)
-                    .await?
-                    .is_some()
-                {
-                    // Another request created the session after the read of the slot, so this
-                    // append goes to an existing session.
-                    if expiry_policy.is_some() {
-                        return Ok(response(StatusCode::BAD_REQUEST));
-                    }
-                } else {
+                    .await?;
+                let sets_expiry = expiry_policy.is_some();
+                if existing.is_none() {
                     // Items that the deployed route refuses must not create a session. An append to
                     // an existing session is checked only against that session's schema, below.
                     if let Some((_, _, body)) = &prepared
@@ -131,23 +156,60 @@ impl DurableStreamsHandler {
                             ),
                         ));
                     }
-                    let sets_expiry = expiry_policy.is_some();
-                    match self
+                    let (created, fingerprint) = match self
                         .create(request, route, behaviour, target, session, expiry_policy)
+                        .await
+                    {
+                        Ok(Ok(created)) => created,
+                        Ok(Err(denied)) => return Ok(denied),
+                        Err(RequestHandlerError::ParameterParsingFailed { error, .. })
+                            if matches!(*error, RequestHandlerError::MissingValue { .. }) =>
+                        {
+                            return Ok(response(StatusCode::NOT_FOUND));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    expected_fingerprint = fingerprint;
+                    starting_input = !created.replayed;
+                    invocation_key = created.invocation_key;
+                    if created.replayed {
+                        existing = self
+                            .read_slot(route, agent_id, session, "", Vec::new(), 0, 0)
+                            .await?;
+                        if existing.is_none() {
+                            request.accepted_invocation = None;
+                            return Ok(response(StatusCode::NOT_FOUND));
+                        }
+                    }
+                }
+                if let Some(existing) = existing {
+                    if invocation_key.is_some() && existing.invocation_key != invocation_key
+                        || expected_fingerprint.is_some_and(|fingerprint| {
+                            existing.agent_fingerprint != Some(fingerprint)
+                        })
+                    {
+                        request.accepted_invocation = None;
+                        return Ok(response(StatusCode::NOT_FOUND));
+                    }
+                    // A session found after the slot lookup belongs to another creating request.
+                    // Decide send before disclosing its existence or waiting on its input.
+                    if let Some(denied) = self
+                        .decide_append(request, route, behaviour, agent_id, &existing)
                         .await?
                     {
-                        // Another request created the session after the reads above.
-                        Ok(created) if created.replayed && sets_expiry => {
-                            request.accepted_invocation = None;
-                            return Ok(response(StatusCode::BAD_REQUEST));
-                        }
-                        Ok(_) => {}
-                        Err(denied) => return Ok(denied),
+                        request.accepted_invocation = None;
+                        return Ok(denied);
                     }
+                    if sets_expiry {
+                        request.accepted_invocation = None;
+                        return Ok(response(StatusCode::BAD_REQUEST));
+                    }
+                    invocation_key = existing.invocation_key;
+                    expected_fingerprint = existing.agent_fingerprint;
                 }
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,
-                golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::WaitReady, None).await?;
+                golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::WaitReady, invocation_key).await?;
             Some(permit)
         } else {
             None
@@ -155,6 +217,30 @@ impl DurableStreamsHandler {
         let Some(metadata) = metadata else {
             return Ok(response(StatusCode::NOT_FOUND));
         };
+        if invocation_key.is_some() && metadata.invocation_key != invocation_key
+            || expected_fingerprint
+                .is_some_and(|fingerprint| metadata.agent_fingerprint != Some(fingerprint))
+        {
+            request.accepted_invocation = None;
+            return Ok(response(StatusCode::NOT_FOUND));
+        }
+        // A competing create may have accepted the session after our first lookup. Only the
+        // request that actually started it carries input under start authority. A queued
+        // invocation that now has a stream needs a decision on that stream too.
+        if !starting_input
+            && authorized_target
+                != Some((
+                    metadata.agent_fingerprint,
+                    metadata.invocation_key,
+                    metadata.stream_id,
+                ))
+            && let Some(denied) = self
+                .decide_append(request, route, behaviour, agent_id, &metadata)
+                .await?
+        {
+            request.accepted_invocation = None;
+            return Ok(denied);
+        }
         if metadata.tombstoned {
             return Ok(response(StatusCode::GONE));
         }
@@ -195,6 +281,9 @@ impl DurableStreamsHandler {
                     payload,
                     close,
                     producer: producer.clone(),
+                    stream_sequence,
+                    expected_invocation_key: metadata.invocation_key,
+                    expected_agent_fingerprint: metadata.agent_fingerprint,
                     expected_method: route_method(route).into(),
                 },
             )
@@ -453,6 +542,7 @@ fn append_response(
             );
             return Ok(result);
         }
+        Outcome::StreamSequenceConflict(_) => return Ok(response(StatusCode::CONFLICT)),
         Outcome::Closed(_) => {
             result.status = StatusCode::CONFLICT;
             (stream_head_offset, None)
@@ -483,6 +573,23 @@ fn append_response(
         );
     }
     Ok(result)
+}
+
+fn stream_sequence_header(headers: &http::HeaderMap) -> Result<Option<String>, &'static str> {
+    let mut values = headers.get_all("stream-seq").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("Stream-Seq must occur once");
+    }
+    let value = value
+        .to_str()
+        .map_err(|_| "Stream-Seq must be ASCII text")?;
+    if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err("Stream-Seq must be nonempty ASCII text without control characters");
+    }
+    Ok(Some(value.to_owned()))
 }
 
 fn read_only_response(allow: &str) -> RouteExecutionResult {
@@ -520,6 +627,27 @@ mod tests {
     use golem_common::schema::{SchemaType, SchemaValue};
     use golem_schema::schema::render::to_json_value;
     use test_r::test;
+
+    #[test]
+    fn stream_sequence_is_optional_opaque_text_and_must_occur_once() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(stream_sequence_header(&headers), Ok(None));
+        for value in ["001", "aZ-09", "10", "2"] {
+            headers.insert("stream-seq", value.parse().unwrap());
+            assert_eq!(stream_sequence_header(&headers), Ok(Some(value.to_owned())));
+        }
+        for value in [
+            HeaderValue::from_static(""),
+            HeaderValue::from_static("a\tb"),
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        ] {
+            headers.insert("stream-seq", value);
+            assert!(stream_sequence_header(&headers).is_err());
+        }
+        headers.insert("stream-seq", HeaderValue::from_static("1"));
+        headers.append("stream-seq", HeaderValue::from_static("2"));
+        assert!(stream_sequence_header(&headers).is_err());
+    }
 
     #[test]
     fn producer_headers_validate_each_field_and_both_numeric_boundaries() {

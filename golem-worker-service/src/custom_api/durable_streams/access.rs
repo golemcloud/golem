@@ -86,16 +86,58 @@ impl DurableStreamsHandler {
         resolved: &ReadStreamSlotSuccess,
         stream: bool,
     ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
+        self.decide_slot_access(
+            request,
+            route,
+            behaviour,
+            agent_id,
+            resolved,
+            stream.then_some(CatalogOperation::ReadStream),
+            CatalogOperation::ReadInvocation,
+        )
+        .await
+    }
+
+    pub(super) async fn decide_append(
+        &self,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        agent_id: &AgentId,
+        resolved: &ReadStreamSlotSuccess,
+    ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
+        self.decide_slot_access(
+            request,
+            route,
+            behaviour,
+            agent_id,
+            resolved,
+            Some(CatalogOperation::AppendStream),
+            CatalogOperation::SendInvocationInput,
+        )
+        .await
+    }
+
+    async fn decide_slot_access(
+        &self,
+        request: &RichRequest,
+        route: &ResolvedRouteEntry,
+        behaviour: &CallAgentBehaviour,
+        agent_id: &AgentId,
+        resolved: &ReadStreamSlotSuccess,
+        stream_operation: Option<CatalogOperation>,
+        invocation_operation: CatalogOperation,
+    ) -> Result<Option<RouteExecutionResult>, RequestHandlerError> {
         let invocation = invocation_target(route, behaviour, agent_id, resolved)?;
         let mut designated = invocation_designated(agent_id, &invocation);
-        match resolved.stream_id.filter(|_| stream) {
-            Some(stream_id) => {
+        match resolved.stream_id.zip(stream_operation) {
+            Some((stream_id, operation)) => {
                 let stream_id = StreamId(stream_id.into());
                 designated.push(UnknownId::new(DesignatedKind::Stream, stream_id.0));
                 self.decide(
                     request,
                     Operation::single(
-                        CatalogOperation::ReadStream,
+                        operation,
                         Resource::None,
                         Target::Stream(StreamTarget {
                             stream_id,
@@ -110,7 +152,7 @@ impl DurableStreamsHandler {
                 self.decide(
                     request,
                     Operation::single(
-                        CatalogOperation::ReadInvocation,
+                        invocation_operation,
                         Resource::None,
                         Target::Invocation(invocation),
                     ),

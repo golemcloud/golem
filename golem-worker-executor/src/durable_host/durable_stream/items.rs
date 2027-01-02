@@ -1250,7 +1250,7 @@ impl DurableStreamStore {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 session_key: external_session_key,
                                 stream_id,
-                                producer_id: producer.id,
+                                producer_id: Some(producer.id),
                                 epoch: producer.epoch,
                                 sequence: producer.sequence,
                                 next_sequence: producer
@@ -1258,6 +1258,7 @@ impl DurableStreamStore {
                                     .checked_add(item_count)
                                     .expect("validated attached sequence does not overflow"),
                                 resulting_offset,
+                                stream_sequence: None,
                             },
                         )),
                     ));

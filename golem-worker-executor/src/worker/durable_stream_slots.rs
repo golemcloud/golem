@@ -103,7 +103,7 @@ pub enum StreamSlotReadAdmission {
     /// invocation is the given one, the invocation that the caller decided on.
     TouchingOriginGet(InvocationId),
     Head,
-    WaitReady,
+    WaitReady(Option<InvocationId>),
     Continuation(InvocationId),
     /// A read of the stream session of the given invocation, for a caller that has no public
     /// session. It reads the invocation's committed items from the oplog and the stream index,
@@ -207,12 +207,16 @@ pub struct AppendToStreamSlotRequest {
     pub payload: Option<AppendStreamSlotPayload>,
     pub close: bool,
     pub producer: Option<StreamSlotProducer>,
+    pub stream_sequence: Option<String>,
+    pub expected_invocation_key: Option<InvocationId>,
+    pub expected_agent_fingerprint: Option<golem_common::model::AgentFingerprint>,
     pub expected_method: String,
 }
 
 /// Domain outcome of an input stream-slot append.
 pub enum AppendStreamSlotOutcome {
     Accepted(StreamOffset),
+    StreamSequenceConflict,
     Duplicate {
         offset: StreamOffset,
         highest_sequence: Option<u64>,
@@ -1492,18 +1496,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // to a decided operation. A touching read commits a due expiry only once the session
         // names the invocation that the caller decided on.
         let head = matches!(request.admission, StreamSlotReadAdmission::Head);
-        if matches!(request.admission, StreamSlotReadAdmission::WaitReady) {
-            self.expire_public_stream_session_if_due(
-                &request.route_scope,
-                session,
-                &request.expected_method,
-            )
-            .await?;
-        }
         let binding = match &request.admission {
             StreamSlotReadAdmission::TouchingOriginGet(_)
             | StreamSlotReadAdmission::Head
-            | StreamSlotReadAdmission::WaitReady => {
+            | StreamSlotReadAdmission::WaitReady(_) => {
                 let Some(binding) = self
                     .resolve_public_stream_session_binding(
                         &request.route_scope,
@@ -1516,7 +1512,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 };
                 // The session URL now names another invocation than the one the caller
                 // decided on, so the read finds nothing and changes nothing.
-                if let StreamSlotReadAdmission::TouchingOriginGet(decided) = &request.admission
+                if let StreamSlotReadAdmission::TouchingOriginGet(decided)
+                | StreamSlotReadAdmission::WaitReady(Some(decided)) = &request.admission
                     && *decided != binding.invocation_key
                 {
                     return Ok(None);
@@ -1529,7 +1526,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if head && due {
                     return Ok(None);
                 }
-                if touching && due {
+                if (touching || matches!(request.admission, StreamSlotReadAdmission::WaitReady(_)))
+                    && due
+                {
                     self.expire_public_stream_session_if_due(
                         &request.route_scope,
                         session,
@@ -1584,7 +1583,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }
         };
-        if matches!(request.admission, StreamSlotReadAdmission::WaitReady) {
+        if matches!(request.admission, StreamSlotReadAdmission::WaitReady(_)) {
             let content_key = self
                 .stream_session_content_key(&binding.invocation_key)
                 .await?;
@@ -2063,12 +2062,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<AppendToStreamSlotResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
-        self.expire_public_stream_session_if_due(
-            &request.route_scope,
-            &request.session,
-            &request.expected_method,
-        )
-        .await?;
+        if request
+            .expected_agent_fingerprint
+            .is_some_and(|fingerprint| fingerprint != self.initial_worker_metadata.fingerprint)
+        {
+            return Ok(AppendToStreamSlotResult::not_found());
+        }
         let producer = self.durable_stream_producer().await?;
         let Some(binding) = self
             .resolve_public_stream_session_binding(
@@ -2083,6 +2082,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let content_key = self
             .stream_session_content_key(&binding.invocation_key)
             .await?;
+        if request
+            .expected_invocation_key
+            .is_some_and(|key| key != binding.invocation_key)
+        {
+            return Ok(AppendToStreamSlotResult::not_found());
+        }
+        self.expire_public_stream_session_if_due(
+            &request.route_scope,
+            &request.session,
+            &request.expected_method,
+        )
+        .await?;
         let Some(prepared) = producer
             .with_metadata_activity(self.prepared_stream_session(&content_key))
             .await
@@ -2107,7 +2118,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             terminal.as_ref(),
             external_producer.as_ref(),
         )
-        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+        .saturating_add(request.stream_sequence.as_ref().map_or(0, String::len));
         let worker = self.clone();
         let session_key =
             producer.qualify_session(&StreamRegistrationInvocation::Local(prepared.session_key));
@@ -2267,6 +2279,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             terminal,
                             external_producer,
                             expiry_refresh,
+                            request.stream_sequence,
                         )
                         .await?;
                     let outcome = AppendStreamSlotOutcome::from(result);
@@ -2343,6 +2356,9 @@ impl From<ExternalAppendOutcome> for AppendStreamSlotOutcome {
     fn from(result: ExternalAppendOutcome) -> Self {
         match result {
             ExternalAppendOutcome::Accepted(offset) => AppendStreamSlotOutcome::Accepted(offset),
+            ExternalAppendOutcome::StreamSequenceConflict => {
+                AppendStreamSlotOutcome::StreamSequenceConflict
+            }
             ExternalAppendOutcome::Duplicate {
                 offset,
                 highest_sequence,

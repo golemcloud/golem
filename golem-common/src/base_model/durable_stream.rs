@@ -1213,11 +1213,13 @@ pub struct StreamExternalProducerStateRecord {
     pub format_version: u8,
     pub session_key: StreamSessionKey,
     pub stream_id: StreamId,
-    pub producer_id: ExternalProducerId,
+    pub producer_id: Option<ExternalProducerId>,
     pub epoch: u64,
     pub sequence: u64,
     pub next_sequence: u64,
     pub resulting_offset: StreamOffset,
+    /// Opaque, byte-wise lexicographic writer position, scoped to the slot.
+    pub stream_sequence: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, IntoSchema, FromSchema)]
@@ -1814,8 +1816,9 @@ impl StreamSessionRecord {
                 StreamOffset::from_bytes(record.high_water.resulting_offset.0).is_ok()
             }
             Self::ExternalProducerState(record) => {
-                !matches!(&record.producer_id, ExternalProducerId::Client(id) if id.is_empty())
-                    && record.next_sequence > record.sequence
+                !matches!(&record.producer_id, Some(ExternalProducerId::Client(id)) if id.is_empty())
+                    && (record.producer_id.is_none() || record.next_sequence > record.sequence)
+                    && (record.producer_id.is_some() || record.stream_sequence.is_some())
                     && StreamOffset::from_bytes(record.resulting_offset.0).is_ok()
             }
             Self::ConsumerItemValue(record) => {

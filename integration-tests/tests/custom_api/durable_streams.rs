@@ -1272,6 +1272,124 @@ async fn post_input_validates_json_records(
 
 #[test]
 #[timeout("120s")]
+async fn stream_sequence_conflicts_leave_each_slots_offset_unchanged(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let session = StreamSession::new("sink-pair");
+    let left = session.stream("left");
+    let right = session.stream("right");
+    let post = |path: &str, sequence: &str, value: &str| {
+        agent.post(path).header("stream-seq", sequence).json(value)
+    };
+    assert_eq!(
+        post(&left, "5", "left").send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(&right, "1", "right").send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    let before = agent.head(&left).send().await?;
+    let offset = header(before.headers(), "stream-next-offset");
+    for sequence in ["5", "4", "10"] {
+        assert_eq!(
+            post(&left, sequence, "rejected").send().await?.status(),
+            StatusCode::CONFLICT
+        );
+        let after = agent.head(&left).send().await?;
+        assert_eq!(header(after.headers(), "stream-next-offset"), offset);
+    }
+    assert_eq!(
+        post(&left, "6", "higher").send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        close_input(agent, &left).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        close_input(agent, &right).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    let output = session.stream("$result");
+    wait_for_closed(agent, &output).await?;
+    assert_eq!(
+        read_json(agent, &output).await?.value,
+        serde_json::json!([["left", "higher", "right"]])
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn lazy_creation_requires_all_query_bound_inputs(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    for method in [Method::PUT, Method::POST] {
+        let session = StreamSession::new("prefixed-query");
+        let input = session.stream("input");
+        let rejected = agent
+            .request(method.clone(), &input)
+            .header(CONTENT_TYPE, "application/json")
+            .body(if method == Method::POST {
+                "\"first\""
+            } else {
+                ""
+            })
+            .send()
+            .await?;
+        assert_eq!(
+            rejected.status(),
+            if method == Method::PUT {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        assert_eq!(
+            agent.get(&session.manifest()).send().await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let created = agent
+            .request(method.clone(), &format!("{input}?prefix=bound:"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(if method == Method::POST {
+                "\"first\""
+            } else {
+                ""
+            })
+            .send()
+            .await?;
+        assert_eq!(
+            created.status(),
+            if method == Method::PUT {
+                StatusCode::CREATED
+            } else {
+                StatusCode::NO_CONTENT
+            }
+        );
+        assert_eq!(
+            append_json(agent, &input, serde_json::json!("last"), true)
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let output = session.stream("$result");
+        wait_for_closed(agent, &output).await?;
+        assert_eq!(
+            read_json(agent, &output).await?.value,
+            if method == Method::POST {
+                serde_json::json!(["bound:first", "bound:last"])
+            } else {
+                serde_json::json!(["bound:last"])
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn post_input_requires_explicit_body_arguments_before_lazy_start(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
@@ -1333,6 +1451,12 @@ async fn post_input_validates_body_content_type_and_control_headers(
             .header(CONTENT_TYPE, "application/json")
             .body("[]"),
         agent.post(&input),
+        agent.post(&input).header("stream-seq", "").json("bad"),
+        agent
+            .post(&input)
+            .header("stream-seq", "1")
+            .header("stream-seq", "2")
+            .json("bad"),
     ] {
         assert_eq!(request.send().await?.status(), StatusCode::BAD_REQUEST);
     }
@@ -1423,14 +1547,24 @@ async fn post_input_enforces_external_producer_sequence_and_epoch(
     assert_eq!(header(initial_gap.headers(), "producer-received-seq"), "1");
     assert_invocation_receipt(agent, &initial_gap).await?;
 
-    let first = post("7", "0", "zero").send().await?;
+    let first = post("7", "0", "zero")
+        .header("stream-seq", "5")
+        .send()
+        .await?;
     assert_eq!(first.status(), StatusCode::OK);
     assert_no_invocation_receipt(&first);
     let first_offset = header(first.headers(), "stream-next-offset");
-    let second = post("7", "1", "one").send().await?;
+    let second = post("7", "1", "one")
+        .header("stream-seq", "6")
+        .send()
+        .await?;
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(header(second.headers(), "producer-seq"), "1");
-    let duplicate = post("7", "0", "ignored").send().await?;
+    // Producer retries take precedence over Stream-Seq and do not advance it.
+    let duplicate = post("7", "0", "ignored")
+        .header("stream-seq", "9")
+        .send()
+        .await?;
     assert_eq!(duplicate.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         header(duplicate.headers(), "stream-next-offset"),
@@ -1447,18 +1581,23 @@ async fn post_input_enforces_external_producer_sequence_and_epoch(
     assert_eq!(fenced.status(), StatusCode::FORBIDDEN);
     assert_eq!(header(fenced.headers(), "producer-epoch"), "7");
 
-    let new_epoch = post("8", "0", "new-epoch").send().await?;
+    let new_epoch = post("8", "0", "new-epoch")
+        .header("stream-seq", "7")
+        .send()
+        .await?;
     assert_eq!(new_epoch.status(), StatusCode::OK);
     assert_eq!(header(new_epoch.headers(), "producer-seq"), "0");
 
     // A retried close is acknowledged; an append after the close conflicts.
     let closed = post("8", "1", "closed")
+        .header("stream-seq", "8")
         .header("stream-closed", "true")
         .send()
         .await?;
     assert_eq!(closed.status(), StatusCode::OK);
     let final_offset = header(closed.headers(), "stream-next-offset");
     let retried = post("8", "1", "different")
+        .header("stream-seq", "8")
         .header("stream-closed", "true")
         .send()
         .await?;

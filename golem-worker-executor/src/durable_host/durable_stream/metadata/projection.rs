@@ -119,6 +119,7 @@ impl ProducerMetadataRow {
             | (Key::AttachmentPage(_), Row::AttachmentPage(_))
             | (Key::AttachmentPosition(..), Row::AttachmentPosition(_))
             | (Key::Position(..), Row::Position(..))
+            | (Key::SlotSequence(..), Row::SlotSequence(_))
             | (Key::ExternalProducerHead(..), Row::ExternalProducer(_))
             | (Key::ExternalProducerSequence(..), Row::ExternalProducerOffset(_)) => true,
             (Key::Stream(id), Row::Stream(value)) => *id == value.registration.handle.stream_id,
@@ -572,20 +573,29 @@ impl Projection<'_> {
                 .await?;
         }
         if let StreamSessionRecord::ExternalProducerState(record) = record {
-            self.load(ProducerMetadataKey::ExternalProducerHead(
-                record.session_key.clone(),
-                record.stream_id,
-                record.producer_id.clone(),
-            ))
-            .await?;
-            self.loaded
-                .insert(ProducerMetadataKey::ExternalProducerSequence(
+            if let Some(producer_id) = &record.producer_id {
+                self.load(ProducerMetadataKey::ExternalProducerHead(
                     record.session_key.clone(),
                     record.stream_id,
-                    record.producer_id.clone(),
-                    record.epoch,
-                    record.sequence,
-                ));
+                    producer_id.clone(),
+                ))
+                .await?;
+                self.loaded
+                    .insert(ProducerMetadataKey::ExternalProducerSequence(
+                        record.session_key.clone(),
+                        record.stream_id,
+                        producer_id.clone(),
+                        record.epoch,
+                        record.sequence,
+                    ));
+            }
+            if record.stream_sequence.is_some() {
+                self.load(ProducerMetadataKey::SlotSequence(
+                    record.session_key.clone(),
+                    record.stream_id,
+                ))
+                .await?;
+            }
         }
         Ok(())
     }

@@ -876,6 +876,7 @@ pub const DURABLE_STREAM_REQUEST_HEADERS: &[&str] = &[
     "stream-fork-offset",
     "stream-fork-sub-offset",
     "stream-closed",
+    "stream-seq",
     "producer-id",
     "producer-epoch",
     "producer-seq",

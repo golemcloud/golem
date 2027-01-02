@@ -393,6 +393,7 @@ pub struct ExternalProducer {
 /// Durable admission result for an externally supplied input event.
 pub enum ExternalAppendOutcome {
     Accepted(StreamOffset),
+    StreamSequenceConflict,
     Duplicate {
         offset: StreamOffset,
         highest_sequence: Option<u64>,
@@ -721,6 +722,7 @@ struct ProducerStreamIndex {
         HashMap<(StreamSessionKey, StreamId, ExternalProducerId), IndexedExternalProducer>,
     external_producer_offsets:
         HashMap<(StreamSessionKey, StreamId, ExternalProducerId, u64, u64), StreamOffset>,
+    slot_sequences: HashMap<(StreamSessionKey, StreamId), String>,
     open_streams: usize,
     deleting: bool,
     consumer_deleting: bool,

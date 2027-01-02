@@ -137,6 +137,19 @@ impl DurableStreamsHandler {
             };
             suffix.slot = Some(slot.canonical_name.clone());
         }
+        if !(suffix.fork.is_some()
+            && suffix.slot.is_some()
+            && request.underlying.method() == Method::PUT)
+            && [
+                "stream-forked-from",
+                "stream-fork-offset",
+                "stream-fork-sub-offset",
+            ]
+            .iter()
+            .any(|name| has_header(request, name))
+        {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        }
         let allow = allowed_methods(&suffix, policy);
         let method_allowed = allow
             .iter()
@@ -167,17 +180,6 @@ impl DurableStreamsHandler {
         } else {
             None
         };
-        if suffix.fork.is_none()
-            && [
-                "stream-forked-from",
-                "stream-fork-offset",
-                "stream-fork-sub-offset",
-            ]
-            .iter()
-            .any(|name| has_header(request, name))
-        {
-            return Ok(response(StatusCode::BAD_REQUEST));
-        }
 
         let generated_session =
             request.underlying.method() == Method::PUT && suffix.session.is_none();
@@ -788,7 +790,7 @@ mod tests {
                 },
             );
             let mut request = request();
-            let created = handler
+            let (created, _) = handler
                 .create(&mut request, &route, &call, &target, "session", None)
                 .await
                 .unwrap()

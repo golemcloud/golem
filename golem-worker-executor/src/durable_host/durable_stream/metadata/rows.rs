@@ -126,6 +126,13 @@ impl ProducerStreamIndex {
                         .flatten(),
                 )
             }
+            ProducerMetadataKey::SlotSequence(session, stream) => {
+                ProducerMetadataRow::SlotSequence(
+                    self.slot_sequences
+                        .get(&(session.clone(), *stream))?
+                        .clone(),
+                )
+            }
             ProducerMetadataKey::ExternalProducerHead(session, stream, producer) => {
                 ProducerMetadataRow::ExternalProducer(
                     self.external_producer_heads
@@ -163,6 +170,12 @@ impl ProducerStreamIndex {
                 }
             }
             (_, ProducerMetadataRow::Retired) => {}
+            (
+                ProducerMetadataKey::SlotSequence(session, stream),
+                ProducerMetadataRow::SlotSequence(sequence),
+            ) => {
+                self.slot_sequences.insert((session, stream), sequence);
+            }
             (ProducerMetadataKey::Lineage, ProducerMetadataRow::Lineage(lineage)) => {
                 self.fork_lineage = lineage;
             }

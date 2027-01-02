@@ -44,6 +44,7 @@ impl DurableStreamStore {
                     terminal,
                     producer,
                     None,
+                    None,
                 )
                 .await
         })
@@ -122,6 +123,7 @@ impl DurableStreamStore {
         terminal: Option<(StreamTerminalAuthor, StreamTerminal)>,
         producer: Option<ExternalProducer>,
         expiry_refresh: Option<StreamSessionExpiryRefreshedRecord>,
+        stream_sequence: Option<String>,
     ) -> Result<ExternalAppendOutcome, StreamStoreError> {
         let session_key = session_key.clone();
         admission
@@ -135,6 +137,7 @@ impl DurableStreamStore {
                         terminal,
                         producer,
                         expiry_refresh,
+                        stream_sequence,
                     )
                     .await
             })
@@ -151,6 +154,7 @@ impl DurableStreamStore {
         terminal: Option<(StreamTerminalAuthor, StreamTerminal)>,
         producer: Option<ExternalProducer>,
         expiry_refresh: Option<StreamSessionExpiryRefreshedRecord>,
+        stream_sequence: Option<String>,
     ) -> Result<ExternalAppendOutcome, StreamStoreError> {
         if matches!(
             terminal,
@@ -160,6 +164,12 @@ impl DurableStreamStore {
         }
         let close = terminal.is_some();
         let mut keys = vec![ProducerMetadataKey::Stream(stream_id)];
+        if stream_sequence.is_some() {
+            keys.push(ProducerMetadataKey::SlotSequence(
+                session_key.clone(),
+                stream_id,
+            ));
+        }
         if let Some(producer) = &producer {
             if matches!(&producer.id, ExternalProducerId::Client(id) if id.is_empty()) {
                 return Err(StreamStoreError::InvalidValueBatch);
@@ -308,6 +318,15 @@ impl DurableStreamStore {
             }
         }
 
+        if let Some(sequence) = &stream_sequence
+            && index
+                .slot_sequences
+                .get(&(session_key.clone(), stream_id))
+                .is_some_and(|previous| sequence.as_bytes() <= previous.as_bytes())
+        {
+            return Ok(ExternalAppendOutcome::StreamSequenceConflict);
+        }
+
         let first_sequence = stream.next_sequence;
         let item_count = payload
             .as_ref()
@@ -417,7 +436,7 @@ impl DurableStreamStore {
                         },
                     ));
                 }
-                if let Some(producer) = producer_record {
+                if producer_record.is_some() || stream_sequence.is_some() {
                     records.push(DurableStreamOplogRecord::Session(
                         entity_parent_start_index,
                         Box::new(StreamSessionRecord::ExternalProducerState(
@@ -425,13 +444,22 @@ impl DurableStreamStore {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 session_key: session,
                                 stream_id,
-                                producer_id: producer.id,
-                                epoch: producer.epoch,
-                                sequence: producer.sequence,
-                                next_sequence: producer.sequence.checked_add(1).expect(
-                                    "validated external producer sequence does not overflow",
-                                ),
+                                producer_id: producer_record
+                                    .as_ref()
+                                    .map(|producer| producer.id.clone()),
+                                epoch: producer_record
+                                    .as_ref()
+                                    .map_or(0, |producer| producer.epoch),
+                                sequence: producer_record
+                                    .as_ref()
+                                    .map_or(0, |producer| producer.sequence),
+                                next_sequence: producer_record.as_ref().map_or(0, |producer| {
+                                    producer.sequence.checked_add(1).expect(
+                                        "validated external producer sequence does not overflow",
+                                    )
+                                }),
                                 resulting_offset,
+                                stream_sequence,
                             },
                         )),
                     ));
